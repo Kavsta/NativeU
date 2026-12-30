@@ -15,20 +15,20 @@ MUTATIONS = [
     ("word 2 off", "s[0] == '2' ? 2 : 0", "0"),
     ("word long string", "if (!s || !*s || s[1]) return 0;", "if (!s || !*s) return 0;"),
     ("state 0 not needed", "if (!on(flags, kClear)) return kNotState0;", ""),
-    ("state 8 allowed", "if (on(flags, kClearAsDepth)) return kState8;", ""),
-    ("count 3 refused", "if (count != 3 && count != 4) return kCount;", "if (count != 4) return kCount;"),
-    ("any count", "if (count != 3 && count != 4) return kCount;", ""),
-    ("indexed allowed", "if (indexed) return kIndexed;", ""),
-    ("base vertex allowed", "if (baseVertex != 0) return kFirstVertex;", ""),
-    ("instances allowed", "if (instances > 1) return kInstanced;", ""),
-    ("vs inputs allowed", "if (vertexInputs != 0) return kVertexInputs;", ""),
-    ("vs samplers allowed", "if (vertexSamplers != 0) return kVertexSamplers;", ""),
-    ("uniform blocks allowed", "if (!uniformRegisters) return kUniforms;", ""),
+    ("state 8 allowed", "if (on(flags, kClearAsDepth)) return kState8;", "", 0),
+    ("count 3 refused", "if (count != 3 && count != 4) return kCount;", "if (count != 4) return kCount;", 0),
+    ("any count", "if (count != 3 && count != 4) return kCount;", "", 0),
+    ("indexed allowed", "if (indexed) return kIndexed;", "", 0),
+    ("base vertex allowed", "if (baseVertex != 0) return kFirstVertex;", "", 0),
+    ("instances allowed", "if (instances > 1) return kInstanced;", "", 0),
+    ("vs inputs allowed", "if (vertexInputs != 0) return kVertexInputs;", "", 0),
+    ("vs samplers allowed", "if (vertexSamplers != 0) return kVertexSamplers;", "", 0),
+    ("uniform blocks allowed", "if (!uniformRegisters) return kUniforms;", "", 0),
     ("window-space VS allowed", "if (!viewportTransform) return kVte;", ""),
     ("short buffer", "words < 16 ||", "words < 12 ||"),
     ("zero target", "!(targetW > 0.0f) || !(targetH > 0.0f)", "!(targetW > 0.0f)"),
-    ("range not checked", "if (!(v[i] >= -65536.0f && v[i] <= 65536.0f)) return false;", "if (false) return false;"),
-    ("range exclusive", "v[i] >= -65536.0f && v[i] <= 65536.0f", "v[i] > -65536.0f && v[i] < 65536.0f"),
+    ("range not checked", "if (!(v[i] >= -65536.0f && v[i] <= 65536.0f)) return false;", "if (false) return false;", 0),
+    ("range exclusive", "v[i] >= -65536.0f && v[i] <= 65536.0f", "v[i] > -65536.0f && v[i] < 65536.0f", 0),
     ("z not checked", "for (unsigned i = 0; i < 3; ++i)\n            if (!(v[i]", "for (unsigned i = 0; i < 2; ++i)\n            if (!(v[i]"),
     ("box corner check", "if ((v[0] != x0 && v[0] != x1) || (v[1] != y0 && v[1] != y1)) return false;", "if (false) return false;"),
     ("degenerate allowed", "if (area == 0.0f) return false;", ""),
@@ -61,6 +61,76 @@ MUTATIONS = [
     ("inside a register", "e.indexOffset < 64 && e.indexOffset % 16 == 0", "e.indexOffset < 64"),
     ("high registers wrap", "e.indexOffset < 64 && e.indexOffset % 16 == 0", "e.indexOffset % 16 == 0"),
     ("names shifted", '"ok",       "state 0 off"', '"state 0 off", "ok"'),
+    # (gapsrect) state 8 + the log
+    ("s8 without state 0", "return on(flags, kClear) && on(flags, kClearAsDepth);", "return on(flags, kClearAsDepth);"),
+    ("s8 without state 8", "return on(flags, kClear) && on(flags, kClearAsDepth);", "return on(flags, kClear);"),
+    ("alias swizzle exact", "(colorBase & ~0x700u) == (depthBase & ~0x700u)", "colorBase == depthBase"),
+    ("alias wide mask", "(colorBase & ~0x700u) == (depthBase & ~0x700u)", "(colorBase & ~0x7FFu) == (depthBase & ~0x7FFu)"),
+    ("alias zero depth", "return depthBase != 0 && colorBase != 0 &&", "return colorBase != 0 &&"),
+    ("alias zero colour", "return depthBase != 0 && colorBase != 0 &&", "return depthBase != 0 &&"),
+    ("value NaN kept", "out[i] = (f == f && f > -3.0e38f && f < 3.0e38f) ? f : 0.0f;", "out[i] = (f > -3.0e38f && f < 3.0e38f) || f != f ? f : 0.0f;"),
+    ("value inf kept", "out[i] = (f == f && f > -3.0e38f && f < 3.0e38f) ? f : 0.0f;", "out[i] = f == f ? f : 0.0f;"),
+    ("value null read", "if (psReg0) std::memcpy", "std::memcpy"),
+    ("value 3 lanes", "for (unsigned i = 0; i < 4; ++i) {\n        float f = 0.0f;", "for (unsigned i = 0; i < 3; ++i) {\n        float f = 0.0f;"),
+    ("rgba8 order", "out[i] = float((bits >> (8 * i)) & 0xFFu) / 255.0f;", "out[i] = float((bits >> (8 * (3 - i))) & 0xFFu) / 255.0f;"),
+    ("rgba8 scale", "& 0xFFu) / 255.0f;", "& 0xFFu) / 256.0f;"),
+    ("box null", "if (c == nullptr || targetW == 0 || targetH == 0) return false;", "if (targetW == 0 || targetH == 0) return false;" ),
+    # (dropping the zero-target test of pixel_box is an equivalent mutant: a 0 size clamps the box to empty. Kept as a
+    # guard; not listed)
+    ("box NaN x", "if (!(v[0] >= -65536.0f && v[0] <= 65536.0f) || !(v[1] >= -65536.0f && v[1] <= 65536.0f)) return false;",
+     "if (!(v[1] >= -65536.0f && v[1] <= 65536.0f)) return false;"),
+    ("box NaN y", "if (!(v[0] >= -65536.0f && v[0] <= 65536.0f) || !(v[1] >= -65536.0f && v[1] <= 65536.0f)) return false;",
+     "if (!(v[0] >= -65536.0f && v[0] <= 65536.0f)) return false;"),
+    ("box 2 corners", "x0 = std::min(x0, v[0]), x1 = std::max(x1, v[0]), y0 = std::min(y0, v[1]), y1 = std::max(y1, v[1]);",
+     "if (&v != &p[2]) x0 = std::min(x0, v[0]), x1 = std::max(x1, v[0]), y0 = std::min(y0, v[1]), y1 = std::max(y1, v[1]);"),
+    ("box no clamp", "uint32_t(std::clamp(f, 0.0f, float(hi)) + 0.5f)", "uint32_t(std::max(f, 0.0f) + 0.5f)"),
+    ("box truncates", "uint32_t(std::clamp(f, 0.0f, float(hi)) + 0.5f)", "uint32_t(std::clamp(f, 0.0f, float(hi)))"),
+    ("box empty x", "return box[2] > box[0] && box[3] > box[1];", "return box[3] > box[1];"),
+    ("box empty y", "return box[2] > box[0] && box[3] > box[1];", "return box[2] > box[0];"),
+    ("box y from x", "box[1] = clamp(y0, targetH)", "box[1] = clamp(y0, targetW)"),
+    ("sig drawn", "mix(drawn), mix(why)", "mix(why)"),
+    ("sig why", "mix(drawn), mix(why), mix(flags)", "mix(drawn), mix(flags)"),
+    ("sig flags", "mix(why), mix(flags), mix(count)", "mix(why), mix(count)"),
+    ("sig count", "mix(flags), mix(count), mix(vs)", "mix(flags), mix(vs)"),
+    ("sig vs", "mix(count), mix(vs);", "mix(count);"),
+    ("sig 2 corners", "for (unsigned v = 0; v < 3; ++v) mix(", "for (unsigned v = 0; v < 2; ++v) mix("),
+    ("sig y ignored", "mix(uint64_t(c[4 * v]) << 32 | c[4 * v + 1]);", "mix(uint64_t(c[4 * v]) << 32);"),
+    ("sig z counted", "mix(uint64_t(c[4 * v]) << 32 | c[4 * v + 1]);", "mix(uint64_t(c[4 * v]) << 32 | c[4 * v + 1]), mix(c[4 * v + 2]);"),
+    ("sig low bytes", "for (unsigned i = 0; i < 8; ++i) h = (h ^", "for (unsigned i = 0; i < 4; ++i) h = (h ^"),
+    ("whole x0", "return box[0] == 0 && box[1] == 0 && box[2] >= w && box[3] >= h;", "return box[1] == 0 && box[2] >= w && box[3] >= h;"),
+    ("whole y0", "return box[0] == 0 && box[1] == 0 && box[2] >= w && box[3] >= h;", "return box[0] == 0 && box[2] >= w && box[3] >= h;"),
+    ("whole x1", "return box[0] == 0 && box[1] == 0 && box[2] >= w && box[3] >= h;", "return box[0] == 0 && box[1] == 0 && box[3] >= h;"),
+    ("whole y1", "return box[0] == 0 && box[1] == 0 && box[2] >= w && box[3] >= h;", "return box[0] == 0 && box[1] == 0 && box[2] >= w;"),
+    ("scale floor x0 ceil", "uint32_t(std::floor(box[0] * sx))", "uint32_t(std::ceil(box[0] * sx))"),
+    ("scale ceil x1 floor", "uint32_t(std::ceil(box[2] * sx))", "uint32_t(std::floor(box[2] * sx))"),
+    ("scale ceil y1 floor", "uint32_t(std::ceil(box[3] * sy))", "uint32_t(std::floor(box[3] * sy))"),
+    ("scale y by x", "sy = h ? double(ph) / h : 1.0", "sy = sx"),
+    ("scale no clamp", "std::min<uint32_t>(uint32_t(std::ceil(box[2] * sx)), pw)", "uint32_t(std::ceil(box[2] * sx))"),
+    ("scale x1 not width", "out[2] = x1 > x0 ? x1 - x0 : 0", "out[2] = x1"),
+    ("clip null", "    if (c == nullptr) return false;\n    float p[4][4];", "    float p[4][4];"),
+    ("clip range", "if (!(v[i] >= -65536.0f && v[i] <= 65536.0f)) return false;  // (also NaN)", "if (false) return false;"),
+    ("clip 3 comps", "for (unsigned i = 0; i < 4; ++i)\n        if (p[3][i] !=", "for (unsigned i = 0; i < 3; ++i)\n        if (p[3][i] !="),
+    ("clip 4th unchecked", "if (p[3][i] != p[0][i] + p[2][i] - p[1][i]) return false;", "if (false) return false;"),
+    ("clip w0", "if (p[0][3] != p[1][3] || p[2][3] != p[1][3] || !(p[1][3] > 0.0f)) return false;", "if (p[2][3] != p[1][3] || !(p[1][3] > 0.0f)) return false;"),
+    ("clip w2", "if (p[0][3] != p[1][3] || p[2][3] != p[1][3] || !(p[1][3] > 0.0f)) return false;", "if (p[0][3] != p[1][3] || !(p[1][3] > 0.0f)) return false;"),
+    ("clip w zero", "if (p[0][3] != p[1][3] || p[2][3] != p[1][3] || !(p[1][3] > 0.0f)) return false;", "if (p[0][3] != p[1][3] || p[2][3] != p[1][3]) return false;"),
+    ("clip any angle", "return ax * bx + ay * by == 0.0f && ax * by - ay * bx != 0.0f;", "return ax * by - ay * bx != 0.0f;"),
+    ("clip flat", "return ax * bx + ay * by == 0.0f && ax * by - ay * bx != 0.0f;", "return ax * bx + ay * by == 0.0f;"),
+    ("clip state 0 taken", "if (on(flags, kClear)) return kNotState0;  // (wrong caller", "if (false) return kNotState0;  // (wrong caller"),
+    ("clip state 8 taken", "    if (on(flags, kClearAsDepth)) return kState8;\n    if (count != 3 && count != 4) return kCount;\n    if (indexed) return kIndexed;\n    if (baseVertex != 0) return kFirstVertex;\n    if (instances > 1) return kInstanced;\n    if (vertexInputs != 0) return kVertexInputs;\n    if (vertexSamplers != 0) return kVertexSamplers;\n    if (!uniformRegisters) return kUniforms;\n    if (!clip_rect_quad",
+     "    if (count != 3 && count != 4) return kCount;\n    if (indexed) return kIndexed;\n    if (baseVertex != 0) return kFirstVertex;\n    if (instances > 1) return kInstanced;\n    if (vertexInputs != 0) return kVertexInputs;\n    if (vertexSamplers != 0) return kVertexSamplers;\n    if (!uniformRegisters) return kUniforms;\n    if (!clip_rect_quad"),
+    ("count 3 refused (clip)", "if (count != 3 && count != 4) return kCount;", "if (count != 4) return kCount;", 1),
+    ("any count (clip)", "if (count != 3 && count != 4) return kCount;", "", 1),
+    ("indexed allowed (clip)", "if (indexed) return kIndexed;", "", 1),
+    ("base vertex allowed (clip)", "if (baseVertex != 0) return kFirstVertex;", "", 1),
+    ("instances allowed (clip)", "if (instances > 1) return kInstanced;", "", 1),
+    ("vs inputs allowed (clip)", "if (vertexInputs != 0) return kVertexInputs;", "", 1),
+    ("vs samplers allowed (clip)", "if (vertexSamplers != 0) return kVertexSamplers;", "", 1),
+    ("uniform blocks allowed (clip)", "if (!uniformRegisters) return kUniforms;", "", 1),
+    ("clip corners unchecked", "if (!clip_rect_quad(c)) return kClipCorners;", ""),
+    ("seen repeats", "if (sig[i] == s) return false;", ""),
+    ("seen overflow", "if (n == N) return false;", "if (n == N) return true;"),
+    ("seen first index", "for (size_t i = 0; i < n; ++i)\n            if (sig[i] == s)", "for (size_t i = 1; i < n; ++i)\n            if (sig[i] == s)"),
 ]
 
 def run(header):
@@ -79,10 +149,20 @@ def run(header):
 base = open(SRC).read()
 if run(base) != "pass": sys.exit("the unmutated source does not pass its tests")
 survived = 0
-for name, old, new in MUTATIONS:
-    if base.count(old) != 1:
-        print(f"STALE   {name}: pattern found {base.count(old)} times"); survived += 1; continue
-    res = run(base.replace(old, new))
+# a pattern found more than once (window_rect_draw and clip_rect_draw share their shape checks) is mutated at its
+# first place (window_rect_draw); the "... (clip)" rows below mutate the second one (clip_rect_draw)
+def nth_replace(text, old, new, n):
+    i = -1
+    for _ in range(n + 1):
+        i = text.index(old, i + 1)
+    return text[:i] + new + text[i + len(old):]
+for m in MUTATIONS:
+    name, old, new = m[:3]
+    nth = m[3] if len(m) > 3 else None
+    c = base.count(old)
+    if (nth is None and c != 1) or (nth is not None and c <= nth):
+        print(f"STALE   {name}: pattern found {c} times"); survived += 1; continue
+    res = run(nth_replace(base, old, new, nth or 0))
     ok = res == "fail"
     survived += not ok
     print(f"{'killed ' if ok else 'SURVIVED'} {name} ({res})")

@@ -58,11 +58,15 @@ namespace yexp { std::atomic<int> g_shot_second{-1}; }  // gfx/deko/capture.cpp 
 void yexp_so_cpu_report() __attribute__((weak));        // yexp_so_glue.cpp: the stream-out kernel table
 void yexp_invalidate_report() __attribute__((weak));    // gx2/gx2_core.cpp: whole-range attribute invalidates by caller
 void yexp_nativelib_report() __attribute__((weak));     // (native1) yexp_nativelib.cpp: native rows on / off, calls
+void yexp_gx2_stub_report() __attribute__((weak));      // gx2/yexp_gx2_counts.cpp: "[gx2-stub-table]"
+namespace yexp { void flush_final() __attribute__((weak)); }  // yexp_stats.cpp: the gap counts after the last window
 static void yexp_exit_reports() {
+    if (yexp::flush_final) yexp::flush_final();
     thread_sampler::exit_report();
     if (yexp_so_cpu_report) yexp_so_cpu_report();
     if (yexp_invalidate_report) yexp_invalidate_report();
     if (yexp_nativelib_report) yexp_nativelib_report();
+    if (yexp_gx2_stub_report) yexp_gx2_stub_report();
 }
 
 namespace {

@@ -16,7 +16,8 @@ extern std::atomic<uint64_t> g_yexp_gx2_draws_skip_gs;      // VGT_GS_MODE set: 
 // the renderer's own skips (deko3d draw.cpp skip(), cumulative; the [dk] stats line resets its copy)
 extern std::atomic<uint64_t> g_yexp_gx2_draws_skip_shader;   // no fetch shader, shader pending or failed
 extern std::atomic<uint64_t> g_yexp_gx2_draws_skip_unsupported;  // unsupported primitive type
-extern std::atomic<uint64_t> g_yexp_gx2_draws_skip_other;    // no target, empty scissor, stream slice full
+extern std::atomic<uint64_t> g_yexp_gx2_draws_skip_other;    // stream slice full
+extern std::atomic<uint64_t> g_yexp_gx2_draws_skip_benign;   // no target, empty scissor: nothing to draw (no gap)
 // surface formats the renderer has no image format for (lookups; their surfaces are not drawn)
 extern std::atomic<uint64_t> g_yexp_gx2_format_unsupported;
 
@@ -32,6 +33,7 @@ extern std::atomic<uint64_t> g_yexp_dk_translations, g_yexp_dk_dksh_loads, g_yex
 extern std::atomic<uint64_t> g_yexp_gx2_pm4_lists;        // PM4 lists called / copied (translated to commands)
 extern std::atomic<uint64_t> g_yexp_gx2_pm4_regs;         // register words they set
 extern std::atomic<uint64_t> g_yexp_gx2_pm4_unhandled;    // packets not understood (skipped)
+extern std::atomic<uint64_t> g_yexp_gx2_pm4_empty;        // register packets with no values (nothing to set; no gap)
 extern std::atomic<uint64_t> g_yexp_gx2_dl_copies;        // GX2CopyDisplayList of our own command lists
 
 // ---- uniform blocks
@@ -47,7 +49,7 @@ extern std::atomic<uint64_t> g_yexp_gx2_shader_sync_wait_ns;
 
 // ---- GX2 calls answered without their work: one counter per name
 enum YexpGx2Stub : uint32_t {
-    kYexpStubSetAAMode,
+    kYexpStubSetAAMode,             // mode 1X: single-sampled, as asked
     kYexpStubSetHiStencilInfo,
     kYexpStubSetComputeShader,
     kYexpStubSetDebugMode,
@@ -57,6 +59,7 @@ enum YexpGx2Stub : uint32_t {
     kYexpStubPatchDisplayListGs,    // a geometry (copy) shader patched into a list
     kYexpStubTessellation,          // GX2SetTessellation / Min / Max level
     kYexpStubGsRingBuffer,          // GX2SetGeometryShaderInput / OutputRingBuffer
+    kYexpStubSetAAModeMsaa,         // GX2SetAAMode with 2X/4X/8X
     kYexpStubCount
 };
 extern std::atomic<uint64_t> g_yexp_gx2_stub[kYexpStubCount];
@@ -65,6 +68,20 @@ extern const char* const g_yexp_gx2_stub_names[kYexpStubCount];
 inline void yexp_gx2_stub(YexpGx2Stub s) {
     g_yexp_gx2_stub[s].fetch_add(1, std::memory_order_relaxed);
     g_yexp_gx2_stub_total.fetch_add(1, std::memory_order_relaxed);
+}
+
+// (swhd-base gx2vis) at exit: "[gx2-stub-table] name count" for every stub called (check_gaps.py reads it)
+void yexp_gx2_stub_report();
+
+// (swhd-base gx2vis) the cumulative counter a renderer skip goes to: `reason` is one of the members of `s`
+// (deko3d DrawSkips)
+template <class Skips>
+std::atomic<uint64_t>& yexp_gx2_skip_counter(const Skips& s, const uint64_t& reason) {
+    if (&reason == &s.noFetchShader || &reason == &s.shaderPending || &reason == &s.shaderFailed)
+        return g_yexp_gx2_draws_skip_shader;
+    if (&reason == &s.unsupported) return g_yexp_gx2_draws_skip_unsupported;
+    if (&reason == &s.noTarget || &reason == &s.scissorEmpty) return g_yexp_gx2_draws_skip_benign;
+    return g_yexp_gx2_draws_skip_other;
 }
 
 // one counter, relaxed (all of these are statistics)

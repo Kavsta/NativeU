@@ -57,7 +57,7 @@ FAKE_TOOL = textwrap.dedent('''\
                 z = zlib.compress(g); out += bytes([1, v]) + struct.pack("<QII", h, len(z), len(g)) + z
             open(a[3], "wb").write(out); log("mtranslate " + mode)
         else:
-            open(a[3], "wb").write(d); log("translate " + mode)
+            open(a[3], "wb").write(d); log("translate " + mode + (" gs=" + open(a[a.index("--gs") + 1], "rb").read().decode() if "--gs" in a else ""))
     else:
         sys.exit(3)
 ''')
@@ -273,6 +273,29 @@ class PackTest(unittest.TestCase):
         self.assertEqual(man["corpus"]["tiers"]["cemu"], 1)
         _, m3 = self.build("o3", "--no-cemu")
         self.assertEqual(m3["corpus"]["from_cemu"], 0)
+
+    def test_cemu_gs_programs_given_to_translate(self):
+        """(gspack) corpus cemu/cemu_gs.bin goes to the tool's --gs; a new one translates again; none: no --gs"""
+        cemu = os.path.join(self.corpus, "cemu")
+        os.makedirs(cemu)
+        with open(os.path.join(cemu, "cemu_manifest.bin"), "wb") as f:
+            f.write(wgs1([self.D, self.A]))
+        with open(os.path.join(cemu, "cemu_programs.bin"), "wb") as f:
+            f.write(b"WSP1")
+        self.ingest(self.rig)
+        self.build("o0")
+        gsp = os.path.join(cemu, "cemu_gs.bin")
+        self.assertEqual(yp.corpus_paths(self.corpus)["gs"], gsp)
+        with open(gsp, "wb") as f:
+            f.write(b"G1")
+        self.build("o1")
+        self.build("o2")  # cached: not translated again
+        with open(gsp, "wb") as f:
+            f.write(b"G2")
+        self.build("o3")
+        with open(self.log) as f:
+            self.assertEqual([x.split(None, 2)[2:] for x in f if x.startswith("translate")],
+                             [[], ["gs=G1\n"], ["gs=G2\n"]])
 
     def test_check(self):
         self.ingest(self.rig, self.hw)

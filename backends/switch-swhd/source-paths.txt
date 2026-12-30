@@ -62,6 +62,7 @@
 100644 runtime/src/gx2/yexp_gx2.cpp
 100644 runtime/src/gx2/yexp_gx2_counts.cpp
 100644 runtime/src/gx2/yexp_gx2_counts.h
+100644 runtime/src/gx2/yexp_pm4.h
 100644 runtime/src/hle/ax.cpp
 100644 runtime/src/hle/coreinit_mem.cpp
 100644 runtime/src/hle/coreinit_misc.cpp
@@ -243,6 +244,7 @@
 100644 tools/recomp/titles.py
 100644 tools/swhdbase/bench_so_cpu.cpp
 100755 tools/swhdbase/bench_so_cpu.sh
+100644 tools/swhdbase/check_gaps.py
 100755 tools/swhdbase/check_live.py
 100644 tools/swhdbase/check_load_so.py
 100755 tools/swhdbase/evtrace_batches.py
@@ -258,11 +260,13 @@
 100644 tools/swhdbase/generic/test_generic_gen.py
 100755 tools/swhdbase/mut_code_blocks.sh
 100755 tools/swhdbase/mutate_audio_health.py
+100644 tools/swhdbase/mutate_check_gaps.py
 100644 tools/swhdbase/mutate_check_load_so.py
 100755 tools/swhdbase/mutate_dynres_steady.py
 100644 tools/swhdbase/mutate_generic.py
 100644 tools/swhdbase/mutate_gpucut.py
 100755 tools/swhdbase/mutate_gs.py
+100644 tools/swhdbase/mutate_gspack.py
 100644 tools/swhdbase/mutate_hudload.py
 100755 tools/swhdbase/mutate_idx_keep.py
 100755 tools/swhdbase/mutate_loadscreen.py
@@ -310,6 +314,7 @@
 100644 tools/swhdbase/so_aot_count.py
 100644 tools/swhdbase/test_audio_health.cpp
 100755 tools/swhdbase/test_audio_health.sh
+100644 tools/swhdbase/test_check_gaps.py
 100644 tools/swhdbase/test_check_live.py
 100644 tools/swhdbase/test_check_load_so.py
 100644 tools/swhdbase/test_code_blocks.cpp
@@ -317,12 +322,18 @@
 100755 tools/swhdbase/test_core3.sh
 100644 tools/swhdbase/test_dynres_steady.cpp
 100755 tools/swhdbase/test_dynres_steady.sh
+100644 tools/swhdbase/test_gaps_window.cpp
+100755 tools/swhdbase/test_gaps_window.sh
 100644 tools/swhdbase/test_generic_words.cpp
 100755 tools/swhdbase/test_generic_words.sh
 100644 tools/swhdbase/test_goal.cpp
 100755 tools/swhdbase/test_goal.sh
 100644 tools/swhdbase/test_gs.cpp
 100755 tools/swhdbase/test_gs.sh
+100644 tools/swhdbase/test_gs_programs.cpp
+100755 tools/swhdbase/test_gs_programs.sh
+100644 tools/swhdbase/test_gx2vis.cpp
+100755 tools/swhdbase/test_gx2vis.sh
 100644 tools/swhdbase/test_headless_audio.py
 100644 tools/swhdbase/test_heapidx.cpp
 100644 tools/swhdbase/test_hitch_line.cpp
@@ -378,6 +389,7 @@
 100644 tools/switch/dksh_cache/CMakeLists.txt
 100755 tools/switch/dksh_cache/build.sh
 100644 tools/switch/dksh_cache/dksh_cache.cpp
+100644 tools/switch/dksh_cache/gs_programs.h
 100644 tools/switch/dksh_cache/translate.cpp
 100644 tools/switch/dksh_cache/variant_key.h
 100644 tools/switch/dksh_cache/variant_key_test.cpp

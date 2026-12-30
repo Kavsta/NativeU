@@ -227,9 +227,10 @@ FAKE_TOOL = r"""#!/usr/bin/env python3
 import hashlib, os, struct, sys
 out, programs, manifest = sys.argv[2], sys.argv[3], sys.argv[4]
 with open(os.environ["FAKE_LOG"], "a") as f:
-    f.write("%s strict=%s canon=%s pack=%s progs=%d\n" % (sys.argv[1], os.environ.get("YEXP_STRICT_MUL"),
+    f.write("%s strict=%s canon=%s pack=%s progs=%d%s\n" % (sys.argv[1], os.environ.get("YEXP_STRICT_MUL"),
             os.environ.get("YEXP_DK_CANON_FETCH"), sys.argv[sys.argv.index("--pack") + 1] if "--pack" in sys.argv else "",
-            struct.unpack_from("<I", open(programs, "rb").read(), 4)[0]))
+            struct.unpack_from("<I", open(programs, "rb").read(), 4)[0],
+            " gs=" + open(sys.argv[sys.argv.index("--gs") + 1]).read() if "--gs" in sys.argv else ""))
 rc = int(os.environ.get("FAKE_RC", "0"))
 d = open(manifest, "rb").read()
 n = os.path.getsize(programs)
@@ -341,6 +342,22 @@ class Package(unittest.TestCase):
         recs = self.run_package("--cemu-manifest", cm, "--game-dir", self.d, "--manifest-tool", self.mtool)
         self.assertEqual(len(recs), 2)
         self.assertTrue(self.calls()[-1].endswith(" progs=2"))  # the game's program + the Cemu one
+
+    def test_cemu_gs_given_and_keyed(self):
+        """(gspack) --cemu-gs goes to transrec --gs and into the cache key; a missing file: no --gs, the old key"""
+        self.run_package()
+        self.run_package("--cemu-gs", os.path.join(self.d, "none.wgp1"))  # absent: the same key (cached)
+        g = self.write("cemu_gs.wgp1", b"G1")
+        self.run_package("--cemu-gs", g)
+        self.run_package("--cemu-gs", g)  # cached
+        self.write("cemu_gs.wgp1", b"G2")
+        self.run_package("--cemu-gs", g)
+        self.assertEqual([c.split(" ", 5)[5:] for c in self.calls()], [[], ["gs=G1"], ["gs=G2"]])
+
+    def test_package_line_counts_gs_and_es(self):
+        recs = [(k, bytes([st]) + k.to_bytes(8, "little") + bytes(60)) for k, st in ((1, 0), (2, 1), (3, 2), (4, 3), (5, 3))]
+        i = yt.info(recs)
+        self.assertEqual((i["vs"], i["ps"], i["gs"], i["es"]), (3, 1, 1, 2))  # an ES counts as a vertex shader too
 
     def test_no_programs_refused(self):
         with self.assertRaises(SystemExit):

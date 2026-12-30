@@ -11,6 +11,7 @@
 //   (conservative, plan section 6.3); clears leave their result visible to sampling the same way
 // - views: each sampled (type, swizzle) view gets an image descriptor slot (descriptors.cpp)
 // Render thread only.
+#include "yexp/yexp_rect.h"  // (gapsrect) covers_whole / scale_box
 #include "latte_components.h"
 #include <algorithm>
 #include <array>
@@ -2038,35 +2039,42 @@ void clear_done(Surface* s, bool depthCleared = false, uint32_t lastSlice = 0) {
 }
 }  // namespace
 
-void clear_color(const uint32_t*, uint32_t cb, const float rgba[4]) {
-    ScopedTime timer{R.perf.clearNs};
-    R.perf.clears++;
-    R.counts.clears++;
-    uint32_t first, num;
-    auto* s = surface_from_color_buffer(cb, &first, &num);
-    if (!s || s->fmt.depth || s->fmt.compressed || !s->img.valid) return;
+namespace {
+// (gapsrect) clear_color's body, shared with the state-8 rect (clear_color_box): s's slices first..first+num-1, the
+// whole surface or (box) guest pixels x0 y0 x1 y1 of it. Returns ClearResult.
+ClearResult clear_color_slices(Surface* s, uint32_t first, uint32_t num, bool srgbView, const float rgba[4],
+                               const uint32_t* box) {
+    if (!s || s->fmt.depth || s->fmt.compressed || !s->img.valid) return ClearResult::refused;
     if (!format_can_render(s->fmt.image)) {
         static int logged = 0;
         if (logged++ < 10) LOG("[dk] color clear of %s skipped: its format cannot render", describe(s).c_str());
-        return;
+        return ClearResult::refused;
     }
     if (skip_gamepad() && gamepad_only(s)) {
         R.perf.gamepadClearsSkipped++;
-        return;
+        return ClearResult::gamepad;
     }
     if (skip_tv() && tv_only(s)) {
         R.perf.tvClearsSkipped++;
-        return;
+        return ClearResult::tv;
     }
+    const bool whole = !box || yexp_rect::covers_whole(box, s->width, s->height);
     before_write(s);
-    s->hudFull = false;
-    s->derivedFrom = nullptr;
-    fit_scale(s, false);  // cleared whole: nothing to keep
+    if (whole) {
+        s->hudFull = false;
+        s->derivedFrom = nullptr;
+    }
+    fit_scale(s, !whole);  // cleared whole: nothing to keep
     gpu_pass_mark("clear", s, nullptr);
     if (g_traceFrame) trace_event("clear %s", trace_name(s).c_str());
     sync_clear_begin(s);
     bind_whole(s->img.pw, s->img.ph);
-    const bool srgbView = srgb_twins(s->format, uint32_t(reinterpret_cast<GX2::GX2ColorBuffer*>(mem::ptr(cb))->surface.format.value()));
+    if (!whole) {  // the box at the image's scale (pw / width)
+        uint32_t b[4];
+        yexp_rect::scale_box(box, s->width, s->height, s->img.pw, s->img.ph, b);
+        const DkScissor sc = {b[0], b[1], b[2], b[3]};
+        dkCmdBufSetScissors(R.cmd, 0, &sc, 1);
+    }
     for (uint32_t slice = first; slice < first + num; slice++) {
         DkImageView v;
         target_view(s, 0, slice, &v, srgbView);  // (a linear clear value: an sRGB view encodes it)
@@ -2085,8 +2093,30 @@ void clear_color(const uint32_t*, uint32_t cb, const float rgba[4]) {
         } else
             dkCmdBufClearColorFloat(R.cmd, 0, DkColorMask_RGBA, rgba[0], rgba[1], rgba[2], rgba[3]);
     }
-    clear_done(s);
+    clear_done(s);  // (forget_state: the next draw sets its own scissor)
     mark_gpu_written(s);
+    return ClearResult::done;
+}
+}  // namespace
+
+void clear_color(const uint32_t*, uint32_t cb, const float rgba[4]) {
+    ScopedTime timer{R.perf.clearNs};
+    R.perf.clears++;
+    R.counts.clears++;
+    uint32_t first, num;
+    auto* s = surface_from_color_buffer(cb, &first, &num);
+    if (!s) return;
+    const bool srgbView = srgb_twins(s->format, uint32_t(reinterpret_cast<GX2::GX2ColorBuffer*>(mem::ptr(cb))->surface.format.value()));
+    clear_color_slices(s, first, num, srgbView, rgba, nullptr);
+}
+
+ClearResult clear_color_box(Surface* s, uint32_t slice, const float rgba[4], const uint32_t box[4]) {
+    ScopedTime timer{R.perf.clearNs};
+    R.perf.clears++;
+    R.counts.clears++;
+    // raw: an sRGB surface is cleared through its UNORM twin (target_view's srgbView swaps to the twin format), so the
+    // value is stored as is, as the depth bits the helper writes would be
+    return clear_color_slices(s, slice, 1, s && s->fmt.image == DkImageFormat_RGBA8_Unorm_sRGB, rgba, box);
 }
 
 void clear_depth_stencil(const uint32_t*, uint32_t db, float depth, uint32_t stencil, uint32_t flags) {

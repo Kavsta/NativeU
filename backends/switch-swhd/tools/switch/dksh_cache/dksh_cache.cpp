@@ -10,12 +10,13 @@
 //         how many of the console's sources (and linked pairs) the harvest has, by WGS1 hash: the hit rate an
 //         offline cache built from the harvest would have had on that console
 //     dksh_cache translate <shader_manifest.bin> <programs.bin> <shadercache_gl.bin> [<reference shadercache_dksh.bin>]
-//                          [--map <file>]
-//         a console's shader manifest translated again from the player's dump (translate.cpp)
+//                          [--map <file>] [--gs <gs programs.wgp1>]
+//         a console's shader manifest translated again from the player's dump (translate.cpp); --gs (gspack): the GS
+//         programs for the variants drawn in GS mode
 //     dksh_cache convert <shadercache_gl.bin> <dir> [hash ...]
 //         writes glsl_to_deko's output (what uamlib compiles) as <dir>/<hash>.vert / .frag (all sources, or the listed)
 //     dksh_cache transrec <out.wdt1> <programs.wsp1> <manifest.wsm1>... [--pack WDK1] [--gl out.wgs1] [--check WDT1]
-//                         [--map file]
+//                         [--map file] [--gs <gs programs.wgp1>]
 //         (swhd-base yexpshaderall) the manifests' variants as the console's translation records (translate.cpp)
 //     dksh_cache compile-dir <dir> <out.wdk1>
 //         (swhd-base yexpshtune) <dir>/<hash>.frag|.vert already in glsl_to_deko form, compiled as compile does
@@ -459,7 +460,7 @@ int compile_dir(const char* dir, const char* out) {
 }  // namespace
 
 int translate(const char* manifest, const char* programs, const char* out, const char* reference,
-              const char* map);  // translate.cpp
+              const char* map, const char* gs);  // translate.cpp
 int transrec(int argc, char** argv);  // translate.cpp (swhd-base yexpshaderall)
 
 int main(int argc, char** argv) {
@@ -483,23 +484,26 @@ int main(int argc, char** argv) {
     if (argc >= 5 && !strcmp(argv[1], "translate")) {
         const char* reference = nullptr;
         const char* map = nullptr;
+        const char* gs = nullptr;  // (swhd-base gspack)
         bool ok = true;
         for (int i = 5; i < argc; i++) {
             if (!strcmp(argv[i], "--map") && i + 1 < argc) map = argv[++i];
+            else if (!strcmp(argv[i], "--gs") && i + 1 < argc) gs = argv[++i];
             else if (!reference) reference = argv[i];
             else ok = false;
         }
-        if (ok) return translate(argv[2], argv[3], argv[4], reference, map);
+        if (ok) return translate(argv[2], argv[3], argv[4], reference, map, gs);
     }
     fprintf(stderr,
             "usage: dksh_cache build <shadercache_gl.bin> <shadercache_dksh.bin>\n"
             "       dksh_cache stress <shadercache_gl.bin> <threads> [first N sources]\n"
             "       dksh_cache coverage <console shadercache_gl.bin> <harvest shadercache_gl.bin>\n"
+            "       dksh_cache translate <manifest> <programs> <out.wgs1> [reference WDK1] [--map file] [--gs WGP1]\n"
             "       dksh_cache convert <shadercache_gl.bin> <dir> [hash ...]\n"
             "       dksh_cache compile-dir <dir of <hash>.frag/.vert in glsl_to_deko form> <out.wdk1>\n"
             "       dksh_cache dump <shadercache_dksh.bin> <dir>\n"
             "       dksh_cache transrec <out.wdt1> <programs.wsp1> <manifest.wsm1>... [--pack WDK1] [--gl out.wgs1] "
-            "[--check WDT1] [--map file]\n"
+            "[--check WDT1] [--map file] [--gs WGP1]\n"
             "       dksh_cache id\n"
             "       dksh_cache compile <shadercache_gl.bin> <out.wdk1> <failures.tsv>\n");
     return 1;

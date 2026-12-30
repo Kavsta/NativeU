@@ -13,8 +13,10 @@ ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
 RUNTIME = os.environ.get("VARIANT_KEY_RUNTIME", os.path.join(ROOT, "runtime/src/gfx/deko/shaders_dk.cpp"))
 HEADER = os.environ.get("VARIANT_KEY_HEADER", os.path.join(ROOT, "tools/switch/dksh_cache/variant_key.h"))
 TOOL = os.environ.get("VARIANT_KEY_TOOL", os.path.join(ROOT, "tools/switch/dksh_cache/translate.cpp"))
+GS_PROGRAMS = os.environ.get("VARIANT_KEY_GS_PROGRAMS", os.path.join(ROOT, "tools/switch/dksh_cache/gs_programs.h"))
+SHADERS_H = os.path.join(os.path.dirname(RUNTIME), "dk_shaders.h")
 FUNCS = ("hash_words4", "gather_state", "texture_unit_state", "texture_state_hash", "variant_core", "declared_block_bytes",
-         "hash_bytes")
+         "hash_bytes", "texture_state_hash_at", "geometry_variant_key")
 
 
 def read(p):
@@ -46,6 +48,7 @@ class Sync(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.rt, cls.hd, cls.tool = read(RUNTIME), read(HEADER), read(TOOL)
+        cls.gsp = read(GS_PROGRAMS)
 
     def test_functions_verbatim(self):
         for name in FUNCS:
@@ -61,6 +64,21 @@ class Sync(unittest.TestCase):
         self.assertIsNotNone(hd)
         rt = rt.replace("strict_mul_key_term(strict_mul_for(strict_mul_mode(), vertex))", "strictTerm")
         self.assertEqual(rt, hd)
+
+    def test_geometry_key_and_base(self):
+        """(gspack) translate_geometry keys with geometry_variant_key (copied above) and the base gs_programs.h
+        geometry_base computes; the ES's ring count is a u8 there (geometry_base clamps to 255)"""
+        self.assertIn("auto keyFor = [&](uint32_t units) { return geometry_variant_key(regs, base, units, "
+                      "strict_mul_key_term(strict)); };", self.rt)
+        rt = key_expr(self.rt, "const uint64_t base = program_hash(address, size, frame) ^", ";")
+        hd = key_expr(self.gsp, "inline uint64_t geometry_base(uint64_t gsHash, uint64_t copyHash, uint32_t ringParams) {\n"
+                      "    return gsHash ^", ";")
+        self.assertIsNotNone(rt)
+        self.assertIsNotNone(hd)
+        rt = rt.replace("program_hash(copyAddress, copySize, frame)", "copyHash").replace(
+            "uint64_t(es->ringParams)", "uint64_t(std::min<uint32_t>(ringParams, 255))")
+        self.assertEqual(rt, hd)
+        self.assertRegex(read(SHADERS_H), r"uint8_t ringParams\b")
 
     def test_record_version(self):
         v = lambda s: re.search(r"constexpr uint32_t kTransVersion = (\d+);", s).group(1)

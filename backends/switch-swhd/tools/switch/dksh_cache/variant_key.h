@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // (swhd-base yexpshaderall) MPL-2.0. The runtime's variant key, for host tools: VERBATIM copies of
-// runtime/src/gfx/deko/shaders_dk.cpp hash_words4, gather_state, texture_unit_state, texture_state_hash, variant_core
-// and declared_block_bytes (tools/swhdbase/test_variant_key_sync.py fails when a body differs), plus variant_key(),
+// runtime/src/gfx/deko/shaders_dk.cpp hash_words4, gather_state, texture_unit_state, texture_state_hash, variant_core,
+// declared_block_bytes and (gspack) texture_state_hash_at + geometry_variant_key (tools/swhdbase/test_variant_key_sync.py fails when a body differs), plus variant_key(),
 // which is translate()'s keyFor. A translation record made on a computer (dksh_cache transrec) is found by the
 // console only when this key is the console's: keep the two in step (the sync test + transrec --check against a
 // console's or the rig's own shadercache_dk_translations.bin prove it).
@@ -20,6 +20,7 @@
 #include "Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompiler.h"
 #include "canon_fetch.h"
 #include "strict_mul.h"
+#include "yexp/yexp_gs.h"  // (swhd-base gspack) the GS seeds, record stages
 
 #ifndef DK_UNIFORM_BUF_MAX_SIZE
 #define DK_UNIFORM_BUF_MAX_SIZE 0x10000  // deko3d.h
@@ -99,6 +100,17 @@ inline uint64_t texture_state_hash(const uint32_t* regs, bool vertex, uint32_t m
     return h;
 }
 
+inline uint64_t texture_state_hash_at(const uint32_t* regs, uint32_t base, uint32_t mask) {
+    uint64_t h = 0x9E3779B97F4A7C15ull ^ mask;
+    for (; mask; mask &= mask - 1) {
+        const uint32_t t = __builtin_ctz(mask);
+        const uint32_t* w = regs + base + t * 7;
+        h = (h ^ (((w[0] & 7) | (w[4] & 0x300)) | t << 16)) * 0xFF51AFD7ED558CCDull;
+        h ^= h >> 32;
+    }
+    return h;
+}
+
 inline uint64_t variant_core(const uint32_t* regs, bool vertex, const LatteFetchShader* fetch, uint32_t exports) {
     std::array<uint32_t, kStateWords + 48> state;
     size_t count = gather_state(regs, vertex, regs[REGADDR::VGT_PRIMITIVE_TYPE] & 0x3F, true, false, state.data(), 0);
@@ -156,7 +168,24 @@ inline uint32_t declared_block_bytes(const std::string& glsl, bool vertex, int i
     const unsigned long n = strtoul(glsl.c_str() + at + strlen(name), nullptr, 10);
     return uint32_t(std::min<unsigned long>(n, DK_UNIFORM_BUF_MAX_SIZE / 16) * 16);
 }
+inline uint64_t geometry_variant_key(const uint32_t* regs, uint64_t base, uint32_t units, uint64_t strictTerm) {
+    std::array<uint32_t, kStateWords + 32> state;
+    size_t count = gather_state(regs, true, regs[REGADDR::VGT_PRIMITIVE_TYPE] & 0x3F, true, false, state.data(), 0);
+    auto put = [&](uint32_t first, uint32_t length) {
+        memcpy(state.data() + count, regs + first, length * sizeof(uint32_t));
+        count += length;
+    };
+    put(mmSPI_VS_OUT_ID_0, 10);
+    put(mmSPI_VS_OUT_CONFIG, 1);
+    put(mmPA_CL_VS_OUT_CNTL, 1);
+    put(mmVGT_GS_OUT_PRIM_TYPE, 1);
+    put(mmSQ_GS_VERT_ITEMSIZE, 1);
+    put(mmSQ_GSVS_RING_ITEMSIZE, 1);
+    return hash_words4(state.data(), count, yexp_gs::kSeedGeometry) ^ (base * 0xFF51AFD7ED558CCDull + 0x2545F4914F6CDD1Dull) ^
+           texture_state_hash_at(regs, REGADDR::SQ_TEX_RESOURCE_WORD0_N_GS, units) * 0xC2B2AE3D27D4EB4Full ^ strictTerm;
+}
 // ---- verbatim from shaders_dk.cpp (end)
+
 
 // shaders_dk.cpp hash_bytes (the GLSL hash, seed 0x1111 / 0x2222, and the program / fetch hashes, default seed)
 inline uint64_t hash_bytes(const void* bytes, size_t size, uint64_t hash = 0x9E3779B97F4A7C15ull) {

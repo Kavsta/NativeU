@@ -27,12 +27,14 @@ variant key; the console loads them at start (YEXP_DK_TRANS_SEED copies a file i
       as its own. Refused when a file's uamId is not the pack's.
   yexp_transpack.py package --tool DKSH_CACHE --pack PACK --out OUT.bin [--strict-mul vs] [--canon 0|1]
                     [--game-text TEXT]... [--game-dir GAME --manifest-tool shader_manifest.py]
-                    [--cemu-manifest M --cemu-programs P] [--cache DIR] PATH...
+                    [--cemu-manifest M --cemu-programs P [--cemu-gs G]] [--cache DIR] PATH...
       (base/transstd) the package step: the records file for THIS package (its NRO's decompiler = the tool built
       from the same tree; its pack): gather PATH... (console / rig manifests, title-filtered) + the Cemu states
       expanded, the programs from the game dump (shader_manifest.py programs) + the Cemu programs, then transrec with
       the package's YEXP_STRICT_MUL and YEXP_DK_CANON_FETCH (the NRO's default). Cached under --cache by the sha256 of
       the tool, the states, the programs, the pack and the modes. Prints "package: records=N sha256=H canon=C".
+      (gspack) --cemu-gs: the Cemu cache's geometry shaders (WGP1, corpus cemu/cemu_gs.bin) for transrec --gs: the
+      states drawn in GS mode also give the ES (stage 3) and GS (stage 2) records of the runtime's YEXP_GS=1.
   yexp_transpack.py pkgmeta [--canon C] FILE
       (base/transstd) the package's lines for PACKAGE.txt / PKGMETA: dktrans_records=N, dktrans_canon=C,
       dktrans_sha256=H; dktrans_records=0 when FILE is missing or not WDT1 of this version.
@@ -120,7 +122,8 @@ def info(records):
     outputs = {output_of(p) for _, p in records}
     bases = {p[9:17] for _, p in records}
     glsl = {p[25:33] for _, p in records}
-    return {"records": len(records), "vs": vs, "gs": gs, "ps": len(records) - vs - gs, "programs": len(bases), "glsl": len(glsl),
+    es = sum(1 for _, p in records if p[0] == REC_ES)
+    return {"records": len(records), "vs": vs, "gs": gs, "es": es, "ps": len(records) - vs - gs, "programs": len(bases), "glsl": len(glsl),
             "outputs": len(outputs), "bytes": len(trans_file(records))}
 
 
@@ -303,10 +306,12 @@ def union_manifests(datas):
     return b"WSM1" + struct.pack("<I", yp.WSM1_VERSION) + b"".join(sorted(recs))
 
 
-def package_key(tool, states, programs, pack, strict_mul, canon):
+def package_key(tool, states, programs, pack, strict_mul, canon, gs=None):
     h = hashlib.sha256(b"yexp-transpack package 1|strict_mul=%s|canon=%d|" % (strict_mul.encode(), canon))
     for path in (tool, pack):
         h.update(yp.sha256_file(path).encode())
+    if gs:  # (gspack) the GS programs (absent: the key of before)
+        h.update(b"gs|" + yp.sha256_file(gs).encode())
     h.update(hashlib.sha256(states).digest())
     h.update(hashlib.sha256(programs).digest())
     return h.hexdigest()
@@ -344,7 +349,8 @@ def cmd_package(a):
         yp.write_programs(pp, progs)
         with open(pp, "rb") as f:
             pbytes = f.read()
-        key = package_key(a.tool, every, pbytes, a.pack, a.strict_mul, a.canon)
+        gs = a.cemu_gs if a.cemu_gs and os.path.exists(a.cemu_gs) else None
+        key = package_key(a.tool, every, pbytes, a.pack, a.strict_mul, a.canon, gs)
         cached = os.path.join(a.cache, key + ".wdt1") if a.cache else None
         if cached and os.path.exists(cached):
             print("package: cached " + cached)
@@ -352,7 +358,7 @@ def cmd_package(a):
             out = os.path.join(tmp, "out.wdt1")
             env = dict(os.environ, YEXP_STRICT_MUL=a.strict_mul, YEXP_DK_CANON_FETCH=str(a.canon))
             r = subprocess.run([a.tool, "transrec", out, pp, mp, "--pack", a.pack,
-                                "--gl", os.path.join(tmp, "missing.wgs1")], env=env)
+                                "--gl", os.path.join(tmp, "missing.wgs1")] + (["--gs", gs] if gs else []), env=env)
             # (2 = two variants of one key gave other outputs: a key that misses state; such records could draw a
             # wrong picture, so the package gets none)
             if r.returncode != 0 or not os.path.exists(out):
@@ -373,9 +379,9 @@ def cmd_package(a):
         with open(a.out + ".tmp", "wb") as f:
             f.write(d)
         os.replace(a.out + ".tmp", a.out)
-    print("package: records=%d sha256=%s canon=%d strict_mul=%s vs=%d ps=%d programs=%d bytes=%d -> %s" % (
-        info_["records"], hashlib.sha256(d).hexdigest(), a.canon, a.strict_mul, info_["vs"], info_["ps"],
-        info_["programs"], len(d), a.out))
+    print("package: records=%d sha256=%s canon=%d strict_mul=%s vs=%d ps=%d gs=%d es=%d programs=%d bytes=%d -> %s" % (
+        info_["records"], hashlib.sha256(d).hexdigest(), a.canon, a.strict_mul, info_["vs"], info_["ps"], info_["gs"],
+        info_["es"], info_["programs"], len(d), a.out))
     return 0
 
 
@@ -437,6 +443,7 @@ def main(argv):
                                                            "shader_manifest.py"))
     s.add_argument("--cemu-manifest", default="")
     s.add_argument("--cemu-programs", default="")
+    s.add_argument("--cemu-gs", default="")
     s.add_argument("--cache", default="")
     s.add_argument("paths", nargs="*")
     s = sub.add_parser("pkgmeta")

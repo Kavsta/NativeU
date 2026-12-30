@@ -63,6 +63,8 @@ void role_cpu_ns(uint64_t out[kRoles]);
 uint64_t own_ticks_on_core(int core);
 // called by the game thread at every GX2SwapScanBuffers; prints a group every YEXP_STATS swaps
 void on_swap();
+// at the exit: print the gap counts of the swaps after the last window (yexp_exit_switch.cpp)
+void flush_final();
 // render thread, one call per executed non-register op; kind = rprof::Op (draw 1, clear 2, copy 3, scan 4, invalidate 5, flush 6, drawdone 7, swap 8)
 void render_op(int kind);
 void dlist_call(uint32_t words);

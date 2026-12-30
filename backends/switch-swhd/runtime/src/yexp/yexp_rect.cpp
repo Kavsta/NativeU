@@ -8,7 +8,7 @@
 #include <cstdint>
 #include <cstdlib>
 
-std::atomic<uint64_t> g_yexp_rect_draws{0}, g_yexp_rect_refused{0};
+std::atomic<uint64_t> g_yexp_rect_draws{0}, g_yexp_rect_refused{0}, g_yexp_rect_s8_clears{0}, g_yexp_rect_unshown{0};
 uint16_t g_yexp_special_flags = 0;  // render thread only (OP_SPECIAL_STATE, gx2_core.cpp)
 
 namespace yexp {
@@ -32,6 +32,8 @@ struct Register {
         if (!yexp::register_counter || !yexp_rect_on()) return;
         yexp::register_counter("rect_draws", &g_yexp_rect_draws);
         yexp::register_counter("rect_refused", &g_yexp_rect_refused);
+        yexp::register_counter("rect_s8_clears", &g_yexp_rect_s8_clears);
+        yexp::register_counter("rect_unshown", &g_yexp_rect_unshown);
     }
 } g_register;
 }  // namespace

@@ -71,6 +71,7 @@ inline constexpr Default kYoshiS2[] = {
 inline constexpr Default kYoshiF1[] = {
     {"YEXP_SO_CPU", "1"},              // stream-out draws run on the CPU (yexp_so_glue.cpp; engine = YEXP_SO_FAST, fast when unset)
     {"YEXP_STRICT_MUL", "vs"},         // Latte multiply (0 * x = 0) in vertex shaders (gfx/deko/strict_mul.h)
+    {"YEXP_RECT", "1"},                // the clear helper's rects, states 0 + 8 (yexp_rect.h)
 };
 // (swhd-base best1230) after kYoshiF1, same rules: the spike and geometry-shader words, each proven on the console
 // (stock GPU clock, A-B-A-B on a busy level: the heap index + its alloc rows + the fast guest mutex cut the frame

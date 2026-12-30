@@ -25,6 +25,8 @@
       Cemu vertex states whose clear mask is 0xFFFFFFFF do not say how many semantic slots the shader has: each
       possible count is translated (expand_semantic_counts); a clear / copy rect state is also translated as this
       runtime draws it (runtime_transform: no viewport-transform change from GX2SetSpecialState).
+      (gspack) DIR/cemu/cemu_gs.bin (WGP1: the Cemu cache's geometry shaders, when present) goes to the tool's --gs:
+      a state drawn in GS mode gives its ES, its pixel shader and its GS as the runtime translates them with YEXP_GS=1.
       Same inputs and tool: the same bytes.
   yexp_pack.py check NRO PACK
       the NRO's build stamp ("YEXP-BUILD-STAMP:<stamp>" + NUL) and uamId-independent checks against the pack's trailer;
@@ -214,7 +216,7 @@ def aligned(n):
 def corpus_paths(corpus):
     return {k: os.path.join(corpus, v) for k, v in (
         ("sources", "sources.wgs1"), ("asked", "asked.tsv"), ("ingested", "ingested.tsv"),
-        ("manifest", "cemu/cemu_manifest.bin"), ("programs", "cemu/cemu_programs.bin"))}
+        ("manifest", "cemu/cemu_manifest.bin"), ("programs", "cemu/cemu_programs.bin"), ("gs", "cemu/cemu_gs.bin"))}
 
 
 def load_asked(path):
@@ -789,6 +791,10 @@ def translate_cemu(a, P, cache_dir, translated):
     key = hashlib.sha256(b"strict_mul=%d|semantic-counts 1|runtime-transform 1|" % STRICT_MUL[a.strict_mul])
     for p in (a.tool, P["manifest"], P["programs"]):
         key.update(sha256_file(p).encode())
+    gs = P.get("gs")
+    gs = gs if gs and os.path.exists(gs) else None  # (gspack) the GS programs, when the corpus has them
+    if gs:
+        key.update(b"gs|" + sha256_file(gs).encode())
     key = key.hexdigest()[:16]
     out = os.path.join(cache_dir, "translate-%s.wgs1" % key)
     with open(P["manifest"], "rb") as f:
@@ -801,9 +807,12 @@ def translate_cemu(a, P, cache_dir, translated):
         with open(mp, "wb") as f:
             f.write(manifest)
         env = dict(os.environ, YEXP_STRICT_MUL=a.strict_mul)  # translate.cpp reads it as the runtime does
-        r = subprocess.run([a.tool, "translate", mp, P["programs"], out + ".tmp", "--map", out + ".map"], env=env,
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        r = subprocess.run([a.tool, "translate", mp, P["programs"], out + ".tmp", "--map", out + ".map"] +
+                           (["--gs", gs] if gs else []), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         os.remove(mp)
+        for line in r.stdout.decode(errors="replace").splitlines():
+            if line.startswith("geometry:"):
+                print("cemu " + line)
         if r.returncode:
             die("translate failed (%d): %s" % (r.returncode, r.stderr.decode(errors="replace")[-2000:]))
         os.replace(out + ".tmp", out)

@@ -1098,13 +1098,7 @@ void skip(uint64_t& reason) {
     reason++;
     R.skippedDraws++;
     // (yoshi-exp) the same skips, cumulative (the stats line takes g_drawSkips and resets it)
-    if (&reason == &g_drawSkips.noFetchShader || &reason == &g_drawSkips.shaderPending ||
-        &reason == &g_drawSkips.shaderFailed)
-        yexp_count(g_yexp_gx2_draws_skip_shader);
-    else if (&reason == &g_drawSkips.unsupported)
-        yexp_count(g_yexp_gx2_draws_skip_unsupported);
-    else
-        yexp_count(g_yexp_gx2_draws_skip_other);
+    yexp_count(yexp_gx2_skip_counter(g_drawSkips, reason));
 }
 }  // namespace
 
@@ -1542,17 +1536,63 @@ struct RectPatch {
 };
 static_assert(REGADDR::PA_CL_VPORT_ZOFFSET == REGADDR::PA_CL_VPORT_XSCALE + 5, "viewport registers in a row");
 
-void log_rect(bool drawn, const char* why, const uint32_t* regs, uint32_t count, const Surface* t) {
-    static unsigned logged[2];
-    if (yexp_rect_mode() < 2 || logged[drawn] >= 6) return;
-    logged[drawn]++;
+// YEXP_RECT=2: one line per kind of rect (yexp_rect::signature: drawn / why, flags, count, VS, corners), up to 48
+void log_rect(bool drawn, unsigned why, const uint32_t* regs, uint32_t count, const Surface* t, const char* extra = "") {
+    static yexp_rect::SeenSet<48> seen;
+    if (yexp_rect_mode() < 2) return;
+    const uint32_t vs = regs[mmSQ_PGM_START_VS] << 8;
+    // (the extra text's first word = the state-8 result, and colour buffer 0, are part of the kind)
+    const uint64_t kind = yexp_rect::signature(drawn, why, g_yexp_special_flags, count, vs, regs + RectPatch::kCorners) ^
+                          (uint64_t(regs[mmCB_COLOR0_BASE]) << 20) ^ (extra[0] ? uint64_t(uint8_t(extra[6])) << 56 : 0);
+    if (!seen.first(kind)) return;
     float v[16];
     memcpy(v, regs + RectPatch::kCorners, sizeof v);
-    LOG("[yexp-rect] %s (%s) frame %llu flags %03X count %u vs %08X target %08X %ux%u v0=%g,%g,%g,%g v1=%g,%g,%g,%g "
-        "v2=%g,%g,%g,%g v3=%g,%g,%g,%g",
-        drawn ? "drawn" : "refused", why, (unsigned long long)R.frame, unsigned(g_yexp_special_flags), count,
-        regs[mmSQ_PGM_START_VS] << 8, t ? t->addr : 0, t ? t->width : 0, t ? t->height : 0, v[0], v[1], v[2], v[3],
-        v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15]);
+    LOG("[yexp-rect] %s (%s) frame %llu flags %03X count %u vs %08X target %08X %ux%u cb0 %08X db %08X "
+        "v0=%g,%g,%g,%g v1=%g,%g,%g,%g v2=%g,%g,%g,%g v3=%g,%g,%g,%g%s",
+        drawn ? "drawn" : "refused", yexp_rect::refusal_name(why), (unsigned long long)R.frame,
+        unsigned(g_yexp_special_flags), count, vs, t ? t->addr : 0, t ? t->width : 0, t ? t->height : 0,
+        regs[mmCB_COLOR0_BASE], regs[mmDB_DEPTH_BASE], v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9],
+        v[10], v[11], v[12], v[13], v[14], v[15], extra);
+}
+
+// (gapsrect) YEXP_RECT: a special-state-8 rect ("clear colour as depth", yexp_rect.h state8_clear) as the clear it is:
+// colour buffer 0, the depth buffer's memory, cleared to pixel uniform register 0 within the rect's box. True: done
+// (or not cleared on purpose: a buffer no shown picture reads, counted rect_unshown); false: refused (counted, logged;
+// the caller skips it as before)
+bool rect_state8(const uint32_t* r, uint32_t count, bool indexed) {
+    using namespace yexp_rect;
+    unsigned why = kOk;
+    uint32_t slice = 0, box[4] = {};
+    Surface* s = nullptr;
+    if (count != 3 && count != 4) why = kCount;
+    else if (indexed) why = kIndexed;
+    else if (!state8_alias(r[mmDB_DEPTH_BASE], r[mmCB_COLOR0_BASE]) || !(s = color_target(r, 0, &slice))) why = kState8Alias;
+    else if (!pixel_box(r + RectPatch::kCorners, s->width, s->height, box)) why = kCorners;
+    float rgba[4], zc[4];
+    state8_value(r + mmSQ_ALU_CONSTANT0_0, rgba);  // (the pixel stage's uniform register 0)
+    rgba8_from_bits(r[RectPatch::kCorners + 2], zc);
+    ClearResult res = ClearResult::refused;
+    if (why == kOk) {
+        res = clear_color_box(s, slice, rgba, box);
+        if (res == ClearResult::refused) why = kState8Surface;
+    }
+    char extra[192] = "";
+    if (yexp_rect_mode() >= 2)
+        snprintf(extra, sizeof extra, " | s8 %s box %u,%u-%u,%u fmt %X ps0=%g,%g,%g,%g zbits-as-rgba8=%g,%g,%g,%g",
+             res == ClearResult::done      ? "cleared"
+             : res == ClearResult::gamepad ? "gamepad-only"
+             : res == ClearResult::tv      ? "tv-only"
+                                           : "-",
+             box[0], box[1], box[2], box[3], s ? s->format : 0, rgba[0], rgba[1], rgba[2], rgba[3], zc[0], zc[1], zc[2],
+             zc[3]);
+    if (why != kOk) {
+        g_yexp_rect_refused.fetch_add(1, std::memory_order_relaxed);
+        log_rect(false, why, r, count, s, extra);
+        return false;
+    }
+    (res == ClearResult::done ? g_yexp_rect_s8_clears : g_yexp_rect_unshown).fetch_add(1, std::memory_order_relaxed);
+    log_rect(true, kOk, r, count, s, extra);
+    return true;
 }
 
 void draw_impl(const uint32_t* r, uint32_t prim, uint32_t count, uint32_t indexType, uint32_t indexAddr,
@@ -1566,6 +1606,14 @@ void draw_impl(const uint32_t* r, uint32_t prim, uint32_t count, uint32_t indexT
     Lap lap{timed, timed ? now_ns() : 0};
     const uint64_t drawStart = lap.at;
     ((uint32_t*)r)[REGADDR::VGT_PRIMITIVE_TYPE] = prim;
+    // (gapsrect) YEXP_RECT states 0 + 8: the colour-as-depth clear needs registers only, so before the shader gates (a
+    // pending shader must not lose it); a refused one is skipped as the unsupported primitive it is
+    if (prim == 0x11 && yexp_rect_on() && yexp_rect::state8_clear(g_yexp_special_flags)) {
+        if (rect_state8(r, count, indexAddr != 0)) return;
+        log_once(0xD0000000u | prim, "[dk] draws with the unsupported primitive type %s skipped", std::to_string(prim));
+        skip(g_drawSkips.unsupported);
+        return;
+    }
 
     // ---- shaders: the last draw's, a recent combination of programs and register state, or translate
     Shader *vs, *ps;
@@ -1831,8 +1879,24 @@ void draw_impl(const uint32_t* r, uint32_t prim, uint32_t count, uint32_t indexT
                 mode = DkPrimitive_Triangles;
                 break;
             }
+            // (gapsrect) outside state 0: a clip-space rect whose 4th corner register is already the derived one, drawn
+            // as the quad 0..3 with nothing rewritten (yexp_rect.h clip_rect_quad)
+            unsigned refusal = why;
+            if (why == yexp_rect::kNotState0) {
+                refusal = yexp_rect::clip_rect_draw(g_yexp_special_flags, count, indexAddr != 0, baseVertex, instances,
+                                                    fs->bufferGroups.size(), vs->texCount, uniformRegisters,
+                                                    r + RectPatch::kCorners);
+                if (refusal == yexp_rect::kOk) {
+                    g_yexp_rect_draws.fetch_add(1, std::memory_order_relaxed);
+                    log_rect(true, yexp_rect::kOk, r, count, nullptr, " | clip rect");
+                    prim = 0x13;
+                    count = 4;
+                    mode = DkPrimitive_Triangles;
+                    break;
+                }
+            }
             g_yexp_rect_refused.fetch_add(1, std::memory_order_relaxed);
-            log_rect(false, yexp_rect::refusal_name(why), r, count, nullptr);
+            log_rect(false, refusal, r, count, nullptr);
         }
         [[fallthrough]];
     default:
@@ -1990,11 +2054,11 @@ void draw_impl(const uint32_t* r, uint32_t prim, uint32_t count, uint32_t indexT
         memcpy(words, r + RectPatch::kCorners, sizeof words);
         if (!t || !yexp_rect::window_rect_to_clip(words, 16, float(t->width), float(t->height), halfZ)) {
             g_yexp_rect_refused.fetch_add(1, std::memory_order_relaxed);
-            log_rect(false, yexp_rect::refusal_name(t ? yexp_rect::kCorners : yexp_rect::kTarget), r, count, t);
+            log_rect(false, t ? yexp_rect::kCorners : yexp_rect::kTarget, r, count, t);
             skip(g_drawSkips.unsupported);
             return;
         }
-        log_rect(true, "ok", r, count, t);
+        log_rect(true, yexp_rect::kOk, r, count, t);
         rectPatch.save(r);
         memcpy(rectPatch.r + RectPatch::kCorners, words, sizeof words);
         yexp_rect::window_viewport(float(t->width), float(t->height), halfZ, rectPatch.r + REGADDR::PA_CL_VPORT_XSCALE);

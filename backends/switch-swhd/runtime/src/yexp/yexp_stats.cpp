@@ -24,6 +24,9 @@
 #include <time.h>
 #endif
 
+#include <chrono>
+#include <thread>
+
 #include "../runtime.h"
 
 #ifdef YEXP_HOME
@@ -126,6 +129,19 @@ Extern g_ext[kMaxExtern];
 std::atomic<int> g_ext_n{0};
 RenderWin g_rw{};  // summed backend windows since the last group
 std::mutex g_rw_mu;
+std::mutex g_win_mu;     // (gx2vis) the window state: the game thread's swaps against the flush at the exit
+bool g_flushed = false;  // the final window is out: later swaps print nothing
+// (swhd-base gx2vis) the counters check_gaps.py fails a run on. Each window also prints their raw counts
+// ("[yexp] gaps (window) k=N", only those > 0): one skipped draw in 300 frames reads 0.00 per frame
+const char* const kGapCounters[] = {
+    "gx2_skip_so",  "gx2_skip_gs",       "gx2_skip_shader", "gx2_skip_unsup", "gx2_skip_other",
+    "gx2_fmt_unsup", "gx2_pm4_unhandled", "so_cpu_refused", "so_cpu_vdiff",   "gs_not_ready",
+    "unimpl_imports", "rect_refused",     "so_cpu_reuse_vdiff"};
+bool is_gap_counter(const char* name) {
+    for (const char* g : kGapCounters)
+        if (!strcmp(name, g)) return true;
+    return false;
+}
 
 void init_once() {
     const char* e = getenv("YEXP_STATS");
@@ -498,14 +514,20 @@ void print_group() {
     {
         const int n = g_ext_n.load();
         if (n) {
-            std::string s;
+            std::string s, gaps;
             char b[96];
             for (int i = 0; i < n; i++) {
                 const uint64_t v = *(const volatile uint64_t*)g_ext[i].p;
                 snprintf(b, sizeof b, " %s=%.2f", g_ext[i].name, per(double(v - g_ext[i].last)));
-                g_ext[i].last = v;
                 s += b;
+                if (v != g_ext[i].last && is_gap_counter(g_ext[i].name)) {
+                    snprintf(b, sizeof b, " %s=%llu", g_ext[i].name, (unsigned long long)(v - g_ext[i].last));
+                    gaps += b;
+                }
+                g_ext[i].last = v;
             }
+            // before the work line: check_gaps.py takes these counts for that window
+            if (!gaps.empty()) log_msg("[yexp] gaps (window)%s", gaps.c_str());
             log_msg("[yexp] work (per frame)%s", s.c_str());
         }
     }
@@ -603,7 +625,34 @@ void hitch_check(uint64_t interval) {
 }
 }  // namespace
 
+// (swhd-base gx2vis) at the exit: the gap counts since the last window, on one line of their own, also when none are
+// left. No other stats line: a partial window's frame times (the exit's wait in them) would count in a run's score.
+// Called from the exit path (not the game thread): waits up to 500 ms for a swap in progress, then gives up (a hung
+// game thread)
+void flush_final() {
+    if (!g_on) return;
+    for (int tries = 0; !g_win_mu.try_lock(); tries++) {
+        if (tries >= 500) return;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    std::lock_guard<std::mutex> lk(g_win_mu, std::adopt_lock);
+    if (g_flushed) return;
+    g_flushed = true;
+    std::string gaps;
+    char b[96];
+    const int n = g_ext_n.load();
+    for (int i = 0; i < n; i++) {
+        const uint64_t v = *(const volatile uint64_t*)g_ext[i].p;
+        if (v == g_ext[i].last || !is_gap_counter(g_ext[i].name)) continue;
+        snprintf(b, sizeof b, " %s=%llu", g_ext[i].name, (unsigned long long)(v - g_ext[i].last));
+        gaps += b;
+    }
+    log_msg("[yexp] gaps (final) swaps=%llu%s", (unsigned long long)g_intervals.size(), gaps.c_str());
+}
+
 void on_swap() {
+    std::lock_guard<std::mutex> win(g_win_mu);
+    if (g_flushed) return;
     const uint64_t t = tick();
     g_swaps++;
     const uint64_t interval = g_prev_swap_t ? t - g_prev_swap_t : 0;
@@ -636,7 +685,8 @@ void on_swap() {
         g_snap.dl_words = g_dl_words.load();
         g_present_read = g_present_n.load();
         const int n = g_ext_n.load();
-        for (int i = 0; i < n; i++) g_ext[i].last = *(const volatile uint64_t*)g_ext[i].p;
+        for (int i = 0; i < n; i++)  // (gx2vis) not the gap counters: the boot's skips belong to the first window
+            if (!is_gap_counter(g_ext[i].name)) g_ext[i].last = *(const volatile uint64_t*)g_ext[i].p;
         {
             std::lock_guard<std::mutex> lk(g_mu);
             for (Thr& th : g_thr) if (th.used) th.last = th.alive ? cpu_ns_of(th) : th.final_cpu;

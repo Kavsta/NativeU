@@ -227,6 +227,221 @@ int main() {
     check(!yr::corner_registers(-1, 0, -1, r012, 0), "entries without the remapped array (offset -1) refused");
     check(!yr::corner_registers(-1, 0, 0, none, 0), "remapped array without entries");
 
+    // ---- (gapsrect) state 8: clear colour as depth
+    check(yr::state8_clear(0x101) && yr::state8_clear(0x1FF), "states 0 + 8: the colour-as-depth clear");
+    check(!yr::state8_clear(0x100) && !yr::state8_clear(0x001) && !yr::state8_clear(0), "state 8 alone / state 0 alone: not it");
+    check(yr::state8_alias(0x40001000, 0x40001000), "same address: the alias");
+    check(yr::state8_alias(0x40001000, 0x40001500) && yr::state8_alias(0x40001700, 0x40001000), "swizzle bits 0x700 ignored");
+    check(!yr::state8_alias(0x40001000, 0x40001800) && !yr::state8_alias(0x40001000, 0x40002000), "other bits: another surface");
+    check(!yr::state8_alias(0x40001000, 0x40001080), "bit 7 is an address bit");
+    check(!yr::state8_alias(0, 0) && !yr::state8_alias(0x40001000, 0) && !yr::state8_alias(0, 0x40001000), "no buffer: no alias");
+    check(!yr::state8_alias(0, 0x500) && !yr::state8_alias(0x300, 0), "no buffer: swizzle bits alone are no address");
+    {
+        float in[4] = {0.25f, 0.5f, 0.75f, 1.0f}, out[4] = {9, 9, 9, 9};
+        uint32_t w[4];
+        std::memcpy(w, in, sizeof w);
+        yr::state8_value(w, out);
+        check(out[0] == 0.25f && out[1] == 0.5f && out[2] == 0.75f && out[3] == 1.0f, "pixel register 0 is the value");
+        float bad[4] = {NAN, INFINITY, -INFINITY, -3.2e38f};
+        std::memcpy(w, bad, sizeof w);
+        yr::state8_value(w, out);
+        check(out[0] == 0 && out[1] == 0 && out[2] == 0 && out[3] == 0, "NaN / inf / huge -> 0");
+        const float edge[4] = {2.9e38f, -2.9e38f, -0.0f, 1e-30f};
+        std::memcpy(w, edge, sizeof w);
+        yr::state8_value(w, out);
+        check(out[0] == 2.9e38f && out[1] == -2.9e38f && out[3] == 1e-30f, "finite values below 3e38 kept");
+        yr::state8_value(nullptr, out);
+        check(out[0] == 0 && out[1] == 0 && out[2] == 0 && out[3] == 0, "no register: 0");
+        yr::rgba8_from_bits(0xFF4C4C4Cu, out);  // Yoshi's GamePad clear (corner z -2.71559e+38)
+        check(std::fabs(out[0] - 76 / 255.0f) < 1e-6f && out[1] == out[0] && out[2] == out[0] && out[3] == 1.0f,
+              "z bits FF4C4C4C = grey 0x4C, alpha 1");
+        yr::rgba8_from_bits(0x04030201u, out);
+        check(std::fabs(out[0] - 1 / 255.0f) < 1e-7f && std::fabs(out[1] - 2 / 255.0f) < 1e-7f &&
+                  std::fabs(out[2] - 3 / 255.0f) < 1e-7f && std::fabs(out[3] - 4 / 255.0f) < 1e-7f,
+              "byte 0 = R (memory order)");
+    }
+    {
+        auto words = [](const float (&v)[3][4]) {
+            std::array<uint32_t, 12> w{};
+            std::memcpy(w.data(), v, sizeof v);
+            return w;
+        };
+        uint32_t box[4] = {7, 7, 7, 7};
+        const float pad[3][4] = {{0, 0, 0, 1}, {854, 0, 0, 1}, {0, 480, 0, 1}};
+        auto w = words(pad);
+        check(yr::pixel_box(w.data(), 854, 480, box) && box[0] == 0 && box[1] == 0 && box[2] == 854 && box[3] == 480,
+              "whole GamePad buffer");
+        const float part[3][4] = {{100, 50, 0, 1}, {20, 50, 0, 1}, {100, 200, 0, 1}};
+        w = words(part);
+        check(yr::pixel_box(w.data(), 854, 480, box) && box[0] == 20 && box[1] == 50 && box[2] == 100 && box[3] == 200,
+              "a part, corners in any order");
+        const float over[3][4] = {{-10, -10, 0, 1}, {2000, -10, 0, 1}, {-10, 900, 0, 1}};
+        w = words(over);
+        check(yr::pixel_box(w.data(), 854, 480, box) && box[0] == 0 && box[1] == 0 && box[2] == 854 && box[3] == 480,
+              "clamped to the target");
+        const float half[3][4] = {{0.4f, 0.6f, 0, 1}, {10.5f, 0.6f, 0, 1}, {0.4f, 9.4f, 0, 1}};
+        w = words(half);
+        check(yr::pixel_box(w.data(), 854, 480, box) && box[0] == 0 && box[1] == 1 && box[2] == 11 && box[3] == 9,
+              "rounded to the nearest pixel");
+        const float flat[3][4] = {{10, 10, 0, 1}, {10, 10, 0, 1}, {10, 300, 0, 1}};
+        w = words(flat);
+        check(!yr::pixel_box(w.data(), 854, 480, box), "zero width refused");
+        const float flaty[3][4] = {{10, 10, 0, 1}, {300, 10, 0, 1}, {10, 10, 0, 1}};
+        w = words(flaty);
+        check(!yr::pixel_box(w.data(), 854, 480, box), "zero height refused");
+        const float off[3][4] = {{900, 0, 0, 1}, {1000, 0, 0, 1}, {900, 100, 0, 1}};
+        w = words(off);
+        check(!yr::pixel_box(w.data(), 854, 480, box), "outside the target refused");
+        const float nan[3][4] = {{0, 0, 0, 1}, {NAN, 0, 0, 1}, {0, 480, 0, 1}};
+        w = words(nan);
+        check(!yr::pixel_box(w.data(), 854, 480, box), "NaN refused");
+        const float nany[3][4] = {{0, 0, 0, 1}, {854, NAN, 0, 1}, {0, 480, 0, 1}};
+        w = words(nany);
+        check(!yr::pixel_box(w.data(), 854, 480, box), "NaN y refused");
+        const float big[3][4] = {{0, 0, 0, 1}, {70000, 0, 0, 1}, {0, 480, 0, 1}};
+        w = words(big);
+        check(!yr::pixel_box(w.data(), 854, 480, box), "beyond the range refused");
+        const float zinf[3][4] = {{0, 0, -2.71559e38f, 1}, {854, 0, -2.71559e38f, 1}, {0, 480, -2.71559e38f, 1}};
+        w = words(zinf);
+        check(yr::pixel_box(w.data(), 854, 480, box), "z (the colour bits) does not matter");
+        w = words(pad);
+        check(!yr::pixel_box(w.data(), 0, 480, box) && !yr::pixel_box(w.data(), 854, 0, box) &&
+                  !yr::pixel_box(nullptr, 854, 480, box),
+              "no target / no registers refused");
+        const float tall[3][4] = {{0, 200, 0, 1}, {50, 200, 0, 1}, {0, 300, 0, 1}};  // a target taller than wide
+        w = words(tall);
+        check(yr::pixel_box(w.data(), 100, 480, box) && box[1] == 200 && box[3] == 300, "y clamped by the height");
+        const float third[3][4] = {{0, 0, 0, 1}, {854, 0, 0, 1}, {0, 0, 0, 1}};  // y range only from corner 2
+        w = words(third);
+        check(!yr::pixel_box(w.data(), 854, 480, box), "corner 2 counts");
+        const float third2[3][4] = {{0, 0, 0, 1}, {0, 480, 0, 1}, {500, 0, 0, 1}};  // x range only from corner 2
+        w = words(third2);
+        check(yr::pixel_box(w.data(), 854, 480, box) && box[2] == 500, "corner 2's x counts");
+    }
+    {
+        const uint32_t whole[4] = {0, 0, 854, 480}, part[4] = {0, 0, 853, 480}, off[4] = {1, 0, 854, 480},
+                       offy[4] = {0, 1, 854, 480}, shorty[4] = {0, 0, 854, 479};
+        check(yr::covers_whole(whole, 854, 480) && !yr::covers_whole(part, 854, 480) && !yr::covers_whole(off, 854, 480) &&
+                  !yr::covers_whole(offy, 854, 480) && !yr::covers_whole(shorty, 854, 480),
+              "whole only when the box is the surface");
+        uint32_t o[4];
+        const uint32_t b[4] = {10, 20, 30, 41};
+        yr::scale_box(b, 100, 100, 100, 100, o);
+        check(o[0] == 10 && o[1] == 20 && o[2] == 20 && o[3] == 21, "scale 1: x y w h");
+        yr::scale_box(b, 100, 100, 75, 75, o);  // 7.5 15 22.5 30.75 -> 7 15 23 31
+        check(o[0] == 7 && o[1] == 15 && o[2] == 16 && o[3] == 16, "scale 0.75: edges outward");
+        yr::scale_box(b, 100, 100, 150, 50, o);  // x 15..45, y 10..20.5 -> 21
+        check(o[0] == 15 && o[1] == 10 && o[2] == 30 && o[3] == 11, "x and y scaled apart");
+        const uint32_t edge[4] = {0, 0, 854, 480};
+        yr::scale_box(edge, 854, 480, 641, 360, o);
+        check(o[0] == 0 && o[1] == 0 && o[2] == 641 && o[3] == 360, "odd size: clamped to the image");
+        yr::scale_box(edge, 854, 480, 1281, 721, o);
+        check(o[2] == 1281 && o[3] == 721, "scale > 1");
+        const uint32_t past[4] = {0, 0, 900, 500};
+        yr::scale_box(past, 854, 480, 854, 480, o);
+        check(o[2] == 854 && o[3] == 480, "a box past the surface clamped");
+    }
+    {  // (gapsrect) clip-space rects outside state 0
+        auto w4 = [](const float (&v)[4][4]) {
+            std::array<uint32_t, 16> w{};
+            std::memcpy(w.data(), v, sizeof v);
+            return w;
+        };
+        const float yoshi[4][4] = {{-1, 1, 0, 1}, {1, 1, 0, 1}, {1, -1, 0, 1}, {-1, -1, 0, 1}};  // the level-load rect
+        auto w = w4(yoshi);
+        check(yr::clip_rect_quad(w.data()), "whole-target clip quad, 4th = v0 + v2 - v1");
+        const float part[4][4] = {{-0.5f, 0.25f, 0.5f, 1}, {0.5f, 0.25f, 0.5f, 1}, {0.5f, -0.75f, 0.5f, 1}, {-0.5f, -0.75f, 0.5f, 1}};
+        w = w4(part);
+        check(yr::clip_rect_quad(w.data()), "a part, z kept");
+        const float rot[4][4] = {{0, 1, 0, 1}, {1, 0, 0, 1}, {0, -1, 0, 1}, {-1, 0, 0, 1}};  // a square at 45 degrees
+        w = w4(rot);
+        check(yr::clip_rect_quad(w.data()), "a rotated rectangle (right angle at v1)");
+        const float wrong3[4][4] = {{-1, 1, 0, 1}, {1, 1, 0, 1}, {1, -1, 0, 1}, {1, 1, 0, 1}};
+        w = w4(wrong3);
+        check(!yr::clip_rect_quad(w.data()), "register 3 is not the derived corner");
+        const float z3[4][4] = {{-1, 1, 0, 1}, {1, 1, 0, 1}, {1, -1, 0, 1}, {-1, -1, 0.5f, 1}};
+        w = w4(z3);
+        check(!yr::clip_rect_quad(w.data()), "z of the 4th differs");
+        const float w3[4][4] = {{-1, 1, 0, 1}, {1, 1, 0, 1}, {1, -1, 0, 1}, {-1, -1, 0, 2}};
+        w = w4(w3);
+        check(!yr::clip_rect_quad(w.data()), "w of the 4th differs");
+        const float y3[4][4] = {{-1, 1, 0, 1}, {1, 1, 0, 1}, {1, -1, 0, 1}, {-1, -0.5f, 0, 1}};
+        w = w4(y3);
+        check(!yr::clip_rect_quad(w.data()), "y of the 4th differs");
+        const float x3[4][4] = {{-1, 1, 0, 1}, {1, 1, 0, 1}, {1, -1, 0, 1}, {-0.5f, -1, 0, 1}};
+        w = w4(x3);
+        check(!yr::clip_rect_quad(w.data()), "x of the 4th differs");
+        const float skew[4][4] = {{0, 1, 0, 1}, {1, 1, 0, 1}, {2, -1, 0, 1}, {1, -1, 0, 1}};  // a parallelogram
+        w = w4(skew);
+        check(!yr::clip_rect_quad(w.data()), "no right angle at v1: the hardware derives another corner");
+        const float flat[4][4] = {{-1, 1, 0, 1}, {1, 1, 0, 1}, {1, 1, 0, 1}, {-1, 1, 0, 1}};
+        w = w4(flat);
+        check(!yr::clip_rect_quad(w.data()), "flat refused");
+        const float ws[4][4] = {{-2, 2, 0, 2}, {2, 2, 0, 2}, {2, -2, 0, 2}, {-2, -2, 0, 2}};
+        w = w4(ws);
+        check(yr::clip_rect_quad(w.data()), "one w for all (2)");
+        const float wmix[4][4] = {{-1, 1, 0, 2}, {1, 1, 0, 1}, {1, -1, 0, 1}, {-1, -1, 0, 2}};
+        w = w4(wmix);
+        check(!yr::clip_rect_quad(w.data()), "w0 differs from w1");
+        const float wmix2[4][4] = {{-1, 1, 0, 1}, {1, 1, 0, 1}, {1, -1, 0, 2}, {-1, -1, 0, 2}};
+        w = w4(wmix2);
+        check(!yr::clip_rect_quad(w.data()), "w2 differs from w1");
+        const float w0[4][4] = {{-1, 1, 0, 0}, {1, 1, 0, 0}, {1, -1, 0, 0}, {-1, -1, 0, 0}};
+        w = w4(w0);
+        check(!yr::clip_rect_quad(w.data()), "w 0 refused");
+        const float nan[4][4] = {{-1, 1, 0, 1}, {1, 1, 0, 1}, {1, -1, 0, 1}, {-1, -1, NAN, 1}};
+        w = w4(nan);
+        check(!yr::clip_rect_quad(w.data()) && !yr::clip_rect_quad(nullptr), "NaN / null refused");
+        const float big[4][4] = {{-70000, 1, 0, 1}, {1, 1, 0, 1}, {1, -1, 0, 1}, {-70000, -1, 0, 1}};
+        w = w4(big);
+        check(!yr::clip_rect_quad(w.data()), "out of range refused");
+        w = w4(yoshi);
+        check(yr::clip_rect_draw(0x004, 4, false, 0, 1, 0, 0, true, w.data()) == yr::kOk, "state 2 rect: drawn");
+        check(yr::clip_rect_draw(0, 3, false, 0, 0, 0, 0, true, w.data()) == yr::kOk, "no state, count 3: drawn");
+        check(yr::clip_rect_draw(0x001, 4, false, 0, 1, 0, 0, true, w.data()) == yr::kNotState0, "state 0: not this path");
+        check(yr::clip_rect_draw(0x100, 4, false, 0, 1, 0, 0, true, w.data()) == yr::kState8, "state 8: not this path");
+        check(yr::clip_rect_draw(0, 5, false, 0, 1, 0, 0, true, w.data()) == yr::kCount &&
+                  yr::clip_rect_draw(0, 2, false, 0, 1, 0, 0, true, w.data()) == yr::kCount, "count");
+        check(yr::clip_rect_draw(0, 4, true, 0, 1, 0, 0, true, w.data()) == yr::kIndexed, "indexed");
+        check(yr::clip_rect_draw(0, 4, false, 1, 1, 0, 0, true, w.data()) == yr::kFirstVertex, "base vertex");
+        check(yr::clip_rect_draw(0, 4, false, 0, 2, 0, 0, true, w.data()) == yr::kInstanced, "instanced");
+        check(yr::clip_rect_draw(0, 4, false, 0, 1, 1, 0, true, w.data()) == yr::kVertexInputs, "vs inputs");
+        check(yr::clip_rect_draw(0, 4, false, 0, 1, 0, 1, true, w.data()) == yr::kVertexSamplers, "vs samplers");
+        check(yr::clip_rect_draw(0, 4, false, 0, 1, 0, 0, false, w.data()) == yr::kUniforms, "uniform blocks");
+        w = w4(wrong3);
+        check(yr::clip_rect_draw(0, 4, false, 0, 1, 0, 0, true, w.data()) == yr::kClipCorners, "corners");
+        check(std::strcmp(yr::refusal_name(yr::kClipCorners), "clip corners") == 0, "named");
+    }
+    check(std::strcmp(yr::refusal_name(yr::kState8Alias), "state 8 alias") == 0 &&
+              std::strcmp(yr::refusal_name(yr::kState8Surface), "state 8 surface") == 0,
+          "state 8 refusals named");
+    {
+        uint32_t c[12] = {};
+        const uint64_t a = yr::signature(false, yr::kState8, 0x101, 4, 0x1028FD00, c);
+        check(a == yr::signature(false, yr::kState8, 0x101, 4, 0x1028FD00, c), "signature stable");
+        check(a != yr::signature(true, yr::kState8, 0x101, 4, 0x1028FD00, c), "drawn counts");
+        check(a != yr::signature(false, yr::kUniforms, 0x101, 4, 0x1028FD00, c), "why counts");
+        check(a != yr::signature(false, yr::kState8, 0x001, 4, 0x1028FD00, c), "flags count");
+        check(a != yr::signature(false, yr::kState8, 0x101, 3, 0x1028FD00, c), "count counts");
+        check(a != yr::signature(false, yr::kState8, 0x101, 4, 0x1028FE00, c), "vs counts");
+        for (unsigned i : {0u, 1u, 4u, 5u, 8u, 9u}) {
+            uint32_t d[12] = {};
+            d[i] = 0x44000000u;
+            check(a != yr::signature(false, yr::kState8, 0x101, 4, 0x1028FD00, d), "corner x / y count");
+        }
+        uint32_t z[12] = {};
+        z[2] = z[6] = z[10] = 0xFF4C4C4Cu;  // z and w do not: one kind whatever the clear value
+        z[3] = z[7] = z[11] = 0x3F800000u;
+        check(a == yr::signature(false, yr::kState8, 0x101, 4, 0x1028FD00, z), "z / w ignored");
+        check(yr::signature(false, yr::kState8, 0x101, 4, 0x1028FD00, nullptr) ==
+                  yr::signature(false, yr::kState8, 0x101, 4, 0x1028FD00, nullptr), "no corners: still a signature");
+        yr::SeenSet<3> seen;
+        check(seen.first(1) && !seen.first(1) && seen.first(2) && seen.first(3), "first time only");
+        check(!seen.first(4) && !seen.first(4) && !seen.first(2), "full: nothing more");
+        yr::SeenSet<2> s2;
+        check(s2.first(0) && !s2.first(0), "signature 0 is a signature");
+    }
+
     std::printf("test_rect: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }

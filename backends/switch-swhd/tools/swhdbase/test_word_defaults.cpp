@@ -20,6 +20,7 @@
 #include "yexp_so_cpu.h"
 #include "strict_mul.h"
 #include "yexp_gs.h"
+#include "yexp_rect.h"  // parse_mode
 
 static int g_fail = 0;
 #define CHECK(c)                                                         \
@@ -103,6 +104,8 @@ static const Reader kReaders[] = {
     {"YEXP_HEAPIDX_ALLOC", [](const char* e) { return yexpwords::exact_one(e); }},
     {"YEXP_MUTEX_FAST", [](const char* e) { return yexpwords::exact_one(e); }},
     {"YEXP_GS", [](const char* e) { return yexp_gs::parse_mode(e) == 1; }},
+    // yexp_rect.cpp yexp_rect_mode(): 1 = on, no log
+    {"YEXP_RECT", [](const char* e) { return yexp_rect::parse_mode(e) == 1; }},
 };
 
 static void test_table() {
@@ -131,7 +134,8 @@ static void test_table() {
     CHECK(std::size(yexpwords::kYoshiS2) == 1 && keys.count("WWHD_DK_DEPTH_COMPRESSION"));  // (shared2, 12-29)
     // (feat-yoshifeat) exactly the two picture fixes; STRICT_MUL is the vertex stage only (the pack's translation mode:
     // titles/yoshi/title.toml strict_mul = "vs"; "1"/"all" would ask ~116 PS the pack does not have)
-    CHECK(std::size(yexpwords::kYoshiF1) == 2 && keys.count("YEXP_SO_CPU") && keys.count("YEXP_STRICT_MUL"));
+    CHECK(std::size(yexpwords::kYoshiF1) == 3 && keys.count("YEXP_SO_CPU") && keys.count("YEXP_STRICT_MUL") &&
+          keys.count("YEXP_RECT"));  // (+ the clear helper's rects)
     for (const auto& d : yexpwords::kYoshiF1)
         if (!std::strcmp(d.key, "YEXP_STRICT_MUL")) CHECK(!std::strcmp(d.value, "vs"));
         else CHECK(!std::strcmp(d.value, "1"));  // SO_CPU=1, not the verify mode 2

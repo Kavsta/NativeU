@@ -411,6 +411,27 @@ uint64_t variant_core(const uint32_t* regs, bool vertex, const LatteFetchShader*
     return hash_words4(state.data(), count, vertex ? 0x1111 : 0x2222);
 }
 
+// (swhd-base) YEXP_GS: translate_geometry's key (tools/switch/dksh_cache/variant_key.h holds a verbatim copy for the
+// records made on a computer): the shared words as the other stages, the copy shader's out ids / out config, the GS
+// ring and output primitive registers, base (both programs, the ES ring count, kSeedGeometry), the GS texture units'
+// state and the strict-mul term
+uint64_t geometry_variant_key(const uint32_t* regs, uint64_t base, uint32_t units, uint64_t strictTerm) {
+    std::array<uint32_t, kStateWords + 32> state;
+    size_t count = gather_state(regs, true, regs[REGADDR::VGT_PRIMITIVE_TYPE] & 0x3F, true, false, state.data(), 0);
+    auto put = [&](uint32_t first, uint32_t length) {
+        memcpy(state.data() + count, regs + first, length * sizeof(uint32_t));
+        count += length;
+    };
+    put(mmSPI_VS_OUT_ID_0, 10);
+    put(mmSPI_VS_OUT_CONFIG, 1);
+    put(mmPA_CL_VS_OUT_CNTL, 1);
+    put(mmVGT_GS_OUT_PRIM_TYPE, 1);
+    put(mmSQ_GS_VERT_ITEMSIZE, 1);
+    put(mmSQ_GSVS_RING_ITEMSIZE, 1);
+    return hash_words4(state.data(), count, yexp_gs::kSeedGeometry) ^ (base * 0xFF51AFD7ED558CCDull + 0x2545F4914F6CDD1Dull) ^
+           texture_state_hash_at(regs, REGADDR::SQ_TEX_RESOURCE_WORD0_N_GS, units) * 0xC2B2AE3D27D4EB4Full ^ strictTerm;
+}
+
 const char* stage_name(bool vertex) { return vertex ? "vertex shader" : "pixel shader"; }
 // (swhd-base) YEXP_GS: with the geometry stage
 const char* stage_name(bool vertex, bool geometry) { return geometry ? "geometry shader" : stage_name(vertex); }
@@ -1483,7 +1504,10 @@ Shader* translate(const uint32_t* regs, bool vertex, LatteFetchShader* fetch, ui
         return sh;
     }
     ScopedTime timer{R.perf.shaderNs};
-    if (shader_manifest::enabled() && !es) {  // (this fork) docs/shader-cache-from-dump-plan.md: new in this session
+    // (this fork) docs/shader-cache-from-dump-plan.md: new in this session. (swhd-base gspack) an ES too (YEXP_GS=1 only):
+    // its state (GS-mode registers, the ES program, the fetch program as the runtime has it) gives the ES its
+    // translation record on a computer (dksh_cache transrec translates a GS-mode vertex state as the ES)
+    if (shader_manifest::enabled()) {
         uint32_t fetchAddress = 0, fetchSize = 0;
         bool compact = false;
         if (vertex) fetch_shader_range(regs, fetchAddress, fetchSize, &compact);
@@ -1594,23 +1618,7 @@ Shader* translate_geometry(const uint32_t* regs, const Shader* es, uint64_t fram
     const uint64_t base = program_hash(address, size, frame) ^ program_hash(copyAddress, copySize, frame) * 0x9E3779B97F4A7C15ull ^
                           (uint64_t(es->ringParams) << 48) ^ yexp_gs::kSeedGeometry;
     const bool strict = strict_mul_for(strict_mul_mode(), true);  // (as the vertex stage: geometry code)
-    auto keyFor = [&](uint32_t units) {
-        std::array<uint32_t, kStateWords + 32> state;
-        size_t count = gather_state(regs, true, regs[REGADDR::VGT_PRIMITIVE_TYPE] & 0x3F, true, false, state.data(), 0);
-        auto put = [&](uint32_t first, uint32_t length) {
-            memcpy(state.data() + count, regs + first, length * sizeof(uint32_t));
-            count += length;
-        };
-        put(mmSPI_VS_OUT_ID_0, 10);
-        put(mmSPI_VS_OUT_CONFIG, 1);
-        put(mmPA_CL_VS_OUT_CNTL, 1);
-        put(mmVGT_GS_OUT_PRIM_TYPE, 1);
-        put(mmSQ_GS_VERT_ITEMSIZE, 1);
-        put(mmSQ_GSVS_RING_ITEMSIZE, 1);
-        return hash_words4(state.data(), count, yexp_gs::kSeedGeometry) ^ (base * 0xFF51AFD7ED558CCDull + 0x2545F4914F6CDD1Dull) ^
-               texture_state_hash_at(regs, REGADDR::SQ_TEX_RESOURCE_WORD0_N_GS, units) * 0xC2B2AE3D27D4EB4Full ^
-               strict_mul_key_term(strict);
-    };
+    auto keyFor = [&](uint32_t units) { return geometry_variant_key(regs, base, units, strict_mul_key_term(strict)); };
     auto known = textureUnits.find(base);
     uint64_t key = keyFor(known != textureUnits.end() ? known->second : 0);
     if (auto it = shaders.find(key); it != shaders.end()) {
@@ -1625,6 +1633,17 @@ Shader* translate_geometry(const uint32_t* regs, const Shader* es, uint64_t fram
         return sh;
     }
     ScopedTime timer{R.perf.shaderNs};
+    // (swhd-base gspack) the draw's state (the ES program, its fetch program, these registers) under this GS's key: on a
+    // computer dksh_cache transrec --gs translates it as the ES and its GS, so every GS variant gets its records (the
+    // ES state translate() records is one per ES key; the GS key also holds GS-only words)
+    if (shader_manifest::enabled()) {
+        const uint32_t esAddress = regs[mmSQ_PGM_START_ES] << 8, esSize = regs[mmSQ_PGM_START_ES + 1] << 3;
+        uint32_t fetchAddress = 0, fetchSize = 0;
+        bool compact = false;
+        fetch_shader_range(regs, fetchAddress, fetchSize, &compact);
+        shader_manifest::record(key, true, regs, program_hash(esAddress, esSize, frame), esAddress, esSize, fetchAddress,
+                                fetchSize, compact);
+    }
     if (g_transCache)
         if (auto it = storedTrans.find(key); it != storedTrans.end())
             if (Shader* sh = shader_from_record(key, yexp_gs::kRecGeometry, it->second)) return sh;

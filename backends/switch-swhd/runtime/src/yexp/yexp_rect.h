@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -61,11 +62,15 @@ enum Refusal : uint8_t {
     kVte,             // the VS was translated with a viewport scale off (it converts window space itself)
     kCorners,         // the registers are not an axis-aligned pixel rect (or not finite)
     kTarget,          // no render target with a size
+    kState8Alias,     // (state 8) colour buffer 0 is not the depth buffer's memory: no surface known to clear
+    kState8Surface,   // (state 8) that surface cannot be cleared (depth / compressed / no image / a format that cannot render)
+    kClipCorners,     // (state 0 off) registers 0..3 are not a rectangle whose 4th corner is v0 + v2 - v1
     kRefusals
 };
 inline const char* refusal_name(unsigned r) {
     static const char* const names[kRefusals] = {"ok",       "state 0 off", "state 8 on", "count",  "indexed",  "first vertex",
-                                                 "instanced", "vs inputs",   "vs samplers", "uniforms", "vte", "corners", "target"};
+                                                 "instanced", "vs inputs",   "vs samplers", "uniforms", "vte", "corners", "target",
+                                                 "state 8 alias", "state 8 surface", "clip corners"};
     return r < kRefusals ? names[r] : "?";
 }
 
@@ -146,6 +151,130 @@ inline void window_viewport(float targetW, float targetH, bool halfZ, uint32_t o
     std::memcpy(out, v, sizeof v);
 }
 
+// ---- (gapsrect 12-30) a rect list outside state 0: clip space, the ordinary viewport
+// Yoshi draws one at a level load with special state 2 on (flags 0x004, a different vertex shader): registers 0..3 =
+// (-1,1) (1,1) (1,-1) (-1,-1), a whole-target quad in clip space. Cemu draws rect lists outside state 0 like any other
+// (its geometry-shader rect emulation; the renderers act on states 5 and 8 only). The hardware takes vertices 0..2 and
+// derives the 4th corner as v0 + v2 - v1 (the right angle at v1). When register 3 already holds exactly that corner
+// (all 4 components) and the angle at v1 is a right angle, drawing vertices 0..3 as a quad (0,1,2)(0,2,3) gives the
+// hardware's rect for any vertex shader affine in its uniform registers (f(v0) + f(v2) - f(v1) = f(v3)), with the
+// winding of (0,1,2): no register, viewport or shader change. Anything else stays refused.
+inline bool clip_rect_quad(const uint32_t* c) {
+    if (c == nullptr) return false;
+    float p[4][4];
+    std::memcpy(p, c, sizeof p);
+    for (const auto& v : p)
+        for (unsigned i = 0; i < 4; ++i)
+            if (!(v[i] >= -65536.0f && v[i] <= 65536.0f)) return false;  // (also NaN)
+    for (unsigned i = 0; i < 4; ++i)
+        if (p[3][i] != p[0][i] + p[2][i] - p[1][i]) return false;
+    if (p[0][3] != p[1][3] || p[2][3] != p[1][3] || !(p[1][3] > 0.0f)) return false;  // one w: a parallelogram on screen too
+    const float ax = p[0][0] - p[1][0], ay = p[0][1] - p[1][1], bx = p[2][0] - p[1][0], by = p[2][1] - p[1][1];
+    return ax * bx + ay * by == 0.0f && ax * by - ay * bx != 0.0f;  // a right angle at v1, not flat
+}
+inline Refusal clip_rect_draw(uint16_t flags, uint32_t count, bool indexed, uint32_t baseVertex, uint32_t instances,
+                              size_t vertexInputs, size_t vertexSamplers, bool uniformRegisters, const uint32_t* c) {
+    if (on(flags, kClear)) return kNotState0;  // (wrong caller: the window-space path)
+    if (on(flags, kClearAsDepth)) return kState8;
+    if (count != 3 && count != 4) return kCount;
+    if (indexed) return kIndexed;
+    if (baseVertex != 0) return kFirstVertex;
+    if (instances > 1) return kInstanced;
+    if (vertexInputs != 0) return kVertexInputs;
+    if (vertexSamplers != 0) return kVertexSamplers;
+    if (!uniformRegisters) return kUniforms;
+    if (!clip_rect_quad(c)) return kClipCorners;
+    return kOk;
+}
+
+// ---- (gapsrect 12-30) state 8: "clear colour as depth"
+// The helper's other rect (special states 0 and 8 on, flags 0x101): the colour surface's memory is bound as the depth
+// buffer too and the rect writes the clear colour's bits as depth (Yoshi: the 854x480 GamePad buffer, corner z
+// -2.71559e+38 = bits FF4C4C4C, a grey). Cemu (LatteDraw_handleSpecialState8_clearAsDepth) and NativeU
+// (special_state.h clear_value / clear_targets) instead clear the colour surface at the depth buffer's address to the
+// PIXEL uniform register 0 value, the whole surface. Here: the colour surface bound as colour buffer 0 when it is the
+// depth buffer's memory (the helper's alias, NativeU create_from_bound) is cleared to pixel register 0 within the
+// rect's pixel box. Not drawn as a draw: no shader, no host depth image.
+inline bool state8_clear(uint16_t flags) { return on(flags, kClear) && on(flags, kClearAsDepth); }
+
+// colour buffer 0 is the depth buffer's memory: the same address, or the same apart from a macro-tiled surface's
+// swizzle bits (0x700: the renderer keeps them out of a surface's address, surfaces.cpp split_swizzle)
+inline bool state8_alias(uint32_t depthBase, uint32_t colorBase) {
+    return depthBase != 0 && colorBase != 0 && (colorBase & ~0x700u) == (depthBase & ~0x700u);
+}
+
+// pixel uniform register 0 (4 words, float bits) -> the clear value; NaN / inf -> 0 (a colour clear cannot take them)
+inline void state8_value(const uint32_t* psReg0, float out[4]) {
+    for (unsigned i = 0; i < 4; ++i) {
+        float f = 0.0f;
+        if (psReg0) std::memcpy(&f, &psReg0[i], sizeof f);
+        out[i] = (f == f && f > -3.0e38f && f < 3.0e38f) ? f : 0.0f;
+    }
+}
+
+// a 32-bit word as RGBA8 in memory order (byte 0 = R), 0..1: what the rect's depth bits leave in an RGBA8 surface
+// (the log's cross-check of state8_value)
+inline void rgba8_from_bits(uint32_t bits, float out[4]) {
+    for (unsigned i = 0; i < 4; ++i) out[i] = float((bits >> (8 * i)) & 0xFFu) / 255.0f;
+}
+
+// The pixel box of the first 3 corners (registers 0..2, window pixels), clamped to the target: x0 y0 x1 y1 (x1 / y1
+// exclusive). False when the corners are not finite or the box is empty after the clamp.
+inline bool pixel_box(const uint32_t* c, uint32_t targetW, uint32_t targetH, uint32_t box[4]) {
+    if (c == nullptr || targetW == 0 || targetH == 0) return false;
+    float p[3][4];
+    std::memcpy(p, c, sizeof p);
+    float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
+    for (const auto& v : p) {
+        if (!(v[0] >= -65536.0f && v[0] <= 65536.0f) || !(v[1] >= -65536.0f && v[1] <= 65536.0f)) return false;
+        x0 = std::min(x0, v[0]), x1 = std::max(x1, v[0]), y0 = std::min(y0, v[1]), y1 = std::max(y1, v[1]);
+    }
+    const auto clamp = [](float f, uint32_t hi) { return uint32_t(std::clamp(f, 0.0f, float(hi)) + 0.5f); };
+    box[0] = clamp(x0, targetW), box[1] = clamp(y0, targetH), box[2] = clamp(x1, targetW), box[3] = clamp(y1, targetH);
+    return box[2] > box[0] && box[3] > box[1];
+}
+
+// the box covers the whole w x h surface (then the clear is a whole-surface one: nothing of the old content kept)
+inline bool covers_whole(const uint32_t box[4], uint32_t w, uint32_t h) {
+    return box[0] == 0 && box[1] == 0 && box[2] >= w && box[3] >= h;
+}
+// a guest-pixel box -> the image's pixels (pw x ph for a w x h surface: internal resolution), x y width height;
+// edges outward (floor / ceil), clamped to the image
+inline void scale_box(const uint32_t box[4], uint32_t w, uint32_t h, uint32_t pw, uint32_t ph, uint32_t out[4]) {
+    const double sx = w ? double(pw) / w : 1.0, sy = h ? double(ph) / h : 1.0;
+    const uint32_t x0 = std::min<uint32_t>(uint32_t(std::floor(box[0] * sx)), pw);
+    const uint32_t y0 = std::min<uint32_t>(uint32_t(std::floor(box[1] * sy)), ph);
+    const uint32_t x1 = std::min<uint32_t>(uint32_t(std::ceil(box[2] * sx)), pw);
+    const uint32_t y1 = std::min<uint32_t>(uint32_t(std::ceil(box[3] * sy)), ph);
+    out[0] = x0, out[1] = y0, out[2] = x1 > x0 ? x1 - x0 : 0, out[3] = y1 > y0 ? y1 - y0 : 0;
+}
+
+// ---- the log: one line per kind of rect (YEXP_RECT=2), not only the first few of the run (the menus' rects came
+// after the boot's 6 in job 111). Kind = drawn / why, flags, count, vertex shader, the corners' box.
+inline uint64_t signature(bool drawn, unsigned why, uint16_t flags, uint32_t count, uint32_t vs, const uint32_t* c) {
+    uint64_t h = 1469598103934665603ull;
+    const auto mix = [&h](uint64_t v) {
+        for (unsigned i = 0; i < 8; ++i) h = (h ^ ((v >> (8 * i)) & 0xFF)) * 1099511628211ull;
+    };
+    mix(drawn), mix(why), mix(flags), mix(count), mix(vs);
+    if (c)
+        for (unsigned v = 0; v < 3; ++v) mix(uint64_t(c[4 * v]) << 32 | c[4 * v + 1]);  // x, y of corners 0..2
+    return h;
+}
+template <size_t N>
+struct SeenSet {
+    uint64_t sig[N]{};
+    size_t n = 0;
+    // true the first time sig is seen while there is room (then the caller logs it); false afterwards or when full
+    bool first(uint64_t s) {
+        for (size_t i = 0; i < n; ++i)
+            if (sig[i] == s) return false;
+        if (n == N) return false;
+        sig[n++] = s;
+        return true;
+    }
+};
+
 }  // namespace yexp_rect
 
 // (yexp_rect.cpp) at global scope: the gx2 and deko sides declare them through this header
@@ -154,3 +283,7 @@ bool yexp_rect_on();
 void yexp_special_state(uint32_t id, uint32_t enable);      // render thread: OP_SPECIAL_STATE
 extern uint16_t g_yexp_special_flags;                       // render thread: the flags it has executed
 extern std::atomic<uint64_t> g_yexp_rect_draws, g_yexp_rect_refused;  // the stats line's rect_draws / rect_refused
+// (gapsrect) state-8 rects: cleared (rect_s8_clears), or not cleared on purpose because the surface is the GamePad
+// picture's only while the GamePad picture is not shown, or the TV's only while the TV picture is not (rect_unshown:
+// the renderer's own GamePad-only / TV-only clear skips, clear_color)
+extern std::atomic<uint64_t> g_yexp_rect_s8_clears, g_yexp_rect_unshown;

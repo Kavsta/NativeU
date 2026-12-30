@@ -14,6 +14,12 @@
 // #88; decoded by the runtime's own gx2/fetch_attributes.cpp).
 // --map: one line per variant, in the manifest's order: "<index> <v|p> <GLSL hash>" (16 hex digits; 0 when it was not
 // translated), for tools/switch/shader_manifest.py distill.
+// --gs <WGP1> (swhd-base gspack): geometry-shader programs (gs_programs.h: a Cemu cache's GS entries). A variant
+// drawn in GS mode (VGT_GS_MODE) is translated as the runtime does with YEXP_GS=1 (gfx/deko/shaders_dk.cpp translate /
+// translate_geometry): its vertex shader as the ES (the decompiler's usesGeometryShader, ring outputs), its pixel
+// shader with the GS's outputs as inputs, and each GS program whose registers are the variant's (gs_programs.h
+// for_state) with the copy shader inlined: a GS source (WGS1 stage byte 2, GLSL seed 0x3333). Without --gs a GS-mode
+// variant gives its ES and pixel shader only.
 #include <zlib.h>
 
 #include <algorithm>
@@ -41,6 +47,8 @@
 #include "strict_mul.h"  // (yoshi-exp bow) YEXP_STRICT_MUL, as the console reads it
 #include "util/helpers/StringBuf.h"
 #include "variant_key.h"  // (swhd-base yexpshaderall) the runtime's variant key, for transrec
+#include "gs_programs.h"  // (swhd-base gspack) the GS programs of --gs
+#include "yexp/yexp_gs.h"  // (swhd-base gspack) GS mode, record stages, seeds
 
 LatteDecompilerShader* FinishDecompiledShader(LatteDecompilerOutput_t& output);
 LatteFetchShader* LatteShaderRecompiler_createFetchShader(LatteFetchShader::CacheHash hash, uint32* regs, uint32* code,
@@ -210,10 +218,61 @@ bool read_programs(const char* path, std::map<std::pair<uint64_t, uint32_t>, std
     return true;
 }
 
+// ---- (swhd-base gspack) geometry-shader programs (gs_programs.h)
+using gs_programs::GsProgram;
+bool read_gs_programs(const char* path, std::vector<GsProgram>& out) {
+    std::vector<uint8_t> d;
+    return read_all(path, d) && gs_programs::read_wgp1(d, out, [](const void* p, size_t n) { return hash_bytes(p, n); });
+}
+
+// the GS of a GS-mode variant translated as translate_geometry does: es ring parameter count from the variant's ES
+struct GsTranslation {
+    bool ok = false;
+    uint64_t base = 0;
+    std::string glsl;
+    LatteDecompilerOutput_t output{};
+    LatteDecompilerShader* shader = nullptr;  // (FinishDecompiledShader's; the caller frees it)
+};
+void translate_gs(uint32_t* regs, const GsProgram& g, uint32_t ringParams, GsTranslation& t) {
+    std::vector<uint8_t> gs = g.gs, copy = g.copy;  // (aligned, writable copies as the decompiler reads them)
+    t.base = gs_programs::geometry_base(g.gsHash, g.copyHash, ringParams);
+    LatteShader_UpdatePSInputs(regs);
+    LatteDecompilerOptions options;
+    options.usesGeometryShader = true;
+    options.strictMul = gfxdk::strict_mul_for(gfxdk::strict_mul_mode(), true);  // (runtime: as the vertex stage)
+    LatteDecompiler_DecompileGeometryShader(t.base, regs, gs.data(), uint32_t(gs.size()), copy.data(), uint32_t(copy.size()),
+                                            std::min<uint32_t>(ringParams, 255), options, &t.output);
+    if (!t.output.shader || t.output.shader->hasError || !t.output.shader->strBuf_shaderSource) return;
+    t.shader = FinishDecompiledShader(t.output);
+    t.glsl = t.shader->strBuf_shaderSource->c_str();
+    t.ok = true;
+}
+
+void free_decompiled(LatteDecompilerShader* d) {
+    if (!d) return;
+    delete d->strBuf_shaderSource;
+    d->strBuf_shaderSource = nullptr;
+    delete d;
+}
+
+// a WGS1 record 1 (gfx/deko shaders_dk.cpp cache_gl_source): stage byte yexp_gs kWgs1*
+std::vector<uint8_t> wgs1_source(uint8_t stage, uint64_t hash, const std::string& glsl) {
+    uLongf packed = compressBound(glsl.size());
+    std::vector<uint8_t> record(18 + packed);
+    if (compress2(record.data() + 18, &packed, (const Bytef*)glsl.data(), glsl.size(), 6) != Z_OK) return {};
+    const uint32_t sizes[2] = {uint32_t(packed), uint32_t(glsl.size())};
+    record[0] = 1;
+    record[1] = stage;
+    memcpy(record.data() + 2, &hash, 8);
+    memcpy(record.data() + 10, sizes, 8);
+    record.resize(18 + packed);
+    return record;
+}
+
 }  // namespace
 
 int translate(const char* manifestPath, const char* programsPath, const char* outPath, const char* referencePath,
-              const char* mapPath) {
+              const char* mapPath, const char* gsPath) {
     std::vector<Variant> variants;
     if (!read_manifest(manifestPath, variants)) {
         fprintf(stderr, "%s: not a shader manifest (WSM1)\n", manifestPath);
@@ -222,6 +281,11 @@ int translate(const char* manifestPath, const char* programsPath, const char* ou
     std::map<std::pair<uint64_t, uint32_t>, std::vector<uint8_t>> programs;
     if (!read_programs(programsPath, programs)) {
         fprintf(stderr, "%s: not a programs file (WSP1)\n", programsPath);
+        return 1;
+    }
+    std::vector<GsProgram> gsPrograms;  // (gspack)
+    if (gsPath && !read_gs_programs(gsPath, gsPrograms)) {
+        fprintf(stderr, "%s: not a GS programs file (WGP1)\n", gsPath);
         return 1;
     }
     std::unordered_set<uint64_t> reference;
@@ -255,6 +319,7 @@ int translate(const char* manifestPath, const char* programsPath, const char* ou
     };
     std::unordered_set<uint64_t> written;
     size_t noProgram = 0, failed = 0, translated = 0, inReference = 0, cubeFixed = 0;
+    size_t esVariants = 0, gsTranslated = 0, gsFailed = 0, gsNoProgram = 0;  // (gspack)
     std::vector<uint32_t> regs(kNumRegs);
     for (Variant& v : variants) {
         struct Next {  // the map's line for this variant (0 unless translated), then the next index
@@ -284,9 +349,14 @@ int translate(const char* manifestPath, const char* programsPath, const char* ou
         }
         std::vector<uint8_t> program = it->second;  // (the decompiler may read it as words: an aligned copy)
         const uint64_t base = v.programHash ^ (v.vertex ? 0x1111 : 0x2222);
+        // (gspack) a GS-mode draw (runtime YEXP_GS=1 decompile): the vertex shader is the ES, the pixel shader reads
+        // the GS's outputs
+        const bool gsMode = yexp_gs::gs_mode(regs[Latte::REGADDR::VGT_GS_MODE]);
+        uint32_t ringParams = 0;
         auto decompile = [&](std::string& glsl) {
             LatteShader_UpdatePSInputs(regs.data());
             LatteDecompilerOptions options;
+            options.usesGeometryShader = gsMode;
             options.strictMul = gfxdk::strict_mul_for(gfxdk::strict_mul_mode(), v.vertex);  // (default off)
             LatteDecompilerOutput_t output{};
             if (v.vertex)
@@ -295,6 +365,7 @@ int translate(const char* manifestPath, const char* programsPath, const char* ou
             else
                 LatteDecompiler_DecompilePixelShader(base, regs.data(), program.data(), v.programSize, options, &output);
             if (!output.shader || output.shader->hasError || !output.shader->strBuf_shaderSource) return false;
+            ringParams = output.shader->ringParameterCount;
             glsl = FinishDecompiledShader(output)->strBuf_shaderSource->c_str();
             return true;
         };
@@ -332,24 +403,42 @@ int translate(const char* manifestPath, const char* programsPath, const char* ou
         const uint64_t hash = hash_bytes(glsl.data(), glsl.size(), v.vertex ? 0x1111 : 0x2222);
         translated++;
         mapped = hash;
-        if (!written.insert(hash).second) continue;
-        if (reference.count(hash)) inReference++;
         // record 1 of shadercache_gl.bin (gfx/deko shaders_dk.cpp cache_gl_source)
-        uLongf packed = compressBound(glsl.size());
-        std::vector<uint8_t> record(18 + packed);
-        if (compress2(record.data() + 18, &packed, (const Bytef*)glsl.data(), glsl.size(), 6) != Z_OK) continue;
-        const uint32_t sizes[2] = {uint32_t(packed), uint32_t(glsl.size())};
-        record[0] = 1;
-        record[1] = v.vertex;
-        memcpy(record.data() + 2, &hash, 8);
-        memcpy(record.data() + 10, sizes, 8);
-        fwrite(record.data(), 1, 18 + packed, out);
+        auto source = [&](uint8_t stage, uint64_t h, const std::string& text) {
+            if (!written.insert(h).second) return;
+            if (reference.count(h)) inReference++;
+            const std::vector<uint8_t> record = wgs1_source(stage, h, text);
+            if (!record.empty()) fwrite(record.data(), 1, record.size(), out);
+        };
+        source(v.vertex ? yexp_gs::kWgs1Vertex : yexp_gs::kWgs1Pixel, hash, glsl);
+        if (!(gsMode && v.vertex)) continue;
+        // (gspack) the ES's GS: each GS program of these registers, with the ES's ring parameter count
+        esVariants++;
+        const auto gss = gs_programs::for_state(regs.data(), gsPrograms);
+        if (gss.empty()) gsNoProgram++;
+        for (const GsProgram* g : gss) {
+            std::fill(regs.begin(), regs.end(), 0);
+            for (auto& [i, value] : v.regs) regs[i] = value;
+            GsTranslation t;
+            translate_gs(regs.data(), *g, ringParams, t);
+            if (!t.ok) {  // (counted on its own: a GS candidate that fails never stops the pack's other shaders)
+                gsFailed++;
+                continue;
+            }
+            gsTranslated++;
+            source(yexp_gs::kWgs1Geometry, hash_bytes(t.glsl.data(), t.glsl.size(), yexp_gs::kSeedGeometry), t.glsl);
+            free_decompiled(t.shader);
+        }
     }
     fclose(out);
     if (map) fclose(map);
     printf("%zu variants: %zu translated (%zu distinct GLSL sources written to %s), %zu without their program in the "
            "dump, %zu failed; %zu guessed with a cube map unit\n",
            variants.size(), translated, written.size(), outPath, noProgram, failed, cubeFixed);
+    if (esVariants || !gsPrograms.empty())
+        printf("geometry: %zu GS-mode vertex variants (ES), %zu GS translations, %zu failed, %zu without their GS program "
+               "(%zu GS programs given)\n",
+               esVariants, gsTranslated, gsFailed, gsNoProgram, gsPrograms.size());
     if (referencePath)
         printf("%zu of the %zu sources are in %s (the console's translation gave the same GLSL)\n", inReference,
                written.size(), referencePath);
@@ -397,19 +486,23 @@ uint8_t fragment_why(const std::string& glsl) {
     return uint8_t((alphaTests ? 1 : 0) | (discards > alphaTests ? 2 : 0) | (depthOrMemory ? 4 : 0));
 }
 
-// shaders_dk.cpp cache_dk_translation's payload (without its u32 size)
-std::vector<uint8_t> trans_payload(bool vertex, uint64_t key, uint64_t base, uint32_t units, const LatteDecompilerShader* d,
+// shaders_dk.cpp cache_dk_translation's payload (without its u32 size). (gspack) stage: yexp_gs RecordStage (an ES
+// record ends with its ring parameter count, a GS record has no exports), the head and tail as the runtime writes them
+std::vector<uint8_t> trans_payload(uint8_t stage, uint64_t key, uint64_t base, uint32_t units, const LatteDecompilerShader* d,
                                    uint64_t glslHash, uint8_t why, const LatteDecompilerShaderResourceMapping& mapping,
                                    const LatteDecompilerOutputUniformOffsets& uniforms,
-                                   const std::array<uint32_t, LATTE_NUM_MAX_UNIFORM_BUFFERS>& uboBytes) {
+                                   const std::array<uint32_t, LATTE_NUM_MAX_UNIFORM_BUFFERS>& uboBytes, uint32_t ringParams) {
     Writer w;
-    w.put<uint8_t>(vertex);
-    w.put(key);
-    w.put(base);
-    w.put(units);
-    w.put<uint32_t>(vertex ? d->outputParameterMask : 0);
-    w.put(glslHash);
-    w.put<uint8_t>(vertex ? 0 : why);
+    const bool vertex = yexp_gs::record_is_vertex(stage);
+    yexp_gs::RecordHead head;
+    head.stage = stage;
+    head.key = key;
+    head.base = base;
+    head.units = units;
+    head.exports = vertex ? d->outputParameterMask : 0;
+    head.glslHash = glslHash;
+    yexp_gs::put_head(w.b, head);
+    w.put<uint8_t>(stage == yexp_gs::kRecPixel ? why : 0);
     w.put<uint32_t>(d->pixelColorOutputMask);
     w.put<uint8_t>(d->textureUnitListCount);
     for (int t = 0; t < LATTE_NUM_MAX_TEX_UNITS; t++) w.put<uint8_t>(d->textureUnitList[t]);
@@ -433,6 +526,7 @@ std::vector<uint8_t> trans_payload(bool vertex, uint64_t key, uint64_t base, uin
             w.put<uint16_t>(e.mappedIndexOffset);
         }
     }
+    yexp_gs::put_tail(w.b, stage, std::min<uint32_t>(ringParams, 255));  // (runtime: Shader::ringParams, a u8)
     return w.b;
 }
 
@@ -467,7 +561,7 @@ bool read_trans(const char* path, std::map<uint64_t, std::vector<uint8_t>>& out,
 int transrec(int argc, char** argv) {
     // argv: <out> <programs> <manifest>... [--pack P] [--gl G] [--check C] [--map M]
     const char *outPath = nullptr, *programsPath = nullptr, *packPath = nullptr, *glPath = nullptr, *checkPath = nullptr,
-               *mapPath = nullptr;
+               *mapPath = nullptr, *gsPath = nullptr;
     std::vector<const char*> manifests;
     for (int i = 0; i < argc; i++) {
         const std::string a = argv[i];
@@ -475,13 +569,14 @@ int transrec(int argc, char** argv) {
         else if (a == "--gl" && i + 1 < argc) glPath = argv[++i];
         else if (a == "--check" && i + 1 < argc) checkPath = argv[++i];
         else if (a == "--map" && i + 1 < argc) mapPath = argv[++i];
+        else if (a == "--gs" && i + 1 < argc) gsPath = argv[++i];
         else if (!outPath) outPath = argv[i];
         else if (!programsPath) programsPath = argv[i];
         else manifests.push_back(argv[i]);
     }
     if (!outPath || !programsPath || manifests.empty()) {
         fprintf(stderr, "usage: dksh_cache transrec <out.wdt1> <programs.wsp1> <manifest.wsm1>... [--pack WDK1] [--gl "
-                        "out.wgs1] [--check translations.bin] [--map file]\n");
+                        "out.wgs1] [--check translations.bin] [--map file] [--gs WGP1]\n");
         return 1;
     }
     std::vector<Variant> variants;
@@ -493,6 +588,11 @@ int transrec(int argc, char** argv) {
     std::map<std::pair<uint64_t, uint32_t>, std::vector<uint8_t>> programs;
     if (!read_programs(programsPath, programs)) {
         fprintf(stderr, "%s: not a programs file (WSP1)\n", programsPath);
+        return 1;
+    }
+    std::vector<GsProgram> gsPrograms;  // (gspack)
+    if (gsPath && !read_gs_programs(gsPath, gsPrograms)) {
+        fprintf(stderr, "%s: not a GS programs file (WGP1)\n", gsPath);
         return 1;
     }
     std::unordered_set<uint64_t> inPack;
@@ -532,7 +632,40 @@ int transrec(int argc, char** argv) {
     std::unordered_map<std::string, LatteFetchShader*> fetchShaders;  // by compact flag + bytes
     size_t noProgram = 0, failed = 0, written = 0, dupKeys = 0, noDksh = 0, recordedSame = 0, recordedOther = 0;
     size_t checkSame = 0, checkDiffer = 0;
+    size_t esWritten = 0, gsWritten = 0, gsFailed = 0, gsNoProgram = 0;  // (gspack)
     std::vector<uint32_t> regs(kNumRegs);
+    // one record: the key's promise (one key, one output), the first of a key written, the --check comparison, and
+    // the pack filter (a record without its DKSH: its GLSL to --gl). Returns whether it was written.
+    auto emit = [&](size_t index, uint64_t key, uint64_t glslHash, uint8_t wgs1Stage, const std::vector<uint8_t>& payload,
+                    const std::string& glsl) {
+        // the key's promise: one key, one decompiler output (a variant of the same key with another output = the key
+        // leaves out state the decompiler reads)
+        if (auto [at, fresh] = firstOutput.try_emplace(key, comparable(payload)); !fresh && at->second != comparable(payload)) {
+            collisions++;
+            if (collisions <= 5)
+                fprintf(stderr, "transrec: key %016llx: variant %zu has another output than the first of its key\n",
+                        (unsigned long long)key, index);
+        }
+        if (!keys.insert(key).second) {
+            dupKeys++;
+            return false;
+        }
+        if (auto r = reference.find(key); r != reference.end())
+            (comparable(r->second) == comparable(payload) ? checkSame : checkDiffer)++;
+        if (packPath && !inPack.count(glslHash)) {
+            noDksh++;
+            if (gl && glWritten.insert(glslHash).second) {
+                const std::vector<uint8_t> record = wgs1_source(wgs1Stage, glslHash, glsl);
+                if (!record.empty()) fwrite(record.data(), 1, record.size(), gl);
+            }
+            return false;
+        }
+        const uint32_t size = uint32_t(payload.size());
+        fwrite(&size, 4, 1, out);
+        fwrite(payload.data(), 1, payload.size(), out);
+        written++;
+        return true;
+    };
     for (size_t index = 0; index < variants.size(); index++) {
         Variant& v = variants[index];
         uint64_t key = 0, glslHash = 0, coreHash = 0, fsKeyOut = 0, texHash = 0;
@@ -580,8 +713,14 @@ int transrec(int argc, char** argv) {
         const uint64_t base = v.programHash ^ (v.vertex ? 0x1111 : 0x2222);
         const uint32_t unfetched = v.vertex ? LatteDecompiler_UnfetchedVertexInputs(regs.data(), fetch) : 0;
         const uint64_t strictTerm = gfxdk::strict_mul_key_term(gfxdk::strict_mul_for(gfxdk::strict_mul_mode(), v.vertex));
+        // (gspack) a GS-mode draw as the runtime translates it with YEXP_GS=1: the vertex shader as the ES (record
+        // stage 3, its own export-mask entry on the console, the key formula unchanged), the pixel shader reading the
+        // GS's outputs
+        const bool gsMode = yexp_gs::gs_mode(regs[Latte::REGADDR::VGT_GS_MODE]);
+        const bool es = v.vertex && gsMode;
         LatteShader_UpdatePSInputs(regs.data());
         LatteDecompilerOptions options;
+        options.usesGeometryShader = gsMode;
         options.strictMul = gfxdk::strict_mul_for(gfxdk::strict_mul_mode(), v.vertex);
         LatteDecompilerOutput_t output{};
         if (v.vertex)
@@ -612,6 +751,7 @@ int transrec(int argc, char** argv) {
         }
         texHash = variant_key::texture_state_hash(regs.data(), v.vertex, units);
         unfetchedOut = unfetched;
+        const uint32_t ringParams = es ? output.shader->ringParameterCount : 0;
         LatteDecompilerShader* d = FinishDecompiledShader(output);
         const std::string glsl = d->strBuf_shaderSource->c_str();
         glslHash = variant_key::hash_bytes(glsl.data(), glsl.size(), v.vertex ? 0x1111 : 0x2222);
@@ -621,45 +761,37 @@ int transrec(int argc, char** argv) {
         for (int i = 0; i < LATTE_NUM_MAX_UNIFORM_BUFFERS; i++)
             if (mapping.uniformBuffersBindingPoint[i] >= 0) ubo[i] = variant_key::declared_block_bytes(glsl, v.vertex, i);
         const std::vector<uint8_t> payload =
-            trans_payload(v.vertex, key, base, units, d, glslHash, v.vertex ? 0 : fragment_why(glsl), mapping,
-                          output.uniformOffsetsVK, ubo);
-        delete d->strBuf_shaderSource;
-        d->strBuf_shaderSource = nullptr;
-        delete d;
-        // the key's promise: one key, one decompiler output (a variant of the same key with another output = the key
-        // leaves out state the decompiler reads)
-        if (auto [at, fresh] = firstOutput.try_emplace(key, comparable(payload)); !fresh && at->second != comparable(payload)) {
-            collisions++;
-            if (collisions <= 5)
-                fprintf(stderr, "transrec: key %016llx: variant %zu has another output than the first of its key\n",
-                        (unsigned long long)key, index);
-        }
-        if (!keys.insert(key).second) {
-            dupKeys++;
-            continue;
-        }
-        if (auto r = reference.find(key); r != reference.end())
-            (comparable(r->second) == comparable(payload) ? checkSame : checkDiffer)++;
-        if (packPath && !inPack.count(glslHash)) {
-            noDksh++;
-            if (gl && glWritten.insert(glslHash).second) {
-                uLongf packed = compressBound(glsl.size());
-                std::vector<uint8_t> record(18 + packed);
-                if (compress2(record.data() + 18, &packed, (const Bytef*)glsl.data(), glsl.size(), 6) == Z_OK) {
-                    const uint32_t sizes[2] = {uint32_t(packed), uint32_t(glsl.size())};
-                    record[0] = 1;
-                    record[1] = v.vertex;
-                    memcpy(record.data() + 2, &glslHash, 8);
-                    memcpy(record.data() + 10, sizes, 8);
-                    fwrite(record.data(), 1, 18 + packed, gl);
-                }
+            trans_payload(yexp_gs::record_stage(v.vertex, false, es), key, base, units, d, glslHash,
+                          v.vertex ? 0 : fragment_why(glsl), mapping, output.uniformOffsetsVK, ubo, ringParams);
+        free_decompiled(d);
+        if (emit(index, key, glslHash, v.vertex ? yexp_gs::kWgs1Vertex : yexp_gs::kWgs1Pixel, payload, glsl) && es) esWritten++;
+        if (!es) continue;
+        // (gspack) the ES's GS (translate_geometry): each GS program of these registers
+        const auto gss = gs_programs::for_state(regs.data(), gsPrograms);
+        if (gss.empty()) gsNoProgram++;
+        for (const GsProgram* g : gss) {
+            std::fill(regs.begin(), regs.end(), 0);
+            for (auto& [i, value] : v.regs) regs[i] = value;
+            GsTranslation t;
+            translate_gs(regs.data(), *g, ringParams, t);
+            if (!t.ok) {  // (counted on its own: a GS candidate that fails never stops the pack's other shaders)
+                gsFailed++;
+                continue;
             }
-            continue;
+            const uint32_t gsUnits = uint32_t(t.output.textureUnitMask.to_ulong());
+            const uint64_t gsKey = variant_key::geometry_variant_key(
+                regs.data(), t.base, gsUnits, gfxdk::strict_mul_key_term(gfxdk::strict_mul_for(gfxdk::strict_mul_mode(), true)));
+            const uint64_t gsHash = variant_key::hash_bytes(t.glsl.data(), t.glsl.size(), yexp_gs::kSeedGeometry);
+            std::array<uint32_t, LATTE_NUM_MAX_UNIFORM_BUFFERS> gsUbo{};
+            const LatteDecompilerShaderResourceMapping gsMapping = t.output.resourceMappingVK;
+            for (int i = 0; i < LATTE_NUM_MAX_UNIFORM_BUFFERS; i++)
+                if (gsMapping.uniformBuffersBindingPoint[i] >= 0)
+                    gsUbo[i] = variant_key::declared_block_bytes(t.glsl, false, i, true);
+            const std::vector<uint8_t> gsPayload = trans_payload(yexp_gs::kRecGeometry, gsKey, t.base, gsUnits, t.shader, gsHash,
+                                                                 0, gsMapping, t.output.uniformOffsetsVK, gsUbo, 0);
+            free_decompiled(t.shader);
+            if (emit(index, gsKey, gsHash, yexp_gs::kWgs1Geometry, gsPayload, t.glsl)) gsWritten++;
         }
-        const uint32_t size = uint32_t(payload.size());
-        fwrite(&size, 4, 1, out);
-        fwrite(payload.data(), 1, payload.size(), out);
-        written++;
     }
     const bool ioOk = fclose(out) == 0;
     if (gl) fclose(gl);
@@ -668,6 +800,9 @@ int transrec(int argc, char** argv) {
            "%zu without a DKSH in the pack (%zu sources to %s); recorded keys equal %zu / other %zu; KEY COLLISIONS %zu%s\n",
            variants.size(), written, outPath, dupKeys, noProgram, failed, noDksh, glWritten.size(), glPath ? glPath : "-",
            recordedSame, recordedOther, collisions, variant_key::canon_fetch_on() ? " (YEXP_DK_CANON_FETCH=1 keys)" : "");
+    if (esWritten || gsWritten || gsFailed || gsNoProgram || !gsPrograms.empty())
+        printf("transrec geometry: %zu ES records, %zu GS records written, %zu GS failed, %zu ES variants without their GS "
+               "program (%zu GS programs given)\n", esWritten, gsWritten, gsFailed, gsNoProgram, gsPrograms.size());
     if (checkPath)
         printf("check %s: %zu records; same key: %zu byte-identical, %zu differ; %zu of its keys not made here\n", checkPath,
                reference.size(), checkSame, checkDiffer,

@@ -13,6 +13,8 @@
 #include "gx2_surface_calc.h"
 #include "runtime.h"
 #include "yexp_gx2_counts.h"
+#include "yexp_pm4.h"
+#include "yexp/yexp_debug.h"  // yexpdebug::on
 
 #include <vector>
 
@@ -34,18 +36,35 @@ bool is_pm4(uint32 list, uint32 size) {
     return (w & 0xFF) >= gx2::OP_COUNT && (__builtin_bswap32(w) >> 30) >= 2;
 }
 
-// type-3 register packets: the first register of their offset 0 (Latte register file indices)
-uint32 pm4_register_base(uint32 opcode) {
-    switch (opcode) {
-    case 0x68: return 0x2000;  // IT_SET_CONFIG_REG
-    case 0x69: return 0xA000;  // IT_SET_CONTEXT_REG
-    case 0x6A: return 0xC000;  // IT_SET_ALU_CONST
-    case 0x6B: return 0xF3E0;  // IT_SET_BOOL_CONST
-    case 0x6C: return 0xF880;  // IT_SET_LOOP_CONST
-    case 0x6D: return 0xE000;  // IT_SET_RESOURCE
-    case 0x6E: return 0xF000;  // IT_SET_SAMPLER
-    case 0x6F: return 0xF3FC;  // IT_SET_CTL_CONST
-    default: return 0;
+// (swhd-base gx2vis) YEXP_PM4_DUMP=1: the first packets that set nothing or are skipped (empty, raw, unknown, bad), with
+// the words around them, and the first lists holding one in full. A developer word, off by default.
+bool pm4_dump_on() {
+    static const bool on = yexpdebug::on(getenv("YEXP_PM4_DUMP"));
+    return on;
+}
+void pm4_dump_words(uint32 list, uint32 words, uint32 from, uint32 to) {
+    for (uint32 w = from; w < to; w += 8) {
+        char line[128];
+        int n = 0;
+        for (uint32 k = w; k < w + 8 && k < to && k < words; k++)
+            n += snprintf(line + n, sizeof line - n, " %08X", ld32(list + 4 * k));
+        LOG("[yexp-pm4] %08X +%u:%s", list, w, n ? line : "");
+    }
+}
+void pm4_dump_packet(uint32 list, uint32 words, uint32 i, const yexp_pm4::Packet& p) {
+    static std::atomic<unsigned> packets{0}, lists{0};
+    static thread_local uint32 last_list = 0;
+    if (packets.fetch_add(1, std::memory_order_relaxed) >= 32) return;
+    static const char* const kinds[] = {"filler", "raw", "bad", "regs", "empty", "nop", "other"};
+    const uint32 hdr = ld32(list + 4 * i);
+    const uint32 off = i + 1 < words ? ld32(list + 4 * (i + 1)) : 0;
+    LOG("[yexp-pm4] list %08X words %u: %s at word %u header %08X opcode %02X count %u first-payload %08X", list, words,
+        kinds[p.kind], i, hdr, p.opcode, p.count, off);
+    pm4_dump_words(list, words, i >= 8 ? i - 8 : 0, std::min<uint32>(words, i + 8));
+    if (list != last_list && lists.fetch_add(1, std::memory_order_relaxed) < 4) {
+        last_list = list;
+        LOG("[yexp-pm4] list %08X in full (first 256 words):", list);
+        pm4_dump_words(list, words, 0, std::min<uint32>(words, 256));
     }
 }
 
@@ -84,7 +103,7 @@ struct Pm4Out {
 // The list's register packets become OP_SET_REGS commands through emit(): into the display list being recorded,
 // or onto the command stream, as values (the list's words now, as GX2 copies a list into the command buffer). Only
 // register state is understood: Yoshi's NW4F lists bind shaders (SQ_PGM_*, semantics, exports). Other packets are
-// counted and skipped.
+// counted and skipped. A SET_* packet with no values sets nothing: gx2_pm4_empty, not a gap.
 void pm4_translate(uint32 list, uint32 size) {
     yexp_count(g_yexp_gx2_pm4_lists);
     const uint32 words = size / 4;
@@ -93,18 +112,18 @@ void pm4_translate(uint32 list, uint32 size) {
     uint32 i = 0;
     while (i < words) {
         const uint32 hdr = ld32(list + 4 * i);
-        const uint32 type = hdr >> 30;
-        if (type == 2) {  // filler
-            i++;
+        const yexp_pm4::Packet p = yexp_pm4::classify(hdr, i, words);
+        if (p.kind == yexp_pm4::kFiller) {
+            i += p.size;
             continue;
         }
-        const uint32 count = ((hdr >> 16) & 0x3FFF) + 1;  // payload words
-        if (type == 0 && i + 1 + count <= words) {  // a raw register write: skipped, counted
+        if (p.kind != yexp_pm4::kRegs && p.kind != yexp_pm4::kNop && pm4_dump_on()) pm4_dump_packet(list, words, i, p);
+        if (p.kind == yexp_pm4::kRaw) {  // a raw register write: skipped, counted
             yexp_count(g_yexp_gx2_pm4_unhandled);
-            i += 1 + count;
+            i += p.size;
             continue;
         }
-        if (type != 3 || i + 1 + count > words) {
+        if (p.kind == yexp_pm4::kBad) {
             static unsigned said = 0;
             if (said < 8 && ++said)
                 LOG("[yexp-gx2] PM4 list %08X: packet %08X at word %u not understood; rest of the list skipped", list, hdr,
@@ -112,9 +131,8 @@ void pm4_translate(uint32 list, uint32 size) {
             yexp_count(g_yexp_gx2_pm4_unhandled);
             return;
         }
-        const uint32 opcode = (hdr >> 8) & 0xFF;
-        const uint32 base = pm4_register_base(opcode);
-        if (base && count >= 2) {
+        const uint32 count = p.count, opcode = p.opcode, base = p.base;
+        if (p.kind == yexp_pm4::kRegs) {
             const uint32 first = base + (ld32(list + 4 * (i + 1)) & 0xFFFF);
             if (opcode == 0x6D)  // uniform blocks among the resources: counted as binds (7 words each)
                 for (uint32 r = first; r < first + count - 1; r++)
@@ -135,12 +153,14 @@ void pm4_translate(uint32 list, uint32 size) {
                 at += n;
                 reg += n;
             }
-        } else if (opcode != 0x10) {  // (IT_NOP: nothing)
+        } else if (p.kind == yexp_pm4::kEmpty) {  // the offset word only: no register to set (as Cemu's CP)
+            yexp_count(g_yexp_gx2_pm4_empty);
+        } else if (p.kind == yexp_pm4::kOther) {
             static unsigned said = 0;
             if (said < 16 && ++said) LOG("[yexp-gx2] PM4 list %08X: type-3 opcode 0x%02X skipped", list, opcode);
             yexp_count(g_yexp_gx2_pm4_unhandled);
         }
-        i += 1 + count;
+        i += p.size;
     }
 }
 
@@ -271,7 +291,8 @@ HLE(gx2, GX2SetSpecialState) {
 }
 HLE(gx2, GX2SetHiStencilInfo) { yexp_gx2_stub(kYexpStubSetHiStencilInfo); }
 // (mode): MSAA sample positions; targets are single-sampled here (resolves are copies)
-HLE(gx2, GX2SetAAMode) { yexp_gx2_stub(kYexpStubSetAAMode); }
+// (swhd-base gx2vis) a mode other than 1X (0) asks for MSAA: counted apart, so the exit table says if the game does
+HLE(gx2, GX2SetAAMode) { yexp_gx2_stub(arg(c, 0) ? kYexpStubSetAAModeMsaa : kYexpStubSetAAMode); }
 
 // GX2's defaults (the state GX2Init leaves, as Cemu's GX2SetDefaultState sets it)
 HLE(gx2, GX2SetDefaultState) {

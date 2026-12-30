@@ -293,6 +293,11 @@ void blit(Surface* src, uint32_t srcLevel, uint32_t srcLayer, uint32_t sw, uint3
 
 // ---- GX2 operations (render::Backend entries)
 void clear_color(const uint32_t* regs, uint32_t colorBuffer, const float rgba[4]);
+// (gapsrect, YEXP_RECT state 8) one slice of colour surface s cleared to rgba (raw: no sRGB encoding) within guest
+// pixels box = x0 y0 x1 y1 (the whole surface when it covers it); gamepad / tv: not cleared, as clear_color skips the
+// GamePad-only / TV-only buffers (counted in R.perf); refused: s cannot be cleared
+enum class ClearResult : uint8_t { done, gamepad, tv, refused };
+ClearResult clear_color_box(Surface* s, uint32_t slice, const float rgba[4], const uint32_t box[4]);
 void clear_depth_stencil(const uint32_t* regs, uint32_t depthBuffer, float depth, uint32_t stencil, uint32_t flags);
 void copy_surface(uint32_t src, uint32_t srcMip, uint32_t srcSlice, uint32_t dst, uint32_t dstMip, uint32_t dstSlice);
 void copy_to_scan(uint32_t colorBuffer, uint32_t target);  // target 1: TV, else the GamePad
