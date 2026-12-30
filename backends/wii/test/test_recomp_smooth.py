@@ -70,10 +70,14 @@ class SmoothLogic(unittest.TestCase):
         # nothing is hooked before the words and the profile were accepted, and nothing at all without a word
         self.assertLess(glue.index("if (!mode_word && !boost_word) return;"), glue.index('title_symbol("wii_entry_skip")'))
         self.assertLess(glue.index("smooth_profile_parse(text, &profile"), glue.index("*skip_at = skip_hook;"))
-        self.assertLess(glue.index("if (!mode && when == SMOOTH_BOOST_OFF) return;"), glue.index("*skip_at = skip_hook;"))
+        self.assertLess(glue.index("if (!mode && when == SMOOTH_BOOST_OFF && !log_seconds) return;"), glue.index("*skip_at = skip_hook;"))
+        self.assertLess(glue.index("if (mode && work_now() < 0) {"), glue.index("*skip_at = skip_hook;"))
         self.assertIn("c->r[3] = profile.skip_result;", glue)
         # the test burn is not in a Switch build
-        self.assertLess(glue.index("#ifndef __SWITCH__\n  const char *burn_word"), glue.index("WII_RECOMP_SMOOTH_TEST_BURN\");"))
+        burn = glue.index('getenv("WII_RECOMP_SMOOTH_TEST_BURN")')
+        self.assertEqual(glue.count('getenv("WII_RECOMP_SMOOTH_TEST_BURN")'), 1)
+        self.assertIn("#ifndef __SWITCH__", glue[burn - 400:burn])
+        self.assertNotIn("#endif", glue[glue.rindex("#ifndef __SWITCH__", 0, burn):burn])
         main = (RUNTIME / "main.c").read_text()
         self.assertLess(main.index("cpu_log_thread(CPU_LOG_GAME);"), main.index("smooth_start();"))
         self.assertLess(main.index("smooth_start();"), main.index("fill_code_slots();"))
