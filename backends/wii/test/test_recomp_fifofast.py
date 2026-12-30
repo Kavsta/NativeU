@@ -123,6 +123,8 @@ static uint64_t hw_digest; static long hw_writes, hw_pipe;
 uint32_t hw_read(uint32_t a, int b) { return a * 2654435761u >> (32 - 8 * b); }
 void hw_write(uint32_t a, uint32_t v, int b) {
   hw_digest = hw_digest * 31 + a * 13 + v * 3 + (uint32_t)b; hw_writes++;
+  hw_digest = hw_digest * 31 + (uint64_t)(gx_pipe.lin_at ? gx_pipe.lin_at - ring_bytes + 1 : 0) * 17 +
+              (uint64_t)(gx_pipe.lin_end ? gx_pipe.lin_end - ring_bytes + 1 : 0) * 5 + gx_pipe.used;
   if (a - 0xcc008000u < 0x1000u) { hw_pipe++; if (gx_pipe.lin_at && gx_pipe.lin_end + 8 <= ring_bytes + sizeof ring_bytes) gx_pipe.lin_end += 8; }
 }
 void poll_interrupts(void) {}
@@ -518,6 +520,7 @@ class ProgramsTest(unittest.TestCase):
             with self.subTest(mutant=name), tempfile.TemporaryDirectory() as folder:
                 r = swhd_tests.link_harness(folder, self.on[1], self.on[2], self.on[3], cases, mutate=mutate, extra=WINDOW)
                 self.assertNotEqual(r.returncode, 0, "%s went unnoticed: %s" % (name, r.stdout[-1000:]))
+                self.assertIn("pipe differs", r.stdout, r.stdout[-1000:])
 
 
 @unittest.skipUnless(SWHD, "needs SWHD's translator (SWHD_RECOMP=.../tools/recomp)")

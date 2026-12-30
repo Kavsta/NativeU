@@ -48,6 +48,9 @@ static void pipe_load(const PipeState* p) { memcpy(ring_bytes, p->ring, sizeof r
 void hw_write(uint32_t a, uint32_t v, int b) {
   hw_digest = hw_digest * 31 + a * 13 + v * 3 + (uint32_t)b;
 #ifdef SWHD_PIPE_WINDOW
+  // the window and burst as each hw_write sees them: the order of window stores and hw_write calls counts
+  hw_digest = hw_digest * 31 + (uint64_t)(gx_pipe.lin_at ? gx_pipe.lin_at - ring_bytes + 1 : 0) * 17 +
+              (uint64_t)(gx_pipe.lin_end ? gx_pipe.lin_end - ring_bytes + 1 : 0) * 5 + gx_pipe.used;
   if (a - 0xcc008000u < 0x1000u && gx_pipe.lin_at && gx_pipe.lin_end + 8 <= ring_bytes + sizeof ring_bytes) gx_pipe.lin_end += 8;
 #endif
 }

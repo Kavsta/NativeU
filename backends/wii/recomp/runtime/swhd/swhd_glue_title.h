@@ -271,6 +271,12 @@ static const char* swhd_build_options(void) {
 #ifdef WII_SWHD_SPLIT_COLD
          " split-cold"
 #endif
+#ifdef WII_SWHD_FIFO_FAST
+         " fifo-fast"
+#endif
+#ifdef WII_SWHD_FIFO_CHECK
+         " fifo-check"
+#endif
 #if defined(NX_WII_PGO_GEN)
          " pgo-gen"
 #elif defined(NX_WII_PGO_USE)

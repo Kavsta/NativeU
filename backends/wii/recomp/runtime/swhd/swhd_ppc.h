@@ -374,18 +374,18 @@ SWHD_FIFO void swhd_fifo_putf32(uint8_t* p, double d) { swhd_fifo_put32(p, ppc_s
 /* (a dev translation, WII_FIFO_FAST_CHECK=1) the fast bytes are written and kept, lin_at left where it was, then the
  * original stores run (the word-off path the game sees) and the window must hold the same bytes, lin_at past them. */
 #include <stdio.h>
-__attribute__((weak)) uint64_t swhd_fifo_checks[3];  /* checked, differing, bytes */
+__attribute__((weak)) uint64_t swhd_fifo_checks[4];  /* checked, differing, bytes, too long to check */
 __attribute__((weak)) uint8_t swhd_fifo_shadow[1024];
 SWHD_FIFO void swhd_fifo_check_begin(uint8_t* at, uint32_t n) { if (n <= sizeof swhd_fifo_shadow) memcpy(swhd_fifo_shadow, at, n); }
 static __attribute__((noinline)) void swhd_fifo_check_end(uint8_t* at, uint32_t n) {
-    if (n > sizeof swhd_fifo_shadow) return;
+    if (n > sizeof swhd_fifo_shadow) { swhd_fifo_checks[3]++; return; }
     int differ = memcmp(swhd_fifo_shadow, at, n) != 0 || gx_pipe.lin_at != at + n;
     swhd_fifo_checks[0]++, swhd_fifo_checks[1] += differ, swhd_fifo_checks[2] += n;
     if (differ && swhd_fifo_checks[1] <= 20)
         fprintf(stderr, "fifo-check DIFFER: %u bytes, window %s\n", n, gx_pipe.lin_at != at + n ? "moved otherwise" : "bytes differ");
     if ((swhd_fifo_checks[0] & 0xfffff) == 0 || (differ && swhd_fifo_checks[1] <= 20))
-        fprintf(stderr, "fifo-check: checked %llu, differ %llu, bytes %llu\n", (unsigned long long)swhd_fifo_checks[0],
-                (unsigned long long)swhd_fifo_checks[1], (unsigned long long)swhd_fifo_checks[2]);
+        fprintf(stderr, "fifo-check: checked %llu, differ %llu, bytes %llu, unchecked long %llu\n", (unsigned long long)swhd_fifo_checks[0],
+                (unsigned long long)swhd_fifo_checks[1], (unsigned long long)swhd_fifo_checks[2], (unsigned long long)swhd_fifo_checks[3]);
 }
 #define SWHD_FIFO_SINGLE(name, type, n, put, slow) \
     SWHD_FIFO void name(uint32_t ea, type v) { \
