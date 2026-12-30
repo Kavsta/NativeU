@@ -47,7 +47,33 @@ OSStatus on_default_output(AudioObjectID, UInt32, const AudioObjectPropertyAddre
     return noErr;
 }
 
+OSStatus on_overload(AudioObjectID, UInt32, const AudioObjectPropertyAddress*, void*) {
+    overload_count().fetch_add(1, std::memory_order_relaxed);
+    return noErr;
+}
+
+constexpr AudioObjectPropertyAddress kOverloadAddr{kAudioDeviceProcessorOverload, kAudioObjectPropertyScopeGlobal,
+                                                   kAudioObjectPropertyElementMain};
+
 }  // namespace
+
+std::atomic<uint32_t>& overload_count() {
+    static std::atomic<uint32_t> n{0};
+    return n;
+}
+
+void watch_overloads(uint32_t device_id) {
+    static std::mutex mu;
+    static AudioObjectID watched = kAudioObjectUnknown;
+    std::lock_guard<std::mutex> lock(mu);
+    if (device_id == watched) return;
+    if (watched != kAudioObjectUnknown) AudioObjectRemovePropertyListener(watched, &kOverloadAddr, on_overload, nullptr);
+    watched = kAudioObjectUnknown;
+    if (device_id != kAudioObjectUnknown &&
+        AudioObjectAddPropertyListener(device_id, &kOverloadAddr, on_overload, nullptr) == noErr) {
+        watched = device_id;
+    }
+}
 
 DeviceInfo probe_default_output() {
     DeviceInfo d;

@@ -71,6 +71,7 @@ public:
         const uint32_t old = cushion_.exchange(bytes, std::memory_order_relaxed);
         if (bytes > old) repad_ = true;
         if (bytes == 0) ratio_ = 1.0f;  // no cushion, no nudging
+        else if (bytes < old) ratio_ = 1.005f;  // drain to the smaller cushion (released once at or below it)
     }
 
     float ratio() const { return ratio_; }

@@ -13871,15 +13871,43 @@ private:
     bool audio_cushion_allowed_{true};
     uint32_t audio_route_gen_{0};
     const char* audio_route_name_{"unknown"};
+    uint64_t audio_route_check_ns_{0};
+    uint32_t audio_overloads_seen_{0};
+    uint64_t audio_overload_log_ns_{0};
+    // macyoshi-tvaudio review: once, ~5 s after a route is applied, re-read the IO buffer (the HAL may apply the
+    // write late, or AudioQueue may pick its own); HAL overloads get one AUDIO-OVERLOAD line at most every 10 s.
+    void audio_route_tick(uint64_t now_ns) {
+        if (audio_route_check_ns_ != 0 && now_ns >= audio_route_check_ns_) {
+            audio_route_check_ns_ = 0;
+            const audioroute::DeviceInfo info = audioroute::probe_default_output();
+            if (info.valid)
+                std::fprintf(stderr, "AUDIO-ROUTE check device=\"%s\" transport=%s io_frames=%u overloads=%u swap=%llu\n",
+                             info.name.c_str(), audioroute::transport_name(info.transport), info.io_frames,
+                             audioroute::overload_count().load(std::memory_order_relaxed),
+                             static_cast<unsigned long long>(swap_count_));
+        }
+        const uint32_t ov = audioroute::overload_count().load(std::memory_order_relaxed);
+        if (ov != audio_overloads_seen_ &&
+            (audio_overload_log_ns_ == 0 || now_ns - audio_overload_log_ns_ >= 10'000'000'000ull)) {
+            std::fprintf(stderr, "AUDIO-OVERLOAD total=%u (+%u) route=%s swap=%llu\n", ov, ov - audio_overloads_seen_,
+                         audio_route_name_, static_cast<unsigned long long>(swap_count_));
+            audio_overloads_seen_ = ov;
+            audio_overload_log_ns_ = now_ns;
+        }
+    }
     void apply_audio_route(const char* tag) {
         const audioroute::DeviceInfo info = audioroute::probe_default_output();
         audioroute::Plan plan = audioroute::plan(audio_route_cfg_, audio_base_cushion_ms_, info);
         if (!audio_cushion_allowed_) plan.cushion_ms = 0;  // nxaudiofix: no cushion under the device clock
         uint32_t io_after = info.io_frames;
+        bool io_failed = false;
         if (plan.io_frames != 0 && info.valid) {
             const uint32_t got = audioroute::set_io_frames(info.id, plan.io_frames);
             if (got != 0) io_after = got;
+            io_failed = got == 0;
         }
+        if (info.valid) audioroute::watch_overloads(info.id);  // HAL-side misses: AUDIO-OVERLOAD
+        audio_route_check_ns_ = info.valid ? SDL_GetTicksNS() + 5'000'000'000ull : 0;  // re-read once playing
         if (audio_cushion_allowed_ && plan.cushion_ms * audioout::kBytesPerMs != audio_meter_.cushion_bytes()) {
             audio_meter_.set_cushion_ms(plan.cushion_ms);
             if (plan.cushion_ms == 0 && audio_ != nullptr && audio_ratio_ != 1.0f &&
@@ -13891,7 +13919,9 @@ private:
 #if !defined(__APPLE__)
         if (!info.valid && audio_route_cfg_.mode == audioroute::Mode::off) return;  // no CoreAudio here: nothing to say
 #endif
-        std::fprintf(stderr, "%s swap=%llu\n", audioroute::describe(tag, audio_route_cfg_.mode, info, plan, io_after).c_str(),
+        std::fprintf(stderr, "%s%s overloads=%u swap=%llu\n",
+                     audioroute::describe(tag, audio_route_cfg_.mode, info, plan, io_after).c_str(),
+                     io_failed ? " io_set=failed" : "", audioroute::overload_count().load(std::memory_order_relaxed),
                      static_cast<unsigned long long>(swap_count_));
         if (plan.rate_note) {
             std::fprintf(stderr, "AUDIO-ROUTE note: the device runs at %.0f Hz, the game makes 48000 Hz (macOS resamples). "
@@ -13906,8 +13936,13 @@ private:
             const uint32_t gen = audioroute::default_output_generation().load(std::memory_order_acquire);
             if (gen != audio_route_gen_) {
                 audio_route_gen_ = gen;
+                // starvation so far belongs to the old route: flush it under that name first
+                const std::string line = audio_meter_.underrun_line(static_cast<int64_t>(SDL_GetTicksNS()), 0);
+                if (!line.empty()) std::fprintf(stderr, "%s route=%s swap=%llu\n", line.c_str(), audio_route_name_,
+                                                static_cast<unsigned long long>(swap_count_));
                 apply_audio_route("change");
             }
+            audio_route_tick(SDL_GetTicksNS());
         }
         if (!audio_stats_ && audio_meter_.cushion_bytes() == 0) {
             return SDL_PutAudioStreamData(audio_, data, static_cast<int>(bytes));

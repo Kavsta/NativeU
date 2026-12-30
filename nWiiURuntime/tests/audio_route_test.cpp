@@ -112,6 +112,8 @@ void test_plan_auto() {
     test::require(p.cushion_ms == 60 && p.io_frames == 0 && !p.rate_note, "no device: unchanged");
     p = ar::plan(ar::parse("auto:200", "512"), 60, device(ar::Transport::hdmi, 48000, 256));
     test::require(p.cushion_ms == 200 && p.io_frames == 512, "auto:<ms> + IO_FRAMES on an external link");
+    p = ar::plan(ar::parse("auto", "512"), 60, device(ar::Transport::hdmi, 48000, 512));
+    test::require(p.io_frames == 0, "IO_FRAMES equal to the device's: nothing to set");
     p = ar::plan(ar::parse("auto", "2048"), 60, device(ar::Transport::builtin));
     test::require(p.io_frames == 0, "auto: IO_FRAMES only on external links");
 }
@@ -126,6 +128,7 @@ void test_plan_fixed() {
 void test_rate_note() {
     test::require(ar::plan({}, 0, device(ar::Transport::hdmi, 44100)).rate_note, "44.1 kHz noted");
     test::require(ar::plan({}, 0, device(ar::Transport::hdmi, 32000)).rate_note, "32 kHz noted");
+    test::require(ar::plan({}, 0, device(ar::Transport::hdmi, 96000)).rate_note, "96 kHz noted");
     test::require(!ar::plan({}, 0, device(ar::Transport::hdmi, 48000)).rate_note, "48 kHz fine");
     test::require(!ar::plan({}, 0, device(ar::Transport::hdmi, 0)).rate_note, "unknown rate: no note");
 }
@@ -159,10 +162,14 @@ void test_meter_set_cushion() {
     m.set_cushion_ms(100);
     p = m.plan_put(3200, 50 * kBytesPerMs, 5);
     test::require(p.pad_bytes == 0, "same cushion again: no re-pad");
-    m.set_cushion_ms(60);  // back to the speakers: no pad, the nudge drains the surplus
+    m.set_cushion_ms(60);  // back to the speakers: no pad, drain the surplus down to 60
     p = m.plan_put(3200, 100 * kBytesPerMs, 6);
-    test::require(p.pad_bytes == 0 && p.ratio == 1.0f, "smaller cushion: no pad (100 ms is inside 30..120)");
-    p = m.plan_put(3200, 130 * kBytesPerMs, 7);
+    test::require(p.pad_bytes == 0 && p.ratio > 1.0f, "smaller cushion: no pad, drain faster");
+    p = m.plan_put(3200, 80 * kBytesPerMs, 7);
+    test::require(p.ratio > 1.0f, "still above the new cushion: keep draining");
+    p = m.plan_put(3200, 40 * kBytesPerMs, 8);
+    test::require(p.ratio == 1.0f, "at / below the new cushion: released");
+    p = m.plan_put(3200, 130 * kBytesPerMs, 9);
     test::require(p.ratio > 1.0f, "over 2x the new cushion: drain faster");
     m.set_cushion_ms(0);
     test::require(m.cushion_bytes() == 0 && m.ratio() == 1.0f, "cushion 0: ratio back to 1");
@@ -261,6 +268,11 @@ void test_probe_smoke() {
     ar::watch_default_output();
     test::require(ar::watch_default_output() == ar::watch_default_output(), "watch is idempotent");
     (void)ar::default_output_generation().load();
+    ar::watch_overloads(d.valid ? d.id : 0);  // add, re-add (no-op), remove
+    ar::watch_overloads(d.valid ? d.id : 0);
+    ar::watch_overloads(0);
+    (void)ar::overload_count().load();
+    test::require(ar::transport_from_code(ar::fourcc('f', 'g', 'r', 'p')) == ar::Transport::aggregate, "fgrp");
 }
 }  // namespace
 

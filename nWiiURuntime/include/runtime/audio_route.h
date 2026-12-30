@@ -61,7 +61,7 @@ inline Transport transport_from_code(uint32_t code) {
     case fourcc('p', 'c', 'i', ' '): return Transport::pci;
     case fourcc('v', 'i', 'r', 't'): return Transport::virtual_device;
     case fourcc('g', 'r', 'u', 'p'):
-    case fourcc('c', 'a', 'g', 'g'): return Transport::aggregate;
+    case fourcc('f', 'g', 'r', 'p'): return Transport::aggregate;  // auto aggregate
     default: return Transport::other;
     }
 }
@@ -209,6 +209,11 @@ uint32_t set_io_frames(uint32_t device_id, uint32_t frames);
 // Bumped by a CoreAudio listener on every default-output change once watch_default_output() ran (idempotent).
 std::atomic<uint32_t>& default_output_generation();
 bool watch_default_output();
+// macyoshi-tvaudio review: HAL IO overloads (kAudioDeviceProcessorOverload) on the watched device, counted. The
+// cushion only sees SDL stream starvation; an overload is the HAL / AudioQueue side missing its IO deadline (what a
+// larger IO buffer addresses). watch_overloads moves the listener to `device_id` (0 = none).
+std::atomic<uint32_t>& overload_count();
+void watch_overloads(uint32_t device_id);
 #else
 inline DeviceInfo probe_default_output() { return {}; }
 inline uint32_t set_io_frames(uint32_t, uint32_t) { return 0; }
@@ -217,6 +222,11 @@ inline std::atomic<uint32_t>& default_output_generation() {
     return g;
 }
 inline bool watch_default_output() { return false; }
+inline std::atomic<uint32_t>& overload_count() {
+    static std::atomic<uint32_t> n{0};
+    return n;
+}
+inline void watch_overloads(uint32_t) {}
 #endif
 
 }  // namespace nwii::runtime::audioroute

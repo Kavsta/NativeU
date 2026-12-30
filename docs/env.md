@@ -544,7 +544,12 @@ and unknown outputs keep the profile values. `<ms>`: that cushion on every
 device. `NWIIU_AUDIO_IO_FRAMES=<64..4096>` sets the IO buffer (external links
 with `auto`, every device with `<ms>`), clamped to the device's range. With any
 cushion, device starvation prints `AUDIO-UNDERRUN total=N (+d) starved_ms=...
-route=<transport>` at most every 10 s. SDL's own buffer is unchanged; the SDL
+route=<transport>` at most every 10 s (`starved_ms` includes small resampler
+look-ahead shortfalls), HAL IO overloads on the device print `AUDIO-OVERLOAD
+total=N`, and ~5 s after each route line an `AUDIO-ROUTE check` line re-reads
+the IO buffer actually in use. The probe, the log lines and the listeners run
+with the word off too (diagnostic only; audio behaviour is unchanged off); the
+probe on a route change runs on the producer thread (a few HAL calls, once). SDL's own buffer is unchanged; the SDL
 hint `SDL_AUDIO_DEVICE_SAMPLE_FRAMES=2048` doubles it. Policy in
 `runtime/audio_route.h` (tests `audio_route_test`), CoreAudio in
 `src/mac_audio_route.cpp`.
