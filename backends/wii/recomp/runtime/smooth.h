@@ -6,8 +6,10 @@
 //   SMOOTH_LOG=1          one line a second: steps, draws, game speed, the gaps between drawn pictures, costs
 //   CPU_BOOST=stage|load|either   ask the platform for its boost clock in the profile's `boost_stages`, under
 //                         sustained load, or both (the Switch: nx_clocks.c, CPU 1224 MHz; elsewhere logged only)
-// Test word, not on the Switch: WII_RECOMP_SMOOTH_TEST_BURN=<logic ms>,<draw ms> spins that long in every step /
-// every drawn step, to stand in for a slow console on a fast machine.
+//                         (with SMOOTH=0: measures only, never leaves a draw out)
+// Test word, not on the Switch: WII_RECOMP_SMOOTH_TEST_BURN=<phase s>:<logic ms>,<draw ms>[;<logic ms>,<draw ms>...]
+// spins that long in every step / every drawn step, each pair for <phase s> in turn, to stand in for a slow console
+// on a fast machine.
 #pragma once
 // Once, from the game's thread before it runs game code.
 void smooth_start(void);

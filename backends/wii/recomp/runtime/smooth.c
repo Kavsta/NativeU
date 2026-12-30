@@ -24,7 +24,9 @@ static SmoothBoost boost;
 static SmoothProfile profile;
 static uint32_t stage;
 static int log_seconds, was_locked;
-static double burn_logic_s, burn_draw_s;
+// The test burn: up to 4 phases of (logic, draw) seconds, each burn_phase_s long, in turn.
+static double burn_logic_s[4], burn_draw_s[4], burn_phase_s, burn_start;
+static int burn_phases;
 // The second being logged.
 static double second_start, last_draw, gap_sum, gap_squares, gap_most;
 static unsigned second_steps, second_draws, second_gaps;
@@ -66,6 +68,10 @@ static double work_now(void) {
 }
 
 #ifndef __SWITCH__
+static int burn_phase(double wall) {
+  if (!burn_start) burn_start = wall;
+  return burn_phases > 1 ? (int)((wall - burn_start) / burn_phase_s) % burn_phases : 0;
+}
 static void burn(double seconds) {
   if (seconds <= 0) return;
   double until = work_now() + seconds, wall_until = wall_now() + seconds * 4;
@@ -75,6 +81,7 @@ static void burn(double seconds) {
   }
 }
 #else
+static int burn_phase(double wall) { (void)wall; return 0; }
 static void burn(double seconds) { (void)seconds; }
 #endif
 
@@ -104,9 +111,10 @@ static void second_line(double wall, int skip) {
   double mean = second_gaps ? gap_sum / second_gaps : 0;
   double spread = second_gaps ? gap_squares / second_gaps - mean * mean : 0;
   fprintf(stderr, "smooth: second steps %u draws %u speed %.0f%% gap ms mean %.1f sd %.1f max %.1f debt %.1f cost draw %.1f "
-          "step %.1f%s stage %u boost %d lost %llu\n", second_steps, second_draws, second_steps * smooth.cfg.step / took * 100.0,
+          "step %.1f%s stage %u boost %d lost %llu phase %d\n", second_steps, second_draws, second_steps * smooth.cfg.step / took * 100.0,
           mean * 1e3, sqrt(spread > 0 ? spread : 0) * 1e3, gap_most * 1e3, smooth.debt * 1e3, smooth.draw_cost * 1e3,
-          smooth.step_cost * 1e3, smooth.locked ? " locked" : "", stage, boost.on, (unsigned long long)smooth.lost);
+          smooth.step_cost * 1e3, smooth.locked ? " locked" : "", stage, boost.on, (unsigned long long)smooth.lost,
+          burn_phases ? burn_phase(wall) : -1);
   second_start = wall;
   second_steps = second_draws = second_gaps = 0;
   gap_sum = gap_squares = gap_most = 0;
@@ -115,7 +123,8 @@ static void second_line(double wall, int skip) {
 // The title's `skip` entries call this first (swhd_ppc.h PPC_ENTRY_SKIP): 1 = the function returns at once.
 static int skip_hook(Cpu *c, uint32_t address) {
   if (address != profile.draw_pass) return 0;
-  burn(burn_logic_s);
+  int phase = burn_phases ? burn_phase(wall_now()) : 0;
+  if (burn_phases) burn(burn_logic_s[phase]);
   double wall = wall_now();
   int skip = smooth_step(&smooth, wall, work_now());
   if (smooth.locked != was_locked) {
@@ -129,7 +138,7 @@ static int skip_hook(Cpu *c, uint32_t address) {
     c->r[3] = profile.skip_result;  // what the game's own "no picture this step" path returns
     return 1;
   }
-  burn(burn_draw_s);
+  if (burn_phases) burn(burn_draw_s[phase]);
   return 0;
 }
 
@@ -184,17 +193,36 @@ void smooth_start(void) {
     when = SMOOTH_BOOST_OFF;
   }
   smooth_boost_init(&boost, when, profile.boost_lo, profile.boost_hi);
-  if (!mode && when == SMOOTH_BOOST_OFF) return;
   const char *log_word = word("SMOOTH_LOG");
-  log_seconds = log_word && !strcmp(log_word, "1");
+  log_seconds = log_word && !strcmp(log_word, "1") && profile.draw_pass && skip_at;
+  if (!mode && when == SMOOTH_BOOST_OFF && !log_seconds) return;  // SMOOTH=0 with the log: measures, never skips
+  if (mode && work_now() < 0) {
+    fprintf(stderr, "smooth: SMOOTH=%d refused: this system doesn't tell a thread's processor time\n", mode);
+    smooth_init(&smooth, 0, 1, 1.0 / 60.0);
+    mode = 0;
+    if (when == SMOOTH_BOOST_OFF && !log_seconds) return;
+  }
 #ifndef __SWITCH__
+  // WII_RECOMP_SMOOTH_TEST_BURN=<phase s>:<logic ms>,<draw ms>[;<logic ms>,<draw ms>...] (up to 4 phases, in turn)
   const char *burn_word = getenv("WII_RECOMP_SMOOTH_TEST_BURN");
-  if (burn_word && sscanf(burn_word, "%lf,%lf", &burn_logic_s, &burn_draw_s) == 2 && burn_logic_s >= 0 && burn_draw_s >= 0 &&
-      burn_logic_s <= 100 && burn_draw_s <= 100) {
-    burn_logic_s /= 1e3, burn_draw_s /= 1e3;
-    fprintf(stderr, "smooth: TEST: %.1f ms spun in every step, %.1f ms more in every drawn step\n", burn_logic_s * 1e3, burn_draw_s * 1e3);
-  } else {
-    burn_logic_s = burn_draw_s = 0;
+  if (burn_word && profile.draw_pass && skip_at) {
+    char *end;
+    burn_phase_s = strtod(burn_word, &end);
+    while (burn_phase_s >= 1 && burn_phases < 4 && (*end == ':' || *end == ';')) {
+      double logic = strtod(end + 1, &end);
+      if (*end != ',') break;
+      double draw = strtod(end + 1, &end);
+      if (logic < 0 || draw < 0 || logic > 100 || draw > 100) break;
+      burn_logic_s[burn_phases] = logic / 1e3, burn_draw_s[burn_phases] = draw / 1e3, burn_phases++;
+    }
+    if (*end || !burn_phases) {
+      fprintf(stderr, "smooth: TEST burn word refused: want <phase s>:<logic ms>,<draw ms>[;...] (4 phases at most)\n");
+      burn_phases = 0;
+    } else {
+      fprintf(stderr, "smooth: TEST: %d burn phases of %.0f s (ms spun in every step, more in every drawn step):", burn_phases, burn_phase_s);
+      for (int i = 0; i < burn_phases; i++) fprintf(stderr, " %.1f,%.1f", burn_logic_s[i] * 1e3, burn_draw_s[i] * 1e3);
+      fprintf(stderr, "\n");
+    }
   }
 #endif
   if (skip_at && profile.draw_pass) *skip_at = skip_hook;  // mode 0 with a boost: measures only
