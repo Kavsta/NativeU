@@ -303,6 +303,13 @@ bool shadow_frame(CPUContext& cpu, GuestMemory& memory, Machine& machine, CafePa
         if (padscore.player_connected(c)) connected |= 1u << c;
     }
     const shadow::Shadow::Frame f = sh.on_frame(memory, connected);
+    // NWIIU_SHADOW_PLAYER_CLEAR_BYTE=off (hex, diagnostic): the shadow's byte at +off is held at 0
+    if (const char* cb = NWII_CACHED_GETENV("NWIIU_SHADOW_PLAYER_CLEAR_BYTE"); cb != nullptr && f.bodies.shadow != 0) {
+        try {
+            memory.write8(f.bodies.shadow + static_cast<uint32_t>(std::strtoul(cb, nullptr, 16)), 0, 0);
+        } catch (const GuestFault&) {
+        }
+    }
     // NWIIU_SHADOW_PLAYER_FORCE_DEVICE=n (diagnostic): the shadow reads controller id n
     if (const char* fd = NWII_CACHED_GETENV("NWIIU_SHADOW_PLAYER_FORCE_DEVICE"); fd != nullptr && f.bodies.shadow != 0) {
         try {
