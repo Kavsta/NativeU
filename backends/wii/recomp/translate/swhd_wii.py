@@ -45,6 +45,7 @@ HERE = Path(__file__).resolve().parent
 # (kirbyyoshicpu) WII_CPU_MODEL=yoshi: the Yoshi port's memory model (yoshicpu.py). Before any other word is read.
 sys.path.insert(0, str(HERE))
 import yoshicpu  # noqa: E402
+import fifofast  # noqa: E402  (kirbywgpipe)
 if yoshicpu.active():
     yoshicpu.drop_codegen2_words()
 
@@ -548,6 +549,8 @@ def main():
     write_title(generated, swhd_out, r, bodies, kept | (r.merged & set(bodies)))
     if yoshicpu.active():  # (kirbyyoshicpu)
         yoshicpu.apply(generated, data, r.sorted_entries, r.hooks)
+    if fifofast.active():  # (kirbywgpipe) after the model's renames: only checked stores are rewritten
+        fifofast.apply(generated)
 
 
 def write_title(generated, swhd_out, r, bodies, kept):

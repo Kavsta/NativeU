@@ -33,7 +33,24 @@ static volatile int escaping;
 
 void poll_interrupts(void) { interrupt_budget = 1 << 30; }
 uint32_t hw_read(uint32_t a, int b) { hw_digest = hw_digest * 31 + a * 7 + (uint32_t)b; return a * 2654435761u >> (32 - 8 * b); }
-void hw_write(uint32_t a, uint32_t v, int b) { hw_digest = hw_digest * 31 + a * 13 + v * 3 + (uint32_t)b; }
+#ifdef SWHD_PIPE_WINDOW
+// (kirbywgpipe, test_recomp_fifofast.py; build with -DWII_RECOMP_PIPE_INLINE) cpu.h's inline pipe in a random state:
+// the linear window gx_pipe.lin_at..lin_end in a small ring (closed in some states, any room), the burst on or off
+// with some bytes in it, EFB pokes waiting now and then. A store to the pipe that reaches hw_write "shows" the ring
+// as the runtime would and opens 8 bytes more (so the order of window stores and hw_write calls matters). Both
+// sides must leave the same ring bytes, the same lin_at / lin_end and the same burst.
+static uint8_t ring_bytes[1024];
+typedef struct { uint8_t ring[sizeof ring_bytes]; GxPipe pipe; int pokes; } PipeState;
+static PipeState pipe_start, pipe_ours;
+static void pipe_save(PipeState* p) { memcpy(p->ring, ring_bytes, sizeof ring_bytes); p->pipe = gx_pipe; p->pokes = gx_efb_pokes_waiting; }
+static void pipe_load(const PipeState* p) { memcpy(ring_bytes, p->ring, sizeof ring_bytes); gx_pipe = p->pipe; gx_efb_pokes_waiting = p->pokes; }
+#endif
+void hw_write(uint32_t a, uint32_t v, int b) {
+  hw_digest = hw_digest * 31 + a * 13 + v * 3 + (uint32_t)b;
+#ifdef SWHD_PIPE_WINDOW
+  if (a - 0xcc008000u < 0x1000u && gx_pipe.lin_at && gx_pipe.lin_end + 8 <= ring_bytes + sizeof ring_bytes) gx_pipe.lin_end += 8;
+#endif
+}
 uint64_t guest_time_base(void) { return 123456789; }
 #if defined(SWHD_ON_OFF) && !defined(SWHD_POLL_RT)
 static int first_side, polls, polls_first;
@@ -130,6 +147,9 @@ static uint64_t next(void) { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17
 #define AREA 0x80100000u
 #define AREA_BYTES 0x100000u
 
+#ifdef SWHD_PIPE_WINDOW
+static int pipe_moved;
+#endif
 static void random_state(void) {
   memset(&cpu, 0, sizeof cpu);
   for (int i = 0; i < 32; i++) {
@@ -164,6 +184,19 @@ static void random_state(void) {
                : AREA + (uint32_t)(v >> 8) % (AREA_BYTES - 0x1000);
     m[i] = (uint8_t)(w >> 24); m[i + 1] = (uint8_t)(w >> 16); m[i + 2] = (uint8_t)(w >> 8); m[i + 3] = (uint8_t)w;
   }
+#ifdef SWHD_PIPE_WINDOW
+  for (unsigned i = 0; i < sizeof ring_bytes; i++) ring_bytes[i] = (uint8_t)next();
+  memset(&gx_pipe, 0, sizeof gx_pipe);
+  uint64_t w = next();
+  if (w % 6) {
+    gx_pipe.lin_at = ring_bytes + (w >> 8) % 64;
+    gx_pipe.lin_end = gx_pipe.lin_at + ((w >> 16) % 4 ? (w >> 20) % 48 : (w >> 20) % 600);
+  }
+  gx_pipe.on = (w >> 32) & 1;
+  gx_pipe.used = (uint32_t)(w >> 40) % 33;
+  for (unsigned i = 0; i < 32; i++) gx_pipe.bytes[i] = (uint8_t)next();
+  gx_efb_pokes_waiting = (w >> 48) % 7 == 0;
+#endif
 #ifdef SWHD_TABLES
   int count = sizeof table_words / sizeof *table_words, change = next() % 2;
   for (int i = 0; i < count; i++) wr32s(table_words[i].address, table_words[change && next() % 4 == 0 ? next() % count : (unsigned)i].value);
@@ -193,6 +226,9 @@ int main(int argc, char** argv) {
       random_state();
       start = cpu;
       memcpy(before, flat(AREA), AREA_BYTES);
+#ifdef SWHD_PIPE_WINDOW
+      pipe_save(&pipe_start);
+#endif
       struct itimerval t = {{0, 0}, {0, 20000}}, longer = {{0, 0}, {3, 0}}, off = {{0, 0}, {0, 0}};
       hw_digest = 0, dispatched = 0;
       escaping = 1;
@@ -209,6 +245,10 @@ int main(int argc, char** argv) {
       memcpy(after_ours, flat(AREA), AREA_BYTES);
       cpu = start;
       memcpy(flat(AREA), before, AREA_BYTES);
+#ifdef SWHD_PIPE_WINDOW
+      pipe_save(&pipe_ours);
+      pipe_load(&pipe_start);
+#endif
       hw_digest = 0, dispatched = 0;
       escaping = 1;
       setitimer(ITIMER_REAL, &longer, 0);  // (the first side ended: only a loop without end takes this long)
@@ -254,11 +294,25 @@ int main(int argc, char** argv) {
         failed = 1;
       }
       if (hw_ours != hw_digest) { printf("%08x state %d: hardware accesses differ\n", cases[k].address, s); failed = 1; }
+#ifdef SWHD_PIPE_WINDOW
+      if (memcmp(pipe_ours.ring, ring_bytes, sizeof ring_bytes) || pipe_ours.pipe.lin_at != gx_pipe.lin_at ||
+          pipe_ours.pipe.lin_end != gx_pipe.lin_end || pipe_ours.pipe.used != gx_pipe.used ||
+          memcmp(pipe_ours.pipe.bytes, gx_pipe.bytes, sizeof gx_pipe.bytes)) {
+        printf("%08x state %d: pipe differs (window at +%ld vs +%ld, burst %u vs %u)\n", cases[k].address, s,
+               pipe_ours.pipe.lin_at ? (long)(pipe_ours.pipe.lin_at - ring_bytes) : -1L,
+               gx_pipe.lin_at ? (long)(gx_pipe.lin_at - ring_bytes) : -1L, pipe_ours.pipe.used, gx_pipe.used);
+        failed = 1;
+      }
+      if (pipe_ours.pipe.lin_at != pipe_start.pipe.lin_at) pipe_moved++;
+#endif
     }
     compared += ran;
     failed_cases += failed;
     if (!ran && !failed && getenv("SWHD_DIFF_UNCOMPARED")) printf("%08x never compared\n", cases[k].address);
   }
   printf("cases %d, states compared %d, skipped %d, cases failing %d\n", case_count, compared, skipped, failed_cases);
+#ifdef SWHD_PIPE_WINDOW
+  printf("pipe window moved in %d states\n", pipe_moved);
+#endif
   return failed_cases ? 1 : 0;
 }

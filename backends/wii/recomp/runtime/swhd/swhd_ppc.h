@@ -321,6 +321,93 @@ SWHD_MEM double ldf64s(uint32_t ea) { return u64_as_f64(ld64s(ea)); }
 SWHD_MEM void stf32s(uint32_t ea, double d) { st32s(ea, ppc_stfs_bits(d)); }
 SWHD_MEM void stf64s(uint32_t ea, double d) { st64s(ea, f64_as_u64(d)); }
 
+#ifdef WII_SWHD_FIFO_FAST
+/* (kirbywgpipe) WII_SWHD_FIFO_FAST=1 (translate/fifofast.py; swhd_funcs.h defines this): stores whose address is
+ * `rX + 0xFFFF8000u` (the write-gather port 0xCC008000 through lis rX, 0xCC01, the GX library's form) take cpu.h
+ * pipe_append's first branch, the linear window, here inline: no hardware test, no call to swhd_hw_st, and a run of
+ * such stores (consecutive instruction lines, one base) tests the window once and writes its bytes with plain stores.
+ * Anything else (the address not the port, the window closed or too short for the whole run) runs the original
+ * accessors, which are the same path as before (the window test again, then the burst, then hw_write): the state
+ * the fast path leaves is the one the stores one by one would have left, as they would all have taken the window.
+ * Without WII_RECOMP_PIPE_INLINE (no inline pipe: every pipe store is hw_write) the fast path is never taken.
+ * lin_at / lin_end are read as two relaxed loads (not a pair: a 16-byte load after the last 8-byte store of lin_at
+ * can't be forwarded on the A57) and are only written by the game's thread (gx_fifo.c's window functions). */
+#define SWHD_FIFO static inline __attribute__((always_inline))
+#ifdef WII_SWHD_FIFO_COUNT
+/* (a Mac count build, title flag -DWII_SWHD_FIFO_COUNT) calls / bytes / not taken, a line every 2^20 calls */
+#include <stdio.h>
+#include <time.h>
+__attribute__((weak)) uint64_t swhd_fifo_counts[3];
+static __attribute__((noinline)) void swhd_fifo_count_line(void) {
+    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+    fprintf(stderr, "fifo-count t=%.3f calls %llu bytes %llu missed %llu\n", t.tv_sec + t.tv_nsec * 1e-9,
+            (unsigned long long)swhd_fifo_counts[0], (unsigned long long)swhd_fifo_counts[1],
+            (unsigned long long)swhd_fifo_counts[2]);
+}
+#define SWHD_FIFO_COUNT(n, hit) do { swhd_fifo_counts[1] += (n); swhd_fifo_counts[2] += !(hit); \
+    if ((++swhd_fifo_counts[0] & 0xfffff) == 0) swhd_fifo_count_line(); } while (0)
+#else
+#define SWHD_FIFO_COUNT(n, hit) ((void)0)
+#endif
+/* The window's next `n` bytes if the address is the port and they all fit, else 0 (the original path). */
+SWHD_FIFO uint8_t* swhd_fifo_room(uint32_t ea, uint32_t n) {
+#ifdef WII_RECOMP_PIPE_INLINE
+    if (__builtin_expect(ea - 0xcc008000u < 0x1000u, 1)) {
+        uint8_t* at = __atomic_load_n(&gx_pipe.lin_at, __ATOMIC_RELAXED);
+        uint8_t* end = __atomic_load_n(&gx_pipe.lin_end, __ATOMIC_RELAXED);
+        int hit = (uintptr_t)end - (uintptr_t)at >= (uintptr_t)n;
+        SWHD_FIFO_COUNT(n, hit);
+        if (__builtin_expect(hit, 1)) return at;
+    }
+#else
+    (void)ea; (void)n;
+#endif
+    return 0;
+}
+SWHD_FIFO void swhd_fifo_done(uint8_t* at) { __atomic_store_n(&gx_pipe.lin_at, at, __ATOMIC_RELAXED); }
+/* pipe_append's bytes (its value already cut to the store's width by the accessor's parameter type) */
+SWHD_FIFO void swhd_fifo_put8(uint8_t* p, uint8_t v) { p[0] = v; }
+SWHD_FIFO void swhd_fifo_put16(uint8_t* p, uint16_t v) { uint16_t s = __builtin_bswap16(v); memcpy(p, &s, 2); }
+SWHD_FIFO void swhd_fifo_put32(uint8_t* p, uint32_t v) { uint32_t s = __builtin_bswap32(v); memcpy(p, &s, 4); }
+SWHD_FIFO void swhd_fifo_putf32(uint8_t* p, double d) { swhd_fifo_put32(p, ppc_stfs_bits(d)); }
+#ifdef WII_SWHD_FIFO_CHECK
+/* (a dev translation, WII_FIFO_FAST_CHECK=1) the fast bytes are written and kept, lin_at left where it was, then the
+ * original stores run (the word-off path the game sees) and the window must hold the same bytes, lin_at past them. */
+#include <stdio.h>
+__attribute__((weak)) uint64_t swhd_fifo_checks[3];  /* checked, differing, bytes */
+__attribute__((weak)) uint8_t swhd_fifo_shadow[1024];
+SWHD_FIFO void swhd_fifo_check_begin(uint8_t* at, uint32_t n) { if (n <= sizeof swhd_fifo_shadow) memcpy(swhd_fifo_shadow, at, n); }
+static __attribute__((noinline)) void swhd_fifo_check_end(uint8_t* at, uint32_t n) {
+    if (n > sizeof swhd_fifo_shadow) return;
+    int differ = memcmp(swhd_fifo_shadow, at, n) != 0 || gx_pipe.lin_at != at + n;
+    swhd_fifo_checks[0]++, swhd_fifo_checks[1] += differ, swhd_fifo_checks[2] += n;
+    if (differ && swhd_fifo_checks[1] <= 20)
+        fprintf(stderr, "fifo-check DIFFER: %u bytes, window %s\n", n, gx_pipe.lin_at != at + n ? "moved otherwise" : "bytes differ");
+    if ((swhd_fifo_checks[0] & 0xfffff) == 0 || (differ && swhd_fifo_checks[1] <= 20))
+        fprintf(stderr, "fifo-check: checked %llu, differ %llu, bytes %llu\n", (unsigned long long)swhd_fifo_checks[0],
+                (unsigned long long)swhd_fifo_checks[1], (unsigned long long)swhd_fifo_checks[2]);
+}
+#define SWHD_FIFO_SINGLE(name, type, n, put, slow) \
+    SWHD_FIFO void name(uint32_t ea, type v) { \
+        uint8_t* p = swhd_fifo_room(ea, n); \
+        if (p) { put(p, v); swhd_fifo_check_begin(p, n); } \
+        slow(ea, v); \
+        if (p) swhd_fifo_check_end(p, n); \
+    }
+#else
+#define SWHD_FIFO_SINGLE(name, type, n, put, slow) \
+    SWHD_FIFO void name(uint32_t ea, type v) { \
+        uint8_t* p = swhd_fifo_room(ea, n); \
+        if (p) { put(p, v); swhd_fifo_done(p + n); } else slow(ea, v); \
+    }
+#endif
+/* one store (a line with other statements, or a store alone): st8 / st16 / st32 / stf32 with the same parameters */
+SWHD_FIFO_SINGLE(swhd_fifo_st8, uint8_t, 1, swhd_fifo_put8, st8)
+SWHD_FIFO_SINGLE(swhd_fifo_st16, uint16_t, 2, swhd_fifo_put16, st16)
+SWHD_FIFO_SINGLE(swhd_fifo_st32, uint32_t, 4, swhd_fifo_put32, st32)
+SWHD_FIFO_SINGLE(swhd_fifo_stf32, double, 4, swhd_fifo_putf32, stf32)
+#endif
+
 /* ---- integer helpers ---- */
 static inline uint32_t rotl32(uint32_t v, uint32_t sh) { sh &= 31; return sh ? (v << sh) | (v >> (32 - sh)) : v; }
 
