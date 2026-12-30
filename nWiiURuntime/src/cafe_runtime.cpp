@@ -5,6 +5,7 @@
 #include "runtime/startup_trace.h"
 #include <string_view>
 #include "runtime/cafe_runtime.h"
+#include "runtime/mac_pcore.h"
 #include "runtime/ax_trial.h"
 #include "runtime/ax_ungated.h"
 #include "runtime/import_slots.h"
@@ -430,6 +431,8 @@ kpad_pro::Input CafeRuntime::kpad_pro_input() {
 
 CafeRuntime::CafeRuntime(ExecutionImage& image)
     : image_(image), proc_ui_(image), gx2_(image) {
+    // macyoshi2p NWIIU_PCORE: P-core QoS for the game-critical threads; this (SDL main / present) thread now (before the AX offload thread starts).
+    if (macpcore::install_from_env()) macpcore::apply_self(threadrole::Role::render);
     // nu-pad: NWIIU_STICK_DPAD (opt-in d-pad from the stick per controller
     // type), NWIIU_STICK_EMU=0 (turn the stick-emulation hold bits off).
     stick_modes_ = stick_dpad::parse_modes(NWII_CACHED_GETENV("NWIIU_STICK_DPAD"));

@@ -321,6 +321,9 @@ NWIIU_MSL_VERT_INLINE_LIST = "068a169f2a097260,0d7c587d764d5da2,1bae96d820bd7cbc
 
 [env_profile.yoshi-fast]
 base = "nativeu-fast, nativeu-threaded, yoshi, yoshi-mac-card"
+# macyoshi2p (USER 12-30 "lock Yoshi to performance cores"): guest / render / audio / resolve threads at QoS
+# user-interactive (runtime/mac_pcore.h; Apple Silicon has no hard affinity, this is the P-core lever).
+NWIIU_PCORE = "1"
 
 # macdirect 2026-12-26 (NWIIU_PROFILE=yoshi-direct, macOS Metal; opt-in until play-tested): yoshi-fast + the stage
 # images built in reused scratch (NWIIU_UNIFORM_DIRECT, verify_bad=0 on 1-1) and bound from the persistent uniform
