@@ -80,3 +80,8 @@ batch sdk2 off
 # nw4r1 (kirbynw4r): faster forms of rows above, bit-exact with them (on: they stand in for those rows; at run time
 # WII_NATIVE_OFF=nw4r1 gives the rows back). ps_mtx_concat_v: PSMTXConcat with fused multiply-adds (8066E910 above).
 batch nw4r1 off
+
+# spline1 (kirbyyarnnative): the game's own planar cubic B-spline point (the yarn strands' subdivision evaluates it
+# for every new point): one native body for the function and the four basis functions it calls.
+batch spline1 off
+80013E7C bspline2_eval

@@ -2041,3 +2041,248 @@ static inline int nl_axfx_delay_kernel(Cpu* c) {
     if (send) c->r[3] = snd[0] + BUF;
     return 1;
 }
+
+/* ======== batch spline1 (kirbyyarnnative): a game engine's planar cubic B-spline point ========
+ * bspline2_eval(r3 curve, r4 span, r5 weights word or 0, r6 out; f1 = t): out = the sum of four control points (x, y:
+ * the first two floats of 20-byte rows at curve + 4's pointer, rows span - 3 .. span) times the four cubic basis
+ * values of t over the knots at curve + 8's pointer; t lies in the span [knot[span], knot[span + 1]). Not SDK code: a
+ * title's own (its profile names where), found by shape like any row.
+ *
+ * What the game's code does (and the translation of it, which is what "the same" is measured against): it calls four
+ * basis functions, one per control point. Each is the whole Cox - de Boor recursion written out: 14 terms, a term being
+ *     if (zero == value) skip;  d = to_single(t - knot) or to_single(knot - t);  if (zero == d) skip;
+ *     acc = to_single(to_single(d * value) * recip + acc)
+ * with recip = one Newton step, in paired singles, on fres of a knot difference: e = to_single(fres(den)),
+ * to_single(-(den * to_single(e * e) - to_single(e + e))). The values of level 0 are constants loaded from small data
+ * (0.0, and 1.0 for the one span that holds t), every acc starts at that 0.0, and the two terms of a value are always
+ * the left one (t - knot) then the right one (knot - t). Then four scalings and three sums of 2-vectors through its
+ * frame, and a copy to out.
+ *
+ * The body below gives the same bytes and registers with far less work:
+ *  - with the constants 0.0 and 1.0 (read from guest memory at every call: any other bits hand the call back) a term
+ *    whose value is the constant 0.0 is skipped before it loads anything, so of the 56 terms only 16 can run, on 9
+ *    values (2 of level 1, 3 of level 2, the 4 results) and 6 knots (span - 2 .. span + 3);
+ *  - a value that two of the four functions compute is the same expression of the same inputs in both (the same
+ *    distance, knot difference, lower value, and 0.0 to start from), so it is computed once; so is each of the 6
+ *    reciprocals (a function of its knot difference alone) and each of the 6 distances;
+ *  - in float arithmetic where that is the same number. Every input is a float (t is checked: a double that is not a
+ *    float hands the call back). For +, -, * and / of two floats, the double result rounded to float is the float
+ *    operation's result (a product of two floats is exact in a double; for the others 53 >= 2 * 24 + 2 bits make the
+ *    second rounding harmless), so those are float operations here: fres is
+ *    (float)(1.0 / den) in the translation (swhd_ppc.h ppc_fres: the host's division, not the processor's table), a
+ *    float division. The two multiply-add shapes are NOT float operations (the sum of an exact product and a third
+ *    number is rounded to double first): they stay double, product then sum, as the translation has them;
+ *  - flush-to-zero (the game's non-IEEE mode, FPCR.FZ on this host): a float operation and the translation's double
+ *    operation + conversion flush the same results (tiny float sums and differences are exact; products are exact in
+ *    the double; a quotient is never within a double's rounding of the smallest normal float), and a denormal input
+ *    counts as zero in both (the translation's load converts it, an operation here reads it);
+ *  - NaN payloads are the host compiler's choice in the translation and here alike, so no NaN may reach anything the
+ *    guest can see: when out's two floats are finite, so is everything else the body stores (the four weights: a
+ *    weight that is not finite makes both its products inf or NaN, and those stay through the sums; the products and
+ *    sums likewise). Otherwise nothing has been stored yet and the call is handed back.
+ * Memory: the game's code stores its frame (0x80 bytes below r1, and its return address at r1 + 4) before and between
+ * its loads, and out after the last load. So the frame must lie apart from everything the body reads and from out
+ * (else: handed back); out may overlap the inputs. The frame's bytes are written as the game's code leaves them
+ * (back chain, saved r25-r31, f31 as a double and as a pair through GQR0, the weights, the seven 2-vectors), so guest
+ * memory is the same byte for byte, the dead frame included.
+ * Registers: what a return leaves live: r3 = out and r4 (the last call's arguments), f1 = f2 = out's x (both halves),
+ * f31's second half as the pair's store and load leave it (a float, denormals flushed); r25-r31, f31's first half and
+ * lr come back as they were. Of the dead ones r0, r5 and r11 get the processor's values (a translation that keeps
+ * every register in Cpu has them: checked there); r6-r10, r12, cr0, cr1, f0 and f3-f13 are left alone (a translation
+ * leaves its own leftovers there, not the processor's values).
+ * Rounding: only round-to-nearest (FPCR.RMode 0; the game's usual mode) is taken. Under the directed modes a compiler
+ * may move the negation of the reciprocal's step across the rounding (-(float)x for (float)(-x): another result when
+ * rounding up or down), in the translation or here, as it likes: nothing to rely on, so such a call is handed back.
+ * Handed back to the game's code: a weights word (r5 != 0: the game's cache of packed weights; batch 2), a quantised
+ * GQR0, span - 3 over 2^24 (no index arithmetic wraps below that), anything in the hardware block.
+ * Hosts: AArch64 (the reasoning above is for its FPCR; elsewhere the game's code). */
+#ifndef NL_BSPLINE_HIT
+#define NL_BSPLINE_HIT() ((void)0)  /* tests count the calls the body took */
+#endif
+#if defined(__aarch64__) && !defined(NL_BSPLINE_OFF) && (!defined(__FLT_EVAL_METHOD__) || __FLT_EVAL_METHOD__ == 0)
+#define NL_BSPLINE 1
+#else
+#define NL_BSPLINE 0
+#endif
+static inline __attribute__((always_inline)) float nl_bs_ld(const uint8_t* p) { uint32_t v; memcpy(&v, p, 4); return u32_as_f32(__builtin_bswap32(v)); }
+static inline __attribute__((always_inline)) void nl_bs_st(uint8_t* p, uint32_t v) { v = __builtin_bswap32(v); memcpy(p, &v, 4); }
+static inline __attribute__((always_inline)) void nl_bs_stf(uint8_t* p, float f) { nl_bs_st(p, f32_as_u32(f)); }
+/* 1 for an all-ones exponent (inf, NaN) */
+#if defined(__aarch64__)
+static inline __attribute__((always_inline)) int nl_bs_nearest(void) { uint64_t v; __asm__ volatile("mrs %0, fpcr" : "=r"(v)); return (v & (3ull << 22)) == 0; }
+#else
+static inline __attribute__((always_inline)) int nl_bs_nearest(void) { return 0; }
+#endif
+static inline __attribute__((always_inline)) uint32_t nl_bs_bad(float f) { return ((f32_as_u32(f) & 0x7f800000u) + 0x00800000u) >> 31; }
+/* the game's reciprocal of a knot difference: fres, then one Newton step (the multiply-subtract in double) */
+static inline __attribute__((always_inline)) float nl_bs_recip(float den) {
+    const float e = 1.0f / den;
+    const float two = e + e, sq = e * e;
+    return (float)(-((double)den * (double)sq - (double)two));
+}
+/* one term: acc, or acc + (d * value) * recip (the multiply-add in double) */
+static inline __attribute__((always_inline)) float nl_bs_term(float acc, float value, float d, float recip) {
+    if (value == 0.0f || d == 0.0f) return acc;
+    const float num = d * value;
+    return (float)((double)num * (double)recip + (double)acc);
+}
+#define NL_BS_SDA(k) (r2 + (uint32_t)(k))
+static inline int nl_bspline2_eval(Cpu* c, int32_t z0, int32_t o0, int32_t z1, int32_t o1, int32_t z2, int32_t o2, int32_t z3, int32_t o3) {
+#if NL_BSPLINE
+    /* the four basis functions load one 0.0 and one 1.0 (translation-time constants: this folds away) */
+    if (z0 != z1 || z0 != z2 || z0 != z3 || o0 != o1 || o0 != o2 || o0 != o3 || z0 == o0) return 0;
+    uint8_t* const B = GUEST_BASE;
+    const uint32_t curve = c->r[3], span = c->r[4], out = c->r[6], sp = c->r[1], r2 = c->r[2];
+    const uint32_t fr = sp - 0x80u;
+    const double t = c->f[1];
+    const float tf = (float)t;
+    if (c->r[5] != 0 || f64_as_u64((double)tf) != f64_as_u64(t) || span - 3u > 0x00FFFFFFu || !nl_gqr0_floats(c)) return 0;
+    if (!nl_bs_nearest()) return 0;
+    if (!nl_range_ok(fr, 0x88) || !nl_range_ok(curve + 4, 8) || !nl_range_ok(out, 8) || !nl_range_ok(NL_BS_SDA(z0), 4) ||
+        !nl_range_ok(NL_BS_SDA(o0), 4)) return 0;
+    if (!nl_apart(fr, 0x88, curve + 4, 8) || !nl_apart(fr, 0x88, out, 8) || !nl_apart(fr, 0x88, NL_BS_SDA(z0), 4) ||
+        !nl_apart(fr, 0x88, NL_BS_SDA(o0), 4)) return 0;
+    if (nl_rd32(B, NL_BS_SDA(z0)) != 0 || nl_rd32(B, NL_BS_SDA(o0)) != 0x3F800000u) return 0;
+    const uint32_t cp = nl_rd32(B, curve + 4) + (span - 3u) * 20u;    /* rows span - 3 .. span */
+    const uint32_t kn = nl_rd32(B, curve + 8) + ((span - 2u) << 2);   /* knots span - 2 .. span + 3 */
+    if (!nl_range_ok(cp, 68) || !nl_range_ok(kn, 24) || !nl_apart(fr, 0x88, cp, 68) || !nl_apart(fr, 0x88, kn, 24)) return 0;
+    const uint8_t* const pk = B + (kn & 0x3fffffffu);
+    const uint8_t* const pc = B + (cp & 0x3fffffffu);
+    const float km2 = nl_bs_ld(pk), km1 = nl_bs_ld(pk + 4), k0 = nl_bs_ld(pk + 8), k1 = nl_bs_ld(pk + 12), k2 = nl_bs_ld(pk + 16),
+                k3 = nl_bs_ld(pk + 20);
+    /* the distances: left (t - knot), right (knot - t) */
+    const float l0 = tf - k0, l1 = tf - km1, l2 = tf - km2;
+    const float r1 = k1 - tf, r2d = k2 - tf, r3 = k3 - tf;
+    /* the reciprocals of the knot differences, by level */
+    const float q10 = nl_bs_recip(k1 - k0);
+    const float q1m1 = nl_bs_recip(k1 - km1), q20 = nl_bs_recip(k2 - k0);
+    const float q1m2 = nl_bs_recip(k1 - km2), q2m1 = nl_bs_recip(k2 - km1), q30 = nl_bs_recip(k3 - k0);
+    const float zero = 0.0f, one = 1.0f;
+    /* level 1: N(span - 1), N(span) */
+    const float n1a = nl_bs_term(zero, one, r1, q10);
+    const float n1b = nl_bs_term(zero, one, l0, q10);
+    /* level 2: N(span - 2), N(span - 1), N(span) */
+    const float n2a = nl_bs_term(zero, n1a, r1, q1m1);
+    const float n2b = nl_bs_term(nl_bs_term(zero, n1a, l1, q1m1), n1b, r2d, q20);
+    const float n2c = nl_bs_term(zero, n1b, l0, q20);
+    /* level 3: the weights of rows span - 3 .. span */
+    const float w0 = nl_bs_term(zero, n2a, r1, q1m2);
+    const float w1 = nl_bs_term(nl_bs_term(zero, n2a, l2, q1m2), n2b, r2d, q2m1);
+    const float w2 = nl_bs_term(nl_bs_term(zero, n2b, l1, q2m1), n2c, r3, q30);
+    const float w3 = nl_bs_term(zero, n2c, l0, q30);
+    /* the points scaled (row span first, as the game's code goes), then summed from row span - 3 up */
+    const float a3x = nl_bs_ld(pc + 60) * w3, a3y = nl_bs_ld(pc + 64) * w3;
+    const float a2x = nl_bs_ld(pc + 40) * w2, a2y = nl_bs_ld(pc + 44) * w2;
+    const float a1x = nl_bs_ld(pc + 20) * w1, a1y = nl_bs_ld(pc + 24) * w1;
+    const float a0x = nl_bs_ld(pc) * w0, a0y = nl_bs_ld(pc + 4) * w0;
+    const float s1x = a0x + a1x, s1y = a0y + a1y;
+    const float s2x = s1x + a2x, s2y = s1y + a2y;
+    const float s3x = s2x + a3x, s3y = s2y + a3y;
+    if (__builtin_expect(nl_bs_bad(s3x) | nl_bs_bad(s3y), 0)) return 0;
+    NL_BSPLINE_HIT();
+    /* the frame as the game's code leaves it */
+    uint8_t* const pf = B + (fr & 0x3fffffffu);
+    const uint32_t f31b = double_to_single_flushed(c->p[31]);
+    nl_bs_st(pf, sp);
+    nl_bs_st(pf + 0x84, c->lr);
+    { const uint64_t v = __builtin_bswap64(f64_as_u64(c->f[31])); memcpy(pf + 0x70, &v, 8); }
+    nl_bs_st(pf + 0x78, double_to_single_flushed(c->f[31])); nl_bs_st(pf + 0x7C, f31b);
+    for (int i = 0; i < 7; i++) nl_bs_st(pf + 0x54 + 4 * i, c->r[25 + i]);
+    nl_bs_stf(pf + 0x14, w0); nl_bs_stf(pf + 0x10, w1); nl_bs_stf(pf + 0x0C, w2); nl_bs_stf(pf + 0x08, w3);
+    nl_bs_stf(pf + 0x18, a3x); nl_bs_stf(pf + 0x1C, a3y);
+    nl_bs_stf(pf + 0x20, a2x); nl_bs_stf(pf + 0x24, a2y);
+    nl_bs_stf(pf + 0x28, a1x); nl_bs_stf(pf + 0x2C, a1y);
+    nl_bs_stf(pf + 0x30, a0x); nl_bs_stf(pf + 0x34, a0y);
+    nl_bs_stf(pf + 0x38, s1x); nl_bs_stf(pf + 0x3C, s1y);
+    nl_bs_stf(pf + 0x40, s2x); nl_bs_stf(pf + 0x44, s2y);
+    nl_bs_stf(pf + 0x48, s3x); nl_bs_stf(pf + 0x4C, s3y);
+    /* out, after every load */
+    uint8_t* const po = B + (out & 0x3fffffffu);
+    nl_bs_stf(po, s3x); nl_bs_stf(po + 4, s3y);
+    const double x = (double)s3x;
+    c->r[3] = out; c->r[4] = fr + 0x48u;
+    c->f[1] = x; c->p[1] = x; c->f[2] = x; c->p[2] = x;
+    c->p[31] = single_to_double(f31b);
+    c->r[0] = c->lr; c->r[5] = fr + 0x18u; c->r[11] = fr + 0x70u;       /* dead: the processor's values */
+    return 1;
+#else
+    (void)c; (void)z0; (void)o0; (void)z1; (void)o1; (void)z2; (void)o2; (void)z3; (void)o3;
+    return 0;
+#endif
+}
+/* WII_NATIVE_BSPLINE_CHECK=1 (dev runs; wii_nativelib.c): every call of the row in the real game both ways, the
+ * game's code and the body, from the same registers and memory, in turn first; what a return leaves live is compared
+ * (r1-r4, r13-r31, lr, f1, f2, f14-f31 in both halves, the frame's 0x88 bytes, out's 8) and each way's time summed
+ * (the host's counter: a mean over many calls, not one call's time). The game's code's result is the one kept. A call
+ * with an interrupt waiting, or whose frame or out is not plain memory, runs the game's code only. */
+extern volatile unsigned char wii_nl_bs_check;
+void wii_nl_bs_note(int what, uint64_t game_ticks, uint64_t row_ticks, uint32_t span, double t);  /* what: 0 alike, 1 registers differ, 2 memory differs, 3 handed back, 4 not checked */
+#if NL_BSPLINE
+typedef struct { uint32_t r[23], lr; double f[22], p[22]; uint8_t mem[0x90]; } NlBsSeen;
+static inline uint64_t nl_bs_ticks(void) { uint64_t v; __asm__ volatile("mrs %0, cntvct_el0" : "=r"(v)); return v; }
+static void nl_bs_seen(const Cpu* c, const uint8_t* pf, const uint8_t* po, NlBsSeen* s) {
+    memset(s, 0, sizeof *s);
+    for (int i = 0; i < 4; i++) s->r[i] = c->r[1 + i];
+    for (int i = 0; i < 19; i++) s->r[4 + i] = c->r[13 + i];
+    s->lr = c->lr;
+    s->f[0] = c->f[1]; s->p[0] = c->p[1]; s->f[1] = c->f[2]; s->p[1] = c->p[2];
+    for (int i = 0; i < 18; i++) { s->f[2 + i] = c->f[14 + i]; s->p[2 + i] = c->p[14 + i]; }
+    memcpy(s->mem, pf, 0x88); memcpy(s->mem + 0x88, po, 8);
+}
+/* the registers a call may change, put back (not the whole Cpu: preempt is another thread's to set) */
+typedef struct { uint32_t r[32], lr, ctr, ca, so, ov, pc; double f[32], p[32]; uint8_t crb[32], cr[8]; } NlBsRegs;
+static void nl_bs_get(const Cpu* c, NlBsRegs* k) {
+    memcpy(k->r, c->r, sizeof k->r); memcpy(k->f, c->f, sizeof k->f); memcpy(k->p, c->p, sizeof k->p);
+    memcpy(k->crb, c->crb, sizeof k->crb); memcpy(k->cr, c->cr, sizeof k->cr);
+    k->lr = c->lr; k->ctr = c->ctr; k->ca = c->ca; k->so = c->so; k->ov = c->ov; k->pc = c->pc;
+}
+static void nl_bs_put(Cpu* c, const NlBsRegs* k) {
+    memcpy(c->r, k->r, sizeof k->r); memcpy(c->f, k->f, sizeof k->f); memcpy(c->p, k->p, sizeof k->p);
+    memcpy(c->crb, k->crb, sizeof k->crb); memcpy(c->cr, k->cr, sizeof k->cr);
+    c->lr = k->lr; c->ctr = k->ctr; c->ca = k->ca; c->so = k->so; c->ov = k->ov; c->pc = k->pc;
+}
+static __attribute__((noinline)) void nl_bspline2_checked(Cpu* c, const int32_t* k, void (*game)(Cpu* __restrict)) {  /* k: z0, o0 .. z3, o3 */
+    static unsigned turn;
+    const uint32_t fr = c->r[1] - 0x80u, out = c->r[6], span = c->r[4];
+    const double t = c->f[1];
+    if (c->preempt || !nl_range_ok(fr, 0x88) || !nl_range_ok(out, 8)) { game(c); wii_nl_bs_note(4, 0, 0, span, t); return; }
+    uint8_t* const pf = GUEST_BASE + (fr & 0x3fffffffu);
+    uint8_t* const po = GUEST_BASE + (out & 0x3fffffffu);
+    NlBsRegs in, after;
+    NlBsSeen a, b;
+    uint8_t f0[0x88], o0[8], f1[0x88], o1[8];
+    nl_bs_get(c, &in); memcpy(f0, pf, 0x88); memcpy(o0, po, 8);
+    uint64_t tg, tr, at;
+    const int row_first = (int)(turn++ & 1);
+    if (row_first) {
+        at = nl_bs_ticks();
+        const int took = nl_bspline2_eval(c, k[0], k[1], k[2], k[3], k[4], k[5], k[6], k[7]);
+        tr = nl_bs_ticks() - at;
+        if (!took) { game(c); wii_nl_bs_note(3, 0, 0, span, t); return; }   /* (a body handing back has stored nothing) */
+        nl_bs_seen(c, pf, po, &b);
+        nl_bs_put(c, &in); memcpy(po, o0, 8); memcpy(pf, f0, 0x88);
+        at = nl_bs_ticks();
+        game(c);
+        tg = nl_bs_ticks() - at;
+        nl_bs_seen(c, pf, po, &a);
+    } else {
+        at = nl_bs_ticks();
+        game(c);
+        tg = nl_bs_ticks() - at;
+        nl_bs_seen(c, pf, po, &a);
+        nl_bs_get(c, &after); memcpy(f1, pf, 0x88); memcpy(o1, po, 8);
+        nl_bs_put(c, &in); memcpy(po, o0, 8); memcpy(pf, f0, 0x88);
+        at = nl_bs_ticks();
+        const int took = nl_bspline2_eval(c, k[0], k[1], k[2], k[3], k[4], k[5], k[6], k[7]);
+        tr = nl_bs_ticks() - at;
+        if (took) nl_bs_seen(c, pf, po, &b);
+        nl_bs_put(c, &after); memcpy(pf, f1, 0x88); memcpy(po, o1, 8);       /* the game's code's result stays */
+        if (!took) { wii_nl_bs_note(3, 0, 0, span, t); return; }
+    }
+    const int regs = memcmp(&a, &b, (size_t)(a.mem - (const uint8_t*)&a)) != 0, bytes = memcmp(a.mem, b.mem, sizeof a.mem) != 0;
+    wii_nl_bs_note(regs ? 1 : bytes ? 2 : 0, tg, tr, span, t);
+}
+#else
+static inline void nl_bspline2_checked(Cpu* c, const int32_t* k, void (*game)(Cpu* __restrict)) { (void)k; game(c); }
+#endif
+#undef NL_BS_SDA

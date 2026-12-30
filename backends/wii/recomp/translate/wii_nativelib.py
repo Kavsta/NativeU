@@ -30,6 +30,8 @@ tool, so the two read alike. Used by translate/swhd_wii.py through SWHD's native
   WII_RECOMP_NATIVELIB_BATCH turns the batch on; rows without one are on with `nativelib on`;
 - `body`: host C; `%(game)s` names the game's own code (kept as s_X_game), `%(name)s` a param.
 
+A title's own function can be a row too (batch spline1: a game engine's B-spline point, named by the title's profile).
+
 Bodies are the translation's arithmetic in the translation's order (bit-exact by construction; both builds compile with
 -ffp-contract=off) and check their own preconditions (no hardware address in reach, GQR0 plain floats, ...), handing the
 call to the game's code when one fails. tools/check_wii_nativelib.py runs each body against the translation of the
@@ -40,7 +42,8 @@ Words:
   WII_RECOMP_NATIVELIB=1; WII_RECOMP_NATIVELIB=0 turns it off for any title; WII_RECOMP_NATIVELIB_OFF=row,row;
   WII_RECOMP_NATIVELIB_BATCH=gx1,gx2 (or `all`, `none`): the batches on, in place of the profile's `batch` lines;
 - run time (runtime/wii_nativelib.c): WII_NATIVE=0 all rows off, WII_NATIVE_OFF=row,batch,..., WII_NATIVE_<ROW>=0|1 one row,
-  WII_NATIVE_COUNT=1 calls + fallbacks per row at the exit and every 262144 calls of a row ("[native] rows: ...").
+  WII_NATIVE_COUNT=1 calls + fallbacks per row at the exit and every 262144 calls of a row ("[native] rows: ...");
+  WII_NATIVE_BSPLINE_CHECK=1 (dev runs) every call of bspline2_eval both ways in the real game, compared and timed.
 - per-title rows: configs/<title>/native.txt lines `ADDR row` (where the title expects a row; a row the scan does not
   place there is reported as MISSING, so a profile notices when its code is not the expected one).
 
@@ -259,6 +262,35 @@ ROWS += [
           "GX __GXSetDirtyState, its pipe bytes through one window test (WII_RECOMP_PIPE_INLINE builds)"),
 ]
 
+# kirbyyarnnative: a game engine's planar cubic B-spline point (runtime/swhd/wii_nativelib.h "batch spline1"). Not SDK
+# code: the title whose profile names it has it. The four basis functions it calls are parts (their shapes; a body stands
+# in for all four), and so are its three 2-vector helpers; the two callees of its weights-word path are reached only
+# where the body hands the call back to the game's code (cold). Params: the small-data displacement of every 0.0 and
+# every 1.0 load of each basis function (the lists: which of a function's loads are which; they must agree, and the
+# body asks that the four functions use one 0.0 and one 1.0).
+_BS_ZERO = ((0, 21, 41, 62, 82, 101, 121, 142, 162, 183, 203, 222, 242, 261), (0, 21, 41, 62, 82, 101, 121, 143, 163, 185, 205, 224, 244, 263),
+            (0, 22, 42, 64, 84, 103, 123, 145, 165, 186, 206, 225, 245, 264), (0, 22, 42, 63, 83, 102, 122, 143, 163, 184, 204, 223, 243, 262))
+_BS_ONE = ((164,), (43, 123, 165), (1, 44, 125), (1,))
+_BS_CALLS = (30, 35, 40, 45)  # the bl to each basis function
+ROWS += [
+    # -- batch spline1
+    Row("bspline2_eval", 102, 0x7C90F8E3, batch="spline1",
+        calls={**{w: "bspline_basis%d" % k for k, w in enumerate(_BS_CALLS)}, 60: "vec2_scale", 66: "vec2_scale",
+               72: "vec2_scale", 78: "vec2_scale", 82: "vec2_add", 86: "vec2_add", 90: "vec2_add", 93: "vec2_copy"},
+        cold=(25, 53),
+        params={**{"z%d" % k: ("in", w, ("sda",) + _BS_ZERO[k]) for k, w in enumerate(_BS_CALLS)},
+                **{"o%d" % k: ("in", w, ("sda",) + _BS_ONE[k]) for k, w in enumerate(_BS_CALLS)}},
+        body="""\
+    if (__builtin_expect(wii_nl_bs_check, 0)) {
+        static const int32_t k[8] = {%(z0)s, %(o0)s, %(z1)s, %(o1)s, %(z2)s, %(o2)s, %(z3)s, %(o3)s};
+        nl_bspline2_checked(c, k, %(game)s); return;
+    }
+    if (__builtin_expect(!nl_bspline2_eval(c, %(z0)s, %(o0)s, %(z1)s, %(o1)s, %(z2)s, %(o2)s, %(z3)s, %(o3)s), 0)) {
+        NL_FALLBACK(%(id)s); %(game)s(c); return;
+    }
+""", note="a planar cubic B-spline point: four basis values (Cox - de Boor, written out) times four control points"),
+]
+
 # Functions the bodies above stand in for without being rows: only shapes. `exact`: CRC of the raw words, for the ones
 # too short for a shape.
 
@@ -287,6 +319,15 @@ PARTS = {p.name: p for p in [
     Part("gx_tex_obj_mipmap", 3, 0x5C9019B3, exact=0x5C9019B3),
     Part("msl_memset", 12, 0x7D2AFF0C, calls={5: "msl_fill_mem"}),
     Part("msl_fill_mem", 45, 0x69E90371),
+    # batch spline1: the four basis functions (each the whole recursion, the level-0 constants in other places) and
+    # the 2-vector helpers (scale by f1, add, copy: 7, 9 and 5 words that hold no address: their exact words)
+    Part("bspline_basis0", 283, 0x568D2813),
+    Part("bspline_basis1", 285, 0x2534310C),
+    Part("bspline_basis2", 286, 0x03903706),
+    Part("bspline_basis3", 284, 0xC0428DF4),
+    Part("vec2_scale", 7, 0xFBE10348, exact=0xFBE10348),
+    Part("vec2_add", 9, 0xD28736B3, exact=0xD28736B3),
+    Part("vec2_copy", 5, 0x86511687, exact=0x86511687),
 ]}
 BATCHES = tuple(sorted({r.batch for r in ROWS if r.batch}))
 BY_NAME = {r.name: r for r in ROWS}
