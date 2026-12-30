@@ -87,12 +87,13 @@ if(NWIIU_ENABLE_SHADER_OPTIMIZER)
     endif()
 endif()
 if(APPLE)
-    target_sources(nwiiu_runtime PRIVATE src/mac_menu_controls.cpp src/mac_play_activity.cpp)
+    target_sources(nwiiu_runtime PRIVATE src/mac_menu_controls.cpp src/mac_play_activity.cpp src/mac_audio_route.cpp)
     set_source_files_properties(src/mac_menu_controls.cpp src/mac_play_activity.cpp PROPERTIES
         COMPILE_OPTIONS "-x;objective-c++;-fobjc-arc")
     target_link_libraries(nwiiu_runtime PUBLIC "-framework AppKit")
     target_link_libraries(nwiiu_runtime PUBLIC "-framework VideoToolbox" "-framework CoreMedia" "-framework CoreVideo" "-framework CoreFoundation"
-                                               "-framework CoreText" "-framework CoreGraphics")
+                                               "-framework CoreText" "-framework CoreGraphics"
+                                               "-framework CoreAudio")  # macyoshi-tvaudio: mac_audio_route.cpp
     # pmload: MetalFX spatial scaler (Objective-C++ in a .cpp, see metalfx_upscale.h)
     set_source_files_properties(src/metalfx_upscale.cpp PROPERTIES
         COMPILE_OPTIONS "-x;objective-c++;-fobjc-arc")
@@ -639,6 +640,10 @@ add_test(NAME swap_pacer_test COMMAND swap_pacer_test)
 add_executable(audio_out_test tests/audio_out_test.cpp)
 target_include_directories(audio_out_test PRIVATE include ../nWiiUAnalyzer/tests)
 add_test(NAME audio_out_test COMMAND audio_out_test)
+add_executable(audio_route_test tests/audio_route_test.cpp)
+target_link_libraries(audio_route_test PRIVATE nwiiu_runtime)
+target_include_directories(audio_route_test PRIVATE include ../nWiiUAnalyzer/tests)
+add_test(NAME audio_route_test COMMAND audio_route_test)
 add_executable(ax_trial_test tests/ax_trial_test.cpp)
 target_include_directories(ax_trial_test PRIVATE include ../nWiiUAnalyzer/tests)
 add_test(NAME ax_trial_test COMMAND ax_trial_test)

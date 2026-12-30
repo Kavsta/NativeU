@@ -352,6 +352,11 @@ NWIIU_UPSCALE_DEFER = "1"
 # P2-4 = Wii U Pro Controllers on KPAD 0-2 with connect callbacks); with one controller it plays exactly as before.
 # NWIIU_PLAYERS=1 opts out.
 NWIIU_PLAYERS = "4"
+# macyoshi-tvaudio (USER 12-30: crackle with the sound through the TV, fine on the laptop): on an HDMI / DisplayPort /
+# AirPlay / Bluetooth output the cushion goes 60 -> 100 ms and the HAL IO buffer 512 -> 1024 frames, re-applied when
+# the default output changes mid-game (runtime/audio_route.h). Built-in speakers keep the yoshi rows. Logs
+# AUDIO-ROUTE (device, transport, rate) and AUDIO-UNDERRUN lines. NWIIU_AUDIO_LATENCY_MS=0 opts out.
+NWIIU_AUDIO_LATENCY_MS = "auto"
 
 # nxspeed 2026-12-22: Switch play profile (NWIIU_PROFILE=yoshi-nx in sdmc:/switch/nxport-yoshi/env.txt). The same
 # Mac-validated speed sets as yoshi-fast, minus what has no deko3d meaning or costs Switch memory:

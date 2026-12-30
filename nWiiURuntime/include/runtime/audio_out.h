@@ -61,8 +61,37 @@ class Meter {
 public:
     explicit Meter(uint32_t cushion_ms = 0) : cushion_(cushion_ms * kBytesPerMs) {}
 
-    uint32_t cushion_bytes() const { return cushion_; }
-    uint32_t ceiling_bytes(uint32_t put_bytes) const { return cushion_ * 4 + put_bytes; }
+    uint32_t cushion_bytes() const { return cushion_.load(std::memory_order_relaxed); }
+    uint32_t ceiling_bytes(uint32_t put_bytes) const { return cushion_bytes() * 4 + put_bytes; }
+
+    // macyoshi-tvaudio (audio_route.h): the output device changed and wants another cushion. Producer thread. A larger
+    // cushion is padded up to on the next put (one gap at the route change, not a run of underruns after it).
+    void set_cushion_ms(uint32_t ms) {
+        const uint32_t bytes = std::min<uint32_t>(ms, 500) * kBytesPerMs;
+        const uint32_t old = cushion_.exchange(bytes, std::memory_order_relaxed);
+        if (bytes > old) repad_ = true;
+        if (bytes == 0) ratio_ = 1.0f;  // no cushion, no nudging
+    }
+
+    float ratio() const { return ratio_; }
+
+    // macyoshi-tvaudio: one AUDIO-UNDERRUN line when the device starved since the last line, at most every
+    // `interval_ns` (the first one at once). Empty when nothing is due. Producer thread.
+    std::string underrun_line(int64_t now_ns, int64_t interval_ns = 10'000'000'000) {
+        const uint64_t underruns = underruns_.load(std::memory_order_relaxed);
+        if (underruns == report_underruns_) return {};
+        if (report_ns_ != 0 && now_ns - report_ns_ < interval_ns) return {};
+        const uint64_t starved = starved_bytes_.load(std::memory_order_relaxed);
+        char line[256];
+        std::snprintf(line, sizeof line, "AUDIO-UNDERRUN total=%llu (+%llu) starved_ms=%.1f (+%.1f) cushion_ms=%u",
+                      static_cast<unsigned long long>(underruns),
+                      static_cast<unsigned long long>(underruns - report_underruns_), ms(starved),
+                      ms(starved - report_starved_), cushion_bytes() / kBytesPerMs);
+        report_underruns_ = underruns;
+        report_starved_ = starved;
+        report_ns_ = now_ns;
+        return line;
+    }
 
     // Device side (host audio thread): `additional` = bytes the stream lacked
     // for this pull, `total` = bytes pulled. Pulls before the first put are
@@ -94,7 +123,10 @@ public:
         underruns_seen_ = underruns;
         const bool first = !started_.load(std::memory_order_relaxed);
         started_.store(true, std::memory_order_release);
-        if (cushion_ == 0) {
+        const uint32_t cushion = cushion_bytes();
+        const bool repad = repad_;
+        repad_ = false;
+        if (cushion == 0) {
             put_bytes_ += bytes;
             return plan;
         }
@@ -102,18 +134,18 @@ public:
             plan.drop = true;
             dropped_bytes_ += bytes;
         } else {
-            if ((first || starved) && queued + bytes < cushion_) {
-                plan.pad_bytes = (cushion_ - queued - bytes) / kFrameBytes * kFrameBytes;
+            if ((first || starved || repad) && queued + bytes < cushion) {
+                plan.pad_bytes = (cushion - queued - bytes) / kFrameBytes * kFrameBytes;
                 padded_bytes_ += plan.pad_bytes;
             }
             put_bytes_ += bytes;
         }
         const uint32_t after = plan.drop ? queued : queued + plan.pad_bytes + bytes;
-        if (after > cushion_ * 2) {
+        if (after > cushion * 2) {
             ratio_ = 1.005f;
-        } else if (after < cushion_ / 2) {
+        } else if (after < cushion / 2) {
             ratio_ = 0.995f;
-        } else if ((ratio_ > 1.0f && after <= cushion_) || (ratio_ < 1.0f && after >= cushion_)) {
+        } else if ((ratio_ > 1.0f && after <= cushion) || (ratio_ < 1.0f && after >= cushion)) {
             ratio_ = 1.0f;  // back at the target: stop nudging (hysteresis)
         }
         plan.ratio = ratio_;
@@ -144,7 +176,7 @@ public:
             static_cast<double>(max_gap_ns_) / 1e6,
             ms(put_bytes_ - stat_put_) / secs, ms(pulled - stat_pulled_) / secs,
             ms(padded_bytes_), ms(dropped_bytes_), static_cast<double>(ratio_),
-            cushion_ / kBytesPerMs);
+            cushion_bytes() / kBytesPerMs);
         stat_underruns_ = underruns;
         stat_starved_ = starved;
         stat_put_ = put_bytes_;
@@ -162,7 +194,8 @@ public:
 private:
     static double ms(uint64_t bytes) { return static_cast<double>(bytes) / kBytesPerMs; }
 
-    uint32_t cushion_;
+    std::atomic<uint32_t> cushion_;
+    bool repad_ = false;
     std::atomic<bool> started_{false};
     std::atomic<uint64_t> underruns_{0};
     std::atomic<uint64_t> starved_bytes_{0};
@@ -181,6 +214,9 @@ private:
     uint64_t stat_starved_ = 0;
     uint64_t stat_put_ = 0;
     uint64_t stat_pulled_ = 0;
+    uint64_t report_underruns_ = 0;
+    uint64_t report_starved_ = 0;
+    int64_t report_ns_ = 0;
 };
 
 }  // namespace nwii::runtime::audioout

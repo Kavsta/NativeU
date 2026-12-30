@@ -532,6 +532,23 @@ min..max, the longest gap between puts, put/pulled ms per second, padded and
 dropped ms and the rate ratio. Pure policy in `runtime/audio_out.h`, tests in
 `audio_out_test`.
 
+`NWIIU_AUDIO_LATENCY_MS=auto|auto:<ms>|<ms>` (default off; `auto` in the
+yoshi-4k TV profile) sizes the host audio latency for the output device. Every
+start (macOS) logs one `AUDIO-ROUTE open device="..." transport=... rate=...
+io_frames=A->B ... cushion_ms=N` line, and one `AUDIO-ROUTE change` line when the
+default output changes (a TV picked in the menu bar); a device that does not run
+at 48 kHz gets an `AUDIO-ROUTE note`. `auto`: on HDMI, DisplayPort, AirPlay and
+Bluetooth outputs the cushion becomes at least 100 ms (`auto:<ms>` picks it,
+20..500) and this process's HAL IO buffer at least 1024 frames; built-in, USB
+and unknown outputs keep the profile values. `<ms>`: that cushion on every
+device. `NWIIU_AUDIO_IO_FRAMES=<64..4096>` sets the IO buffer (external links
+with `auto`, every device with `<ms>`), clamped to the device's range. With any
+cushion, device starvation prints `AUDIO-UNDERRUN total=N (+d) starved_ms=...
+route=<transport>` at most every 10 s. SDL's own buffer is unchanged; the SDL
+hint `SDL_AUDIO_DEVICE_SAMPLE_FRAMES=2048` doubles it. Policy in
+`runtime/audio_route.h` (tests `audio_route_test`), CoreAudio in
+`src/mac_audio_route.cpp`.
+
 `NWIIU_AUDIO_WALL_CLOCK=1` opts the native renderer into elapsed-host-time audio
 supply. The Kirby USA v16 fast build and Color Splash enable it. Set `0` to
 restore swap-based audio. The clock primes one swap interval and retains

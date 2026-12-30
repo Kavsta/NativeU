@@ -925,7 +925,7 @@ void test_yoshi_fast_profile() {
     // macyoshi-1230: yoshi-4k = yoshi-direct + MetalFX spatial 3x present (opt-in) with the deferred present
     // (USER 12-30, +1 frame latency); no internal res scale, and no other profile picks up the upscaler.
     const auto k4 = title_profile_vars("yoshi-4k", path.c_str());
-    test::require(k4.found && k4.error.empty() && k4.vars.size() == direct.vars.size() + 6, "yoshi-4k parses");
+    test::require(k4.found && k4.error.empty() && k4.vars.size() == direct.vars.size() + 7, "yoshi-4k parses");
     for (const auto& [k, v] : direct.vars)
         test::require(has(k4.vars, k.c_str(), v.c_str()), "yoshi-4k keeps every yoshi-direct row: " + k);
     test::require(has(k4.vars, "NWIIU_UPSCALE", "metalfx") && has(k4.vars, "NWIIU_UPSCALE_SCALE", "3") &&
@@ -934,6 +934,10 @@ void test_yoshi_fast_profile() {
                   "yoshi-4k: MetalFX 3x zero-copy, sharpen 0.3, deferred present");
     // macyoshi2p: 2-4 players on the TV profile only (automatic; one controller = as before)
     test::require(has(k4.vars, "NWIIU_PLAYERS", "4"), "yoshi-4k: NWIIU_PLAYERS=4");
+    // macyoshi-tvaudio: route-aware audio latency on the TV profile only (built-in speakers unchanged)
+    test::require(has(k4.vars, "NWIIU_AUDIO_LATENCY_MS", "auto"), "yoshi-4k: NWIIU_AUDIO_LATENCY_MS=auto");
+    for (const auto* vars : {&plain.vars, &fast.vars, &direct.vars})
+        for (const auto& [kk, vv] : *vars) test::require(kk != "NWIIU_AUDIO_LATENCY_MS", "only yoshi-4k sets NWIIU_AUDIO_LATENCY_MS");
     test::require(!has(fast.vars, "NWIIU_PCORE", "1") && has(direct.vars, "NWIIU_PCORE", "1") && has(k4.vars, "NWIIU_PCORE", "1"),
                   "yoshi-direct / -4k: NWIIU_PCORE=1 (P-core QoS, Mac only: not in yoshi-fast, which yoshi-nx carries)");
     for (const auto* vars : {&plain.vars, &fast.vars, &direct.vars})

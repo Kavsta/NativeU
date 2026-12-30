@@ -17,6 +17,7 @@
 #include "runtime/savestate.h"
 #include "runtime/window_placement.h"
 #include "runtime/audio_out.h"
+#include "runtime/audio_route.h"
 #include "runtime/audio_pace.h"
 #include "runtime/frame_timeline.h"
 #include "runtime/dock_icon.h"
@@ -263,6 +264,15 @@ public:
             SDL_Quit();
             fail("SDL Vulkan renderer");
         }
+        // macyoshi-tvaudio: the output device's route + the latency it gets (runtime/audio_route.h). Probed and logged
+        // before the stream opens so the HAL IO buffer is already raised when SDL starts the device.
+        audio_route_cfg_ = audioroute::parse(NWII_CACHED_GETENV("NWIIU_AUDIO_LATENCY_MS"),
+                                             NWII_CACHED_GETENV("NWIIU_AUDIO_IO_FRAMES"));
+        audio_base_cushion_ms_ = audio_meter_.cushion_bytes() / audioout::kBytesPerMs;
+        audio_cushion_allowed_ = !audiopace::parse(NWII_CACHED_GETENV("NWIIU_AUDIO_DEVICE_CLOCK"), nullptr, nullptr).on;
+        audioroute::watch_default_output();
+        audio_route_gen_ = audioroute::default_output_generation().load(std::memory_order_acquire);
+        apply_audio_route("open");
         SDL_AudioSpec audio_spec{};
         audio_spec.format = SDL_AUDIO_S16;
         audio_spec.channels = 2;
@@ -286,7 +296,7 @@ public:
         // wp12: device-side underrun accounting + the optional jitter cushion
         // (NWIIU_AUDIO_STATS / NWIIU_AUDIO_CUSHION_MS; both off = no callback).
         audio_stats_ = NWII_CACHED_GETENV("NWIIU_AUDIO_STATS") != nullptr;
-        if (audio_stats_ || audio_meter_.cushion_bytes() != 0) {
+        if (audio_stats_ || audio_meter_.cushion_bytes() != 0 || audio_route_cfg_.mode != audioroute::Mode::off) {
             SDL_SetAudioStreamGetCallback(
                 audio_,
                 [](void* meter, SDL_AudioStream*, int additional, int total) {
@@ -13855,9 +13865,50 @@ private:
         }
     }
 
+    // macyoshi-tvaudio: probe the default output, apply the route plan (HAL IO buffer, cushion), log it.
+    audioroute::Config audio_route_cfg_{};
+    uint32_t audio_base_cushion_ms_{0};
+    bool audio_cushion_allowed_{true};
+    uint32_t audio_route_gen_{0};
+    const char* audio_route_name_{"unknown"};
+    void apply_audio_route(const char* tag) {
+        const audioroute::DeviceInfo info = audioroute::probe_default_output();
+        audioroute::Plan plan = audioroute::plan(audio_route_cfg_, audio_base_cushion_ms_, info);
+        if (!audio_cushion_allowed_) plan.cushion_ms = 0;  // nxaudiofix: no cushion under the device clock
+        uint32_t io_after = info.io_frames;
+        if (plan.io_frames != 0 && info.valid) {
+            const uint32_t got = audioroute::set_io_frames(info.id, plan.io_frames);
+            if (got != 0) io_after = got;
+        }
+        if (audio_cushion_allowed_ && plan.cushion_ms * audioout::kBytesPerMs != audio_meter_.cushion_bytes()) {
+            audio_meter_.set_cushion_ms(plan.cushion_ms);
+            if (plan.cushion_ms == 0 && audio_ != nullptr && audio_ratio_ != 1.0f &&
+                SDL_SetAudioStreamFrequencyRatio(audio_, 1.0f)) {
+                audio_ratio_ = 1.0f;
+            }
+        }
+        audio_route_name_ = audioroute::transport_name(info.transport);
+#if !defined(__APPLE__)
+        if (!info.valid && audio_route_cfg_.mode == audioroute::Mode::off) return;  // no CoreAudio here: nothing to say
+#endif
+        std::fprintf(stderr, "%s swap=%llu\n", audioroute::describe(tag, audio_route_cfg_.mode, info, plan, io_after).c_str(),
+                     static_cast<unsigned long long>(swap_count_));
+        if (plan.rate_note) {
+            std::fprintf(stderr, "AUDIO-ROUTE note: the device runs at %.0f Hz, the game makes 48000 Hz (macOS resamples). "
+                         "If it crackles: Audio MIDI Setup > this device > Format 48,000 Hz\n", info.nominal_rate);
+        }
+    }
+
     // wp12: every host audio put goes through here (stats + cushion policy).
     bool put_audio(const int16_t* data, size_t bytes) {
         if (bytes == 0) return true;
+        {   // macyoshi-tvaudio: the default output changed (TV picked / plugged in): SDL already moved the stream
+            const uint32_t gen = audioroute::default_output_generation().load(std::memory_order_acquire);
+            if (gen != audio_route_gen_) {
+                audio_route_gen_ = gen;
+                apply_audio_route("change");
+            }
+        }
         if (!audio_stats_ && audio_meter_.cushion_bytes() == 0) {
             return SDL_PutAudioStreamData(audio_, data, static_cast<int>(bytes));
         }
@@ -13877,6 +13928,11 @@ private:
         if (audio_stats_) {
             const std::string line = audio_meter_.stats_line(now);
             if (!line.empty()) std::fprintf(stderr, "%s swap=%llu\n", line.c_str(),
+                                            static_cast<unsigned long long>(swap_count_));
+        }
+        {   // macyoshi-tvaudio: device starvation is always worth one line (at most every 10 s)
+            const std::string line = audio_meter_.underrun_line(now);
+            if (!line.empty()) std::fprintf(stderr, "%s route=%s swap=%llu\n", line.c_str(), audio_route_name_,
                                             static_cast<unsigned long long>(swap_count_));
         }
         return ok;

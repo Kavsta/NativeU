@@ -3,3 +3,4 @@ nWiiUAnalyzer/src/main.cpp host command-line tool nwiiu-analyze, not part of the
 nWiiURuntime/src/dsu_controller.cpp DSU (UDP motion pad) client; platform/switch/src/nx_runtime_stubs.cpp stubs it
 nWiiURuntime/src/mac_menu_controls.cpp macOS menu bar (AppKit), APPLE builds only
 nWiiURuntime/src/mac_play_activity.cpp macOS App Nap / play activity assertion, APPLE builds only
+nWiiURuntime/src/mac_audio_route.cpp macOS CoreAudio output-route probe (audio_route.h), APPLE builds only
