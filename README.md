@@ -51,6 +51,17 @@ python3 tools/native_build.py "/path/to/Wii U dump" --app "$HOME/Applications/My
 
 Use `--inspect` in place of `--app` and its path to check the [detected region, revision and save folder](docs/dual-native-build.md#regional-releases) without compiling. Both platforms use local Homebrew libraries. Keep your game files, keys, generated code, saves and app bundles private.
 
+The optional [`nu` front end](tools/nulauncher/README.md) wraps the same builder for the titles it has manifests for. It checks the dump, keeps every output under `~/Library/Application Support/nulauncher` and can print the plan without building. See [Build with nu](docs/dual-native-build.md#build-with-nu).
+
+```sh
+tools/nulauncher/nu titles
+tools/nulauncher/nu build yoshi --target mac --game "/path/to/Wii U dump"
+```
+
+**Switch 1.** The Switch builds are a separate devkitPro cross-build. Prepare a verified source tree with `backends/switch-pmcs/prepare.py`, generate code from your own game, and build the NRO with the devkitA64 toolchain. Follow the [Woolly World](backends/switch-swhd/docs/BUILDING-switch-yoshi.md) or [Color Splash EU](backends/switch-pmcs/docs/BUILDING-switch-pmcs.md) guide.
+
+**Shaders.** No shaders are distributed. Repository lists contain only hashes, keys and pipeline state. Every shader cache, shader pack and translated shader (MSL, SPIR-V, DKSH) is built on your own machine from your own copy of the game. Keep them private.
+
 ## Controls
 
 Wii apps use the Wii backend’s controller settings in `controllers.ini`. See [Wii controls and sideways mode](docs/dual-native-build.md#wii).

@@ -31,6 +31,27 @@ python3 tools/native_build.py "/path/to/Wii U dump" --app "$HOME/Applications/My
 - With no `--app`, the tool prints the paths of the Wii runtime and packed disc, or the Wii U native executable.
 - App bundles are signed locally and depend on installed Homebrew libraries. Keep all bundles, disc images, generated code and logs private.
 
+### Build with nu
+
+`tools/nulauncher/nu` is an optional front end (macOS, Python 3.11+, standard library only). It runs `native_build.py` as a child process for titles with a manifest under `tools/nulauncher/titles/`, and links nothing from it.
+
+```sh
+tools/nulauncher/nu titles                                   # titles, platforms and Mac status
+tools/nulauncher/nu inspect --game "/path/to/dump"           # what the dump is; nothing is built
+tools/nulauncher/nu plan  yoshi --target mac --game "/path/to/dump"
+tools/nulauncher/nu build yoshi --target mac --game "/path/to/dump" [--update "/path/to/update"] [--events]
+tools/nulauncher/nu status yoshi
+tools/nulauncher/nu clean  yoshi --dry-run
+```
+
+- Outputs, logs and the packaged app go under `$NU_HOME` (default `~/Library/Application Support/nulauncher`), never inside a Git work tree.
+- `nu` builds a copy of the committed `HEAD`. Uncommitted changes are not built, and the result says so.
+- Key files and `keys` folders are refused. A dump that still needs decrypting is not a supported input.
+- `--events` writes one JSON object per line for a UI. Exit codes are listed in the [nu README](../tools/nulauncher/README.md#exit-codes).
+- `nu run` prints the launch command. It does not launch the app yet.
+
+Run its tests with `python3 -m pytest -q tools/nulauncher/tests`.
+
 ### Wii
 
 Supply a Wii RVZ, ISO or WBFS file, or an extracted disc with `sys/main.dol`, `sys/boot.bin`, `sys/fst.bin` and `tmd.bin`. The first disc extraction uses nodtool from PATH or downloads a pinned, checksum-verified copy. The Wii bundle includes the packed game. Use `--sideways` when the game uses a sideways remote. It seeds `controllers.ini` only for a new profile. For New Super Mario Bros. Wii, use the arrows to move, 2 to start or jump, 1 to run and Q to shake.

@@ -2,7 +2,28 @@
 
 [Build guide](dual-native-build.md) · [Compatibility](compatibility.md) · [Source](../platform/switch)
 
-This experimental target runs Wii U code on Horizon with devkitA64, libnx and deko3d. The regular macOS builder continues to produce Mac apps. This target requires a separate cross-build, a matching game profile and shaders prepared on the host. Keep your dump, generated code, game icon, shaders, logs, saves and built applications private.
+This experimental target runs Wii U code on Horizon with devkitA64, libnx and deko3d. The regular macOS builder continues to produce Mac apps. This target requires a separate cross-build, a matching game profile and shaders prepared on the host. Keep your dump, generated code, game icon, shaders, logs, saves and built applications private. Shader packs and translated shaders are always built on your own computer from your own game. NativeU distributes only the tools and key lists.
+
+The two independent-backend guides give the full commands: [Woolly World](../backends/switch-swhd/docs/BUILDING-switch-yoshi.md) and [Color Splash EU](../backends/switch-pmcs/docs/BUILDING-switch-pmcs.md). Both start from `backends/switch-pmcs/prepare.py`, which assembles and verifies one shared source tree. Player builds leave `YEXP_DEV_TOOLS` off, and `tools/swhdbase/test_release_defaults.py --elf` checks the result.
+
+## Build the independent backend
+
+Install devkitPro with devkitA64, libnx, deko3d and Switch zlib (for example `dkp-pacman -S switch-dev switch-zlib`), plus Python 3.11+, CMake and Ninja on the host. Set `DEVKITPRO` and put the devkitA64 tools on your path. From the NativeU root, with `SRC` a new directory and `GAME` your own extracted game:
+
+```sh
+set -eu
+python3 backends/switch-pmcs/prepare.py --title yoshi "$SRC"   # prints the verified tree id
+cd "$SRC"
+python3 tools/recomp/recomp.py --title yoshi "$GAME/code/"*.rpx build/gen
+cmake -S . -B build/switch -G Ninja \
+  -DCMAKE_TOOLCHAIN_FILE="$DEVKITPRO/cmake/Switch.cmake" \
+  -DCMAKE_BUILD_TYPE=Release -DYEXP_TITLE=yoshi \
+  -DYEXP_BASE_REG=ON -DYEXP_SWITCH_HIDDEN=ON -DYEXP_HOME=sdmc:/switch/<your folder>
+cmake --build build/switch --target scbl_nro --parallel 5
+python3 tools/swhdbase/test_release_defaults.py --elf build/switch/scbl.elf --nm aarch64-none-elf-nm
+```
+
+The NRO is `build/switch/scbl.nro`. To avoid live shader compiles, build the shader pack with `tools/swhdbase/yexp_pack.py` and, optionally, translation records with `tools/swhdbase/yexp_transpack.py`, both from your own game and runs. Then copy the NRO, the pack and an env file into the home folder on your own SD card. For Color Splash EU, use `--title pmcs` and the extra hooks and codecs from its [build guide](../backends/switch-pmcs/docs/BUILDING-switch-pmcs.md).
 
 ## Choose the backend
 
