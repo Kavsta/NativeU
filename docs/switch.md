@@ -27,7 +27,17 @@ The NRO is `build/switch/scbl.nro`. To avoid live shader compiles, build the sha
 
 The pack holds every stage the runs asked for, including geometry shaders: a GX2 geometry-shader draw is translated into an ES vertex stage plus a geometry stage (the copy shader inlined), and both go into the pack like the vertex and pixel shaders. `tools/swhdbase/check_live.py <yexp.log>` reports any shader a run still compiled live (`vs`, `ps` or `gs`); add that run's log to the pack inputs and rebuild the pack until it reports none.
 
-Woolly World speed words (opt-in in the env file on this line): `YEXP_GS=1` draws geometry shaders on deko3d (without it GS draws are skipped), `YEXP_HEAPIDX=1` with `YEXP_HEAPIDX_ALLOC=1` index the game's heap free list (needs the generated code's native rows, which `tools/recomp/recomp.py` reports), `YEXP_MUTEX_FAST=1` locks an uncontended guest mutex on one atomic word.
+### Built-in word defaults (Woolly World)
+
+A player build starts with its measured best words, so an empty env file is the fast configuration. Each word still turns off with `<WORD>=0` in the env file. Besides the earlier defaults, the build now enables:
+
+| word | effect |
+|---|---|
+| `YEXP_GS=1` | geometry shaders are drawn on deko3d (before: GS draws were skipped) |
+| `YEXP_HEAPIDX=1`, `YEXP_HEAPIDX_ALLOC=1` | the game's heap free list is indexed (needs the generated code's native rows: `tools/recomp/recomp.py` reports them) |
+| `YEXP_MUTEX_FAST=1` | an uncontended guest mutex locks and unlocks on one atomic word |
+
+The boot log lists every default it applied (`[env] default K=V`) and the marker `word defaults p8 s2 f1 b1`.
 
 ## Choose the backend
 
