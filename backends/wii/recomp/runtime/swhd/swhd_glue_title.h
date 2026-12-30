@@ -391,6 +391,15 @@ static const char* swhd_build_options(void) {
 #ifdef WII_SWHD_FIFO_CHECK
          " fifo-check"
 #endif
+#ifdef WII_SWHD_WB_CLEAN
+         " wb-clean"
+#endif
+#ifdef WII_SWHD_MFCR_BIT
+         " mfcr-bit"
+#endif
+#ifdef WII_SWHD_HOTFN_CHECK
+         " hotfn-check"
+#endif
 #if defined(NX_WII_PGO_GEN)
          " pgo-gen"
 #elif defined(NX_WII_PGO_USE)
