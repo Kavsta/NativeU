@@ -36,6 +36,7 @@
 #include "nx_wii.h"
 
 void nx_clocks_put_back(void);  // nx_clocks.c
+void nx_pads_stop(void);        // nx_pads.c (nxinput-1230): the Joy-Cons' assignment / hold type back
 
 static NxRemoteArgs args;
 static int remote, fresh_word, dry, plan = NX_EXIT_NONE, chord_on;
@@ -197,6 +198,7 @@ static void do_exit(void) {
       nx_census_pictures(), (int)seconds_since(start_tick));
   record_folder("end", status, code, nx_remote_end_name(end_kind), end_detail);
   fsdevCommitDevice("sdmc");
+  nx_pads_stop();  // hid only: also after a crash
   if (end_kind != NX_END_CRASH && end_kind != NX_END_ABORT) nx_clocks_put_back();  // A crashed thread may hold a lock it needs.
   say("[exit] way home: %s (plan %d, fresh word %d, kit %d, dry run %d)", plan_why, plan, fresh_word, args.kit, dry);
   fsdevCommitDevice("sdmc");
@@ -583,6 +585,7 @@ void __wrap___libnx_exit(int rc) {
     // An exit while another is under way (the console's own exit after the window closed): wait for it.
     for (;;) svcSleepThread(1000000000ll);
   }
+  nx_pads_stop();
   nx_clocks_put_back();  // exit_done not set yet: the guard still ends a remote run stuck here.
   fsdevCommitDevice("sdmc");
   end_process("the program ended: no return to the loader");
@@ -616,6 +619,7 @@ void __libnx_exception_handler(ThreadExceptionDump *context) {
     return;
   }
   say("[crash] %s, picture %u", detail, nx_census_pictures());
+  nx_pads_stop();  // (nxinput-1230) not a remote run: nobody else puts the Joy-Cons back
   if (remote) nx_remote_leave(NX_END_CRASH, 139, detail);
 }
 

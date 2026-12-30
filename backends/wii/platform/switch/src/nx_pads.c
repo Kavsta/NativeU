@@ -328,6 +328,12 @@ static void other_players(void) {
   }
 }
 
+// (nxinput-1230) the exit, any thread (also after a crash: hid's own calls only): NX_PLAYERS > 1 puts the Joy-Cons'
+// assignment and hold type back as the console had them (nxplayers.h nxp_host_stop). Once; nothing with NX_PLAYERS=1.
+void nx_pads_stop(void) {
+  if (nxp_players > 1) nxp_host_stop(&nxp, nxp_log_line, 0);
+}
+
 void pads_poll(void) {
   if (!started) return;
   run_script();

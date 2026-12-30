@@ -12,11 +12,11 @@ HEADER_DIR = HERE.parent / "platform/switch/src"
 
 
 class NxPlayers(unittest.TestCase):
-    def run_as(self, compiler, *flags):
+    def run_as(self, compiler, *flags, test="c/test_nxplayers.c"):
         with tempfile.TemporaryDirectory() as folder:
             program = Path(folder) / "t"
-            subprocess.run([compiler, *flags, f"-I{HEADER_DIR}", str(HERE / "c/test_nxplayers.c"), "-o", str(program), "-lm"],
-                           check=True, capture_output=True, text=True)
+            subprocess.run([compiler, *flags, f"-I{HEADER_DIR}", f"-I{HERE / 'c/nxfake'}", str(HERE / test), "-o", str(program),
+                            "-lm"], check=True, capture_output=True, text=True)
             result = subprocess.run([str(program)], capture_output=True, text=True, timeout=20)
             self.assertEqual(result.returncode, 0, result.stdout)
             self.assertIn(", 0 failed", result.stdout)
@@ -26,6 +26,12 @@ class NxPlayers(unittest.TestCase):
 
     def test_cpp(self):
         self.run_as("clang++", "-x", "c++", "-std=c++17", "-Wall", "-Werror")
+
+    def test_glue_c(self):  # the libnx glue against a fake libnx (c/nxfake/switch.h)
+        self.run_as("clang", "-std=c99", "-Wall", "-Wextra", "-Werror", test="c/test_nxplayers_glue.c")
+
+    def test_glue_cpp(self):
+        self.run_as("clang++", "-x", "c++", "-std=c++17", "-Wall", "-Wextra", "-Werror", test="c/test_nxplayers_glue.c")
 
     def test_mutations_killed(self):
         result = subprocess.run([sys.executable, str(HERE / "mutate_nxplayers.py"), str(HEADER_DIR / "nxplayers.h"),
