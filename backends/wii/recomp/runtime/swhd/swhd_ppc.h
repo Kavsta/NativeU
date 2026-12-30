@@ -40,18 +40,73 @@ PpcFunc swhd_ijump_miss(Cpu* c, uint32_t* site_address, PpcFunc* site_function);
 void ppc_unimplemented(Cpu* c, uint32_t addr, uint32_t insn);
 void ppc_trap(Cpu* c, uint32_t addr);
 
+/* (wii) build option WII_SWHD_COUNT (dev only, kirbybranchx): counts of the dispatch and interrupt-check paths, printed
+ * once a second by the ticker (swhd_glue_title.h). Index: SWHD_N_* below. Off: nothing. Set through the title's C flags
+ * (Mac: WII_RECOMP_TITLE_FLAGS=-DWII_SWHD_COUNT); no Switch CMake option on purpose (never in a shipped NRO). */
+enum { SWHD_N_ENTER, SWHD_N_LOOP, SWHD_N_ICALL, SWHD_N_ICALL_MISS, SWHD_N_IJUMP, SWHD_N_IJUMP_MISS, SWHD_N_FIND,
+       SWHD_N_FIND_SEARCH, SWHD_N_RUNTIME, SWHD_N_POLL_LOOP, SWHD_N_WAYS_MISS, SWHD_N_COUNT };
+#ifdef WII_SWHD_COUNT
+extern unsigned long swhd_n[SWHD_N_COUNT];
+#define SWHD_COUNT(i) ((void)(swhd_n[i]++))
+#else
+#define SWHD_COUNT(i) ((void)0)
+#endif
+/* (wii) build option WII_SWHD_ITRACE (dev only, kirbyicache): every indirect call / jump's site and target, for a
+ * window of seconds (WII_SWHD_ITRACE=path,start_s,secs at run time), written as pairs for a cache simulation. */
+#ifdef WII_SWHD_ITRACE
+extern volatile int swhd_itrace_on;
+void swhd_itrace(const void* site, uint32_t target);
+#define SWHD_ITRACE(site, t) do { if (__builtin_expect(swhd_itrace_on, 0)) swhd_itrace((site), (t)); } while (0)
+#else
+#define SWHD_ITRACE(site, t) ((void)0)
+#endif
 #define PPC_HOOK_CALL(c, fn) fn(c)
+#ifndef WII_SWHD_ICACHE
 /* (wii) indirect call: the last target of this site, else the table (swhd_icall_miss) */
 #define PPC_ICALL(c, t) do {                                                                       \
         static uint32_t ia_; static PpcFunc if_;                                                   \
         uint32_t t_ = (t);                                                                         \
+        SWHD_COUNT(SWHD_N_ICALL);                                                                  \
+        SWHD_ITRACE(&ia_, t_);                                                                     \
         if (__builtin_expect(ia_ == t_ && if_ != 0, 1)) if_(c);                                    \
         else swhd_icall_miss(c, t_, &ia_, &if_);                                                   \
     } while (0)
 #define PPC_IJUMP(c) ({                                                                            \
         static uint32_t ja_; static PpcFunc jf_;                                                   \
+        SWHD_COUNT(SWHD_N_IJUMP);                                                                  \
+        SWHD_ITRACE(&ja_, (c)->pc);                                                                \
         (__builtin_expect(ja_ == (c)->pc && jf_ != 0, 1)) ? jf_ : swhd_ijump_miss((c), &ja_, &jf_);\
     })
+#else
+/* (wii) build option WII_SWHD_ICACHE=N (2..8; CMake NX_WII_SWHD_ICACHE, default off; kirbyicache): an indirect call /
+ * jump site remembers its last N targets, not one (Kirby: 63 of ~490 sites seen call several targets; the one-entry
+ * form misses ~10 % of indirect branches, 4 ways ~1.5 %). The inline check is the one-entry form's (entry 0, the most
+ * recent target, same 16 bytes). The other entries are looked at out of line (swhd_icall_ways / swhd_ijump_ways,
+ * swhd_glue_title.h), which moves a hit to entry 0; a miss finds the function (swhd_find) and pushes it in at entry
+ * 0. Only functions from swhd_table go in (fixed code: nothing to invalidate). As in the one-entry form, a site's
+ * entries are written only by the thread running SWHD's code. Off: the one-entry form below, unchanged. */
+#if WII_SWHD_ICACHE < 2 || WII_SWHD_ICACHE > 8
+#error "WII_SWHD_ICACHE: 2..8 targets a site"
+#endif
+typedef struct { uint32_t a; PpcFunc f; } SwhdWay;
+typedef struct { _Alignas(16) SwhdWay w[WII_SWHD_ICACHE]; } SwhdSite;
+void swhd_icall_ways(Cpu* c, uint32_t t, SwhdSite* site);
+PpcFunc swhd_ijump_ways(Cpu* c, SwhdSite* site);
+#define PPC_ICALL(c, t) do {                                                                       \
+        static SwhdSite is_;                                                                       \
+        uint32_t t_ = (t);                                                                         \
+        SWHD_COUNT(SWHD_N_ICALL);                                                                  \
+        SWHD_ITRACE(&is_, t_);                                                                     \
+        if (__builtin_expect(is_.w[0].a == t_ && is_.w[0].f != 0, 1)) is_.w[0].f(c);               \
+        else swhd_icall_ways(c, t_, &is_);                                                         \
+    } while (0)
+#define PPC_IJUMP(c) ({                                                                            \
+        static SwhdSite js_;                                                                       \
+        SWHD_COUNT(SWHD_N_IJUMP);                                                                  \
+        SWHD_ITRACE(&js_, (c)->pc);                                                                \
+        (__builtin_expect(js_.w[0].a == (c)->pc && js_.w[0].f != 0, 1)) ? js_.w[0].f : swhd_ijump_ways((c), &js_);\
+    })
+#endif
 
 /* (wii) a debugging build (WII_SWHD_BISECT_BUILD=1 at translation): a function whose address is in
  * WII_SWHD_EMIT=lo-hi runs emit.py's form instead (swhd_emit_form), to find one SWHD's form gets wrong. */
@@ -67,16 +122,19 @@ int swhd_emit_form(Cpu* c, uint32_t address);
 /* (wii) interrupts at a function entry: cpu.preempt, not a count kept in memory */
 #define PPC_ENTER(a) do {                                                     \
         SWHD_BISECT_CHECK(a);                                                 \
+        SWHD_COUNT(SWHD_N_ENTER);                                             \
         if (__builtin_expect(c->preempt, 0)) swhd_poll(c);                    \
     } while (0)
 #define PPC_ENTER_FN(a, self) do {                                            \
         SWHD_BISECT_CHECK(a);                                                 \
+        SWHD_COUNT(SWHD_N_ENTER);                                             \
         if (__builtin_expect(c->preempt, 0)) { swhd_self = self; MUSTTAIL return swhd_poll_again(c); } \
     } while (0)
 /* (wii) loop turn: a compiler barrier (guest memory read again, see SWHD's text) and the same check; the slow
  * path polls as an entry does (the stack pointer is always in the register file, see R1) */
 #define PPC_LOOP() do {                                                       \
         __asm__ __volatile__("" ::: "memory");                                \
+        SWHD_COUNT(SWHD_N_LOOP);                                              \
         if (__builtin_expect(c->preempt, 0)) swhd_loop_poll(c);               \
     } while (0)
 
@@ -101,6 +159,7 @@ static __attribute__((noinline, cold, unused)) void swhd_cold_here(void) { __asm
     } while (0)
 #define PPC_LOOP_GQR0(leave) do {                                             \
         __asm__ __volatile__("" ::: "memory");                                \
+        SWHD_COUNT(SWHD_N_LOOP);                                              \
         if (__builtin_expect(c->preempt, 0)) {                                \
             swhd_loop_poll(c);                                                \
             if (!PPC_GQR0_PLAIN(c)) { swhd_cold_here(); leave; }              \

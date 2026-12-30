@@ -55,6 +55,15 @@ int main(void) {
     }
   // each entry's run pointer: a distinct fake value (never called), so the lookup's answer names the entry
   for (int i = 0; i < COUNT; i++) table_[i].run = (PpcFunc)(uintptr_t)(0x1000 + 16 * i);
+#ifdef WII_SWHD_FIND_PAIRS
+  // (kirbyicache) pairs keep a function as its offset from swhd_pair_anchor: near ones (both signs), and every 13th
+  // more than 32 bits away (never kept, still found). Address 0 (not a function) looked up while every slot is empty.
+  CHECK(swhd_find(0) == 0, "address 0 found in an empty table");
+  for (int i = 0; i < COUNT; i++) {
+    uintptr_t near = (uintptr_t)swhd_pair_anchor + (uintptr_t)(intptr_t)(16 * (i - COUNT / 2) + 8);
+    table_[i].run = (PpcFunc)(i % 13 == 5 ? near + ((uintptr_t)1 << 33) : near);
+  }
+#endif
   unsigned seed = 12345, looked = 0;
   for (int round = 0; round < 200000; round++) {
     seed = seed * 1103515245u + 12345u;
@@ -66,7 +75,22 @@ int main(void) {
     CHECK(got == want, "address %08x: %p, the table says %p", a, (void*)got, (void*)want);
     looked++;
   }
-#ifdef WII_SWHD_FIND_CACHE
+#ifdef WII_SWHD_FIND_PAIRS
+  int used = 0;
+  for (unsigned i = 0; i < SWHD_FIND_SLOTS; i++) used += swhd_find_pair[i] != 0;
+  printf("cache hits possible: %d pair slots in use; ", used);
+  CHECK(used > 1000, "only %d slots used", used);
+  CHECK(swhd_find(0) == 0, "address 0 found");
+#ifdef WII_SWHD_COUNT
+  // a second lookup of a kept function is a hit: no search
+  for (int i = 0; i < COUNT; i++) {
+    if (i % 13 == 5) continue;
+    swhd_find(table_[i].address);
+    unsigned long searched = swhd_n[SWHD_N_FIND_SEARCH];
+    CHECK(swhd_find(table_[i].address) == table_[i].run && swhd_n[SWHD_N_FIND_SEARCH] == searched, "entry %d searched again", i);
+  }
+#endif
+#elif defined(WII_SWHD_FIND_CACHE)
   int used = 0;
   for (unsigned i = 0; i < SWHD_FIND_SLOTS; i++) used += swhd_find_slot[i] != 0;
   printf("cache hits possible: %d slots in use; ", used);

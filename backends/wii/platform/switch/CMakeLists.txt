@@ -42,6 +42,11 @@ option(NX_WII_SWHD_MEM_INLINE "SWHD code: guest memory accessors always inline" 
 # guest memory and the register file as emit.py's code leaves them (swhd_ppc.h PPC_WB_SAVED).
 option(NX_WII_SWHD_WB_SAVED "SWHD code: write registers held in locals back before calls" OFF)
 option(NX_WII_SWHD_FIND_CACHE "SWHD code: a lookup table in front of the function search on site-cache misses" OFF)
+# NX_WII_SWHD_ICACHE=N (2..8, kirbyicache): an indirect call / jump site remembers its last N targets, not one
+# (recomp/runtime/swhd/swhd_ppc.h WII_SWHD_ICACHE). NX_WII_SWHD_FIND_PAIRS: the lookup table holds address and function
+# in one word a slot (one load a hit; used in place of NX_WII_SWHD_FIND_CACHE). Both off by default.
+set(NX_WII_SWHD_ICACHE "" CACHE STRING "SWHD code: targets remembered per indirect call / jump site (2..8; empty = one)")
+option(NX_WII_SWHD_FIND_PAIRS "SWHD code: the site-miss lookup table holds address + function together" OFF)
 # NX_WII_HOT_ORDER=<file>: ld --section-ordering-file (hot functions together, first in .text: tools/wii_hot_order.py
 # writes it from a sampler profile); NX_WII_HOT_ALIGN=64 aligns the title's functions (-falign-functions).
 set(NX_WII_HOT_ORDER "" CACHE FILEPATH "a section ordering file for the link (tools/wii_hot_order.py)")
@@ -60,7 +65,7 @@ if(NX_WII_BASE_REG)
     list(APPEND NX_WII_SPEED_FLAGS -ffixed-x28)
 endif()
 message(STATUS "switch: speed options hidden=${NX_WII_HIDDEN} base_reg=${NX_WII_BASE_REG} mem_inline=${NX_WII_SWHD_MEM_INLINE} "
-               "find_cache=${NX_WII_SWHD_FIND_CACHE} wb_saved=${NX_WII_SWHD_WB_SAVED} hot_order=${NX_WII_HOT_ORDER} hot_align=${NX_WII_HOT_ALIGN} "
+               "find_cache=${NX_WII_SWHD_FIND_CACHE} icache=${NX_WII_SWHD_ICACHE} find_pairs=${NX_WII_SWHD_FIND_PAIRS} wb_saved=${NX_WII_SWHD_WB_SAVED} hot_order=${NX_WII_HOT_ORDER} hot_align=${NX_WII_HOT_ALIGN} "
                "cpu_layout_yoshi=${NX_WII_CPU_LAYOUT_YOSHI}")
 
 # ---- the runtime ----
@@ -160,6 +165,12 @@ if(NX_WII_GENERATED)
     endif()
     if(NX_WII_SWHD_WB_SAVED)
         target_compile_definitions(wii_title_nx PRIVATE WII_SWHD_WB_SAVED)
+    endif()
+    if(NX_WII_SWHD_ICACHE)
+        target_compile_definitions(wii_title_nx PRIVATE WII_SWHD_ICACHE=${NX_WII_SWHD_ICACHE})
+    endif()
+    if(NX_WII_SWHD_FIND_PAIRS)
+        target_compile_definitions(wii_title_nx PRIVATE WII_SWHD_FIND_PAIRS)
     endif()
     if(NX_WII_HOT_ALIGN)
         target_compile_options(wii_title_nx PRIVATE -falign-functions=${NX_WII_HOT_ALIGN})

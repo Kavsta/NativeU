@@ -137,6 +137,20 @@ static const Case* case_at(uint32_t a) {  // cases are in address order
   }
   return 0;
 }
+#ifdef WII_SWHD_ICACHE
+// (kirbyicache) an N-entry site's out-of-line side, as the title has it (swhd/swhd_icache.h), over the cases: a
+// target that is not a case escapes. SWHD_ICACHE_HEADER: a test's changed copy of the header.
+static PpcFunc swhd_find(uint32_t a) {
+  const Case* k = case_at(a);
+  return k ? SIDE(k) : 0;
+}
+static void swhd_runtime_jump(Cpu* c) { (void)c; siglongjmp(escape, 2); }
+#ifdef SWHD_ICACHE_HEADER
+#include SWHD_ICACHE_HEADER
+#else
+#include "swhd/swhd_icache.h"
+#endif
+#endif
 
 #ifdef SWHD_ON_OFF
 static PpcFunc off_side(const Case* k) { return off_functions[k - cases]; }
