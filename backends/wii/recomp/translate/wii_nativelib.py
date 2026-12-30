@@ -264,28 +264,29 @@ ROWS += [
 
 # kirbyyarnnative: a game engine's planar cubic B-spline point (runtime/swhd/wii_nativelib.h "batch spline1"). Not SDK
 # code: the title whose profile names it has it. The four basis functions it calls are parts (their shapes; a body stands
-# in for all four), and so are its three 2-vector helpers; the two callees of its weights-word path are reached only
-# where the body hands the call back to the game's code (cold). Params: the small-data displacement of every 0.0 and
+# in for all four), and so are its three 2-vector helpers and the unpacker of a filled weights word; the packer (an
+# unfilled word) is reached only where the body hands the call back to the game's code (cold). Params: the unpacker's
+# five small-data places, and the small-data displacement of every 0.0 and
 # every 1.0 load of each basis function (the lists: which of a function's loads are which; they must agree, and the
 # body asks that the four functions use one 0.0 and one 1.0).
 _BS_ZERO = ((0, 21, 41, 62, 82, 101, 121, 142, 162, 183, 203, 222, 242, 261), (0, 21, 41, 62, 82, 101, 121, 143, 163, 185, 205, 224, 244, 263),
             (0, 22, 42, 64, 84, 103, 123, 145, 165, 186, 206, 225, 245, 264), (0, 22, 42, 63, 83, 102, 122, 143, 163, 184, 204, 223, 243, 262))
 _BS_ONE = ((164,), (43, 123, 165), (1, 44, 125), (1,))
-_BS_CALLS = (30, 35, 40, 45)  # the bl to each basis function
+_BS_CALLS = (30, 35, 40, 45)  # the bl to each basis function (25: the unpacker; 53, the packer: only the game's code goes there)
 ROWS += [
     # -- batch spline1
     Row("bspline2_eval", 102, 0x7C90F8E3, batch="spline1",
-        calls={**{w: "bspline_basis%d" % k for k, w in enumerate(_BS_CALLS)}, 60: "vec2_scale", 66: "vec2_scale",
+        calls={**{w: "bspline_basis%d" % k for k, w in enumerate(_BS_CALLS)}, 25: "bspline_unpack", 60: "vec2_scale", 66: "vec2_scale",
                72: "vec2_scale", 78: "vec2_scale", 82: "vec2_add", 86: "vec2_add", 90: "vec2_add", 93: "vec2_copy"},
-        cold=(25, 53),
+        cold=(53,),
         params={**{"z%d" % k: ("in", w, ("sda",) + _BS_ZERO[k]) for k, w in enumerate(_BS_CALLS)},
-                **{"o%d" % k: ("in", w, ("sda",) + _BS_ONE[k]) for k, w in enumerate(_BS_CALLS)}},
+                **{"o%d" % k: ("in", w, ("sda",) + _BS_ONE[k]) for k, w in enumerate(_BS_CALLS)},
+                # the unpacker of a filled weights word: its 2^52 double, the two scales, its 1.0 and 0.0
+                **{name: ("in", 25, ("sda", i)) for name, i in (("um", 6), ("ua", 8), ("ub", 12), ("uo", 14), ("uz", 19))}},
         body="""\
-    if (__builtin_expect(wii_nl_bs_check, 0)) {
-        static const int32_t k[8] = {%(z0)s, %(o0)s, %(z1)s, %(o1)s, %(z2)s, %(o2)s, %(z3)s, %(o3)s};
-        nl_bspline2_checked(c, k, %(game)s); return;
-    }
-    if (__builtin_expect(!nl_bspline2_eval(c, %(z0)s, %(o0)s, %(z1)s, %(o1)s, %(z2)s, %(o2)s, %(z3)s, %(o3)s), 0)) {
+    static const int32_t k[13] = {%(z0)s, %(o0)s, %(z1)s, %(o1)s, %(z2)s, %(o2)s, %(z3)s, %(o3)s, %(um)s, %(ua)s, %(ub)s, %(uo)s, %(uz)s};
+    if (__builtin_expect(wii_nl_bs_check, 0)) { nl_bspline2_checked(c, k, %(game)s); return; }
+    if (__builtin_expect(!nl_bspline2_eval(c, %(z0)s, %(o0)s, %(z1)s, %(o1)s, %(z2)s, %(o2)s, %(z3)s, %(o3)s, k + 8), 0)) {
         NL_FALLBACK(%(id)s); %(game)s(c); return;
     }
 """, note="a planar cubic B-spline point: four basis values (Cox - de Boor, written out) times four control points"),
@@ -325,6 +326,9 @@ PARTS = {p.name: p for p in [
     Part("bspline_basis1", 285, 0x2534310C),
     Part("bspline_basis2", 286, 0x03903706),
     Part("bspline_basis3", 284, 0xC0428DF4),
+    # the unpacker of a weights word: its exact words (the shape leaves the lis of the int-to-double word out; the
+    # words tie it to this build's small-data places: another build of the engine is another part)
+    Part("bspline_unpack", 39, 0x8216BC89, exact=0x2B1A8924),
     Part("vec2_scale", 7, 0xFBE10348, exact=0xFBE10348),
     Part("vec2_add", 9, 0xD28736B3, exact=0xD28736B3),
     Part("vec2_copy", 5, 0x86511687, exact=0x86511687),

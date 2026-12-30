@@ -613,11 +613,13 @@ class SplineRows(unittest.TestCase):
     AT, SAVE, REST, COLD = 0x80050000, 0x80058000, 0x80058100, 0x80058200
     BASIS = [0x80051000, 0x80052000, 0x80053000, 0x80054000]
     VEC = {"vec2_scale": 0x80055000, "vec2_add": 0x80055100, "vec2_copy": 0x80055200}
+    UNPACK = 0x80056000
     Z, O = -0x7FCC, -0x7FD8
+    UM, UA, UB = -0x7F70, -0x7EF4, -0x7EF0  # the unpacker's 2^52 double and two scales
 
     def setUp(self):
         self.row = r = nl.BY_NAME["bspline2_eval"]
-        parts = [nl.PARTS["bspline_basis%d" % k] for k in range(4)] + [nl.PARTS[n] for n in self.VEC]
+        parts = [nl.PARTS["bspline_basis%d" % k] for k in range(4)] + [nl.PARTS[n] for n in self.VEC] + [nl.PARTS["bspline_unpack"]]
         self.saved = [(x, x.crc, getattr(x, "exact", None)) for x in [r] + parts]
         self.mem = Memory((self.SAVE, [stw(k, 11, -4 * (32 - k)) for k in range(25, 32)] + [BLR]),
                           (self.REST, [lwz(k, 11, -4 * (32 - k)) for k in range(25, 32)] + [BLR]))
@@ -637,13 +639,20 @@ class SplineRows(unittest.TestCase):
             w = [0xC0030000 | i for i in range(part.words - 1)] + [BLR]
             part.crc, part.exact = nl.shape(w, at)[1], nl.raw_crc(w)
             self.mem.put(at, w)
+        part = nl.PARTS["bspline_unpack"]  # made-up words with the five small-data loads where the row's params look
+        w = [0xD0040000 | i for i in range(part.words - 1)] + [BLR]
+        for i, d in ((6, self.UM), (8, self.UA), (12, self.UB), (14, self.O), (19, self.Z)):
+            w[i] = lfs(3, 2, d)
+        part.crc, part.exact = nl.shape(w, self.UNPACK)[1], nl.raw_crc(w)
+        self.unpack = w
+        self.mem.put(self.UNPACK, w)
         w = [ADD] * (r.words - 1) + [BLR]
         for i, name in r.calls.items():
-            to = self.BASIS[int(name[-1])] if name.startswith("bspline_basis") else self.VEC[name]
+            to = self.BASIS[int(name[-1])] if name.startswith("bspline_basis") else self.UNPACK if name == "bspline_unpack" else self.VEC[name]
             w[i] = bl(self.AT + 4 * i, to)
         w[6], w[97] = bl(self.AT + 24, self.SAVE), bl(self.AT + 4 * 97, self.REST)
         for i in r.cold:
-            w[i] = bl(self.AT + 4 * i, self.COLD)  # the weights-word path's callees: nobody checks them (nothing there)
+            w[i] = bl(self.AT + 4 * i, self.COLD)  # the packer of an unfilled weights word: nobody checks it (nothing there)
         r.crc = nl.shape(w, self.AT)[1]
         self.words = w
         self.mem.put(self.AT, w)
@@ -663,8 +672,9 @@ class SplineRows(unittest.TestCase):
         r = self.row
         self.assertEqual([x.name for x in nl.ROWS if x.batch == "spline1"], ["bspline2_eval"])
         self.assertEqual(nl.ROWS[-1].name, "bspline2_eval")  # appended: the ids before it stay
-        self.assertEqual(sorted(r.calls), [30, 35, 40, 45, 60, 66, 72, 78, 82, 86, 90, 93])
-        self.assertEqual(r.cold, (25, 53))
+        self.assertEqual(sorted(r.calls), [25, 30, 35, 40, 45, 60, 66, 72, 78, 82, 86, 90, 93])
+        self.assertEqual(r.calls[25], "bspline_unpack")
+        self.assertEqual(r.cold, (53,))
         self.assertGreaterEqual(r.words, nl.MIN_WORDS)
         self.assertNotIn("bspline2_eval", nl.configure(True, {}))  # off without its batch
         self.assertIn("bspline2_eval", nl.configure(True, {"WII_RECOMP_NATIVELIB_BATCH": "spline1"}))
@@ -682,9 +692,10 @@ class SplineRows(unittest.TestCase):
         new = self.place()
         self.assertIsNotNone(new)
         args = ", ".join(["%d, %d" % (self.Z, self.O)] * 4)
-        self.assertIn("if (__builtin_expect(!nl_bspline2_eval(c, %s), 0)) {\n        NL_FALLBACK(%d); s_%08X_game(c); return;"
+        self.assertIn("if (__builtin_expect(!nl_bspline2_eval(c, %s, k + 8), 0)) {\n        NL_FALLBACK(%d); s_%08X_game(c); return;"
                       % (args, nl.ROW_ID["bspline2_eval"], self.AT), new)
-        self.assertIn("static const int32_t k[8] = {%s};\n        nl_bspline2_checked(c, k, s_%08X_game); return;" % (args, self.AT), new)
+        self.assertIn("static const int32_t k[13] = {%s, %d, %d, %d, %d, %d};\n    if (__builtin_expect(wii_nl_bs_check, 0)) { nl_bspline2_checked(c, k, s_%08X_game); return; }"
+                      % (args, self.UM, self.UA, self.UB, self.O, self.Z, self.AT), new)
         self.assertLess(new.index("wii_nl_state[%d]" % nl.ROW_ID["bspline2_eval"]), new.index("wii_nl_bs_check"))  # the row's word first
 
     def test_each_basis_function_passes_its_own_constants(self):
@@ -694,8 +705,24 @@ class SplineRows(unittest.TestCase):
             w[i] = lfs(2, 2, self.O - 4)
         self.mem.put(self.BASIS[2], w)
         new = self.place()
-        self.assertIn("nl_bspline2_eval(c, %d, %d, %d, %d, %d, %d, %d, %d)" % (self.Z, self.O, self.Z, self.O, self.Z, self.O - 4, self.Z, self.O), new)
-        self.assertIn("k[8] = {%d, %d, %d, %d, %d, %d, %d, %d}" % (self.Z, self.O, self.Z, self.O, self.Z, self.O - 4, self.Z, self.O), new)  # the check word's too
+        self.assertIn("nl_bspline2_eval(c, %d, %d, %d, %d, %d, %d, %d, %d, k + 8)" % (self.Z, self.O, self.Z, self.O, self.Z, self.O - 4, self.Z, self.O), new)
+        self.assertIn("k[13] = {%d, %d, %d, %d, %d, %d, %d, %d, " % (self.Z, self.O, self.Z, self.O, self.Z, self.O - 4, self.Z, self.O), new)  # the check word's too
+
+    def test_the_unpacker_passes_its_own_constants_and_must_be_the_part(self):
+        w = list(self.unpack)
+        w[8] = lfs(3, 2, self.UA - 8)  # another scale place: other words, so the exact part does not match
+        mem = Memory(*[(a, [x]) for a, x in self.mem.words.items()])
+        mem.put(self.UNPACK, w)
+        self.assertIsNone(self.place(mem))
+        part = nl.PARTS["bspline_unpack"]
+        part.exact = nl.raw_crc(w)  # that build's part: its place is passed
+        new = self.place(mem)
+        self.assertIn("%d, %d, %d, %d, %d};" % (self.UM, self.UA - 8, self.UB, self.O, self.Z), new)
+        mem = Memory(*[(a, [x]) for a, x in self.mem.words.items()])
+        other = list(self.words)
+        other[25] = bl(self.AT + 100, self.COLD)  # the unpacker's call to somewhere else
+        mem.put(self.AT, other)
+        self.assertIsNone(nl.transform(text_of(self.AT, other), mem))
 
     def test_loads_that_disagree_inside_a_function_are_not_placed(self):
         for k, lists in ((0, nl._BS_ZERO), (1, nl._BS_ONE), (3, nl._BS_ZERO)):
@@ -1021,12 +1048,40 @@ class Runtime(unittest.TestCase):
         ("r3 = k3 - tf;", "r3 = k2 - tf;"),
         ("q2m1 = nl_bs_recip(k2 - km1)", "q2m1 = nl_bs_recip(k2 - k0)"),
         ("const float n2c = nl_bs_term(zero, n1b, l0, q20);", "const float n2c = nl_bs_term(zero, n1b, l0, q10);"),
-        ("const float w0 = nl_bs_term(zero, n2a, r1, q1m2);", "const float w0 = nl_bs_term(zero, n2a, r2d, q1m2);"),
+        ("    w0 = nl_bs_term(zero, n2a, r1, q1m2);", "    w0 = nl_bs_term(zero, n2a, r2d, q1m2);"),
+        # a filled weights word
+        ("const uint32_t ia = word >> 22,", "const uint32_t ia = word >> 21,"),
+        ("ib = (word >> 11) & 0x7ffu,", "ib = (word >> 10) & 0x7ffu,"),
+        ("ic = word & 0x7ffu;", "ic = word & 0x3ffu;"),
+        ("w1 = kb * (float)ib;", "w1 = ka * (float)ib;"),
+        ("w0 = ka * (float)ia;", "w0 = kb * (float)ia;"),
+        ("const float sum = w2 + (w0 + w1);", "const float sum = (w2 + w0) + w1;"),
+        ("        w3 = one - sum;", "        w3 = sum - one;"),
+        ("        if (w3 < zero) w3 = zero;\n", ""),
+        ("        if (word == 0xFFFFFFFFu) return 0; ", "        "),
+        ("if (nl_rd32(B, km) != 0x43300000u || nl_rd32(B, km + 4) != 0) return 0;", "if (nl_rd32(B, km) != 0x43300000u) return 0;"),
+        ("if (nl_rd32(B, km) != 0x43300000u || nl_rd32(B, km + 4) != 0) return 0;", "if (nl_rd32(B, km + 4) != 0) return 0;"),
+        ("        if (u[3] != o0 || u[4] != z0) return 0;", "        if (u[4] != z0) return 0;"),
+        ("        if (u[3] != o0 || u[4] != z0) return 0;", "        if (u[3] != o0) return 0;"),
+        ("if (!nl_range_ok(lo, 0xA8) || !nl_range_ok(wp, 4) || ", "if (!nl_range_ok(lo, 0xA8) || "),
+        ("if (!nl_apart(lo, 0xA8, wp, 4) || ", "if (!nl_apart(fr, 0x88, wp, 4) || "),
+        ("if (!nl_apart(lo, 0xA8, wp, 4) || ", "if (!nl_apart(lo, 0xA4, wp, 4) || "),
+        ("!nl_apart(lo, 0xA8, km, 8) || ", "!nl_apart(lo, 0xA8, km, 4) || "),
+        ("!nl_apart(lo, 0xA8, kaa, 4) || ", ""),
+        (" || !nl_apart(lo, 0xA8, kba, 4)) return 0;", ") return 0;"),
+        ("if (!nl_apart(lo, 0x20, curve + 4, 8) || ", "if ("),
+        ("!nl_apart(lo, 0x20, out, 8) || ", ""),
+        ("!nl_apart(lo, 0x20, NL_BS_SDA(z0), 4) ||\n            !nl_apart(lo, 0x20, NL_BS_SDA(o0), 4)) return 0;", "!nl_apart(lo, 0x20, NL_BS_SDA(o0), 4)) return 0;"),
+        (" ||\n            !nl_apart(lo, 0x20, NL_BS_SDA(o0), 4)) return 0;", ") return 0;"),
+        ("    if (wp && !nl_apart(fr - 0x20u, 0x20, cp, 68)) return 0;\n", ""),
+        ("    if (wp && !nl_apart(fr - 0x20u, 0x20, cp, 68)) return 0;\n", "    if (wp && !nl_apart(fr - 0x20u, 0x20, cp, 64)) return 0;\n"),
+        ("        nl_bs_st(pf - 0x20, fr);\n", ""),
+        ("nl_bs_st(pf - 0x14, ia);", "nl_bs_st(pf - 0x14, ib);"),
+        ("nl_bs_st(pf - 0x08, 0x43300000u); nl_bs_st(pf - 0x04, ic);", "nl_bs_st(pf - 0x04, ic);"),
         ("const float s3x = s2x + a3x,", "const float s3x = s1x + (a2x + a3x),"),
         ("nl_bs_ld(pc + 64) * w3;", "nl_bs_ld(pc + 68) * w3;"),
         ("(span - 3u) * 20u;", "(span - 3u) * 16u;"),
         ("((span - 2u) << 2);", "((span - 1u) << 2);"),
-        ("if (c->r[5] != 0 || ", "if ("),
         ("f64_as_u64((double)tf) != f64_as_u64(t) || ", ""),
         ("span - 3u > 0x00FFFFFFu || ", ""),
         ("span - 3u > 0x00FFFFFFu || ", "span - 3u > 0x00FFFFFEu || "),
@@ -1057,7 +1112,7 @@ class Runtime(unittest.TestCase):
         ("|| o0 != o1 || o0 != o2 || o0 != o3 || z0 == o0) return 0;", "|| o0 != o1 || o0 != o3 || z0 == o0) return 0;"),
         # (z0 == o0 dropped is no mutant: one place cannot hold both 0.0 and 1.0, the constants' own check refuses)
         ("    if (!nl_bs_nearest()) return 0;\n", ""),
-        ("const int took = nl_bspline2_eval(c, k[0], k[1], k[2], k[3], k[4], k[5], k[6], k[7]);\n        tr = nl_bs_ticks() - at;\n        if (!took) { game(c);", "const int took = nl_bspline2_eval(c, k[0], k[1], k[0], k[1], k[0], k[1], k[0], k[1]);\n        tr = nl_bs_ticks() - at;\n        if (!took) { game(c);"),
+        ("const int took = nl_bspline2_eval(c, k[0], k[1], k[2], k[3], k[4], k[5], k[6], k[7], k + 8);\n        tr = nl_bs_ticks() - at;\n        if (!took) { game(c);", "const int took = nl_bspline2_eval(c, k[0], k[1], k[0], k[1], k[0], k[1], k[0], k[1], k + 8);\n        tr = nl_bs_ticks() - at;\n        if (!took) { game(c);"),
         ("if (__builtin_expect(nl_bs_bad(s3x) | nl_bs_bad(s3y), 0)) return 0;", "if (__builtin_expect(nl_bs_bad(s3x), 0)) return 0;"),
         ("    NL_BSPLINE_HIT();\n", ""),
         ("nl_bs_st(pf + 0x84, c->lr);", "nl_bs_st(pf + 0x80, c->lr);"),
@@ -1069,15 +1124,18 @@ class Runtime(unittest.TestCase):
         ("c->p[31] = single_to_double(f31b);", ""),
         ("c->r[11] = fr + 0x70u;", "c->r[11] = fr + 0x74u;"),
         # the check word
-        ("    if (c->preempt || !nl_range_ok(fr, 0x88) || !nl_range_ok(out, 8)) { game(c);", "    if (!nl_range_ok(fr, 0x88) || !nl_range_ok(out, 8)) { game(c);"),
-        ("        nl_bs_put(c, &after); memcpy(pf, f1, 0x88); memcpy(po, o1, 8);", "        memcpy(pf, f1, 0x88); memcpy(po, o1, 8);"),
-        ("        nl_bs_put(c, &after); memcpy(pf, f1, 0x88); memcpy(po, o1, 8);", "        nl_bs_put(c, &after); memcpy(pf, f1, 0x88);"),
-        ("        nl_bs_put(c, &in); memcpy(po, o0, 8); memcpy(pf, f0, 0x88);\n        at = nl_bs_ticks();\n        game(c);", "        memcpy(po, o0, 8); memcpy(pf, f0, 0x88);\n        at = nl_bs_ticks();\n        game(c);"),
-        ("    memcpy(s->mem, pf, 0x88); memcpy(s->mem + 0x88, po, 8);", "    memcpy(s->mem, pf, 0x88);"),
-        ("    memcpy(s->mem, pf, 0x88); memcpy(s->mem + 0x88, po, 8);", "    memcpy(s->mem, pf + 0x10, 0x78); memcpy(s->mem + 0x88, po, 8);"),
+        ("    if (c->preempt || !nl_range_ok(fr, 0xA8) || !nl_range_ok(out, 8)) { game(c);", "    if (!nl_range_ok(fr, 0xA8) || !nl_range_ok(out, 8)) { game(c);"),
+        ("        nl_bs_put(c, &after); memcpy(pf, f1, 0xA8); memcpy(po, o1, 8);", "        memcpy(pf, f1, 0xA8); memcpy(po, o1, 8);"),
+        ("        nl_bs_put(c, &after); memcpy(pf, f1, 0xA8); memcpy(po, o1, 8);", "        nl_bs_put(c, &after); memcpy(pf, f1, 0xA8);"),
+        ("        nl_bs_put(c, &in); memcpy(po, o0, 8); memcpy(pf, f0, 0xA8);\n        at = nl_bs_ticks();\n        game(c);", "        memcpy(po, o0, 8); memcpy(pf, f0, 0xA8);\n        at = nl_bs_ticks();\n        game(c);"),
+        ("    memcpy(s->mem, pf, 0xA8); memcpy(s->mem + 0xA8, po, 8);", "    memcpy(s->mem, pf, 0xA8);"),
+        ("    memcpy(s->mem, pf, 0xA8); memcpy(s->mem + 0xA8, po, 8);", "    memcpy(s->mem, pf + 0x30, 0x78); memcpy(s->mem + 0xA8, po, 8);"),
+        ("    memcpy(s->mem, pf, 0xA8); memcpy(s->mem + 0xA8, po, 8);", "    memcpy(s->mem, pf + 0x20, 0x88); memcpy(s->mem + 0xA8, po, 8);"),
         ("s->f[0] = c->f[1]; s->p[0] = c->p[1]; s->f[1] = c->f[2]; s->p[1] = c->p[2];", "s->f[0] = c->f[1]; s->p[0] = c->p[1]; s->f[1] = c->f[2];"),
         ("for (int i = 0; i < 19; i++) s->r[4 + i] = c->r[13 + i];", "for (int i = 0; i < 18; i++) s->r[4 + i] = c->r[13 + i];"),
         ("wii_nl_bs_note(regs ? 1 : bytes ? 2 : 0, tg, tr, span, t);", "wii_nl_bs_note(0, tg, tr, span, t);"),
+        ("    if (wp && !filled) { game(c); wii_nl_bs_note(3, 0, 0, span, t); return; }\n", ""),
+        ("static inline int nl_bs_polled(unsigned long before) { return swhd_polls != before; }", "static inline int nl_bs_polled(unsigned long before) { (void)before; return 0; }"),
     ]
 
     def test_spline_mutants(self):

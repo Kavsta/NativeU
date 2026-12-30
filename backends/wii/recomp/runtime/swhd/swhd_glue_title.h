@@ -84,8 +84,9 @@ static PpcFunc swhd_find(uint32_t address) {
 
 // Interrupts: the runtime's poll, with the condition register where its code (and the game's handlers, entered
 // through f_x) expect it.
-// Polls answered (cpu.preempt seen set), for the ticker's activity line.
-static unsigned long swhd_polls;
+// Polls answered (cpu.preempt seen set), for the ticker's activity line (and wii_nativelib.h's check word: a run of
+// the game's code with a poll inside is not compared).
+unsigned long swhd_polls;
 // NX_WII_TICK_DEADLINE=1 (run time; default off): the ticker sets cpu.preempt only when the runtime has something
 // due (interrupts.c, "The deadline ticker"), not at every tick. Set before the ticker starts, never after.
 static int swhd_tick_deadline;

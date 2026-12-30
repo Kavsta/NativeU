@@ -136,7 +136,8 @@ void wii_nl_fallback(int row) { fallbacks[row]++; }
 
 // WII_NATIVE_BSPLINE_CHECK=1 (swhd/wii_nativelib.h nl_bspline2_checked): the counts and the two ways' times. Times
 // over 4096 ticks (an interrupt or another thread ran inside the call) are counted apart, not summed.
-static unsigned long long bs_n[5], bs_timed, bs_long, bs_game_ticks, bs_row_ticks;
+unsigned long swhd_polls __attribute__((weak));  // the glue's count of polls answered, where there is a glue
+static unsigned long long bs_n[5], bs_timed, bs_long, bs_game_ticks, bs_row_ticks, bs_interrupted;
 void wii_nl_bs_counts(unsigned long long out[8]) {
   for (int i = 0; i < 5; i++) out[i] = bs_n[i];
   out[5] = bs_timed; out[6] = bs_game_ticks; out[7] = bs_row_ticks;
@@ -147,14 +148,20 @@ static void bs_report(void) {
   uint64_t f; __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f)); hz = (double)f;
 #endif
   const double k = hz > 0 && bs_timed ? 1e9 / hz / (double)bs_timed : 0;
-  fprintf(stderr, "[native] bspline check: alike %llu, registers differ %llu, memory differs %llu, handed back %llu, not checked %llu; "
+  fprintf(stderr, "[native] bspline check: alike %llu, registers differ %llu, memory differs %llu, handed back %llu, not checked %llu (interrupted %llu); "
           "timed %llu (long %llu): game's code %.1f ns/call, body %.1f ns/call\n",
-          bs_n[0], bs_n[1], bs_n[2], bs_n[3], bs_n[4], bs_timed, bs_long, (double)bs_game_ticks * k, (double)bs_row_ticks * k);
+          bs_n[0], bs_n[1], bs_n[2], bs_n[3], bs_n[4], bs_interrupted, bs_timed, bs_long, (double)bs_game_ticks * k, (double)bs_row_ticks * k);
+}
+void wii_nl_bs_detail(int where, uint32_t game, uint32_t body, uint32_t word) {
+  static int shown;
+  if (shown++ < 12) fprintf(stderr, "[native] bspline check: differs at %s %d: game's code %08X, body %08X (weights word %08X)\n",
+                            where < 0x1000 ? "compared word" : "byte", where < 0x1000 ? where : where - 0x1000, game, body, word);
 }
 void wii_nl_bs_note(int what, uint64_t game_ticks, uint64_t row_ticks, uint32_t span, double t) {
   static int first = 1;
   if (first) { first = 0; atexit(bs_report); }
-  if (what < 0 || what > 4) return;
+  if (what < 0 || what > 5) return;
+  if (what == 5) bs_interrupted++, what = 4;  // an interrupt inside the game's code's run: not compared
   bs_n[what]++;
   if (what == 1 || what == 2) {
     if (bs_n[1] + bs_n[2] <= 5) fprintf(stderr, "[native] bspline check: %s (span %u, t %a)\n", what == 1 ? "registers differ" : "memory differs", span, t);

@@ -40,7 +40,8 @@ builds' flags (-O2 -ffp-contract=off ...), and runs both from the same random st
   ctr, ca, lr, r0 in a function with a frame; r5-r12 are its locals, a caller cannot see them);
 - axfx_delay_kernel: as the reverb's, integers; every register too.
 
-- bspline2_eval (batch spline1, a title's own spline point with its four basis functions): curves with rising knots
+- bspline2_eval (batch spline1, a title's own spline point with its four basis functions, and its unpacker of a
+  filled weights word in half the rounds: any word, the unpacker's constants proper or not): curves with rising knots
   (equal neighbours, any float among them), t in the span, on its ends, anywhere, or a double that is no float, the
   two small-data constants other than 0.0 / 1.0, GQR0 quantised, out over the inputs, and inputs / out / constants
   at every edge of the callee's frame; **with and without flush-to-zero** (FPCR, AArch64), as the body works in float
@@ -216,6 +217,8 @@ void wii_nl_hit(int row) { hits[row]++; }
 void wii_nl_fallback(int row) { falls[row]++; }
 volatile unsigned char wii_nl_bs_check;  /* (the check word: off here; test_wii_nativelib.c has it) */
 void wii_nl_bs_note(int what, uint64_t g, uint64_t r, uint32_t span, double t) { (void)what; (void)g; (void)r; (void)span; (void)t; }
+void wii_nl_bs_detail(int where, uint32_t g, uint32_t b, uint32_t w) { (void)where; (void)g; (void)b; (void)w; }
+unsigned long swhd_polls;
 
 #define ARENA 0x80000000u  /* from 0: a state read from the hardware (zeros) writes near address 0 */
 #define ASIZE 0x200000u
@@ -634,10 +637,11 @@ static void prep_delay(Cpu* c) {
 /* kind 30 (kirbyyarnnative), bspline2_eval: a curve header, its knots and control rows, out and t. Mostly a proper
  * span (knots rising, t inside), then every awkward kind: knots equal or any float, t anywhere or not a float, the
  * constants other than 0.0 / 1.0, a quantised GQR0, out over the inputs (taken), out / knots / rows / the constants
- * inside the callee's frame (handed back). Not here (the game's code would leave the arena: test_wii_nativelib.c has
- * the body's guards for them): a weights word (r5: the game's packed cache reads its tables), the header inside the
- * frame (its pointers overwritten), a span past the arrays. */
+ * inside the callee's frame (handed back); a filled weights word (the unpacker's path). Not here (the game's code
+ * would leave the arena: test_wii_nativelib.c has the body's guards for them): an unfilled weights word (the game's
+ * packer reads its tables), the header inside the function's frame (its pointers overwritten), a span past the arrays. */
 static int bs_mode;  /* this round's FPCR: 0 as it is, else rounding modes and flush-to-zero */
+static int bench_word;  /* --bench: 0 the basis functions' path, 1 a filled weights word */
 static void prep_spline(Cpu* c, size_t t) {
     memset(ppc_ptr(ARENA), 0, ASIZE);
     const int bench = apart;
@@ -645,7 +649,7 @@ static void prep_spline(Cpu* c, size_t t) {
     const uint32_t span = bench ? 7 : 3 + (uint32_t)rnd() % (n - 3);
     uint32_t curve = ST, knots = LINES + 0x100, rows = BUFS + 0x100, out = BUFS + 0x4000;
     const uint32_t frame = STACK - 0x80;
-    const int odd = bench || tame ? 99 : (int)(rnd() % 24);
+    const int odd = bench || tame ? 99 : (int)(rnd() % 30);
     if (odd == 0) knots = frame + 0x10 - 4 * (span - 2) + 4 * (uint32_t)(rnd() % 20);      /* the knots read inside the frame */
     if (odd == 1) rows = frame + 0x10 - 20 * (span - 3) + 4 * (uint32_t)(rnd() % 20);      /* the rows read inside the frame */
     if (odd == 2) out = frame + 4 * (uint32_t)(rnd() % 34);                                /* out inside the frame */
@@ -699,6 +703,32 @@ static void prep_spline(Cpu* c, size_t t) {
         w32(c->r[2] + d[0], 0); w32(c->r[2] + d[1], 0x3F800000u);
     }
     c->r[3] = curve; c->r[4] = span; c->r[5] = 0; c->r[6] = out;
+    /* the weights word, in half the rounds: filled (any bits but 0xFFFFFFFF: that one sends the game's code to its
+     * packer, whose callee reads tables this arena does not have), the unpacker's constants (2^52 as a double, the
+     * two scales: 1/1023 and 1/2047, now and then any float or another double), the word and the constants at the
+     * edges of the two frames */
+    w32(c->r[2] + d[2], 0x43300000u); w32(c->r[2] + d[2] + 4, 0);
+    w32(c->r[2] + d[3], !bench && !tame && rnd() % 20 == 0 ? rf() : 0x3A802008u);
+    w32(c->r[2] + d[4], !bench && !tame && rnd() % 20 == 0 ? rf() : 0x3A001002u);
+    if (!bench && !tame && rnd() % 40 == 0) w32(c->r[2] + d[2] + 4 * (uint32_t)(rnd() & 1), (uint32_t)rnd());
+    if (bench ? bench_word : (rnd() & 1)) {
+        uint32_t word = (uint32_t)rnd();
+        if (rnd() % 4 == 0) word = ((uint32_t)(rnd() % 300) << 22) | ((uint32_t)(rnd() % 700) << 11) | (uint32_t)(rnd() % 700);  /* a proper one: the sum near 1 */
+        if (rnd() % 16 == 0) word &= (uint32_t)rnd();
+        if (word == 0xFFFFFFFFu) word = 0;
+        c->r[5] = BUFS + 0x8000;
+        if (odd == 11) c->r[5] = frame - 0x28 + 4 * (uint32_t)(rnd() % 46);            /* the word by or in the frames */
+        if (odd == 12) c->r[6] = out = frame - 0x2C + 4 * (uint32_t)(rnd() % 14);      /* out by or in the unpacker's frame */
+        if (odd == 13) { rows = frame - 0x20 - 72 + 4 * (uint32_t)(rnd() % 12) - 20 * (span - 3); w32(curve + 4, rows);
+            for (uint32_t i = 0; i < 5 * n; i++) w32(rows + 4 * i, rf_finite()); }                 /* the rows by or in it */
+        if (odd == 15 || odd == 16) {                                                  /* a constant of the unpacker's by or in the frames */
+            const int which = 2 + (int)(rnd() % 3);
+            c->r[2] = frame - 0x28 + 4 * (uint32_t)(rnd() % 14) - (uint32_t)d[which];
+            w32(c->r[2] + d[0], 0); w32(c->r[2] + d[1], 0x3F800000u);
+            w32(c->r[2] + d[2], 0x43300000u); w32(c->r[2] + d[2] + 4, 0); w32(c->r[2] + d[3], 0x3A802008u); w32(c->r[2] + d[4], 0x3A001002u);
+        }
+        w32(c->r[5], word);
+    }
     c->spr[912] = !bench && !tame && rnd() % 40 == 0 ? 0x00040004u | ((uint32_t)rnd() & 0x3F003F00u) : 0;
     if (SDK_HW && !bench && !tame && rnd() % 50 == 0) c->r[6] = 0xCC008000u;
 }
@@ -895,7 +925,9 @@ int main(int argc, char** argv) {
                     double ns = ((b.tv_sec - a.tv_sec) * 1e9 + (b.tv_nsec - a.tv_nsec)) / n;
                     if (ns < best[k]) best[k] = ns;
                 }
-            printf("bench %s: game's translation %.1f ns/call, row %.1f ns/call (x%.2f)\n", T[t].row, best[0], best[1], best[0] / best[1]);
+            printf("bench %s%s: game's translation %.1f ns/call, row %.1f ns/call (x%.2f)\n", T[t].row, T[t].kind != 30 ? "" : bench_word ? " (a filled weights word)" : " (the basis functions)", best[0], best[1], best[0] / best[1]);
+            if (T[t].kind == 30 && !bench_word) { bench_word = 1; t--; continue; }
+            bench_word = 0;
             if (arms == 3) {
                 unsigned long h0 = f32_hits; Cpu x = c; wii_nl_ax_fx_fast = 1; T[t].host(&x); wii_nl_ax_fx_fast = 0;
                 printf("bench %s: row with WII_RECOMP_AX_FX_FAST=1 %.1f ns/call (x%.2f of the row)%s\n", T[t].row, best[2], best[1] / best[2],
@@ -1358,7 +1390,20 @@ SPLINE_MUTANTS = [(("bspline2_eval",) + m) for m in (
     ("const float q10 = nl_bs_recip(k1 - k0);", "const float q10 = nl_bs_recip(k1 - km1);"),
     ("const float n2a = nl_bs_term(zero, n1a, r1, q1m1);", "const float n2a = nl_bs_term(zero, n1a, r1, q10);"),
     ("nl_bs_term(nl_bs_term(zero, n2b, l1, q2m1), n2c, r3, q30)", "nl_bs_term(nl_bs_term(zero, n2c, r3, q30), n2b, l1, q2m1)"),  # right before left
-    ("const float w3 = nl_bs_term(zero, n2c, l0, q30);", "const float w3 = nl_bs_term(zero, n2c, l1, q30);"),
+    ("    w3 = nl_bs_term(zero, n2c, l0, q30);", "    w3 = nl_bs_term(zero, n2c, l1, q30);"),
+    # a filled weights word (the unpacker's path)
+    ("const uint32_t ia = word >> 22,", "const uint32_t ia = word >> 21,"),
+    ("ib = (word >> 11) & 0x7ffu,", "ib = (word >> 10) & 0x7ffu,"),
+    ("w1 = kb * (float)ib;", "w1 = ka * (float)ib;"),
+    ("const float sum = w2 + (w0 + w1);", "const float sum = (w2 + w0) + w1;"),                              # the sum's order
+    ("        w3 = one - sum;", "        w3 = sum - one;"),
+    ("        if (w3 < zero) w3 = zero;\n", ""),                                                             # a fourth weight below 0.0
+    ("        if (nl_rd32(B, km) != 0x43300000u || nl_rd32(B, km + 4) != 0) return 0;\n", ""),               # another int-to-double constant
+    ("if (!nl_apart(lo, 0xA8, wp, 4) || ", "if ("),                                                          # the word inside the function's frame
+    ("    if (wp && !nl_apart(fr - 0x20u, 0x20, cp, 68)) return 0;\n", ""),                                  # the rows inside the unpacker's frame
+    ("        nl_bs_st(pf - 0x20, fr);\n", ""),                                                              # the unpacker's frame
+    ("nl_bs_st(pf - 0x14, ia);", "nl_bs_st(pf - 0x14, ib);"),
+    ("nl_bs_st(pf - 0x08, 0x43300000u); nl_bs_st(pf - 0x04, ic);", "nl_bs_st(pf - 0x04, ic);"),
     ("const float s3x = s2x + a3x,", "const float s3x = s1x + (a2x + a3x),"),                                # the sum's order
     ("s1y = a0y + a1y;", "s1y = a0y + a2y;"),
     ("nl_bs_ld(pc + 44) * w2;", "nl_bs_ld(pc + 48) * w2;"),
@@ -1373,7 +1418,9 @@ SPLINE_MUTANTS = [(("bspline2_eval",) + m) for m in (
     (" || !nl_apart(fr, 0x88, cp, 68) || !nl_apart(fr, 0x88, kn, 24)) return 0;", " || !nl_apart(fr, 0x88, cp, 68)) return 0;"),
     ("!nl_apart(fr, 0x88, cp, 68)", "!nl_apart(fr, 0x88, cp, 64)"),
     ("!nl_apart(fr, 0x88, kn, 24)", "!nl_apart(fr, 0x88, kn + 4, 20)"),
-    (" || !nl_apart(fr, 0x88, NL_BS_SDA(z0), 4) ||\n        !nl_apart(fr, 0x88, NL_BS_SDA(o0), 4)) return 0;", " ||\n        !nl_apart(fr, 0x88, NL_BS_SDA(o0), 4)) return 0;"),
+    # (the 0.0's own guard dropped is nearly no mutant here: the 1.0 lies 12 bytes below it, so the 1.0's guard refuses
+    # all but a 0.0 on the back chain, +4 (never stored) or +8 (stored after its last load), and the stack pointer's
+    # bits as a float are a denormal the sums swallow; test_wii_nativelib.c places each constant alone)
     (" ||\n        !nl_apart(fr, 0x88, NL_BS_SDA(o0), 4)) return 0;", ") return 0;"),
     ("nl_rd32(B, NL_BS_SDA(z0)) != 0 || ", ""),
     (" || nl_rd32(B, NL_BS_SDA(o0)) != 0x3F800000u) return 0;", ") return 0;"),
@@ -1520,7 +1567,7 @@ def build_and_run(texts, rows, rounds, runtime=RUNTIME):
         body = body.replace("f_%08X)" % addr, "h_%08X)" % addr).replace("%s)" % name, "h_%08X)" % addr)
         out.append(_CALLS.sub(r"g_\1", body) + "\n")
         pv = values[row]
-        sda = ", ".join(pv.get(k, "0") for k in (("z0", "o0") if KIND.get(row) == 30 else ("k_zero", "k_one", "k_half", "k_three", "k_none") if KIND.get(row) == 3 else
+        sda = ", ".join(pv.get(k, "0") for k in (("z0", "o0", "um", "ua", "ub") if KIND.get(row) == 30 else ("k_zero", "k_one", "k_half", "k_three", "k_none") if KIND.get(row) == 3 else
                                                   ("k_one", "k_k1", "k_k2", "k_magic", "k_zero"))) if row in KIND else "0"
         table.append('{.row = "%s", .base = "%s", .unit = %s, .game = g_%08X, .host = h_%08X, .kind = %d, .id = %d, .sda = {%s}, %s}'
                      % (row, r.over or row, pv.get("k_unit", "0"), addr, addr, KIND.get(row, 10), nl.ROW_ID[row], sda, fields.get(row, ".dbl = -1")))
