@@ -17,6 +17,10 @@ void wii_nl_fx_counts(unsigned long long out[4]);
 static unsigned long nw_fused_hits, nw_window_hits;
 #define NL_PS_FAST_HIT() (nw_fused_hits++)
 #define NL_PW_TAKEN() (nw_window_hits++)
+// batch spline1: the calls bspline2_eval's body took
+static unsigned long bs_hits;
+#define NL_BSPLINE_HIT() (bs_hits++)
+void wii_nl_bs_counts(unsigned long long out[8]);
 #include "swhd/swhd_glue.h"
 #include "swhd/wii_nativelib.h"
 #include "wii_nativelib_rows.h"
@@ -847,6 +851,445 @@ static void test_nw4r(void) {
 #endif
 }
 
+// ---- batch spline1 (kirbyyarnnative): bspline2_eval against the game's code written out plainly: the recursion
+// as the four basis functions have it (doubles, each single operation rounded by to_single, fres as the translation's
+// division, the two multiply-add shapes product then sum), no value shared, nothing skipped but what the game's code
+// skips. The body shares values, drops the terms of constant zeros and works in float where that is the same number.
+#define SP_MEM 0x80500000u
+#define SP_STACK (SP_MEM + 0x8000u)
+#define SP_R2 (SP_MEM + 0x11000u)  // the constants at SP_MEM + 0x9028 / 0x9034: clear of the stack
+#define SP_Z (-0x7FCC)
+#define SP_O (-0x7FD8)
+#define SP_UM (-0x7F70)  // the unpacker's 2^52 double and its two scales
+#define SP_UA (-0x7EF4)
+#define SP_UB (-0x7EF0)
+static double sp_s(double d) { return (double)(float)d; }
+static double sp_ld(uint32_t a) { return (double)bitsf(r32(a)); }
+static double sp_K0, sp_K1;
+static double sp_recip(double den) {
+  const double e = sp_s(1.0 / den), two = sp_s(e + e), sq = sp_s(e * e);
+  return sp_s(-(den * sq - two));
+}
+static double sp_basis(uint32_t knots, uint32_t span, uint32_t i, int p, double t) {
+  if (p == 0) return i == span ? sp_K1 : sp_K0;
+  double acc = sp_K0;
+  const double left = sp_basis(knots, span, i, p - 1, t);
+  if (!(sp_K0 == left)) {
+    const double d = sp_s(t - sp_ld(knots + 4 * i));
+    if (!(sp_K0 == d)) {
+      const double num = sp_s(d * left), den = sp_s(sp_ld(knots + 4 * (i + (uint32_t)p)) - sp_ld(knots + 4 * i));
+      acc = sp_s(num * sp_recip(den) + acc);
+    }
+  }
+  const double right = sp_basis(knots, span, i + 1, p - 1, t);
+  if (!(sp_K0 == right)) {
+    const double d = sp_s(sp_ld(knots + 4 * (i + (uint32_t)p + 1)) - t);
+    if (!(sp_K0 == d)) {
+      const double num = sp_s(d * right), den = sp_s(sp_ld(knots + 4 * (i + (uint32_t)p + 1)) - sp_ld(knots + 4 * (i + 1)));
+      acc = sp_s(num * sp_recip(den) + acc);
+    }
+  }
+  return acc;
+}
+// the game's code on c: frame, out and registers as bspline2_eval's comment lists them. Returns whether every stored
+// float is finite (else the body hands back, and this reference's NaN bits are nobody's business).
+static int sp_game(Cpu* c) {
+  const uint32_t curve = c->r[3], span = c->r[4], out = c->r[6], sp = c->r[1], fr = sp - 0x80;
+  const double t = c->f[1];
+  sp_K0 = sp_ld(c->r[2] + (uint32_t)SP_Z); sp_K1 = sp_ld(c->r[2] + (uint32_t)SP_O);
+  w32(fr, sp); w32(sp + 4, c->lr);
+  { uint64_t v = f64_as_u64(c->f[31]); w32(fr + 0x70, (uint32_t)(v >> 32)); w32(fr + 0x74, (uint32_t)v); }
+  w32(fr + 0x78, double_to_single_flushed(c->f[31])); w32(fr + 0x7C, double_to_single_flushed(c->p[31]));
+  for (int i = 0; i < 7; i++) w32(fr + 0x54 + 4 * (uint32_t)i, c->r[25 + i]);
+  const uint32_t knots = r32(curve + 8), rows = r32(curve + 4);
+  double w[4];
+  if (c->r[5]) {  // a filled weights word: the unpacker (its frame below the function's)
+    const uint32_t word = r32(c->r[5]), ia = word >> 22, ib = (word >> 11) & 0x7FF, ic = word & 0x7FF, lo = fr - 0x20;
+    const double ka = sp_ld(c->r[2] + (uint32_t)SP_UA), kb = sp_ld(c->r[2] + (uint32_t)SP_UB);
+    w32(lo, fr);
+    w32(lo + 0x08, 0x43300000u); w32(lo + 0x0C, ia); w32(lo + 0x10, 0x43300000u); w32(lo + 0x14, ib); w32(lo + 0x18, 0x43300000u); w32(lo + 0x1C, ic);
+    w[0] = sp_s(ka * (double)ia); w[1] = sp_s(kb * (double)ib); w[2] = sp_s(kb * (double)ic);
+    w[3] = sp_s(sp_K1 - sp_s(w[2] + sp_s(w[0] + w[1])));
+    if (w[3] < sp_K0) w[3] = sp_K0;
+  } else
+    for (int j = 0; j < 4; j++) w[j] = sp_basis(knots, span, span - 3 + (uint32_t)j, 3, t);
+  for (int j = 0; j < 4; j++) w32(fr + 0x14 - 4 * (uint32_t)j, fbits((float)w[j]));
+  double x[4], y[4];
+  for (int j = 3; j >= 0; j--) {  // row span first
+    x[j] = sp_s(sp_ld(rows + 20 * (span - 3 + (uint32_t)j)) * w[j]); y[j] = sp_s(sp_ld(rows + 20 * (span - 3 + (uint32_t)j) + 4) * w[j]);
+    w32(fr + 0x18 + 8 * (uint32_t)(3 - j), fbits((float)x[j])); w32(fr + 0x1C + 8 * (uint32_t)(3 - j), fbits((float)y[j]));
+  }
+  double sx = x[0], sy = y[0];
+  for (int j = 1; j < 4; j++) {
+    sx = sp_s(sx + x[j]); sy = sp_s(sy + y[j]);
+    w32(fr + 0x30 + 8 * (uint32_t)j, fbits((float)sx)); w32(fr + 0x34 + 8 * (uint32_t)j, fbits((float)sy));
+  }
+  w32(out, fbits((float)sx)); w32(out + 4, fbits((float)sy));
+  c->r[3] = out; c->r[4] = fr + 0x48;
+  c->f[1] = c->p[1] = c->f[2] = c->p[2] = sx;
+  c->p[31] = single_to_double(double_to_single_flushed(c->p[31]));
+  c->r[0] = c->lr; c->r[5] = fr + 0x18; c->r[11] = fr + 0x70;
+  int fin = 1;
+  for (int j = 0; j < 4; j++) fin &= isfinite(w[j]) && isfinite(x[j]) && isfinite(y[j]);
+  return fin && isfinite(sx) && isfinite(sy);
+}
+static uint32_t sp_knots, sp_rows, sp_out, sp_curve;
+static void sp_consts(uint32_t r2) {  // the unpacker's: 2^52 as a double, 1/1023, 1/2047
+  w32(r2 + (uint32_t)SP_UM, 0x43300000u); w32(r2 + (uint32_t)SP_UM + 4, 0);
+  w32(r2 + (uint32_t)SP_UA, fbits(1.0f / 1023)); w32(r2 + (uint32_t)SP_UB, fbits(1.0f / 2047));
+}
+static void sp_word(Cpu* c, uint32_t word) { c->r[5] = SP_MEM + 0x2000; w32(c->r[5], word); }  // a filled weights word
+// a curve of n rows: the knots rising (kind 0 by ones, 1 by odd steps, 2 with equal neighbours, 3 wild floats among them)
+static void sp_make(Cpu* c, int kind, int wild) {
+  memset(ppc_ptr(SP_MEM), 0, 0x12000);
+  memset(c, 0x5A, sizeof *c); c->spr[912] = 0; c->preempt = 0;
+  const uint32_t n = 4 + nw_rnd() % 13, span = 3 + nw_rnd() % (n - 3);
+  sp_curve = SP_MEM + 0x100; sp_knots = SP_MEM + 0x200; sp_rows = SP_MEM + 0x400; sp_out = SP_MEM + 0x1000;
+  w32(sp_curve + 4, sp_rows); w32(sp_curve + 8, sp_knots);
+  float k = (float)((int)(nw_rnd() % 2001) - 1000) / 16.0f;
+  for (uint32_t i = 0; i < n + 4; i++) {
+    w32(sp_knots + 4 * i, kind == 3 && nw_rnd() % 4 == 0 ? nw_word(1) : fbits(k));
+    k += kind == 0 ? 1.0f : kind == 1 ? (float)(nw_rnd() % 1000 + 1) / 997.0f : nw_rnd() % 3 ? (float)(nw_rnd() % 1000 + 1) / 64.0f : 0.0f;
+  }
+  for (uint32_t i = 0; i < 5 * n; i++) w32(sp_rows + 4 * i, wild ? nw_word(1) : fbits((float)((int)(nw_rnd() % 20001) - 10000) / 8.0f));
+  const float k0 = bitsf(r32(sp_knots + 4 * span)), k1 = bitsf(r32(sp_knots + 4 * span + 4));
+  float t = k0 + (k1 - k0) * (float)(nw_rnd() % 4097) / 4096.0f;
+  if (wild) switch (nw_rnd() % 8) { case 0: t = k0; break; case 1: t = k1; break; case 2: t = bitsf(nw_word(1)); break; case 3: t = t * 3.0f - 7.0f; break; }
+  w32(SP_R2 + (uint32_t)SP_Z, 0); w32(SP_R2 + (uint32_t)SP_O, fbits(1.0f));
+  sp_consts(SP_R2);
+  for (int i = 0; i < 32; i++) { c->r[i] = nw_rnd(); c->f[i] = single_to_double(nw_word(1)); c->p[i] = single_to_double(nw_word(1)); }
+  c->lr = nw_rnd(); c->so = nw_rnd() & 1;
+  c->r[1] = SP_STACK; c->r[2] = SP_R2; c->r[3] = sp_curve; c->r[4] = span; c->r[5] = 0; c->r[6] = sp_out;
+  c->f[1] = single_to_double(fbits(t));
+}
+#define SP_ARGS8 SP_Z, SP_O, SP_Z, SP_O, SP_Z, SP_O, SP_Z, SP_O
+static const int32_t sp_u[5] = {SP_UM, SP_UA, SP_UB, SP_O, SP_Z};
+#define SP_ARGS SP_ARGS8, sp_u
+static uint8_t sp_before[0x12000], sp_want[0x12000];
+// the body against the reference on c's setup; returns 1 when the body took the call
+static int sp_same(Cpu* c, const char* what, int round) {
+  Cpu g = *c, h = *c;
+  memcpy(sp_before, ppc_ptr(SP_MEM), sizeof sp_before);
+  const int fin = sp_game(&g);
+  memcpy(sp_want, ppc_ptr(SP_MEM), sizeof sp_want);
+  memcpy(ppc_ptr(SP_MEM), sp_before, sizeof sp_before);
+  const unsigned long hits = bs_hits;
+  const int took = nl_bspline2_eval(&h, SP_ARGS);
+  // (flush-to-zero: a t below the smallest normal float is no float to the body, as it is none to a float operation)
+  const int tiny_t = (fpcr_get() >> 24 & 1) && c->f[1] != 0 && fabs(c->f[1]) < 0x1p-126;
+  const int nearest = (fpcr_get() >> 22 & 3) == 0;  // the directed rounding modes are handed back
+  // (a NaN t the conversion changes is no float either: only a call with a weights word gets here with one)
+  const int t_float = f64_as_u64((double)(float)c->f[1]) == f64_as_u64(c->f[1]);
+  CHECK(took == (fin && !tiny_t && nearest && t_float), "%s (round %d): the body takes the call exactly when every stored float is finite (took %d, finite %d)", what, round, took, fin);
+  CHECK(bs_hits == hits + (unsigned long)took, "%s (round %d): the body's count", what, round);
+  if (!took) {
+    CHECK(!memcmp(ppc_ptr(SP_MEM), sp_before, sizeof sp_before) && !memcmp(&h, c, sizeof h), "%s (round %d): a call handed back has changed nothing", what, round);
+    return 0;
+  }
+  if (!fin) return took;
+  CHECK(!memcmp(ppc_ptr(SP_MEM), sp_want, sizeof sp_want), "%s (round %d): memory (frame, out) as the game's code leaves it", what, round);
+  CHECK(!memcmp(&g, &h, sizeof g), "%s (round %d): the registers", what, round);
+  return 1;
+}
+static int sp_refused(Cpu* c) {
+  Cpu h = *c;
+  memcpy(sp_before, ppc_ptr(SP_MEM), sizeof sp_before);
+  const unsigned long hits = bs_hits;
+  const int took = nl_bspline2_eval(&h, SP_ARGS);
+  return !took && bs_hits == hits && !memcmp(ppc_ptr(SP_MEM), sp_before, sizeof sp_before) && !memcmp(&h, c, sizeof h);
+}
+static void sp_game_fn(Cpu* __restrict c) { sp_game(c); }
+// the game's code on a weights word not yet filled: the basis functions' weights, then the word filled
+static void sp_game_fills(Cpu* __restrict c) {
+  const uint32_t wp = c->r[5];
+  if (wp && r32(wp) == 0xFFFFFFFFu) { c->r[5] = 0; sp_game(c); w32(wp, (341u << 22) | (682u << 11) | 682u); return; }
+  sp_game(c);
+}
+static int sp_break;
+static void sp_game_broken(Cpu* __restrict c) {  // the game's code, one bit of out / the frame / f1 off
+  const uint32_t out = c->r[6], fr = c->r[1] - 0x80;
+  sp_game(c);
+  if (sp_break == 4) w32(fr - 0x0C, r32(fr - 0x0C) ^ 1);  // the unpacker's frame
+  if (sp_break == 5) { swhd_polls++; w32(out, r32(out) ^ 0x100); w32(fr - 0x18, 7); }  // a poll answered inside: a handler's frame, another result
+  if (sp_break == 0) w32(out + 4, r32(out + 4) ^ 1);
+  if (sp_break == 1) w32(fr + 0x0C, r32(fr + 0x0C) ^ 0x80000000u);
+  if (sp_break == 2) c->p[2] = -c->p[2];
+  if (sp_break == 3) c->r[31] ^= 4;
+}
+static const int32_t sp_k[13] = {SP_ARGS8, SP_UM, SP_UA, SP_UB, SP_O, SP_Z};
+static void test_spline(void) {
+#if NL_BSPLINE
+  Cpu c;
+  int took = 0, rounds = 6000;
+  const uint64_t fpcr0 = fpcr_get();
+  for (int i = 0; i < rounds; i++) {
+    // flush-to-zero on and off: the reference's doubles and the body's floats round alike; now and then a directed
+    // rounding mode (handed back)
+    sp_make(&c, i % 4, (i >> 2) & 1);
+    if (i & 8) {  // half of them with a filled weights word: any bits, or a proper one (the three sum to about 1 or less)
+      uint32_t word = i & 64 ? ((nw_rnd() % 400) << 22) | ((nw_rnd() % 800) << 11) | (nw_rnd() % 800) : nw_rnd();
+      sp_word(&c, word == 0xFFFFFFFFu ? 0 : word);
+      if (i % 96 == 8) w32(SP_R2 + (uint32_t)(i & 128 ? SP_UA : SP_UB), nw_word(1));  // any float for a scale
+    }
+    fpcr_set((fpcr0 & ~(7ull << 22)) | ((uint64_t)(i % 16 == 9 ? 1 + (i >> 4) % 3 : 0) << 22) | ((uint64_t)((i >> 5) & 1) << 24));
+    took += sp_same(&c, "random curve", i);
+    fpcr_set(fpcr0);
+    if (failures) { printf("  (round %d)\n", i); break; }
+  }
+  CHECK(took > rounds / 2 && took < rounds, "the body took most random curves, not all (non-finite ones go back): %d of %d", took, rounds);
+  // the plain uniform cubic at a span's start: the weights 1/6, 4/6, 1/6, 0 (the last one's term skipped: exactly +0)
+  sp_make(&c, 0, 0);
+  c.f[1] = single_to_double(r32(sp_knots + 4 * c.r[4]));
+  const uint32_t fr = SP_STACK - 0x80;
+  CHECK(sp_same(&c, "span start", 0) == 1, "the span's start is taken");
+  CHECK(r32(fr + 0x08) == 0, "w3 at the span's start is +0: %08X", r32(fr + 0x08));
+  CHECK(fabsf(bitsf(r32(fr + 0x14)) - 1.0f / 6) < 1e-6f && fabsf(bitsf(r32(fr + 0x10)) - 4.0f / 6) < 1e-6f && fabsf(bitsf(r32(fr + 0x0C)) - 1.0f / 6) < 1e-6f,
+        "uniform weights at the span's start: %g %g %g", bitsf(r32(fr + 0x14)), bitsf(r32(fr + 0x10)), bitsf(r32(fr + 0x0C)));
+  // out over the inputs: taken (every load is before out's store)
+  for (int k = 0; k < 40; k++) {
+    sp_make(&c, k % 3, 0);
+    c.r[6] = k % 4 == 0 ? sp_curve + 4 : k % 4 == 1 ? sp_knots + 4 * (c.r[4] - 2) + 4 * (uint32_t)(k % 5) : k % 4 == 2 ? sp_rows + 20 * (c.r[4] - 3) + 4 * (uint32_t)(k % 16) : SP_R2 + (uint32_t)SP_Z;
+    CHECK(sp_same(&c, "out over an input", k) == 1, "out over an input is taken (%d)", k);
+  }
+  // the guards: each hands the call back with nothing changed
+  sp_make(&c, 0, 0); sp_word(&c, 0xFFFFFFFFu);
+  CHECK(sp_refused(&c), "a weights word not yet filled hands back (the game's code computes and packs)");
+  // a filled one: thirds (341/1023, 682/2047 twice), the fourth what is left of 1.0; a sum over 1.0: the fourth 0.0
+  sp_make(&c, 0, 0); sp_word(&c, (341u << 22) | (682u << 11) | 682u);
+  CHECK(sp_same(&c, "a weights word", 0) == 1, "a filled weights word is taken");
+  CHECK(fabsf(bitsf(r32(fr + 0x14)) - 1.0f / 3) < 1e-6f && fabsf(bitsf(r32(fr + 0x10)) - 682.0f / 2047) < 1e-6f && fabsf(bitsf(r32(fr + 0x0C)) - 682.0f / 2047) < 1e-6f &&
+        fabsf(bitsf(r32(fr + 0x08)) - (1.0f - 1.0f / 3 - 2 * 682.0f / 2047)) < 1e-6f && bitsf(r32(fr + 0x08)) > 0,
+        "the word's weights: %g %g %g %g", bitsf(r32(fr + 0x14)), bitsf(r32(fr + 0x10)), bitsf(r32(fr + 0x0C)), bitsf(r32(fr + 0x08)));
+  CHECK(r32(fr - 0x20) == fr && r32(fr - 0x18) == 0x43300000u && r32(fr - 0x14) == 341 && r32(fr - 0x0C) == 682 && r32(fr - 0x04) == 682, "the unpacker's frame");
+  sp_make(&c, 0, 0); sp_word(&c, 0xFFFFFFFEu);
+  CHECK(sp_same(&c, "a weights word over 1.0", 0) == 1 && r32(fr + 0x08) == 0 && r32(fr + 0x14) == fbits(1.0f), "three weights over 1.0: the fourth is +0");
+  sp_make(&c, 0, 0); sp_word(&c, 0);
+  CHECK(sp_same(&c, "a weights word 0", 0) == 1 && r32(fr + 0x08) == fbits(1.0f), "the word 0: the fourth weight 1.0");
+  sp_make(&c, 0, 0); sp_word(&c, 0x12345678u); w32(SP_R2 + (uint32_t)SP_UM, 0x43300001u);
+  CHECK(sp_refused(&c), "an int-to-double constant that is not 2^52 hands back (high word)");
+  sp_make(&c, 0, 0); sp_word(&c, 0x12345678u); w32(SP_R2 + (uint32_t)SP_UM + 4, 1);
+  CHECK(sp_refused(&c), "an int-to-double constant that is not 2^52 hands back (low word)");
+  sp_make(&c, 0, 0); w32(SP_R2 + (uint32_t)SP_UM, 0);
+  CHECK(sp_same(&c, "no word", 0) == 1, "without a word the unpacker's constants are not looked at");
+  sp_make(&c, 0, 0); c.r[5] = 0xCC000000u; w32(0x8C000000u, 0x12345678u);
+  CHECK(sp_refused(&c), "a hardware weights word hands back");
+  sp_make(&c, 0, 0); c.r[5] = 0x87FFFFFEu;
+  CHECK(sp_refused(&c), "a weights word across a memory's end hands back");
+  for (int which = 0; which < 2; which++) {  // the unpacker's 1.0 / 0.0 are not the basis functions'
+    int32_t u[5] = {SP_UM, SP_UA, SP_UB, SP_O, SP_Z};
+    Cpu d; sp_make(&d, 0, 0); sp_word(&d, 0x12345678u);
+    u[3 + which] += 0x100; w32(SP_R2 + (uint32_t)u[3 + which], which ? 0 : fbits(1.0f));
+    CHECK(nl_bspline2_eval(&d, SP_ARGS8, u) == 0, "an unpacker with its own %s hands back", which ? "0.0" : "1.0");
+    d.r[5] = 0;
+    CHECK(nl_bspline2_eval(&d, SP_ARGS8, u) == 1, "(without a word it is not asked)");
+  }
+  sp_make(&c, 0, 0); c.spr[912] = 0x00040004u;
+  CHECK(sp_refused(&c), "a quantised GQR0 hands back");
+  sp_make(&c, 0, 0); c.f[1] = c.f[1] * 1.0000001 + 1e-9;
+  CHECK(sp_refused(&c), "a t that is no float hands back");
+  sp_make(&c, 0, 0); c.f[1] = u64_as_f64(0x7FF8000000000001ull);
+  CHECK(sp_refused(&c), "a NaN t hands back");
+  for (uint32_t span = 0; span < 3; span++) { sp_make(&c, 0, 0); c.r[4] = span; CHECK(sp_refused(&c), "span %u (under 3) hands back", span); }
+  sp_make(&c, 0, 0); c.r[4] = 0x01000003u;
+  CHECK(sp_refused(&c), "a span whose rows lie 2^24 rows on hands back");
+  sp_make(&c, 0, 0); w32(sp_curve + 8, sp_knots - 4 * 0x01000000u); c.r[4] = 0x01000002u; w32(sp_curve + 4, sp_rows - 20 * 0x00FFFFFFu);
+  CHECK(sp_same(&c, "the largest span", 0) == 1, "the largest span the guard lets through is computed");
+  // hardware addresses: the window's bytes behind them (written here through 0x8C..., 0x8D...) are a proper curve,
+  // so only the guard refuses
+  sp_make(&c, 0, 0); c.r[3] = 0xCC000000u; w32(0x8C000004u, sp_rows); w32(0x8C000008u, sp_knots);
+  CHECK(sp_refused(&c), "a hardware curve hands back");
+  sp_make(&c, 0, 0); c.r[6] = 0xCC008000u;
+  CHECK(sp_refused(&c), "a hardware out hands back");
+  sp_make(&c, 0, 0); c.r[6] = 0x87FFFFFCu;
+  CHECK(sp_refused(&c), "an out across a memory's end hands back");
+  sp_make(&c, 0, 0); c.r[1] = 0xCC008080u;
+  CHECK(sp_refused(&c), "a hardware stack hands back");
+  sp_make(&c, 0, 0);
+  for (uint32_t i = 0; i < 24; i += 4) w32(0x8C000000u + 4 * (c.r[4] - 2) + i, r32(sp_knots + 4 * (c.r[4] - 2) + i));
+  w32(sp_curve + 8, 0xCC000000u);
+  CHECK(sp_refused(&c), "hardware knots hand back");
+  sp_make(&c, 0, 0);
+  for (uint32_t i = 0; i < 68; i += 4) w32(0x8D000000u + 20 * (c.r[4] - 3) + i, r32(sp_rows + 20 * (c.r[4] - 3) + i));
+  w32(sp_curve + 4, 0xCD000000u);
+  CHECK(sp_refused(&c), "hardware rows hand back");
+  sp_make(&c, 0, 0); c.r[2] = 0xCC010000u; w32(0x8C010000u + (uint32_t)SP_Z, 0); w32(0x8C010000u + (uint32_t)SP_O, fbits(1.0f));
+  CHECK(sp_refused(&c), "hardware constants hand back");
+  sp_make(&c, 0, 0); w32(SP_R2 + (uint32_t)SP_Z, 0x80000000u);
+  CHECK(sp_refused(&c), "a zero constant that is -0.0 hands back");
+  sp_make(&c, 0, 0); w32(SP_R2 + (uint32_t)SP_O, fbits(2.0f));
+  CHECK(sp_refused(&c), "a one constant that is 2.0 hands back");
+  Cpu k0;
+  for (int which = 2; which < 8; which++) {  // one basis function's 0.0 or 1.0 from elsewhere (a proper constant there too)
+    int32_t k[8] = {SP_Z, SP_O, SP_Z, SP_O, SP_Z, SP_O, SP_Z, SP_O};
+    k[which] += 0x100;
+    sp_make(&k0, 0, 0);
+    w32(SP_R2 + (uint32_t)k[which], which & 1 ? fbits(1.0f) : 0);
+    CHECK(nl_bspline2_eval(&k0, k[0], k[1], k[2], k[3], k[4], k[5], k[6], k[7], sp_u) == 0, "basis functions with different constants hand back (%d)", which);
+  }
+  for (int mode = 1; mode < 4; mode++) {
+    sp_make(&c, 0, 0);
+    fpcr_set(fpcr0 | ((uint64_t)mode << 22));
+    const int back = sp_refused(&c);
+    fpcr_set(fpcr0);
+    CHECK(back, "rounding mode %d hands back", mode);
+  }
+  sp_make(&k0, 0, 0);
+  CHECK(nl_bspline2_eval(&k0, SP_Z, SP_Z, SP_Z, SP_Z, SP_Z, SP_Z, SP_Z, SP_Z, sp_u) == 0, "one constant for both hands back");
+  // anything the body reads inside the frame (its 0x80 bytes and the return address above), and out there
+#define SP_OV(start, len) ((uint32_t)(start) < fr + 0x88 && (uint32_t)(start) + (len) > fr)  /* [start, start + len) meets the frame */
+#define SP_EDGE(over, what) CHECK((over) ? sp_refused(&c) : sp_same(&c, what, (int)(at - fr)) == 1, "%s at frame + %d (%s)", what, (int)(at - fr), (over) ? "inside: handed back" : "apart: taken")
+  for (uint32_t at = fr - 0x50; at <= fr + 0x90; at += 4) {
+    sp_make(&c, 0, 0); c.r[3] = at - 4;                       // the header's two pointers at `at`
+    w32(c.r[3] + 4, sp_rows); w32(c.r[3] + 8, sp_knots);
+    SP_EDGE(SP_OV(at, 8), "the header's pointers");
+    sp_make(&c, 0, 0); c.r[6] = at;
+    SP_EDGE(SP_OV(at, 8), "out");
+    sp_make(&c, 0, 0);                                        // the six knots read at `at`
+    for (uint32_t i = 0; i < 24; i += 4) w32(at + i, r32(sp_knots + 4 * (c.r[4] - 2) + i));
+    w32(sp_curve + 8, at - 4 * (c.r[4] - 2));
+    SP_EDGE(SP_OV(at, 24), "the knots read");
+    sp_make(&c, 0, 0);                                        // the four rows read (68 bytes) at `at`
+    for (uint32_t i = 0; i < 68; i += 4) w32(at + i, r32(sp_rows + 20 * (c.r[4] - 3) + i));
+    w32(sp_curve + 4, at - 20 * (c.r[4] - 3));
+    SP_EDGE(SP_OV(at, 68), "the rows read");
+    for (int which = 0; which < 2; which++) {                 // a constant at `at` (the other one 12 bytes off)
+      sp_make(&c, 0, 0); c.r[2] = at - (uint32_t)(which ? SP_O : SP_Z);
+      w32(c.r[2] + (uint32_t)SP_Z, 0); w32(c.r[2] + (uint32_t)SP_O, fbits(1.0f));
+      SP_EDGE(SP_OV(c.r[2] + (uint32_t)SP_Z, 4) || SP_OV(c.r[2] + (uint32_t)SP_O, 4), which ? "the constant 1.0" : "the constant 0.0");
+    }
+  }
+  // with a filled weights word: the unpacker's frame (0x20 bytes below) counts too, and the word and the unpacker's
+  // constants are read as well
+#define SP_OV2(start, len) ((uint32_t)(start) < fr + 0x88 && (uint32_t)(start) + (len) > fr - 0x20)
+  for (uint32_t at = fr - 0x70; at <= fr + 0x90; at += 4) {
+    sp_make(&c, 0, 0); c.r[5] = at; w32(at, 0x12345678u);
+    SP_EDGE(SP_OV2(at, 4), "the weights word");
+    sp_make(&c, 0, 0); sp_word(&c, 0x12345678u); c.r[3] = at - 4;
+    w32(c.r[3] + 4, sp_rows); w32(c.r[3] + 8, sp_knots);
+    SP_EDGE(SP_OV2(at, 8), "the header's pointers (a word)");
+    sp_make(&c, 0, 0); sp_word(&c, 0x12345678u); c.r[6] = at;
+    SP_EDGE(SP_OV2(at, 8), "out (a word)");
+    sp_make(&c, 0, 0); sp_word(&c, 0x12345678u);
+    for (uint32_t i = 0; i < 68; i += 4) w32(at + i, r32(sp_rows + 20 * (c.r[4] - 3) + i));
+    w32(sp_curve + 4, at - 20 * (c.r[4] - 3));
+    SP_EDGE(SP_OV2(at, 68), "the rows read (a word)");
+    for (int which = 0; which < 5; which++) {                 // one of the five constants at `at`
+      static const int32_t disp[5] = {SP_UM, SP_UA, SP_UB, SP_O, SP_Z};
+      sp_make(&c, 0, 0); sp_word(&c, 0x12345678u); c.r[2] = at - (uint32_t)disp[which];
+      w32(c.r[2] + (uint32_t)SP_Z, 0); w32(c.r[2] + (uint32_t)SP_O, fbits(1.0f)); sp_consts(c.r[2]);
+      SP_EDGE(SP_OV2(c.r[2] + (uint32_t)SP_UM, 8) || SP_OV2(c.r[2] + (uint32_t)SP_UA, 4) || SP_OV2(c.r[2] + (uint32_t)SP_UB, 4) ||
+              SP_OV2(c.r[2] + (uint32_t)SP_O, 4) || SP_OV2(c.r[2] + (uint32_t)SP_Z, 4), "a constant (a word)");
+    }
+  }
+  // the basis functions' 0.0 / 1.0 alone at the unpacker's frame's edges (with a word; without one that frame is nobody's)
+  for (int which = 0; which < 2; which++)
+    for (int e = 0; e < 4; e++) {
+      const uint32_t at = e == 0 ? fr - 0x24 : e == 1 ? fr - 0x20 : e == 2 ? fr - 4 : fr - 0x10;
+      const int32_t z = which ? SP_Z : (int32_t)(at - SP_R2), o = which ? (int32_t)(at - SP_R2) : SP_O;
+      const int32_t u[5] = {SP_UM, SP_UA, SP_UB, o, z};
+      Cpu d; sp_make(&d, 0, 0); sp_word(&d, 0x12345678u);
+      w32(at, which ? fbits(1.0f) : 0);
+      Cpu d2 = d; d2.r[5] = 0;
+      CHECK(nl_bspline2_eval(&d, z, o, z, o, z, o, z, o, u) == (e == 0), "the constant %s alone at the unpacker's frame (%d): %s", which ? "1.0" : "0.0", e, e == 0 ? "below, taken" : "inside, handed back");
+      if (e) CHECK(nl_bspline2_eval(&d2, z, o, z, o, z, o, z, o, u) == 1, "(without a word: taken)");
+    }
+  // each of the unpacker's three constants alone at the frames' edges (its own displacement: the others stay)
+  for (int which = 0; which < 3; which++) {
+    const uint32_t len = which == 0 ? 8 : 4;
+    const uint32_t at[4] = {fr - 0x20 - len, fr - 0x20 - len + 4, fr + 0x84, fr + 0x88};  // below, its last word inside, its first inside, above
+    for (int e = 0; e < 4; e++) {
+      int32_t u[5] = {SP_UM, SP_UA, SP_UB, SP_O, SP_Z};
+      u[which] = (int32_t)(at[e] - SP_R2);
+      Cpu d; sp_make(&d, 0, 0); sp_word(&d, 0x12345678u);
+      if (which == 0) { w32(at[e], 0x43300000u); w32(at[e] + 4, 0); } else w32(at[e], fbits(which == 1 ? 1.0f / 1023 : 1.0f / 2047));
+      CHECK(nl_bspline2_eval(&d, SP_ARGS8, u) == (e == 0 || e == 3), "the unpacker's constant %d alone at the frames' edge %d: %s", which, e, e == 0 || e == 3 ? "apart, taken" : "inside, handed back");
+    }
+  }
+  // non-finite results: handed back before any store (inf rows, knots all equal: 1 / 0)
+  sp_make(&c, 0, 0); w32(sp_rows + 20 * c.r[4], 0x7F800000u);
+  CHECK(sp_refused(&c), "an infinite control point hands back");
+  sp_make(&c, 0, 0); w32(sp_rows + 20 * (c.r[4] - 3) + 4, 0x7FC00001u);
+  CHECK(sp_refused(&c), "a NaN control point hands back");
+  sp_make(&c, 0, 0); w32(sp_rows + 20 * c.r[4] + 8, 0x7FC00001u); w32(sp_rows + 20 * c.r[4] + 12, 0x7F800000u);
+  CHECK(sp_same(&c, "the rows' other floats", 0) == 1, "a row's third to fifth floats are not read");
+  sp_make(&c, 0, 0); w32(sp_knots + 4 * (c.r[4] - 3), 0x7FC00000u); w32(sp_knots + 4 * (c.r[4] + 4), 0x7F800000u);
+  CHECK(sp_same(&c, "the knots beside the six", 0) == 1, "the knots beside span - 2 .. span + 3 are not used");
+
+  // WII_NATIVE_BSPLINE_CHECK=1: both ways on a call, the game's code's result kept, differences counted
+  unsigned long long n0[8], n1[8];
+  wii_nl_bs_counts(n0);
+  for (int i = 0; i < 400; i++) {
+    sp_make(&c, i % 3, i % 7 == 0);
+    if (i & 2) sp_word(&c, nw_rnd() & 0xFFFFFFFEu);
+    Cpu g = c, h = c;
+    memcpy(sp_before, ppc_ptr(SP_MEM), sizeof sp_before);
+    sp_game(&g);
+    memcpy(sp_want, ppc_ptr(SP_MEM), sizeof sp_want);
+    memcpy(ppc_ptr(SP_MEM), sp_before, sizeof sp_before);
+    nl_bspline2_checked(&h, sp_k, sp_game_fn);
+    CHECK(!memcmp(ppc_ptr(SP_MEM), sp_want, sizeof sp_want) && !memcmp(&g, &h, sizeof g), "the check leaves the game's code's result (call %d)", i);
+  }
+  wii_nl_bs_counts(n1);
+  CHECK(n1[0] - n0[0] + n1[3] - n0[3] == 400 && n1[0] - n0[0] > 300 && n1[1] == n0[1] && n1[2] == n0[2] && n1[4] == n0[4],
+        "the check: 400 calls alike or handed back (%llu alike, %llu back, %llu + %llu differ)", n1[0] - n0[0], n1[3] - n0[3], n1[1] - n0[1], n1[2] - n0[2]);
+  CHECK(n1[5] - n0[5] <= n1[0] - n0[0], "timed calls are compared calls");
+  for (sp_break = 0; sp_break < 5; sp_break++)
+    for (int turn = 0; turn < 2; turn++) {  // either way first
+      wii_nl_bs_counts(n0);
+      sp_make(&c, 0, 0);
+      if (sp_break == 4) sp_word(&c, 0x12345678u);
+      nl_bspline2_checked(&c, sp_k, sp_game_broken);
+      wii_nl_bs_counts(n1);
+      const int want = sp_break < 2 || sp_break == 4 ? 2 : 1;
+      CHECK(n1[want] == n0[want] + 1 && n1[0] == n0[0], "a game's code that differs (%d) is counted as %s", sp_break, want == 2 ? "memory" : "registers");
+    }
+  for (int turn = 0; turn < 2; turn++) {  // either way first: a word not yet filled is the game's code's alone
+    wii_nl_bs_counts(n0);
+    sp_make(&c, 0, 0); sp_word(&c, 0xFFFFFFFFu);
+    nl_bspline2_checked(&c, sp_k, sp_game_fills);
+    wii_nl_bs_counts(n1);
+    CHECK(n1[3] == n0[3] + 1 && n1[0] == n0[0] && n1[1] == n0[1] && n1[2] == n0[2] && r32(SP_MEM + 0x2000) != 0xFFFFFFFFu,
+          "a weights word not yet filled: the game's code only, counted as handed back (%d)", turn);
+  }
+  sp_break = 5;
+  for (int turn = 0; turn < 4; turn++) {  // either way first, with and without a weights word
+    wii_nl_bs_counts(n0);
+    sp_make(&c, 0, 0);
+    if (turn & 2) sp_word(&c, 0x12345678u);
+    Cpu g = c;
+    memcpy(sp_before, ppc_ptr(SP_MEM), sizeof sp_before);
+    sp_game_broken(&g);
+    memcpy(sp_want, ppc_ptr(SP_MEM), sizeof sp_want);
+    memcpy(ppc_ptr(SP_MEM), sp_before, sizeof sp_before);
+    nl_bspline2_checked(&c, sp_k, sp_game_broken);
+    wii_nl_bs_counts(n1);
+    CHECK(n1[4] == n0[4] + 1 && n1[0] == n0[0] && n1[1] == n0[1] && n1[2] == n0[2], "a game's run with a poll answered inside is not compared (%d)", turn);
+    CHECK(!memcmp(ppc_ptr(SP_MEM), sp_want, sizeof sp_want) && !memcmp(&g, &c, sizeof g), "and its result is the one left (%d)", turn);
+  }
+  wii_nl_bs_counts(n0);
+  sp_make(&c, 0, 0); c.preempt = 1;
+  nl_bspline2_checked(&c, sp_k, sp_game_fn);
+  sp_make(&c, 0, 0);
+  nl_bspline2_checked(&c, sp_k, sp_game_fn);
+  wii_nl_bs_counts(n1);
+  { const int32_t odd[13] = {SP_Z, SP_O, SP_Z, SP_O, SP_Z, SP_O + 0x100, SP_Z, SP_O, SP_UM, SP_UA, SP_UB, SP_O, SP_Z};
+    unsigned long long m0[8], m1[8];
+    for (int turn = 0; turn < 2; turn++) {
+      wii_nl_bs_counts(m0);
+      Cpu d; sp_make(&d, 0, 0); w32(SP_R2 + (uint32_t)(SP_O + 0x100), fbits(1.0f));
+      nl_bspline2_checked(&d, odd, sp_game_fn);
+      wii_nl_bs_counts(m1);
+      CHECK(m1[3] == m0[3] + 1 && m1[0] == m0[0], "the check with one function's own constant: handed back");
+    }
+  }
+  CHECK(n1[4] == n0[4] + 1 && n1[0] == n0[0] + 1, "a call with an interrupt waiting is not checked (%llu), the next one is (%llu)", n1[4] - n0[4], n1[0] - n0[0]);
+#else
+  Cpu c; memset(&c, 0, sizeof c);
+  static const int32_t u0[5] = {8, 16, 20, 4, 0};
+  CHECK(nl_bspline2_eval(&c, 0, 4, 0, 4, 0, 4, 0, 4, u0) == 0, "no body on this host: the game's code");
+#endif
+}
+
 int main(void) {
   if (mmap(GUEST_BASE, 0x40000000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) != GUEST_BASE) return 3;
   test_words();
@@ -865,6 +1308,7 @@ int main(void) {
   test_delay();
   test_sdk();
   test_nw4r();
+  test_spline();
   printf(failures ? "%d failures\n" : "all passed\n", failures);
   return failures != 0;
 }
