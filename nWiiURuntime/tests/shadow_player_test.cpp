@@ -317,6 +317,19 @@ void test_activate_once() {
     test::require(g.activate_body == body && g.activate_area == 0xA2EA0000 && s.activations() == 1,
                   "activate into player 1's area the frame after");
     test::require(s.on_frame(r.mem, kBoth).activate_body == 0, "only once");
+    {
+        Rig z;
+        sh::Shadow s0(sh::parse_spec(std::string(kSpec) + ",activate=02000200,area=D8"));
+        z.add(0, 5);  // area word 0 (the main area)
+        z.add(1, 1);
+        s0.on_frame(z.mem, kBoth);
+        s0.on_frame(z.mem, kBoth);
+        const auto f0 = s0.on_frame(z.mem, kBoth);
+        const uint32_t b0 = z.add(1, 1);
+        test::require(f0.spawn && s0.after_spawn(z.mem, f0.stage, b0), "spawn (area 0)");
+        const auto g0 = s0.on_frame(z.mem, kBoth);
+        test::require(g0.activate_body == b0 && g0.activate_area == 0, "area 0 is activated too");
+    }
     sh::Shadow none(sh::parse_spec(kSpec));
     none.on_frame(r.mem, kBoth);
     test::require(none.on_frame(r.mem, kBoth).activate_body == 0, "no activate without the key");

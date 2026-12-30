@@ -244,11 +244,9 @@ public:
                 set_partner(memory, f.bodies.shadow, f.bodies.first);
                 if (activate_due_ == f.bodies.shadow && spec_.activate != 0 && f.bodies.first != 0) {
                     activate_due_ = 0;
-                    f.activate_area = memory.read32(f.bodies.first + spec_.area, 0);
-                    if (f.activate_area != 0) {
-                        f.activate_body = f.bodies.shadow;
-                        ++activations_;
-                    }
+                    f.activate_area = memory.read32(f.bodies.first + spec_.area, 0);  // 0 = the main area
+                    f.activate_body = f.bodies.shadow;
+                    ++activations_;
                 }
             } catch (const GuestFault&) {
             }
