@@ -35,7 +35,7 @@ void poll_interrupts(void) { interrupt_budget = 1 << 30; }
 uint32_t hw_read(uint32_t a, int b) { hw_digest = hw_digest * 31 + a * 7 + (uint32_t)b; return a * 2654435761u >> (32 - 8 * b); }
 void hw_write(uint32_t a, uint32_t v, int b) { hw_digest = hw_digest * 31 + a * 13 + v * 3 + (uint32_t)b; }
 uint64_t guest_time_base(void) { return 123456789; }
-#ifdef SWHD_ON_OFF
+#if defined(SWHD_ON_OFF) && !defined(SWHD_POLL_RT)
 static int first_side, polls, polls_first;
 #define SIDE(k) (first_side ? off_side(k) : (k)->swhd)
 static PpcFunc off_side(const Case* k);
@@ -55,14 +55,37 @@ void trap_taken(uint32_t a) { (void)a; }
 // Anything else the code calls (stubs a test generates for the runtime's other functions).
 void escape_now(void) { siglongjmp(escape, 2); }
 // SWHD's runtime entries: a case that reaches one is skipped (ours ran) or fails.
+#ifdef SWHD_POLL_RT
+// (kirbyregcc, with SWHD_ON_OFF) every function entry and loop turn polls (the poll arms cpu.preempt again, two polls
+// in three), and a poll does to the register file what a thread switch does: the whole file is saved, another thread
+// overwrites it, the saved one is loaded back. A register the code holds only in a local at an entry check (where the
+// file must be whole) comes back as the old value the file had: both sides must still end the same, and poll as often.
+static int polls, polls_first, first_side;
+void swhd_poll(Cpu* c) {
+  Cpu saved = *c;
+  polls++;
+  for (int i = 0; i < 32; i++) c->r[i] = 0xDEAD0000u + (uint32_t)i, c->f[i] = c->p[i] = -1.0;
+  for (int i = 0; i < 32; i++) c->crb[i] = 1;
+  *c = saved;
+  c->preempt = polls % 3 != 0;
+}
+PpcFunc swhd_self;
+void swhd_poll_again(Cpu* c) { PpcFunc self = swhd_self; swhd_poll(c); self(c); }
+void swhd_loop_poll(Cpu* c) { swhd_poll(c); }
+#define SWHD_POLLS_DEFINED 1
+#else
 void swhd_poll(Cpu* c) { (void)c; }
 void swhd_poll_again(Cpu* c) { (void)c; siglongjmp(escape, 2); }
-#ifdef SWHD_ON_OFF
+#endif
+#if defined(SWHD_POLLS_DEFINED)
+#elif defined(SWHD_ON_OFF)
 void swhd_loop_poll(Cpu* c) { if (++polls % 3 == 0) c->spr[912] = c->spr[912] ? 0 : 0x05060705u; }
 #else
 void swhd_loop_poll(Cpu* c) { (void)c; }
 #endif
+#ifndef SWHD_POLLS_DEFINED
 PpcFunc swhd_self;
+#endif
 void ppc_dispatch(Cpu* c) {
   const Case* k = case_at(c->pc);
   if (!k) siglongjmp(escape, 2);
@@ -119,6 +142,9 @@ static void random_state(void) {
   cpu.r[1] = AREA + AREA_BYTES - 0x2000;  // A stack with room below it.
   for (int i = 0; i < 8; i++) cpu.cr[i] = next() & 15;
   cpu.lr = 0x80001234u; cpu.ctr = (uint32_t)(next() % 40) + 1;
+#ifdef SWHD_POLL_RT
+  cpu.preempt = 1;
+#endif
   cpu.ca = next() & 1; cpu.so = 0; cpu.ov = 0; cpu.xer_string = 0;
   // GQR0 floats, the others float or quantized (u8, u16, s8, s16) with a scale, for loads and stores.
   static const uint32_t types[] = {0, 4, 5, 6, 7};

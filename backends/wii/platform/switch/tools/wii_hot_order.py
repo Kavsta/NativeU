@@ -58,7 +58,8 @@ def order_text(w, minimum=2, align=None, most=4000):
     return "\n".join(lines) + "\n", names
 
 
-GUEST_FUNCTION = re.compile(r"^s_([0-9A-F]{8})(?:\.\w+)*$")
+# (kirbyregcc) s_X_rc: a WII_REGCC fast body (s_X is then its wrapper)
+GUEST_FUNCTION = re.compile(r"^s_([0-9A-F]{8})(?:_rc)?(?:\.\w+)*$")
 
 
 def swhd_hot_text(w, share=0.95, most=1500):

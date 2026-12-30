@@ -100,7 +100,8 @@ class Symbols:
 
 
 # emit.py's functions are f_xxxxxxxx; with translate/swhd_wii.py the body is SWHD's s_XXXXXXXX (f_ is then a thin entry).
-GUEST_NAME = re.compile(r"^(?:f_([0-9a-f]{8})|s_([0-9A-F]{8}))$")
+# (kirbyregcc) s_X_rc: a WII_REGCC fast body
+GUEST_NAME = re.compile(r"^(?:f_([0-9a-f]{8})|s_([0-9A-F]{8})(?:_rc)?)$")
 
 
 def label(name):

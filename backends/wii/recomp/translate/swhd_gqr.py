@@ -63,8 +63,9 @@ def _without_test(m):
     return "psq_%s_plain(%s);" % (kind, rest) if local else "psq_%s_plain_c(c, %s);" % (kind, rest)
 
 
-def transform(text):
-    """The function with its two bodies, or the text as it is (no access through GQR0, or a shape not known here)."""
+def transform(text, ret="return;"):
+    """The function with its two bodies, or the text as it is (no access through GQR0, or a shape not known here).
+    ret: the first body's return when it falls to its end (kirbyregcc: a fast body returns its pair)."""
     if not accesses(text):
         return text
     lines = text.split("\n")
@@ -120,4 +121,4 @@ def transform(text):
             general.append("    %s %s" % (re.sub(r"\bgoto L_", "goto G_", statement), comment))
     tail = lines[last + 1:-1]
     entry = ["    PPC_CHECK_GQR0(G_ENTRY);"] if addresses[0] in needed else []
-    return "\n".join(lines[:first] + entry + fast + tail + ["    return;", "G_ENTRY: PPC_COLD_LABEL;"] + general + tail + ["}"])
+    return "\n".join(lines[:first] + entry + fast + tail + ["    " + ret, "G_ENTRY: PPC_COLD_LABEL;"] + general + tail + ["}"])
