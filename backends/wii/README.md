@@ -248,6 +248,7 @@ The tests need no Nintendo files. Set `VULKAN_SDK` to a folder with the Vulkan l
 - [`ROADMAP.md`](ROADMAP.md): the stages towards a complete native Wii, as checklists.
 - [`docs/hardware_inventory.md`](docs/hardware_inventory.md): every part of the console, marked done, partial or missing.
 - [`docs/native_ios.md`](docs/native_ios.md): how the native IOS runs the Wii Menu, and what comes next.
+- [`docs/switch.md`](docs/switch.md): building a Wii game as a Switch homebrew program (experimental): build steps, settings, motion controls and your own shader pack.
 
 ## Credits
 
