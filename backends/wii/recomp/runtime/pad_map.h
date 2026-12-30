@@ -1,6 +1,7 @@
 // How a host controller stands in for a Wii Remote, with nothing of SDL in it, so every
 // mapping and the gyro pointer can be tested with made-up samples. pads.c feeds it.
 #pragma once
+#include <stddef.h>
 #include <stdint.h>
 #include "input.h"
 
@@ -19,17 +20,48 @@ typedef enum { PAD_AS_REMOTE, PAD_AS_CLASSIC, PAD_AS_SIDEWAYS } PadLayout;
 typedef struct {
   uint32_t buttons;
   float left[2], right[2], triggers[2];
+  uint32_t stick;  // The left stick as D-pad directions (pad_stick_dpad), used held sideways.
 } PadInput;
 
+// A stick as D-pad directions (PAD_UP...): none inside the dead zone, eight ways around it
+// (a diagonal from 22.5 to 67.5 degrees), with a margin in size and angle against flicker
+// once a direction is held (`before`: the last answer).
+uint32_t pad_stick_dpad(float x, float y, uint32_t before);
+
 uint32_t pad_button_named(const char *name);  // 0 for none or an unknown name.
+
+// A player's own buttons (controllers.ini `buttons`, or a title's preset): each listed
+// controller button gives these Wii buttons instead of the layout's, and those in `shake`
+// shake the remote. The D-pad and stick keep the layout's turn unless listed.
+enum { PAD_BUTTON_COUNT = 18 };
+typedef struct {
+  uint32_t from;                    // The controller buttons listed.
+  uint32_t to[PAD_BUTTON_COUNT];    // Wii buttons, by controller button (bit number).
+  uint32_t shake;                   // Controller buttons that shake.
+} PadButtonMap;
+// "a:two, b:one, r:shake, ...": controller button (pad_button_named) : Wii button (a, b,
+// one, two, plus, minus, home, up, down, left, right, c, z) or shake. A button may be
+// listed more than once to give several. "none" or empty: no map. 1, or 0 with `why`.
+int pad_button_map_parse(const char *value, PadButtonMap *map, char *why, size_t why_bytes);
 PadLayout pad_layout(Attachment attachment, int sideways);
 // The Wii Remote's buttons (and the attachment's) for a controller laid out this way.
 uint32_t pad_wii_buttons(const PadInput *pad, PadLayout layout);
+// The same with a player's own buttons on top (map may be null).
+uint32_t pad_wii_buttons_mapped(const PadInput *pad, PadLayout layout, const PadButtonMap *map);
+// The controller buttons that shake the remote: the map's, or R when upright (unused there).
+uint32_t pad_shake_buttons(PadLayout layout, const PadButtonMap *map);
 
 // A controller's motion, in SDL's axes (x right, y up, z towards its holder), into the
 // remote's (input.h): x to its right, y towards the screen, z out of its face. Held
 // sideways, the remote's length runs along the controller's x.
 void pad_remote_axes(const float pad[3], int sideways, float remote[3]);
+
+// The Switch's six-axis sensor (nn::hid axes, g read as gravity's pull, turns a second) into SDL's axes,
+// g and degrees a second (pad_map.c says how).
+void pad_from_nx_sixaxis(const float nx_accel[3], const float nx_turns[3], float accel[3], float gyro[3]);
+// pad_remote_axes with the remote's front at the controller's left when held sideways (front_left), as a
+// Wii Remote is held sideways with the D-pad under the left thumb; else the same as pad_remote_axes.
+void pad_remote_axes_front_left(const float pad[3], int sideways_held, int front_left, float remote[3]);
 
 // The pointer from the gyro, and which way is down from the accelerometer.
 typedef struct {

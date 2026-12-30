@@ -28,10 +28,14 @@ static int bluetooth(uint32_t command, uint32_t request) {
 // The internal USB bus's root, which only the Bluetooth chip sits on. It answers nothing.
 static int usb_oh1(uint32_t command, uint32_t request) { return IOS_NO_REPLY; }
 
+// io_worker.c places this: every disc request answered before the handle's close is (0 without a worker).
+void (*dvd_settle)(void);
+static void dvd_closed(void) { if (dvd_settle) dvd_settle(); }
+
 static const IosDevice devices[] = {
   {"/dev/es", 0, es_request},
   {"/dev/fs", 0, fs_request},
-  {"/dev/di", 0, dvd_request},
+  {"/dev/di", 0, dvd_request, dvd_closed},
   {"/dev/stm/immediate", 0, stm_immediate},
   {"/dev/stm/eventhook", 0, stm_event_hook, stm_event_hook_closed},
   {"/dev/usb/oh1/57e/305", 0, bluetooth, bluetooth_closed},

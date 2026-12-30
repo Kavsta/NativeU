@@ -44,7 +44,9 @@ static void fake_mail(uint32_t mail) {
   if (mail == TASK_NEW_PROGRAM) dsp_expect_new_program();
 }
 static void fake_update(void) {}
-const DspProgram ax_program = {"fake AX", fake_start, fake_mail, fake_update};
+static int ax_stops;  // The program left (a reset or a swap): its worker's list finishes first (ax.c ax_stop).
+static void fake_stop(void) { ax_stops++; }
+const DspProgram ax_program = {"fake AX", fake_start, fake_mail, fake_update, 0, 0, fake_stop};
 static int zelda_starts;
 static void fake_zelda_start(void) { zelda_starts++; }
 const DspProgram zelda_program = {"fake Zelda", fake_zelda_start, fake_mail, fake_update};
@@ -191,6 +193,7 @@ static void test_interrupts(void) {
 // The game describes the next program in ten mails. The memory card program runs, and
 // hands back to the ROM; the old program waits to be swapped back in.
 static void test_new_program(void) {
+  int stops = ax_stops;
   uint32_t card = place_code(0x00200000u, CARD_CRC);
   send(TASK_NEW_PROGRAM);
   CHECK(dsp_taking_new_program());
@@ -200,6 +203,7 @@ static void test_new_program(void) {
   CHECK_EQ(dsp_program_crc(), CARD_CRC);
   CHECK_EQ(read_mail(), DSP_MAIL_INIT);
   CHECK_EQ(parked.crc, AX_CRC);
+  CHECK_EQ(ax_stops, stops + 1);  // AX was left for the card program.
   send(0xff000000u);  // Unlock. Its "done" goes as the ROM starts afresh, as in Dolphin's CARD.cpp.
   CHECK_EQ(dsp_program_crc(), PROGRAM_ROM);
   CHECK_EQ(read_mail(), 0x8071feedu);
@@ -213,7 +217,10 @@ static void test_new_program(void) {
 
 // A program with no C version names its inventory row; a known one starts.
 static void test_unknown(void) {
+  CHECK_EQ(dsp_program_crc(), AX_CRC);
+  int stops = ax_stops;
   dsp_set_program(0x12345678u);
+  CHECK_EQ(ax_stops, stops + 1);  // A reset leaves AX too.
   CHECK_EQ(gaps, 1);
   CHECK(!strcmp(last_gap, "audio.unknown_program"));
   dsp_set_program(0xd643001fu);  // Super Mario Galaxy's.
@@ -221,8 +228,30 @@ static void test_unknown(void) {
   CHECK_EQ(gaps, 1);
 }
 
+// The audio DMA's frame boundary: a program's work elsewhere is collected until it is done; none: nothing.
+static int busy_left, collects;
+static void fake_collect(void) { collects++; if (busy_left) busy_left--; }
+static int fake_busy(void) { return busy_left > 0; }
+static const DspProgram worker_program = {"fake worker", fake_start, fake_mail, fake_update, fake_collect, fake_busy, fake_stop};
+static void test_finish_work(void) {
+  Slot saved = current;
+  current.program = &worker_program;
+  busy_left = 3;
+  dsp_finish_work();
+  CHECK_EQ(busy_left, 0);
+  CHECK_EQ(collects, 3);
+  dsp_finish_work();  // Not busy: nothing collected.
+  CHECK_EQ(collects, 3);
+  current.program = &ax_program;  // No busy hook.
+  dsp_finish_work();
+  current.program = 0;
+  dsp_finish_work();
+  current = saved;
+}
+
 int main(void) {
   memory_start();
+  test_finish_work();
   test_hash();
   test_wake_up();
   test_boot();

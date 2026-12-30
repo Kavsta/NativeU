@@ -248,6 +248,7 @@ The tests need no Nintendo files. Set `VULKAN_SDK` to a folder with the Vulkan l
 - [`ROADMAP.md`](ROADMAP.md): the stages towards a complete native Wii, as checklists.
 - [`docs/hardware_inventory.md`](docs/hardware_inventory.md): every part of the console, marked done, partial or missing.
 - [`docs/native_ios.md`](docs/native_ios.md): how the native IOS runs the Wii Menu, and what comes next.
+- [`docs/switch.md`](docs/switch.md): building a Wii game as a Switch homebrew program (experimental): build steps, settings, motion controls and your own shader pack.
 
 ## Credits
 
@@ -256,6 +257,14 @@ Wii Recomp stands on years of other people's work on the Wii.
 - [Dolphin](https://dolphin-emu.org/) is the reference for how the hardware behaves. The graphics, IOS, Bluetooth and real Wii Remote code follow its behaviour, and every part taken from it is listed, file by file, in [`CREDITS.md`](CREDITS.md).
 - [WiiCompiled](https://github.com/patchzyy/Wiicompiled) showed two designs we built our own versions of: real Wii Remotes passed straight to a game's own code, and guest memory at a fixed address. Anything taken from it is listed in [`CREDITS.md`](CREDITS.md).
 - [nod](https://github.com/encounter/nod) reads disc images for `extract_disc.py`.
+
+### Prior art for the speed work (technique only, no code)
+
+These projects were read as references for how their translated code runs fast; none of their code is in this repository.
+
+- [nsmbw-nx](https://github.com/timschneeb/nsmbw-nx) by timschneeb, built on [NSMB Wii Multiplayer Recompilation](https://github.com/WitherBlitz/NSMB-Wii-Multiplayer-Recompilation) by **WitherBlitz** (credited here as its notice asks of projects that used it as a reference). Ideas taken: a flat guest window with no mask and no range check, its mirrors as real aliases of the same memory, and hardware registers reached by catching the fault (`emit.py --flat-memory`, `guest_memory.c`); collecting the counters of a profile-guided build often on a console; and, for later, vertex pulling in the shader, caching scanned display lists by a digest of their bytes and batching small picture copies.
+- [SwitchWakerHD](https://github.com/centollOS/SwitchWakerHD) (and the Yoshi port built on it): its translated code's shape, a host function per guest function with the guest's registers kept in locals and calls made directly (`emit.py --registers-as-locals`), inline caches for indirect calls, and an interrupt check that costs a byte test.
+- Folding cache-range loops such as DCFlushRange to their result (`emit.py --fold-cache-loops`) is our own, from Epic Yarn's profile.
 - [WiiBrew](https://wiibrew.org), YAGCD, and Hector Martin and others documented the console, the Wii Remote and its attachments.
 
 ## Legal

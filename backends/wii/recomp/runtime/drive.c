@@ -3,13 +3,16 @@
 // found through the disc's own file table, or the entries of a recompiled disc image.
 // A GameCube disc has no partitions: its pieces are the whole disc at its own offsets,
 // and its header and file table give those offsets in bytes, where a Wii disc's give
-// 4-byte words.
+// 4-byte words. A disc pack (disc_pack.h) holds an extracted disc's folder in a few big
+// files; its pieces are read through the pack's index.
 #include <errno.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 
+#include "disc_pack.h"
 #include "memory_watch.h"
 #include "drive.h"
 #include "title.h"
@@ -54,8 +57,25 @@ static char folder_ticket[NAME_LIMIT], folder_tmd[NAME_LIMIT];
 static uint8_t raw[RAW_BYTES];
 static FILE *open_file;  // The last source read, kept open, as reads come in runs.
 static int open_source = -1;
+// A disc pack in the drive: then every piece's source is a file in it.
+static DiscPack *pack;
+static int pack_ticket = -1, pack_tmd = -1;
+// Reads from a file go through this host buffer when it is on (WII_DRIVE_BOUNCE_KB, on by
+// default on the Switch only): there a file read is IPC, and the kernel unmaps the pages it
+// reads into while it runs, so guest memory read into directly vanishes for that time under
+// the game's other threads. A pack always reads this way (disc_pack.c).
+static uint8_t *bounce;
+static size_t bounce_bytes;
+static int bounce_chosen;
+
+// With an I/O worker (io_worker.c) two threads read: the open file, the pack's buffer and its
+// chunks are one thread's at a time. Without one the lock is never taken.
+static pthread_mutex_t source_lock = PTHREAD_MUTEX_INITIALIZER;
+static int shared;
+void (*drive_eject_hook)(void);
 
 static int read_source(int source, uint64_t at, uint64_t bytes, uint8_t *out);
+static void choose_bounce(void);
 
 static uint32_t big32(const uint8_t *data) {
   return (uint32_t)data[0] << 24 | (uint32_t)data[1] << 16 | (uint32_t)data[2] << 8 | data[3];
@@ -82,10 +102,14 @@ const char *drive_platform(void) {
 }
 
 void drive_eject(void) {
+  if (drive_eject_hook) drive_eject_hook();  // The worker finishes what it was asked, and reads no more.
   if (open_file) fclose(open_file);
   open_file = 0;
   open_source = -1;
   for (int i = 0; i < source_count; i++) free(sources[i]);
+  disc_pack_close(pack);
+  pack = 0;
+  pack_ticket = pack_tmd = -1;
   piece_count = source_count = has_disc = is_image = is_gamecube = 0;
   ticket = tmd = native = shaders = (Part){0, 0};
   memset(raw, 0, sizeof raw);
@@ -257,11 +281,104 @@ static int insert_image(const char *path) {
   return ok;
 }
 
+// A file of the pack, whole, in a buffer the caller frees.
+static uint8_t *load_packed(const char *name, size_t *length) {
+  int file = disc_pack_find(pack, name);
+  uint64_t size = disc_pack_size(pack, file);
+  if (file < 0 || size >= (1u << 30)) return 0;
+  uint8_t *data = malloc(size ? (size_t)size : 1);
+  if (data && disc_pack_read(pack, file, 0, data, (size_t)size) != size) { free(data); data = 0; }
+  *length = (size_t)size;
+  return data;
+}
+
+static int add_packed(uint64_t offset, const char *name) {
+  int file = disc_pack_find(pack, name);
+  if (file < 0) { fprintf(stderr, "drive: the pack has no %s\n", name); return 0; }
+  return add_piece(offset, 0, disc_pack_size(pack, file), file);
+}
+
+static void read_packed_into(const char *name, uint8_t *out, size_t limit) {
+  int file = disc_pack_find(pack, name);
+  if (file < 0) return;
+  watch_before_write(out, limit);
+  disc_pack_read(pack, file, 0, out, limit);
+}
+
+// As walk, for a pack: names relative to the disc folder.
+static int walk_packed(const uint8_t *table, size_t table_bytes, const char *names, size_t names_bytes, int index, int end,
+                       const char *folder, int shift, int depth) {
+  if (depth > 64) return -1;  // A table nested deeper than any disc's.
+  while (index < end) {
+    if ((size_t)(index + 1) * ENTRY_BYTES > table_bytes) return -1;
+    const uint8_t *entry = table + (size_t)index * ENTRY_BYTES;
+    uint32_t name_at = big32(entry) & 0xffffff;
+    if (name_at >= names_bytes || !memchr(names + name_at, 0, names_bytes - name_at)) return -1;
+    char path[NAME_LIMIT];
+    snprintf(path, sizeof path, "%s/%s", folder, names + name_at);
+    if (entry[0]) {
+      if ((int)big32(entry + 8) <= index) return -1;
+      index = walk_packed(table, table_bytes, names, names_bytes, index + 1, (int)big32(entry + 8), path, shift, depth + 1);
+      if (index < 0) return -1;
+    } else {
+      if (!add_packed((uint64_t)big32(entry + 4) << shift, path)) return -1;
+      index++;
+    }
+  }
+  return index;
+}
+
+// A disc pack of an extracted disc's folder: sys/, files/, and disc/, ticket.bin and
+// tmd.bin where the extraction kept them, read as insert_folder reads the folder.
+static int insert_pack(const char *path) {
+  char error[1300];
+  pack = disc_pack_open(path, error, sizeof error);
+  if (!pack) { fprintf(stderr, "drive: %s\n", error); return 0; }
+  size_t boot_bytes = 0, table_bytes = 0;
+  uint8_t *boot = load_packed("sys/boot.bin", &boot_bytes), *table = load_packed("sys/fst.bin", &table_bytes);
+  int ok = boot && table && boot_bytes >= BOOT_FST_OFFSET + 4 && table_bytes >= ENTRY_BYTES;
+  is_gamecube = ok && gamecube_id(boot);
+  int shift = is_gamecube ? 0 : 2;
+  if (ok && big32(boot)) {
+    ok = add_packed(0, "sys/boot.bin");
+    if (disc_pack_find(pack, "sys/bi2.bin") >= 0) ok = ok && add_packed(BI2_AT, "sys/bi2.bin");
+    if (disc_pack_find(pack, "sys/apploader.img") >= 0) ok = ok && add_packed(APPLOADER_AT, "sys/apploader.img");
+    ok = ok && add_packed((uint64_t)big32(boot + BOOT_DOL_OFFSET) << shift, "sys/main.dol");
+    ok = ok && add_packed((uint64_t)big32(boot + BOOT_FST_OFFSET) << shift, "sys/fst.bin");
+    int total = (int)big32(table + 8);
+    ok = ok && total > 0 && (size_t)total * ENTRY_BYTES <= table_bytes &&
+         walk_packed(table, table_bytes, (const char *)table + (size_t)total * ENTRY_BYTES, table_bytes - (size_t)total * ENTRY_BYTES,
+                     1, total, "files", shift, 0) >= 0;
+    memcpy(raw, boot, HEADER_BYTES);
+    read_packed_into("disc/header.bin", raw, HEADER_BYTES);
+    read_packed_into("disc/region.bin", raw + REGION_AT, REGION_BYTES);
+    pack_ticket = disc_pack_find(pack, "ticket.bin");
+    pack_tmd = disc_pack_find(pack, "tmd.bin");
+    has_disc = ok;
+  } else if (ok) {
+    ok = 0;  // A pack of a system title's folder: nothing to put in the drive.
+  }
+  free(boot);
+  free(table);
+  if (!ok) fprintf(stderr, "drive: %s isn't a pack of an extracted disc\n", path);
+  return ok;
+}
+
+static int is_pack_file(const char *path) {
+  FILE *file = fopen(path, "rb");
+  uint8_t start[8];
+  int yes = file && fread(start, 1, sizeof start, file) == sizeof start && disc_pack_is_index(start, sizeof start);
+  if (file) fclose(file);
+  return yes;
+}
+
+int drive_is_pack(void) { return has_disc && pack != 0; }
+
 int drive_insert(const char *path) {
   drive_eject();
   struct stat info;
   if (stat(path, &info)) { perror(path); return 0; }
-  int ok = S_ISDIR(info.st_mode) ? insert_folder(path) : insert_image(path);
+  int ok = S_ISDIR(info.st_mode) ? insert_folder(path) : is_pack_file(path) ? insert_pack(path) : insert_image(path);
   if (!ok) { drive_eject(); return 0; }
   qsort(pieces, (size_t)piece_count, sizeof *pieces, by_offset);
   uint8_t id[DISC_ID_BYTES];
@@ -294,17 +411,103 @@ static FILE *source_file(int source) {
   return open_file;
 }
 
-static int read_source(int source, uint64_t at, uint64_t bytes, uint8_t *out) {
+static void choose_bounce(void) {
+  bounce_chosen = 1;
+#ifdef __SWITCH__
+  long kib = 1024;
+#else
+  long kib = 0;
+#endif
+  const char *asked = getenv("WII_DRIVE_BOUNCE_KB");
+  if (asked) kib = atol(asked);
+  if (kib <= 0) return;
+  kib = kib < 64 ? 64 : kib > 8192 ? 8192 : kib;
+  bounce = malloc((size_t)kib << 10);
+  bounce_bytes = bounce ? (size_t)kib << 10 : 0;
+  if (!bounce) fprintf(stderr, "drive: no memory for the %ld KiB read buffer, so reads go straight to memory\n", kib);
+}
+
+// A platform that wants to know which disc file the game reads (the Switch's run markers and
+// timed exits, platform/switch/src/nx_remote_nx.c) sets this; told once each time the file changes.
+void (*drive_file_read_hook)(const char *name);
+
+static void tell_source(int source) {
+  static int told = -1;
+  if (drive_file_read_hook && source != told) {
+    told = source;
+    const char *name = pack ? disc_pack_name(pack, source) : source >= 0 && source < source_count ? sources[source] : 0;
+    if (name) drive_file_read_hook(name);
+  }
+}
+
+static int read_bytes(int source, uint64_t at, uint64_t bytes, uint8_t *out) {
+  if (pack) return disc_pack_read(pack, source, at, out, (size_t)bytes) == bytes;
   FILE *file = source_file(source);
+  if (!file || fseeko(file, (off_t)at, SEEK_SET)) return 0;
+  if (!bounce_chosen) choose_bounce();
+  if (!bounce) return fread(out, 1, (size_t)bytes, file) == bytes;
+  while (bytes) {
+    size_t step = bytes < bounce_bytes ? (size_t)bytes : bounce_bytes;
+    if (fread(bounce, 1, step, file) != step) return 0;
+    memcpy(out, bounce, step);
+    out += step, bytes -= step;
+  }
+  return 1;
+}
+
+static int read_source_shared(int source, uint64_t at, uint64_t bytes, uint8_t *out) {
+  if (shared) pthread_mutex_lock(&source_lock);
+  int ok = read_bytes(source, at, bytes, out);
+  if (shared) pthread_mutex_unlock(&source_lock);
+  return ok;
+}
+
+static int read_source(int source, uint64_t at, uint64_t bytes, uint8_t *out) {
+  tell_source(source);
   watch_before_write(out, (size_t)bytes);
-  return file && !fseeko(file, (off_t)at, SEEK_SET) && fread(out, 1, (size_t)bytes, file) == bytes;
+  return read_source_shared(source, at, bytes, out);
+}
+
+static void log_read(uint64_t offset, uint32_t bytes) {
+  static int logged = -1;  // WII_RECOMP_DISC_LOG: each read's place in the data partition and size.
+  if (logged < 0) logged = getenv("WII_RECOMP_DISC_LOG") != 0;
+  if (logged) fprintf(stderr, "disc read %llx %x\n", (unsigned long long)offset, bytes);
+}
+
+void drive_share(void) {
+  if (!bounce_chosen) choose_bounce();
+  if (!bounce) {  // The kernel can't fill a page the memory watch has just closed; a copy out of here can.
+    bounce = malloc(1u << 20);
+    bounce_bytes = bounce ? 1u << 20 : 0;
+  }
+  shared = 1;
+}
+
+void drive_read_started(uint64_t offset, uint32_t bytes, uint8_t *out) {
+  log_read(offset, bytes);
+  watch_before_write(out, bytes);
+  for (int index = piece_from(offset); index < piece_count && pieces[index].offset < offset + bytes; index++) tell_source(pieces[index].source);
+}
+
+uint64_t drive_file_end(uint64_t offset, uint64_t *start) {
+  int index = has_disc ? piece_from(offset) : piece_count;
+  if (index == piece_count || pieces[index].offset > offset) return 0;
+  *start = pieces[index].offset;
+  return pieces[index].offset + pieces[index].size;
+}
+
+static int read_pieces(uint64_t offset, uint32_t bytes, uint8_t *out, int (*read)(int, uint64_t, uint64_t, uint8_t *));
+int drive_read_quietly(uint64_t offset, uint32_t bytes, uint8_t *out) {
+  return has_disc && read_pieces(offset, bytes, out, read_source_shared);
 }
 
 int drive_read(uint64_t offset, uint32_t bytes, uint8_t *out) {
   if (!has_disc) return 0;
-  static int logged = -1;  // WII_RECOMP_DISC_LOG: each read's place in the data partition and size.
-  if (logged < 0) logged = getenv("WII_RECOMP_DISC_LOG") != 0;
-  if (logged) fprintf(stderr, "disc read %llx %x\n", (unsigned long long)offset, bytes);
+  log_read(offset, bytes);
+  return read_pieces(offset, bytes, out, read_source);
+}
+
+static int read_pieces(uint64_t offset, uint32_t bytes, uint8_t *out, int (*read)(int, uint64_t, uint64_t, uint8_t *)) {
   int index = piece_from(offset);
   while (bytes) {
     const Piece *piece = index < piece_count ? &pieces[index] : 0;
@@ -318,7 +521,7 @@ int drive_read(uint64_t offset, uint32_t bytes, uint8_t *out) {
     }
     uint64_t inside = offset - piece->offset, left = piece->size - inside;
     uint32_t part = left < bytes ? (uint32_t)left : bytes;
-    if (!read_source(piece->source, piece->source_offset + inside, part, out)) return 0;
+    if (!read(piece->source, piece->source_offset + inside, part, out)) return 0;
     offset += part, out += part, bytes -= part;
     index++;
   }
@@ -331,22 +534,46 @@ int drive_read_raw(uint64_t offset, uint32_t bytes, uint8_t *out) {
   return 1;
 }
 
-static size_t read_part(Part part, const char *folder_path, uint8_t *out, size_t limit) {
+static size_t read_part_alone(Part part, const char *folder_path, int packed, uint8_t *out, size_t limit) {
   if (!has_disc) return 0;
+  if (pack) {
+    if (packed < 0) return 0;
+    watch_before_write(out, limit);
+    return disc_pack_read(pack, packed, 0, out, limit);
+  }
   if (is_image) {
     size_t bytes = part.size < limit ? (size_t)part.size : limit;
-    return part.size && read_source(0, part.at, bytes, out) ? bytes : 0;
+    if (!part.size) return 0;
+    tell_source(0);
+    watch_before_write(out, bytes);
+    return read_bytes(0, part.at, bytes, out) ? bytes : 0;
   }
   FILE *file = fopen(folder_path, "rb");
   if (!file) return 0;
   watch_before_write(out, limit);
-  size_t got = fread(out, 1, limit, file);
+  if (!bounce_chosen) choose_bounce();
+  size_t got = 0;
+  if (!bounce) got = fread(out, 1, limit, file);
+  else  // The TMD may go straight to guest memory (dvd.c): through the host buffer too.
+    for (size_t step; got < limit; got += step) {
+      size_t want = limit - got < bounce_bytes ? limit - got : bounce_bytes;
+      step = fread(bounce, 1, want, file);
+      memcpy(out + got, bounce, step);
+      if (step < want) { got += step; break; }
+    }
   fclose(file);
   return got;
 }
 
-size_t drive_ticket(uint8_t *out, size_t limit) { return read_part(ticket, folder_ticket, out, limit); }
-size_t drive_tmd(uint8_t *out, size_t limit) { return read_part(tmd, folder_tmd, out, limit); }
+static size_t read_part(Part part, const char *folder_path, int packed, uint8_t *out, size_t limit) {
+  if (shared) pthread_mutex_lock(&source_lock);
+  size_t got = read_part_alone(part, folder_path, packed, out, limit);
+  if (shared) pthread_mutex_unlock(&source_lock);
+  return got;
+}
+
+size_t drive_ticket(uint8_t *out, size_t limit) { return read_part(ticket, folder_ticket, pack_ticket, out, limit); }
+size_t drive_tmd(uint8_t *out, size_t limit) { return read_part(tmd, folder_tmd, pack_tmd, out, limit); }
 
 void *drive_shaders(size_t *bytes) {
   enum { MOST_BYTES = 64 << 20 };

@@ -32,7 +32,7 @@ typedef struct {
   int has_gyro, has_left_accel;
   SDL_SensorType motion_accel, motion_gyro;
   uint64_t last_gyro_ns;
-  uint32_t last_buttons;
+  uint32_t last_buttons, last_stick;
   int rumbling;
   uint8_t lights_shown;
   uint64_t rumble_sent_ms, battery_ms;
@@ -255,12 +255,13 @@ static void pass_to_player(Pad *pad, float seconds, uint64_t now_ms) {
   state.left[1] = axis(pad->gamepad, SDL_GAMEPAD_AXIS_LEFTY, 1);  // SDL's y grows down.
   state.right[0] = axis(pad->gamepad, SDL_GAMEPAD_AXIS_RIGHTX, 0);
   state.right[1] = axis(pad->gamepad, SDL_GAMEPAD_AXIS_RIGHTY, 1);
+  state.stick = pad->last_stick = pad_stick_dpad(state.left[0], state.left[1], pad->last_stick);
   uint32_t pressed = state.buttons & ~pad->last_buttons;
   pad->last_buttons = state.buttons;
-  input_pad_buttons(player, pad_wii_buttons(&state, layout));
+  input_pad_buttons(player, pad_wii_buttons_mapped(&state, layout, &settings->buttons));
   if (layout == PAD_AS_CLASSIC) input_classic_sticks(player, state.left, state.right);
   else if (layout == PAD_AS_REMOTE) input_nunchuk_stick(player, state.left[0], state.left[1]);
-  if (layout == PAD_AS_REMOTE && (pressed & PAD_R)) input_shake(player);  // R, unused upright, waggles the remote.
+  if (pressed & pad_shake_buttons(layout, &settings->buttons)) input_shake(player);  // R upright, or the player's own.
   uint32_t recenter = pad_button_named(settings->recenter);
   if (recenter && (pressed & recenter)) pad_pointer_centre(&pad->pointer);
   if ((settings->pointer & POINTER_STICK) && layout == PAD_AS_REMOTE) pad_pointer_stick(&pad->pointer, state.right, seconds, settings->gyro_speed);

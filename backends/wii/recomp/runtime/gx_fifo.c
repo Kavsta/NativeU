@@ -27,6 +27,8 @@
 
 #include "timeline.h"
 #include "cpu.h"
+#include "cpu_log.h"
+#include "gx_zones.h"
 #include "debug.h"
 #include "title.h"
 #include "gx.h"
@@ -34,6 +36,15 @@
 #include "gaps.h"
 #include "hardware.h"
 #include "memory_watch.h"
+#ifdef __SWITCH__
+#include "../../platform/switch/src/nx_census.h"  // NX_WII_CENSUS=1: the pipe's counts and times.
+// Off (the play arms), one load and a branch a burst: no calls.
+#define CENSUS_START() (nx_census_on ? nx_census_start_pipe() : 0)
+#define CENSUS_ADD(kind, start, bytes) do { if (nx_census_on) nx_census_add_pipe(NX_CENSUS_##kind, (start), (bytes)); } while (0)
+#else
+#define CENSUS_START() 0
+#define CENSUS_ADD(kind, start, bytes) ((void)(start))
+#endif
 
 enum {
   COMMAND_NOP = 0x00, COMMAND_CP = 0x08, COMMAND_XF = 0x10, COMMAND_XF_INDEXED_A = 0x20,
@@ -91,10 +102,15 @@ void gx_xf_note(uint32_t address, uint32_t count) {
   if (end > starts[XF_PARTS]) gx_settings_written++;
 }
 
+// Also, while the commands have a thread with a ring that is not mapped twice, the place a
+// command crossing the ring's end is put together (parse_wrapped): the stream is unused then.
 static uint8_t stream[STREAM_BYTES];
 static uint32_t stream_used;
-static uint8_t burst[BURST_BYTES];
-static uint32_t burst_used;
+// The CPU's write-gather pipe (cpu.h): translated stores may append to it inline.
+_Static_assert(sizeof(((GxPipe *)0)->bytes) == BURST_BYTES, "the pipe holds one burst");
+GxPipe gx_pipe;
+#define burst gx_pipe.bytes
+#define burst_used gx_pipe.used
 static uint32_t pe_enabled;
 // The token's value and the signals' status are set by the game's thread, and with a
 // BP_TOKEN_NOW also by the commands thread, which reads the status to do it.
@@ -107,6 +123,7 @@ static _Atomic uint32_t pe_status, pe_token;
 // wait for the screen and the game ran hundreds of frames a second.
 static _Atomic uint32_t token_parsed;
 static int frame_shown;  // A copy to the screen was just read.
+void interrupts_signal_sent(void);  // interrupts.c
 static _Atomic uint64_t finish_due, token_due;
 static int at_breakpoint;
 static uint32_t fifo_flags;  // Overflow and underflow, until the game clears them.
@@ -189,6 +206,7 @@ static _Atomic uint64_t field_length = 1000000000ull / 60;
 static _Thread_local int on_commands_thread;
 static void run_handed(int between);
 static void idle_wait(void);
+void graphics_show_commands(void);  // Bursts held back by WII_RECOMP_PIPE_BLOCK shown now (the game's thread; else nothing).
 
 static void hold_for_field(uint32_t address) {
   enum { MOST_ALLOWED = 2 };
@@ -207,6 +225,7 @@ static void hold_for_field(uint32_t address) {
   if (!off && on_commands_thread && new_picture && (close || allowed <= 0)) {
     uint64_t give_up = atomic_load(&field_began) + field_time + 2000000u;
     TIMELINE_BEGIN("held for the field");
+    int zone = gx_zone_enter(ZONE_GX_HELD);
     while (atomic_load(&fields_begun) == field && host_nanoseconds() < give_up) {
       run_handed(1);
       // A picture held for its moment on the screen comes due during this wait as at any
@@ -215,6 +234,7 @@ static void hold_for_field(uint32_t address) {
       if (gx_backend->show_held) gx_backend->show_held();
       idle_wait();
     }
+    gx_zone_leave(zone);
     TIMELINE_END("held for the field");
     unsigned after = atomic_load(&fields_begun);
     allowed += (int)(after - counted_field);
@@ -249,6 +269,7 @@ static void write_bp(uint32_t value) {
     TIMELINE_MOMENT("draw done read");
     gx_stats.draw_done++;
     finish_due = time_base() + SIGNAL_DELAY_TICKS;
+    interrupts_signal_sent();
   }
   else if (reg == BP_TOKEN || reg == BP_TOKEN_NOW) {
     atomic_store(&token_parsed, data & 0xffff);
@@ -256,6 +277,7 @@ static void write_bp(uint32_t value) {
     if (reg == BP_TOKEN_NOW && !atomic_load(&token_due) && !(pe_status & PE_TOKEN_DONE)) pe_token = data & 0xffff;
     TIMELINE_MOMENT("token read");
     if (reg == BP_TOKEN) token_due = time_base() + SIGNAL_DELAY_TICKS;
+    interrupts_signal_sent();
     if (reg == BP_TOKEN && paces_by_token) {
       held_at_token = 1;
       token_seen = retraces_held = 0;
@@ -283,16 +305,24 @@ static void write_bp(uint32_t value) {
       gx_bounding_box_off();  // As Dolphin does at a copy to the screen.
       uint64_t present_start = time_base();
       TIMELINE_BEGIN("present");
+      int zone = gx_zone_enter(ZONE_GX_PRESENT);
       gx_present();
+      gx_zone_leave(zone);
       TIMELINE_END("present");
       timeline_frame_shown();
       stage_add(STAGE_PRESENT, time_base() - present_start);
       frame_shown = 1;
     }
-    else gx_copy_to_texture(data, (gx.bp[BP_PIXEL_FORMAT] & PIXEL_FORMAT_MASK) == PIXEL_FORMAT_DEPTH);
+    else {
+      int zone = gx_zone_enter(ZONE_GX_COPY);
+      gx_copy_to_texture(data, (gx.bp[BP_PIXEL_FORMAT] & PIXEL_FORMAT_MASK) == PIXEL_FORMAT_DEPTH);
+      gx_zone_leave(zone);
+    }
     if (data & (1u << COPY_CLEAR_BIT)) {
       TIMELINE_BEGIN("clear");
+      int zone = gx_zone_enter(ZONE_GX_CLEAR);
       gx_clear();
+      gx_zone_leave(zone);
       TIMELINE_END("clear");
     }
   }
@@ -364,7 +394,11 @@ static uint32_t parse_command(const uint8_t *p, uint32_t left) {
       gx_vertex_format = format;
       if (gx_draw_wanted(primitive, count)) {
         Vertex *room = gx_draw_reserve(count);
-        gx_draw(primitive, gx_called_list.start ? gx_read_list_vertices(p + 3, format, count, room) : gx_read_vertices(p + 3, format, count, room));
+        int zone = gx_zone_enter(ZONE_GX_DRAW), part = gx_zone_enter_fine(ZONE_GX_VERTEX);
+        int kept = gx_called_list.start ? gx_read_list_vertices(p + 3, format, count, room) : gx_read_vertices(p + 3, format, count, room);
+        gx_zone_leave(part);
+        gx_draw(primitive, kept);
+        gx_zone_leave(zone);
       } else if (gx_draw_expanded(primitive, format, p + 3, count)) {
       } else if (count) {
         Vertex too_few[MAX_UNDRAWN_VERTICES];  // Nothing to draw, but the last normal still counts.
@@ -413,14 +447,30 @@ static void write_pair(uint32_t low_address, uint32_t value) {
 // twice in a row, which lets a command crossing the end read as one piece. A game using
 // FIFO breakpoints needs the chip in step with it, and stays on this thread, as does
 // WII_RECOMP_GX_INLINE=1.
+// Horizon can't map memory twice in a row, so there the ring is plain memory: the writer
+// splits a copy across the end, and a command crossing it is put together in a spare buffer
+// once it is all there (parse_wrapped). The Switch runs the commands on the game's thread
+// unless NX_WII_GX_THREAD=1, which also puts the thread on a core of its own
+// (NX_WII_GX_CORE, platform/switch/src/nx_gx_thread.c). WII_RECOMP_GX_RING=copy takes the
+// plain ring on any system, for tests.
 static int threaded = -1;
+static int ring_copies;
 static uint64_t ring_added;  // Every byte handed to the commands thread, for the stream report.
-#if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
+#if defined(__linux__) || defined(__APPLE__) || defined(_WIN32) || defined(__SWITCH__)
+#ifdef WII_TEST_RING_BYTES
+#define RING_BYTES (WII_TEST_RING_BYTES)  // Tests: a small ring, to turn over and fill often.
+#else
 #define RING_BYTES (16u * 1024u * 1024u)
+#endif
 #define EMPTY_TURNS_BEFORE_SLEEP 200
 #define EMPTY_SLEEP_NANOSECONDS 50000
 static uint8_t *ring;
 static _Atomic uint64_t ring_written, ring_parsed;
+#ifdef __SWITCH__
+int nx_gx_thread_wanted(void);   // NX_WII_GX_THREAD=1; asked on the game's thread.
+void nx_gx_thread_placed(void);  // On the commands thread: its core (NX_WII_GX_CORE) and a log line.
+static _Atomic int commands_placed;
+#endif
 static pthread_t commands_thread_id;
 
 // Work another thread hands the commands thread, such as a peek at the picture or
@@ -437,7 +487,9 @@ static void run_handed(int between) {
   // back when the game touches its page ends the pass): the next draw sets it all again.
   gx_settings_written++;
   TIMELINE_BEGIN("handed work");
+  int zone = gx_zone_enter(ZONE_GX_HANDED);
   handed.work(handed.argument);
+  gx_zone_leave(zone);
   TIMELINE_END("handed work");
   atomic_store_explicit(&handed_waiting, 0, memory_order_relaxed);
   atomic_store_explicit(&handed_done, 1, memory_order_release);
@@ -508,15 +560,69 @@ static void wake_idle(void) {
   if (atomic_load(&idle_ready) && atomic_load_explicit(&idle_asleep, memory_order_seq_cst)) semaphore_signal(idle_semaphore);
 }
 #define WAKES_FOR_COMMANDS 1
+#elif defined(__SWITCH__)
+// Horizon: a user-mode event in the platform (nx_gx_thread.c), signalled only while the
+// thread sleeps, with the same short time limit.
+void nx_gx_idle_start(void);
+void nx_gx_idle_wait(uint64_t nanoseconds);
+void nx_gx_idle_wake(void);
+static void idle_wait(void) { nx_gx_idle_wait(EMPTY_SLEEP_NANOSECONDS); }
+static void wake_idle(void) { nx_gx_idle_wake(); }
+#define WAKES_FOR_COMMANDS 1
 #else
 static void idle_wait(void) { wait_briefly(); }
 static void wake_idle(void) {}
 #endif
 
+// The bytes a command takes, from its first few (`have` of them, up to 8), as parse_command
+// counts them; 0 while those few don't yet say.
+static uint32_t command_bytes(const uint8_t *p, uint32_t have) {
+  if (!have) return 0;
+  int command = p[0];
+  if (command == COMMAND_NOP || command == COMMAND_INVALIDATE || command == COMMAND_METRICS) return 1;
+  if (command == COMMAND_BP) return 5;
+  if (command == COMMAND_CP) return 6;
+  if (command == COMMAND_XF) return have < 3 ? 0 : 5 + (big16(p + 1) + 1) * 4;
+  if (command >= COMMAND_XF_INDEXED_A && command <= COMMAND_XF_INDEXED_D && !(command & 7)) return 5;
+  if (command == COMMAND_CALL_LIST) return 9;
+  if (command >= COMMAND_DRAW && command <= COMMAND_DRAW_LAST) return have < 3 ? 0 : 3 + gx_vertices_size(command & 7, (int)big16(p + 1));
+  return 1;
+}
+
+// A plain ring's next command, which may cross its end. Such a command is put together in
+// `stream` once all of it is in the ring, and read from there: parse_one's contract, one
+// whole command at one pointer, holds. While it isn't all there, only its first bytes are read.
+static uint32_t parse_wrapped(const uint8_t *ring_start, uint32_t ring_bytes, uint32_t at, uint32_t left) {
+  uint32_t straight = ring_bytes - at;
+  if (left <= straight) return parse_one(ring_start + at, left);
+  uint32_t used = parse_one(ring_start + at, straight);
+  if (used) return used;
+  uint8_t head[8];
+  uint32_t have = left < sizeof head ? left : (uint32_t)sizeof head;
+  for (uint32_t i = 0; i < have; i++) head[i] = ring_start[(at + i) % ring_bytes];
+  uint32_t need = command_bytes(head, have);
+  if (!need || need > left || need > STREAM_BYTES) return 0;
+  memcpy(stream, ring_start + at, straight);
+  memcpy(stream + straight, ring_start, need - straight);
+  used = parse_one(stream, need);
+  if (used != need) {
+    static int warnings;
+    if (warnings++ < 5) fprintf(stderr, "gx: command %02x across the ring's end read as %u bytes, not %u\n", head[0], used, need);
+  }
+  return used;
+}
+
+static void linear_mirror_step(uint64_t written);
 static void *commands_thread(void *unused) {
   (void)unused;
   on_commands_thread = 1;
+#ifdef __SWITCH__
+  nx_gx_thread_placed();
+  nx_census_thread("gx");
+  atomic_store(&commands_placed, 1);
+#endif
   stage_sample_thread(1);
+  cpu_log_thread(CPU_LOG_COMMANDS);
 #ifdef __linux__
   prctl(PR_SET_TIMERSLACK, 1000);  // Short sleeps end when asked, not 50 microseconds later (the kernel's usual rounding).
 #endif
@@ -524,18 +630,32 @@ static void *commands_thread(void *unused) {
   int empty_turns = 0;
   while (1) {
     uint64_t written = atomic_load_explicit(&ring_written, memory_order_acquire);
-    uint32_t used = written == parsed ? 0 : parse_one(ring + (parsed & (RING_BYTES - 1)), (uint32_t)(written - parsed));
-    run_handed(used != 0);
+    linear_mirror_step(written);  // The FIFO's memory before the commands are read (the ring's bytes stay till then).
+    uint32_t used = written == parsed ? 0
+                  : ring_copies ? parse_wrapped(ring, RING_BYTES, (uint32_t)(parsed & (RING_BYTES - 1)), (uint32_t)(written - parsed))
+                  : parse_one(ring + (parsed & (RING_BYTES - 1)), (uint32_t)(written - parsed));
+    // Work handed over after commands came in after `written` was read: those commands go
+    // first (the hand-over publishes them before the work), so the work sees every command
+    // sent before it. Only a part of a command left over lets the work run in between.
+    // One look at `handed_waiting` decides the turn, and `ring_written` is read after it: work
+    // that comes in after the look, its commands not looked for, waits for the next turn.
+    int waiting = atomic_load_explicit(&handed_waiting, memory_order_acquire);
+    if (waiting && !used && atomic_load_explicit(&ring_written, memory_order_acquire) != written) continue;
+    if (waiting) run_handed(used != 0);
     if (gx_backend->show_held) gx_backend->show_held();
     if (used) {
       parsed += used;
       atomic_store_explicit(&ring_parsed, parsed, memory_order_release);
       empty_turns = 0;
     } else if (++empty_turns < EMPTY_TURNS_BEFORE_SLEEP) {
+      int zone = gx_zone_enter(ZONE_GX_YIELD);
       sched_yield();
+      gx_zone_leave(zone);
     } else {
       TIMELINE_BEGIN("no commands");
+      int zone = gx_zone_enter(ZONE_GX_IDLE);
       idle_wait();
+      gx_zone_leave(zone);
       TIMELINE_END("no commands");
     }
   }
@@ -544,7 +664,7 @@ static void *commands_thread(void *unused) {
 
 // Memory with no name in the file system, to map twice. macOS has no memfd_create, so it
 // takes shared memory under a name, and drops the name at once.
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__SWITCH__)
 static int ring_file(void) {
 #ifdef __APPLE__
   char name[32];
@@ -587,16 +707,30 @@ static uint8_t *map_ring_twice(void) {
 #endif
 
 static int start_commands_thread(void) {
-#ifdef _WIN32
-  uint8_t *both = map_ring_twice();
-  if (!both) return 0;
+#ifdef __SWITCH__
+  if (!nx_gx_thread_wanted()) return 0;
+  ring_copies = 1;
 #else
-  int file = ring_file();
-  if (file < 0 || ftruncate(file, RING_BYTES)) return 0;
-  uint8_t *both = mmap(0, RING_BYTES * 2, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-  if (both == MAP_FAILED || mmap(both, RING_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, file, 0) == MAP_FAILED
-      || mmap(both + RING_BYTES, RING_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, file, 0) == MAP_FAILED) {
-    return 0;
+  const char *kind = getenv("WII_RECOMP_GX_RING");
+  ring_copies = kind && !strcmp(kind, "copy");
+#endif
+  uint8_t *both = 0;
+  if (ring_copies) {
+    both = malloc(RING_BYTES);
+    if (!both) return 0;
+  }
+#ifdef _WIN32
+  if (!both) both = map_ring_twice();
+  if (!both) return 0;
+#elif !defined(__SWITCH__)
+  if (!both) {
+    int file = ring_file();
+    if (file < 0 || ftruncate(file, RING_BYTES)) return 0;
+    both = mmap(0, RING_BYTES * 2, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (both == MAP_FAILED || mmap(both, RING_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, file, 0) == MAP_FAILED
+        || mmap(both + RING_BYTES, RING_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, file, 0) == MAP_FAILED) {
+      return 0;
+    }
   }
 #endif
   ring = both;
@@ -604,12 +738,25 @@ static int start_commands_thread(void) {
   idle_wake = CreateEventW(0, FALSE, FALSE, 0);
 #elif defined(__APPLE__)
   atomic_store(&idle_ready, semaphore_create(mach_task_self(), &idle_semaphore, SYNC_POLICY_FIFO, 0) == KERN_SUCCESS);
+#elif defined(__SWITCH__)
+  nx_gx_idle_start();
 #endif
   pthread_attr_t attributes;
   pthread_attr_init(&attributes);
   pthread_attr_setstacksize(&attributes, 16u * 1024u * 1024u);
   gx_shows_held = 1;  // The thread shows a held picture between commands.
-  return pthread_create(&commands_thread_id, &attributes, commands_thread, 0) == 0;
+  if (pthread_create(&commands_thread_id, &attributes, commands_thread, 0)) {
+    gx_shows_held = 0;
+    if (ring_copies) free(ring);
+    ring = 0;
+    return 0;
+  }
+#ifdef __SWITCH__
+  // Horizon starts it on this core below the game's priority, where a game spinning on it
+  // (hand_over) would never let it run: it is waited for, asleep, until it has its own core.
+  while (!atomic_load(&commands_placed)) wait_briefly();
+#endif
+  return 1;
 }
 
 static void lock_graphics(void);
@@ -624,6 +771,7 @@ static void hand_over(void (*work)(void *), void *argument, int soon) {
     unlock_graphics();
     return;
   }
+  graphics_show_commands();  // The work comes after every command the game sent before it.
   while (atomic_flag_test_and_set_explicit(&handing, memory_order_acquire)) wait_briefly();
   handed.work = work;
   handed.argument = argument;
@@ -632,7 +780,9 @@ static void hand_over(void (*work)(void *), void *argument, int soon) {
   atomic_store_explicit(&handed_waiting, 1, memory_order_release);
   wake_idle();
   uint64_t waiting_since = time_base();
+  int zone = gx_zone_enter(ZONE_HAND_WAIT);
   while (!atomic_load_explicit(&handed_done, memory_order_acquire)) sched_yield();
+  gx_zone_leave(zone);
   stage_add(STAGE_HANDED, time_base() - waiting_since);
   atomic_flag_clear_explicit(&handing, memory_order_release);
 }
@@ -641,18 +791,97 @@ void gx_run_on_graphics(void (*work)(void *), void *argument) { hand_over(work, 
 void gx_run_on_graphics_soon(void (*work)(void *), void *argument) { hand_over(work, argument, 1); }
 
 int graphics_busy(void) {
+  graphics_show_commands();
   return threaded > 0 && atomic_load_explicit(&ring_parsed, memory_order_acquire) != atomic_load_explicit(&ring_written, memory_order_relaxed);
 }
 
-static void ring_add(const uint8_t *bytes, uint32_t count) {
-  uint64_t written = atomic_load_explicit(&ring_written, memory_order_relaxed);
-  while (written + count - atomic_load_explicit(&ring_parsed, memory_order_acquire) > RING_BYTES) wait_briefly();
-  memcpy(ring + (written & (RING_BYTES - 1)), bytes, count);
-  ring_added += count;
-  atomic_store_explicit(&ring_written, written + count, memory_order_release);
+// WII_RECOMP_PIPE_BLOCK=<64-65536> (off: 0): the game's fast bursts (fast_burst) go into the ring
+// without being shown to the commands thread until that many bytes are in, or the game does
+// anything that could wait on or look at the chip: a register read or write, work handed over,
+// an interrupt check (graphics_update, at most a slice of guest time away), the game going idle
+// (graphics_next_due), the ring full. Each showing costs an atomic store and, with the commands
+// thread asleep, a wake (on Horizon a kernel call that took 6 % of the game's thread on HW, hw9
+// prof, when it came every 32 bytes). Only the producing thread shows what it put in.
+// The linear pipe's state (see "linear pipe" below): `entry` is the ring count where it began, on a burst's
+// first byte; `origin`/`origin_count` tie gx_pipe.lin_at to a ring count.
+int gx_linear_active;
+static struct {
+  int wanted;              // WII_RECOMP_PIPE_LINEAR=1; -1 not read yet.
+  uint32_t block;          // Shown to the commands thread at least every this many bytes.
+  uint64_t entry, origin_count;
+  uint8_t *origin;
+  uint32_t base, limit, write0;  // The FIFO at entry: its ends and the write position (on a burst).
+  uint64_t entries, leaves, bursts, shows;  // For the stream report and the tests.
+} lin = {.wanted = -1};
+// The FIFO's memory, filled from the ring by the commands thread while `live` (Dekker: it sets `busy` around
+// each look; the game's thread clears `live` and waits `busy` out before it takes over). `done`: ring count
+// filled up to.
+static struct { _Atomic int live, busy; _Atomic uint64_t done; } mirror;
+static void linear_sync_head(void);
+static uint64_t linear_shown_end(void);
+
+static uint32_t pipe_block = UINT32_MAX;  // UINT32_MAX: not read yet.
+static uint64_t ring_head;                // Bytes put in by the producer, shown or not.
+static _Thread_local int ring_producer;   // This thread puts bytes in (the game's).
+static uint64_t ring_shown_times;         // For the stream report.
+
+static uint32_t pipe_block_bytes(void) {
+  if (pipe_block == UINT32_MAX) {
+    const char *asked = getenv("WII_RECOMP_PIPE_BLOCK");
+    long bytes = asked ? strtol(asked, 0, 10) : 0;
+    pipe_block = bytes >= 64 && bytes <= 65536 ? (uint32_t)bytes : 0;
+    if (pipe_block) fprintf(stderr, "graphics: pipe bursts shown to the commands thread %u bytes at a time\n", pipe_block);
+  }
+  return pipe_block;
+}
+
+static void ring_show(void) {
+  if (!ring_producer) return;
+  // In the linear mode only whole bursts are shown, as the pipe sends them; a part burst waits in the ring.
+  uint64_t shown = gx_linear_active ? linear_shown_end() : ring_head;
+  if (shown == atomic_load_explicit(&ring_written, memory_order_relaxed)) return;
+  ring_shown_times++;
+  atomic_store_explicit(&ring_written, shown, memory_order_release);
 #ifdef WAKES_FOR_COMMANDS
   wake_idle();
 #endif
+}
+
+// Puts bytes in the ring; shown to the commands thread only by ring_show.
+static void ring_put(const uint8_t *bytes, uint32_t count) {
+  if (!ring_producer) ring_producer = 1, ring_head = atomic_load_explicit(&ring_written, memory_order_relaxed);
+  uint64_t written = ring_head;
+  if (written + count - atomic_load_explicit(&ring_parsed, memory_order_acquire) > RING_BYTES) {
+    int zone = gx_zone_enter(ZONE_RING_FULL);
+    ring_show();  // What waits to be shown must be, or the commands thread never makes room.
+    while (written + count - atomic_load_explicit(&ring_parsed, memory_order_acquire) > RING_BYTES) wait_briefly();
+    gx_zone_leave(zone);
+  }
+  uint32_t at = (uint32_t)(written & (RING_BYTES - 1)), straight = RING_BYTES - at;
+  if (ring_copies && count > straight) {
+    memcpy(ring + at, bytes, straight);
+    memcpy(ring, bytes + straight, count - straight);
+  } else {
+    memcpy(ring + at, bytes, count);
+  }
+  ring_added += count;
+  ring_head = written + count;
+}
+
+static void ring_add(const uint8_t *bytes, uint32_t count) {
+  ring_put(bytes, count);
+  ring_show();
+}
+
+// A fast burst: shown at once, or once a block is in (WII_RECOMP_PIPE_BLOCK).
+static void ring_add_burst(const uint8_t *bytes, uint32_t count) {
+  ring_put(bytes, count);
+  uint32_t block = pipe_block_bytes();
+  if (!block || ring_head - atomic_load_explicit(&ring_written, memory_order_relaxed) >= block) ring_show();
+}
+
+void graphics_show_commands(void) {
+  if (ring_producer) ring_show();
 }
 #else
 #error "the commands thread's ring is built for Linux, macOS and Windows"
@@ -738,9 +967,49 @@ static int chip_follows_cpu(void) {
   return (hw_peek(CP_CONTROL, 2) & CONTROL_LINK) && read_pair(CP_FIFO_BASE) == cpu_base;
 }
 
+// WII_RECOMP_PIPE_FAST=1 (the Switch: NX_WII_GX_THREAD=1 or NX_WII_PIPE_FAST=1): the pipe's
+// stores append inline (cpu.h), the chip's own FIFO is copied in blocks rather than a byte
+// at a time, and while the FIFO is the live, linked one with nothing to hold it (fast_burst)
+// a burst goes straight on to the chip without the registers being read again.
+static int pipe_fast = -1;
+static void pipe_fast_decide(void) {
+  const char *asked = getenv("WII_RECOMP_PIPE_FAST");
+  pipe_fast = asked && !strcmp(asked, "1");
+  gx_pipe.on = pipe_fast;
+}
+// What fast_burst knows of the registers, good while the game has written none (hardware.c
+// counts its writes): `usable` = linked, reading, no breakpoints, both ends alike, and every
+// byte so far read by the chip.
+extern unsigned hw_registers_written;
+static struct { int known, usable; unsigned written; uint32_t base, limit, write; } fast;
+static uint64_t fast_bursts;  // Taken by fast_burst (gx_stream_report).
+
+// The chip's FIFO from `read`, up to `write` or the end, the stream's room or a breakpoint.
+static uint32_t copy_fifo(uint32_t read, uint32_t write, uint32_t base, uint32_t limit, int breaking, uint32_t breakpoint) {
+  while (read != write && stream_used < STREAM_BYTES && !(breaking && reached_breakpoint(read, breakpoint, base, limit))) {
+    uint32_t stop = read < write && write < limit ? write : limit;
+    // Not yet at the breakpoint, so it lies ahead: the copy stops on it.
+    if (breaking && breakpoint > read && breakpoint < stop) stop = breakpoint;
+    uint32_t count = read < base || read >= limit ? 1 : stop - read;  // Outside the FIFO: a byte, as before.
+    if (count > STREAM_BYTES - stream_used) count = STREAM_BYTES - stream_used;
+    const uint8_t *from = host(read | 0x80000000u);
+    if (!from || count == 1 || host((read + count - 1) | 0x80000000u) != from + count - 1) {  // A byte at a time, as before.
+      stream[stream_used++] = (uint8_t)rd8(read | 0x80000000u);
+      count = 1;
+    } else {
+      memcpy(stream + stream_used, from, count);
+      stream_used += count;
+    }
+    read = read + count >= limit ? base : read + count;
+  }
+  return read;
+}
+
 // The chip reads its own FIFO up to the write position. While linked to the CPU's
 // FIFO, that position follows the CPU; a display list being recorded is not linked.
 static void pump(void) {
+  fast.known = 0;
+  graphics_show_commands();
   uint32_t control = hw_peek(CP_CONTROL, 2);
   uint32_t base = read_pair(CP_FIFO_BASE), end = read_pair(CP_FIFO_END);
   if (!(control & CONTROL_READ_ENABLE) || end <= base) return;
@@ -758,18 +1027,28 @@ static void pump(void) {
   if (at_breakpoint || held_at_token || resume_state != RUNNING) return;  // Bursts from the CPU land here too.
   if (threaded < 0) threaded = !title->fifo_breakpoints && !getenv("WII_RECOMP_GX_INLINE") && start_commands_thread();
   if (threaded) {
+    uint64_t census = CENSUS_START();
+    uint32_t from = read;
     while (read != write) {
       uint32_t stop = read < write ? write : limit, count = stop - read;
       ring_add(host(read | 0x80000000u), count);
       read = read + count >= limit ? base : read + count;
     }
+    CENSUS_ADD(PIPE_PUMP, census, read >= from ? read - from : (limit - from) + (read - base));
     write_pair(CP_FIFO_READ, read);
     return;
   }
-  while (read != write && stream_used < STREAM_BYTES && !(breaking && reached_breakpoint(read, breakpoint, base, limit))) {
-    stream[stream_used++] = (uint8_t)rd8(read | 0x80000000u);
-    read = read + 1 >= limit ? base : read + 1;
+  uint64_t census = CENSUS_START();
+  uint32_t copied_before = stream_used;
+  if (pipe_fast > 0) {
+    read = copy_fifo(read, write, base, limit, breaking, breakpoint);
+  } else {
+    while (read != write && stream_used < STREAM_BYTES && !(breaking && reached_breakpoint(read, breakpoint, base, limit))) {
+      stream[stream_used++] = (uint8_t)rd8(read | 0x80000000u);
+      read = read + 1 >= limit ? base : read + 1;
+    }
   }
+  CENSUS_ADD(PIPE_PUMP, census, stream_used - copied_before);
   write_pair(CP_FIFO_READ, read);
   uint64_t stream_start = time_base();
   run_stream();
@@ -788,7 +1067,74 @@ static void pump(void) {
 
 // The CPU's write pipe collects bytes and sends them in 32-byte bursts, so the write
 // position is always aligned. The game relies on that when it saves and restores it.
+// Set for a title whose code keeps registers in locals or reaches hardware by fault (title.c):
+// its stores can't run an interrupt, which would see stale registers or run inside the fault
+// handler, so the next check, at most a loop's turn away, takes it.
+extern int gx_fifo_defers_interrupts;
+
+// A burst on the live FIFO with nothing in the way, as send_burst and pump would take it:
+// into memory, the write positions on, and the bytes to the chip (its ring, or the stream
+// and read at once). 0 when it can't, and send_burst takes the whole way.
+static int fast_burst(void) {
+  if (at_breakpoint || held_at_token || resume_state != RUNNING || threaded < 0) return 0;
+  if (!fast.known || fast.written != hw_registers_written) {
+    uint32_t control = hw_peek(CP_CONTROL, 2), base = read_pair(CP_FIFO_BASE), end = read_pair(CP_FIFO_END);
+    uint32_t pi_base = hw_peek(PI_FIFO_BASE, 4) & PI_ADDRESS_MASK;
+    uint32_t pi_limit = ring_limit(hw_peek(PI_FIFO_END, 4) & PI_ADDRESS_MASK);
+    uint32_t write = hw_peek(PI_FIFO_WRITE, 4) & PI_ADDRESS_MASK;
+    fast.known = 1;
+    fast.written = hw_registers_written;
+    fast.base = base;
+    fast.limit = ring_limit(end);
+    fast.write = write;
+    fast.usable = (control & CONTROL_READ_ENABLE) && (control & CONTROL_LINK) && !(control & CONTROL_BREAK_ENABLE) &&
+                  !title->fifo_breakpoints && end > base && base == pi_base && fast.limit == pi_limit &&
+                  write >= base && write < fast.limit && read_pair(CP_FIFO_READ) == write && read_pair(CP_FIFO_WRITE) == write;
+  }
+  if (!fast.usable || (!threaded && stream_used + BURST_BYTES > STREAM_BYTES)) return 0;
+  uint32_t write = fast.write;
+  uint8_t *to = host(write | 0x80000000u);
+  if (!to) return 0;
+  memcpy(to, burst, BURST_BYTES);
+  write += BURST_BYTES;
+  if (write >= fast.limit) write = fast.base;
+  fast.write = write;
+  hw_poke(PI_FIFO_WRITE, write, 4);
+  write_pair(CP_FIFO_WRITE, write);
+  fast_bursts++;
+  if (threaded) {
+    uint64_t census = CENSUS_START();
+    ring_add_burst(burst, BURST_BYTES);
+    CENSUS_ADD(PIPE_PUMP, census, BURST_BYTES);
+    write_pair(CP_FIFO_READ, write);
+    return 1;
+  }
+  memcpy(stream + stream_used, burst, BURST_BYTES);
+  stream_used += BURST_BYTES;
+  write_pair(CP_FIFO_READ, write);
+  uint64_t stream_start = time_base();
+  run_stream();
+  stage_add(STAGE_STREAM, time_base() - stream_start);
+  // The stream held back (a token to wait at): the next burst takes the whole way.
+  if (held_at_token) fast.known = 0;
+  return 1;
+}
+
+static void send_burst_whole(void);
 static void send_burst(void) {
+  uint64_t census = CENSUS_START();
+  send_burst_whole();
+  CENSUS_ADD(PIPE_BURST, census, BURST_BYTES);
+}
+
+static void send_burst_whole(void) {
+  if (pipe_fast > 0 && fast_burst()) {
+    if ((fifo_flags & CP_STATUS_OVERFLOW) && (cpu.msr & MSR_INTERRUPTS)) {
+      if (gx_fifo_defers_interrupts) interrupt_budget = 0, cpu.preempt = 1;
+      else poll_interrupts();
+    }
+    return;
+  }
   uint32_t write = hw_peek(PI_FIFO_WRITE, 4) & PI_ADDRESS_MASK;
   uint32_t base = hw_peek(PI_FIFO_BASE, 4) & PI_ADDRESS_MASK;
   uint32_t limit = ring_limit(hw_peek(PI_FIFO_END, 4) & PI_ADDRESS_MASK);
@@ -800,10 +1146,215 @@ static void send_burst(void) {
   hw_poke(PI_FIFO_WRITE, write >= limit && chip_follows_cpu() ? base : write, 4);
   pump();
   // Checks for interrupts come too rarely to stop a fast writer before it laps the chip.
-  if ((fifo_flags & CP_STATUS_OVERFLOW) && (cpu.msr & MSR_INTERRUPTS)) poll_interrupts();
+  if ((fifo_flags & CP_STATUS_OVERFLOW) && (cpu.msr & MSR_INTERRUPTS)) {
+    if (gx_fifo_defers_interrupts) interrupt_budget = 0, cpu.preempt = 1;
+    else poll_interrupts();
+  }
+}
+
+// --- The linear pipe (WII_RECOMP_PIPE_LINEAR=1; the Switch: NX_WII_LINEAR_PIPE=1). ---
+// While the fast path would take every burst (fast_burst: the live, linked FIFO, no breakpoint, nothing held,
+// no pokes waiting), the game's pipe stores go straight into the commands thread's ring (cpu.h pipe_append, a
+// window gx_pipe.lin_at..lin_end), with no burst copy, no register update and no showing per 32 bytes. The rest
+// of what fast_burst did per burst is done later, with the same result:
+//  - the ring is shown to the commands thread in whole bursts (a part burst is never shown, as the pipe never
+//    sends one), when a window fills (at least every `block` bytes) and at every place ring_show was called.
+//    Bounded with no register access and no idle: every interrupt check (poll_interrupts -> graphics_update ->
+//    graphics_show_commands; on SWHD code the ticker sets cpu.preempt every 250 us, so a guest spinning on a
+//    memory flag after a token still checks) shows every whole burst. test_fifo_ring.c checks that shape: a
+//    token padded out short of a block, then one interrupt check alone, all shown. The old WII_RECOMP_PIPE_BLOCK
+//    rig stall (kirbyperf3) had the same show points and is NOT explained by this; its cause is still open, so
+//    a rig run with the linear pipe on is the check for it (the engine1 package's gate);
+//  - the FIFO's memory is filled from the ring by the commands thread (linear_mirror_step), and by the game's
+//    thread for the rest at any register access (linear_mirror_take: a read too, as the game may read the
+//    memory next) and when it leaves the mode;
+//  - the CPU's and the chip's write positions (and the chip's read position, which fast_burst set to the same)
+//    are worked out from the bursts sent, before any register is read (gx_linear_settle(0), hardware.c);
+//  - before any other register write, a WPAR write or anything that can change the FIFO, the mode is left
+//    (gx_linear_settle(1)): every whole burst shown and in memory, the registers set, a part burst moved back
+//    to gx_pipe.bytes, from where the old path goes on. It comes back after the next fast burst.
+// What the chip reads, the FIFO's memory and the registers at every register access are the same bytes as the
+// fast path's (test_recomp_fifo_ring.py: the pipe test in every mode, and recorded streams).
+static void linear_mirror_copy(uint64_t from, uint64_t to) {
+  uint32_t size = lin.limit - lin.base;
+  while (from < to) {
+    uint32_t in_ring = (uint32_t)(from & (RING_BYTES - 1));
+    uint32_t offset = (uint32_t)(((uint64_t)(lin.write0 - lin.base) + (from - lin.entry)) % size);
+    uint64_t count = to - from;
+    if (count > RING_BYTES - in_ring) count = RING_BYTES - in_ring;
+    if (count > size - offset) count = size - offset;
+    memcpy(host((lin.base + offset) | 0x80000000u), ring + in_ring, (size_t)count);
+    from += count;
+  }
+}
+
+static void linear_mirror_step(uint64_t written) {
+  if (!atomic_load_explicit(&mirror.live, memory_order_relaxed)) return;  // Off or left: no handshake (re-checked below).
+  atomic_store_explicit(&mirror.busy, 1, memory_order_seq_cst);
+  if (atomic_load_explicit(&mirror.live, memory_order_seq_cst)) {
+    uint64_t done = atomic_load_explicit(&mirror.done, memory_order_relaxed);
+    if (written > done) {
+      linear_mirror_copy(done, written);
+      atomic_store_explicit(&mirror.done, written, memory_order_release);
+    }
+  }
+  atomic_store_explicit(&mirror.busy, 0, memory_order_seq_cst);
+}
+
+// The ring's count the game's thread has reached, from the window's pointer.
+static void linear_sync_head(void) {
+  if (!gx_pipe.lin_at) return;
+  ring_added += (uint64_t)(gx_pipe.lin_at - lin.origin);  // The window's stores, for the stream report.
+  ring_head = lin.origin_count + (uint64_t)(gx_pipe.lin_at - lin.origin);
+  lin.origin_count = ring_head;
+  lin.origin = gx_pipe.lin_at;
+}
+
+static uint64_t linear_shown_end(void) {
+  linear_sync_head();
+  return lin.entry + ((ring_head - lin.entry) & ~(uint64_t)(BURST_BYTES - 1));
+}
+
+static void linear_close_window(void) {
+  linear_sync_head();
+  gx_pipe.lin_at = gx_pipe.lin_end = 0;
+  lin.origin = 0;
+}
+
+// A window from the ring's head: up to the ring's end (it never crosses it, so a store is one piece), the room
+// the commands thread has left, and `block` bytes past what is shown.
+static void linear_open_window(void) {
+  uint64_t head = ring_head, shown = atomic_load_explicit(&ring_written, memory_order_relaxed);
+  uint64_t end = atomic_load_explicit(&ring_parsed, memory_order_acquire) + RING_BYTES;
+  uint64_t ring_end = head - (head & (RING_BYTES - 1)) + RING_BYTES;
+  if (end > ring_end) end = ring_end;
+  if (end > shown + lin.block) end = shown + lin.block;
+  if (end < head) end = head;
+  lin.origin = ring + (head & (RING_BYTES - 1));
+  lin.origin_count = head;
+  gx_pipe.lin_at = lin.origin;
+  gx_pipe.lin_end = lin.origin + (end - head);
+}
+
+static uint32_t linear_block_bytes(void) {
+  const char *asked = getenv("WII_RECOMP_PIPE_LINEAR_BLOCK");
+  long bytes = asked ? strtol(asked, 0, 10) : 4096;
+  return bytes >= 64 && bytes <= (1 << 20) ? (uint32_t)bytes & ~(BURST_BYTES - 1) : 4096;
+}
+
+// After a fast burst, with the pipe empty: in if fast_burst's view of the registers holds and allows it.
+static void linear_try_enter(void) {
+  if (lin.wanted < 0) {
+    const char *asked = getenv("WII_RECOMP_PIPE_LINEAR");
+    lin.wanted = asked && !strcmp(asked, "1") && pipe_fast > 0;
+    lin.block = linear_block_bytes();
+    if (lin.wanted) fprintf(stderr, "graphics: linear pipe on (shown every %u bytes)\n", lin.block);
+  }
+  if (!lin.wanted || gx_linear_active || threaded <= 0 || burst_used || gx_efb_pokes_waiting || fifo_flags || at_breakpoint ||
+      held_at_token || resume_state != RUNNING || !ring_producer || !fast.known || !fast.usable ||
+      fast.written != hw_registers_written) {
+    return;
+  }
+  if ((fast.base | fast.write | fast.limit) & (BURST_BYTES - 1)) return;
+  uint8_t *first = host(fast.base | 0x80000000u);
+  if (!first || host((fast.limit - 1) | 0x80000000u) != first + (fast.limit - 1 - fast.base)) return;
+  lin.entry = ring_head;
+  lin.base = fast.base;
+  lin.limit = fast.limit;
+  lin.write0 = fast.write;
+  lin.entries++;
+  atomic_store_explicit(&mirror.done, ring_head, memory_order_relaxed);
+  atomic_store_explicit(&mirror.live, 1, memory_order_release);
+  gx_linear_active = 1;
+  gx_pipe.on = 0;  // cpu.h's burst append is off: a store the window can't take comes here (linear_store).
+  linear_open_window();
+}
+
+// The write positions after `bursts` whole bursts since entry, as fast_burst leaves them.
+static void gx_linear_settle_now(int leave);
+static void linear_set_registers(void) {
+  uint64_t bursts = (linear_shown_end() - lin.entry) / BURST_BYTES;
+  uint32_t size = lin.limit - lin.base;
+  uint32_t write = lin.base + (uint32_t)(((uint64_t)(lin.write0 - lin.base) + bursts * BURST_BYTES) % size);
+  if (fast.write != write) {
+    hw_poke(PI_FIFO_WRITE, write, 4);
+    write_pair(CP_FIFO_WRITE, write);
+    write_pair(CP_FIFO_READ, write);
+    fast.write = write;
+  }
+  fast_bursts += bursts - lin.bursts;
+  lin.bursts = bursts;
+}
+
+void gx_linear_settle(int leave) {
+  if (!gx_linear_active) return;
+  int zone = gx_zone_enter(ZONE_GAME_PIPE);
+  gx_linear_settle_now(leave);
+  gx_zone_leave(zone);
+}
+
+// The FIFO's memory complete up to `shown` from this thread: the commands thread is held off (live 0, then its
+// busy step finished), the rest copied here. As the old path, whose stores filled it before any register access.
+static void linear_mirror_take(uint64_t shown) {
+  atomic_store_explicit(&mirror.live, 0, memory_order_seq_cst);
+  while (atomic_load_explicit(&mirror.busy, memory_order_seq_cst)) sched_yield();
+  uint64_t done = atomic_load_explicit(&mirror.done, memory_order_acquire);
+  if (shown > done) {
+    linear_mirror_copy(done, shown);
+    atomic_store_explicit(&mirror.done, shown, memory_order_release);
+  }
+}
+
+static void gx_linear_settle_now(int leave) {
+  ring_show();
+  linear_set_registers();
+  if (!leave) {
+    // A register read: the game may read the FIFO's memory next (review 1), so it is complete now too.
+    linear_mirror_take(linear_shown_end());
+    atomic_store_explicit(&mirror.live, 1, memory_order_release);
+    return;
+  }
+  linear_close_window();
+  uint64_t shown = linear_shown_end();
+  linear_mirror_take(shown);  // The commands thread stops filling the FIFO's memory; this thread fills what it hadn't.
+  // A part burst goes back to the pipe, unshown, as the old path holds it.
+  uint32_t part = (uint32_t)(ring_head - shown);
+  for (uint32_t i = 0; i < part; i++) burst[i] = ring[(shown + i) & (RING_BYTES - 1)];
+  burst_used = part;
+  ring_head = shown;
+  gx_linear_active = 0;
+  gx_pipe.on = pipe_fast > 0;
+  lin.bursts = 0;
+  lin.leaves++;
+}
+
+// A store the window had no room for (its end, the ring's end or the commands thread behind): byte by byte
+// into the ring, then a new window.
+static void linear_store(uint32_t value, int bytes) {
+  linear_close_window();
+  uint64_t head = ring_head;
+  if (head + (uint64_t)bytes - atomic_load_explicit(&ring_parsed, memory_order_acquire) > RING_BYTES) {
+    int zone = gx_zone_enter(ZONE_RING_FULL);
+    ring_show();
+    while (head + (uint64_t)bytes - atomic_load_explicit(&ring_parsed, memory_order_acquire) > RING_BYTES) wait_briefly();
+    gx_zone_leave(zone);
+  }
+  for (int i = bytes - 1; i >= 0; i--) ring[(head++) & (RING_BYTES - 1)] = (uint8_t)(value >> (i * 8));
+  ring_added += (uint64_t)bytes;
+  ring_head = head;
+  if (ring_head - atomic_load_explicit(&ring_written, memory_order_relaxed) >= lin.block) {
+    lin.shows++;
+    ring_show();
+  }
+  linear_open_window();
 }
 
 static void feed_stream(uint32_t value, int bytes) {
+  if (__builtin_expect(pipe_fast < 0, 0)) pipe_fast_decide();
+  if (gx_linear_active) {
+    linear_store(value, bytes);
+    return;
+  }
   if (gx_efb_pokes_waiting) gx_efb_send_pokes();
   if (burst_used + (uint32_t)bytes <= BURST_BYTES) {  // As it nearly always does: the value whole, high byte first.
     uint8_t *at = burst + burst_used;
@@ -814,6 +1365,7 @@ static void feed_stream(uint32_t value, int bytes) {
     if (burst_used == BURST_BYTES) {
       burst_used = 0;
       send_burst();
+      linear_try_enter();
     }
     return;
   }
@@ -826,15 +1378,40 @@ static void feed_stream(uint32_t value, int bytes) {
   }
 }
 
-void graphics_pipe_write(uint32_t value, int bytes) { feed_stream(value, bytes); }
+// The census counts the pipe's writes that reach here: with inline appends (cpu.h) that's
+// about one a burst, the one that fills it.
+void graphics_pipe_write(uint32_t value, int bytes) {
+  uint64_t census = CENSUS_START();
+  int zone = gx_zone_enter(ZONE_GAME_PIPE);
+  feed_stream(value, bytes);
+  gx_zone_leave(zone);
+  CENSUS_ADD(PIPE_WRITE, census, (uint64_t)bytes);
+}
 
 // A write to WPAR: the bytes the pipe hadn't sent are dropped, as Dolphin's
 // GPFifoManager::ResetGatherPipe drops them. GXBeginDisplayList does it after pointing the
 // CPU's FIFO at the list, so a partly filled burst from before never lands in the list:
 // with them, a list came out 32 bytes longer than the game had measured it.
-void graphics_pipe_reset(void) { burst_used = 0; }
+// Bytes the linear pipe has put in the ring and not yet shown (tests: never much more than a block).
+uint64_t gx_linear_unshown(void) {
+  if (!gx_linear_active) return 0;
+  uint64_t head = ring_head + (gx_pipe.lin_at ? (uint64_t)(gx_pipe.lin_at - lin.origin) : 0);
+  return head - atomic_load_explicit(&ring_written, memory_order_relaxed);
+}
+
+// The bytes of a burst not yet sent, wherever the pipe keeps them (tests: a sync point pads them out).
+uint32_t gx_pipe_part_bytes(void) {
+  if (!gx_linear_active) return burst_used;
+  return (uint32_t)((ring_head + (gx_pipe.lin_at ? (uint64_t)(gx_pipe.lin_at - lin.origin) : 0) - lin.entry) & (BURST_BYTES - 1));
+}
+
+void graphics_pipe_reset(void) {
+  gx_linear_settle(1);
+  burst_used = 0;
+}
 
 uint64_t graphics_next_due(void) {
+  graphics_show_commands();  // The game is going idle: the commands thread gets all it was sent.
   uint64_t token = atomic_load(&token_due), finish = atomic_load(&finish_due);
   if (token && finish) return token < finish ? token : finish;
   return token ? token : finish;
@@ -854,6 +1431,7 @@ void graphics_retrace(double field_rate) {
 }
 
 void graphics_update(void) {
+  graphics_show_commands();
   if (held_at_token && token_seen) {
     held_at_token = 0;
     pump();
@@ -879,13 +1457,17 @@ void graphics_update(void) {
 }
 
 void gx_stream_report(void) {
+  gx_linear_settle(0);
+  fprintf(stderr, "linear pipe: on %d, wanted %d, entries %llu, leaves %llu, block shows %llu\n", gx_linear_active, lin.wanted,
+          (unsigned long long)lin.entries, (unsigned long long)lin.leaves, (unsigned long long)lin.shows);
   fprintf(stderr, "stream: %u bytes waiting, control %x, read %x, write %x, cpu write %x:", stream_used,
           hw_peek(CP_CONTROL, 2), read_pair(CP_FIFO_READ), read_pair(CP_FIFO_WRITE), hw_peek(PI_FIFO_WRITE, 4));
   for (uint32_t i = 0; i < 24 && i < stream_used; i++) fprintf(stderr, " %02x", stream[i]);
   fprintf(stderr, "\n  held: at breakpoint %d, at token %d (seen %d, retraces %d, paces by token %d), resume state %d, threaded %d",
           at_breakpoint, held_at_token, token_seen, retraces_held, paces_by_token, (int)resume_state, threaded);
-  fprintf(stderr, "\n  %llu bytes handed to the commands thread so far, FIFO %x to %x", (unsigned long long)ring_added,
-          read_pair(CP_FIFO_BASE), read_pair(CP_FIFO_END));
+  fprintf(stderr, "\n  %llu bytes handed to the commands thread so far (plain ring %d, shown %llu times), FIFO %x to %x, %llu fast bursts (fast %d)",
+          (unsigned long long)ring_added, ring_copies, (unsigned long long)ring_shown_times, read_pair(CP_FIFO_BASE), read_pair(CP_FIFO_END),
+          (unsigned long long)fast_bursts, pipe_fast);
   fprintf(stderr, "\n  the CPU's write pipe holds %u bytes not yet sent:", burst_used);
   for (uint32_t i = 0; i < burst_used; i++) fprintf(stderr, " %02x", burst[i]);
   fprintf(stderr, "\n  vertex format %x %x, needs %u for one vertex of format 0\n", gx.cp[0x50], gx.cp[0x60], gx_vertices_size(0, 1));
@@ -909,6 +1491,7 @@ static void fifo_reset(void) {
 }
 
 int graphics_write(uint32_t address, uint32_t value, int bytes) {
+  if (!(address >= PIPE_FIRST && address <= PIPE_LAST)) graphics_show_commands();
   if (address == PI_FIFO_RESET) {
     if (value & FIFO_RESET) fifo_reset();
     return 1;
@@ -966,6 +1549,7 @@ static uint32_t fifo_distance(void) {
 }
 
 int graphics_read(uint32_t address, uint32_t *value) {
+  graphics_show_commands();
   if (address == CP_DISTANCE_LOW) *value = fifo_distance() & 0xffff;
   else if (address == CP_DISTANCE_HIGH) *value = fifo_distance() >> 16;
   else if (address == CP_STATUS) *value = CP_IDLE | (at_breakpoint ? CP_STATUS_BREAK : 0) | fifo_flags;

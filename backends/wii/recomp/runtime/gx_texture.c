@@ -1,9 +1,11 @@
 // Textures: turns each of the Wii's image formats into RGBA.
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "cpu.h"
 #include "gx.h"
+#include "gx_hash.h"
 #include "memory_watch.h"
 
 enum {
@@ -15,6 +17,8 @@ enum {
   BP_MODE_LOW = 0x80, BP_MODE_HIGH = 0xa0, BP_LIMITS_LOW = 0x84, BP_LIMITS_HIGH = 0xa4, MIP_FILTER_SHIFT = 5, MIP_FILTER_MASK = 3,
   MAX_LEVEL_SHIFT = 8, LEVEL_MASK = 255, LEVEL_STEPS = 16, RGBA_BYTES = 4,
 };
+
+#include "gx_texture_fast.h"
 
 static uint8_t palette_memory[PALETTE_BYTES];
 static unsigned palette_loads = 1;  // Counts loads, so a palette's hash is worked out once per load.
@@ -166,6 +170,50 @@ static uint32_t image_bytes(int format, uint32_t width, uint32_t height) {
   return aligned_w * aligned_h * bits[format] / 8;
 }
 
+// NX_WII_TEX_FAST=1: whole tiles at a time where gx_texture_fast.h can (off by default).
+int gx_texture_fast = -1;
+// tex_worker.c: shares `count` runs of tile rows out between this thread and its worker, and
+// returns once all are done, or returns 0 having done none. 0 while there's no worker to have.
+int (*gx_texture_share)(void (*run)(const void *job, uint32_t index), const void *job, uint32_t count);
+
+static int fast_wanted(void) {
+  if (gx_texture_fast < 0) {
+    const char *asked = getenv("NX_WII_TEX_FAST");
+    gx_texture_fast = asked && !strcmp(asked, "1");
+    if (gx_texture_fast) fprintf(stderr, "graphics: textures: fast decoding (NX_WII_TEX_FAST=1)%s\n", GX_TEXTURE_HAS_FAST ? "" : ": not on this processor");
+  }
+  return gx_texture_fast && GX_TEXTURE_HAS_FAST;
+}
+
+typedef struct {
+  const uint8_t *source;
+  uint8_t *out;
+  uint32_t width, height, palette, run_rows, run_bytes;  // A run's rows of pixels, and its bytes in the source.
+  int format, palette_format, fast;
+} LevelJob;
+
+// A run of tile rows is an image of its own: the same loops, further down.
+static void decode_run(const void *given, uint32_t index) {
+  const LevelJob *job = given;
+  uint32_t top = index * job->run_rows, left = job->height - top, rows = left < job->run_rows ? left : job->run_rows;
+  const uint8_t *source = job->source + (size_t)index * job->run_bytes;
+  uint8_t *out = job->out + (size_t)top * job->width * RGBA_BYTES;
+  if (job->fast && decode_fast(source, job->format, job->width, rows, out)) return;
+  decode(source, job->format, job->width, rows, job->palette, job->palette_format, out);
+}
+
+static void decode_level(const uint8_t *source, int format, uint32_t width, uint32_t height, uint32_t palette, int palette_format, uint8_t *out) {
+  enum { SHARED_PIXELS = 128 * 128, RUN_PIXELS = 16384, TILE_ROWS = 8 };  // Every format's tiles end on 8 rows.
+  LevelJob job = {source, out, width, height, palette, height, 0, format, palette_format, fast_wanted()};
+  if (gx_texture_share && width * height >= SHARED_PIXELS) {
+    job.run_rows = (RUN_PIXELS / width + TILE_ROWS - 1) & ~(uint32_t)(TILE_ROWS - 1);
+    job.run_bytes = image_bytes(format, width, job.run_rows);
+    if (gx_texture_share(decode_run, &job, (height + job.run_rows - 1) / job.run_rows)) return;
+    job.run_rows = height;
+  }
+  decode_run(&job, 0);
+}
+
 static uint32_t level_size(uint32_t size, uint32_t level) { return size >> level ? size >> level : 1; }
 
 // With a mip filter on, smaller versions follow the image in memory, as many as the
@@ -179,10 +227,9 @@ static uint32_t stored_levels(int map, uint32_t width, uint32_t height) {
   return levels;
 }
 
+// WII_RECOMP_FAST_HASH=1: eight bytes at each sampled place, in four chains (gx_hash.c).
 static uint64_t hash_bytes(const uint8_t *data, uint32_t bytes) {
-  uint64_t value = 1469598103934665603ull;
-  for (uint32_t i = 0; i < bytes; i += 1 + bytes / 4096) value = (value ^ data[i]) * 1099511628211ull;
-  return value;
+  return gx_fast_texture_hash() ? gx_hash_sampled_words_at(data, bytes, gx_texture_hash_places()) : gx_hash_sampled_bytes(data, bytes);
 }
 
 // Unwritten memory hashes as it did before, so only a written range is read again.
@@ -248,11 +295,12 @@ DecodedTexture gx_decode_texture(int map, TextureMemo *memo) {
     pixels_size = pixel_count * RGBA_BYTES;
     pixels = realloc(pixels, pixels_size);
   }
-  memset(pixels, 0, pixel_count * RGBA_BYTES);
+  // Every format that has any bytes (image_bytes) writes every pixel; one that has none leaves them 0.
+  if (!fast_wanted() || !image_bytes(format, 8, 8)) memset(pixels, 0, pixel_count * RGBA_BYTES);
   uint8_t *out = pixels;
   for (uint32_t level = 0; level < levels; level++) {
     uint32_t level_width = level_size(width, level), level_height = level_size(height, level);
-    decode(source, format, level_width, level_height, palette_offset, (int)((palette >> 10) & 3), out);
+    decode_level(source, format, level_width, level_height, palette_offset, (int)((palette >> 10) & 3), out);
     source += image_bytes(format, level_width, level_height);
     out += level_width * level_height * RGBA_BYTES;
   }

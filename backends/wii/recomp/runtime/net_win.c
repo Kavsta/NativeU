@@ -3,7 +3,7 @@
 // (main.c sets WII_RECOMP_SHOP_SERVER=off, which net.c reads as an unplugged cable), and a
 // program that opens a socket anyway is told the network can't be reached, and the
 // request is named in gaps.txt.
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__SWITCH__)  // Horizon: no network either, for now.
 #include <stdio.h>
 #include <string.h>
 

@@ -86,6 +86,9 @@ typedef struct {
   // Text as in the note below. Compiling can take many milliseconds, so callers keep the result.
   GxStage (*stage_compile)(int kind, const char *text);
   GxShader (*shader_link)(GxStage vertex, GxStage fragment);
+  // Optional: 0 for a stage this backend couldn't make (a console with no compiler and a pack without it),
+  // whose draws it leaves out. gx_shader.c then asks for a stand-in (WII_RECOMP_SHADER_FALLBACK).
+  int (*stage_ok)(GxStage stage);
   // Optional, for building ahead of the first draw (gx_recipes.c): compiles many stages'
   // texts at once, kept so stage_compile finds them, and builds what a draw with this
   // shader and state will need.
@@ -181,6 +184,9 @@ void gx_shader_prepare(const GxRecipe *recipes, unsigned count);
 // each pipeline it builds; once the backend has started, everything kept is built.
 void gx_recipe_note(GxShader shader, const GxRenderState *state);
 void gx_recipes_start(void);
+// Called with each recipe new to shaders.bin, and the file's header, as it is written (null: nothing). The
+// Switch sets it in nxremote runs so the agent can fetch what a session drew (nx_wii_recipe_harvest).
+extern void (*gx_recipe_harvest_hook)(const void *header, size_t header_bytes, const void *record, size_t record_bytes);
 
 extern const GxBackend *gx_backend;
 extern int gx_shows_held;  // Set once something calls show_held between commands, so a backend may hold pictures.

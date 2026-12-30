@@ -10,7 +10,10 @@
 #include <unistd.h>
 
 #include "console.h"
+#include "io_worker.h"
+#include "tex_worker.h"
 #include "drive.h"
+#include "dsp.h"
 #include "dsp_record.h"
 #include "gaps.h"
 #include "gx_backend.h"
@@ -19,6 +22,7 @@
 #include "profile.h"
 #include "remote_link.h"
 #include "title.h"
+#include "wii_nativelib_rows.h"
 
 #ifdef __APPLE__
 #define LIBRARY_NAME "title.dylib"
@@ -163,11 +167,16 @@ void console_remember(char **arguments) { started_with = arguments; }
 // is called here too (test_recomp_runtime.py checks none is missing).
 void console_power_off(const char *how) {
   fprintf(stderr, "console: turning %s\n", how);
+  ax_worker_stop();  // No mix writes guest memory from here on.
   files_save_all();
   profile_save();
   gap_flush();
   dsp_record_end();
   net_stop_local_server();
+  io_worker_stop();  // The workers end before the process does (io_worker.c, tex_worker.c).
+  tex_worker_stop();
+  wii_nl_report();
+  wii_nl_fx_report();
 #ifdef GX_WITH_VULKAN
   gx_vulkan_save_cache();
 #endif

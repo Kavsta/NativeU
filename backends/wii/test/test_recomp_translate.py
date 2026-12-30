@@ -82,6 +82,169 @@ class Instructions(unittest.TestCase):
         self.assertIn("guest_panic();", text)
 
 
+class CacheLoops(unittest.TestCase):
+    """--fold-cache-loops: dcbf/icbi + addi + bdnz written as its result."""
+
+    START = 0x80100000
+
+    def text(self, words, fold=True, charged=False):
+        class Words:
+            word = staticmethod(dict(zip(range(self.START, self.START + 4 * len(words), 4), words)).__getitem__)
+
+        saved = emit_module.FOLD_CACHE_LOOPS, emit_module.CHARGED
+        emit_module.FOLD_CACHE_LOOPS, emit_module.CHARGED = fold, charged
+        try:
+            return emit_function(Words, self.START, set(range(self.START, self.START + 4 * len(words), 4)), {self.START})[0]
+        finally:
+            emit_module.FOLD_CACHE_LOOPS, emit_module.CHARGED = saved
+
+    # mtctr r4; dcbf r0,r3; addi r3,r3,32; bdnz -8; blr
+    LOOP = [0x7c8903a6, 0x7c0018ac, 0x38630020, 0x4200fff8, 0x4e800020]
+
+    def test_the_loop_becomes_its_result(self):
+        text = self.text(self.LOOP)
+        self.assertIn("cpu.r[3] += (uint32_t)(32) * cpu.ctr; cpu.ctr = 0; POLL();", text)
+        self.assertNotIn("cpu.ctr--", text)
+        self.assertNotIn("goto L_", text)
+
+    def test_off_by_default_and_for_charged_titles(self):
+        self.assertIn("cpu.ctr--", self.text(self.LOOP, fold=False))
+        self.assertIn("cpu.ctr--", self.text(self.LOOP, charged=True))
+
+    def test_only_the_exact_shape_folds(self):
+        variants = {
+            "dcbz writes": [0x7c8903a6, 0x7c001fec, 0x38630020, 0x4200fff8, 0x4e800020],
+            "bdz, not bdnz": [0x7c8903a6, 0x7c0018ac, 0x38630020, 0x4240fff8, 0x4e800020],
+            "bdnz with a condition": [0x7c8903a6, 0x7c0018ac, 0x38630020, 0x4102fff8, 0x4e800020],
+            "addi into another register": [0x7c8903a6, 0x7c0018ac, 0x38830020, 0x4200fff8, 0x4e800020],
+            "a load in the loop": [0x7c8903a6, 0x7c0018ac, 0x80630020, 0x4200fff8, 0x4e800020],
+            "a branch to the add": [0x7c8903a6, 0x7c0018ac, 0x38630020, 0x4200fffc, 0x4e800020],
+        }
+        for reason, words in variants.items():
+            with self.subTest(reason):
+                self.assertNotIn("* cpu.ctr", self.text(words))
+
+    def test_a_jump_into_the_loop_keeps_it(self):
+        # b +8 (into the addi); then the loop.
+        words = [0x48000008, 0x7c0018ac, 0x38630020, 0x4200fff8, 0x4e800020]
+        self.assertNotIn("* cpu.ctr", self.text(words))
+
+
+class RegistersAsLocals(unittest.TestCase):
+    """--registers-as-locals: emit_module.localize on function texts."""
+
+    def localize(self, text, charged=False):
+        saved = emit_module.REGISTERS_AS_LOCALS, emit_module.CHARGED
+        emit_module.REGISTERS_AS_LOCALS, emit_module.CHARGED = True, charged
+        try:
+            return emit_module.localize(text)
+        finally:
+            emit_module.REGISTERS_AS_LOCALS, emit_module.CHARGED = saved
+
+    def test_a_register_only_added_to_is_written_back(self):
+        text = self.localize("void f_1(void) { POLL();\ncpu.r[3] += (uint32_t)(32) * cpu.ctr;\n if (1) { return; }\n}")
+        self.assertIn("uint32_t r_3 = cpu.r[3];", text)
+        self.assertIn("{ cpu.r[3] = r_3; return; }", text)
+
+    def test_calls_write_back_and_read_again(self):
+        text = self.localize("void f_1(void) { POLL();\ncpu.r[4] = cpu.r[3];\n if (1) { cpu.lr = 8u; f_2(); }\n"
+                             "cpu.r[5] = cpu.r[4];\n__attribute__((musttail)) return f_3();\n}")
+        self.assertIn("{ cpu.r[4] = r_4; cpu.r[5] = r_5; f_2(); r_3 = cpu.r[3]; r_4 = cpu.r[4]; r_5 = cpu.r[5]; }", text)
+        self.assertIn("cpu.r[4] = r_4; cpu.r[5] = r_5; __attribute__((musttail)) return f_3();", text)
+        self.assertIn("POLL_SAVING(cpu.r[4] = r_4; cpu.r[5] = r_5; , r_3 = cpu.r[3]; r_4 = cpu.r[4]; r_5 = cpu.r[5]; );", text)
+
+    def test_a_call_under_an_if_is_wrapped_whole(self):
+        text = self.localize("void f_1(void) { POLL();\ncpu.r[3] = cpu.msr;\ncpu.msr = cpu.r[3]; if (cpu.msr & 0x8000u) interrupts_turned_on();\n}")
+        self.assertIn("if (cpu.msr & 0x8000u) { cpu.r[3] = r_3; interrupts_turned_on(); r_3 = cpu.r[3]; }", text)
+
+    def test_counted_checks_keep_their_count(self):
+        text = self.localize("void f_1(void) { POLL_COUNTED(7);\ncpu.r[3] = 1;\n}")
+        self.assertIn("POLL_COUNTED_SAVING(7, cpu.r[3] = r_3; , r_3 = cpu.r[3]; );", text)
+
+    def test_load_and_store_multiple_are_unrolled(self):
+        text = self.localize("void f_1(void) { POLL();\n{ uint32_t e = (cpu.r[1] + 8); for (int i = 29; i < 32; i++, e += 4) wr32s(e, cpu.r[i]); }\n"
+                             "{ uint32_t e = (cpu.r[1] + 8); for (int i = 30; i < 32; i++, e += 4) cpu.r[i] = rd32s(e); }\n}")
+        self.assertIn("wr32s(e + 0, r_29); wr32s(e + 4, r_30); wr32s(e + 8, r_31);", text)
+        self.assertIn("r_30 = rd32s(e + 0); r_31 = rd32s(e + 4);", text)
+
+    def test_left_as_it_was_where_unsafe(self):
+        cases = {
+            "an index known only at run time": "void f_1(void) { POLL();\n{ uint32_t r = 3; cpu.r[r] = 0; }\n}",
+            "a call inside an expression": "void f_1(void) { POLL();\ncpu.r[3] = other(cpu.r[4]);\n}",
+            "a declaration of a call": "void f_1(void) { POLL();\n{ extern void idle_wait(void); idle_wait(); }\ncpu.r[3] = 0;\n}",
+            "a replaced function": "void f_1(void) { /* OSSomething */ cpu.r[3] = 0; }",
+        }
+        for reason, text in cases.items():
+            with self.subTest(reason):
+                self.assertEqual(self.localize(text), text)
+        plain = "void f_1(void) { POLL();\ncpu.r[3] = 0;\n}"
+        self.assertEqual(self.localize(plain, charged=True), plain)
+        self.assertEqual(emit_module.localize(plain), plain)  # Off by default.
+
+
+class FlatMemory(unittest.TestCase):
+    """--flat-memory: flat accesses, except through registers that may hold a hardware address."""
+
+    START = 0x80100000
+
+    def text(self, words, flat=True, charged=False):
+        class Words:
+            word = staticmethod(dict(zip(range(self.START, self.START + 4 * len(words), 4), words)).__getitem__)
+
+        saved = emit_module.FLAT_MEMORY, emit_module.CHARGED
+        emit_module.FLAT_MEMORY, emit_module.CHARGED = flat, charged
+        try:
+            return emit_function(Words, self.START, set(range(self.START, self.START + 4 * len(words), 4)), {self.START})[0]
+        finally:
+            emit_module.FLAT_MEMORY, emit_module.CHARGED = saved
+
+    def test_the_pipe_keeps_its_check_and_memory_goes_flat(self):
+        # lis r4,0xcc01; stw r3,-0x8000(r4); lwz r5,0(r6); stw r5,8(r1); blr
+        text = self.text([0x3c80cc01, 0x9064_8000, 0x80a60000, 0x90a10008, 0x4e800020])
+        self.assertIn("wr32((cpu.r[4] + -32768), cpu.r[3]);", text)
+        self.assertIn("cpu.r[5] = rd32u((cpu.r[6] + 0));", text)
+        self.assertIn("wr32u((cpu.r[1] + 8), cpu.r[5]);", text)  # The stack's own form too.
+
+    def test_a_copy_of_a_hardware_address_keeps_its_check(self):
+        # lis r4,0xcc01; mr r5,r4; addi r5,r5,-0x8000; stfs f1,0(r5); psq_st f1,0(r5),0,0; psq_st f1,0(r6),0,0; blr
+        text = self.text([0x3c80cc01, 0x7c852378, 0x38a58000, 0xd0250000, 0xf0250000, 0xf0260000, 0x4e800020])
+        self.assertIn("wr32((cpu.r[5] + 0), double_to_single(cpu.f[1]));", text)
+        self.assertIn("{ uint32_t e = cpu.r[5] + 0; ps_store_inline(e, 0, 0, 1); }", text)
+        self.assertIn("{ uint32_t e = cpu.r[6] + 0; ps_store_inline_u(e, 0, 0, 1); }", text)
+
+    def test_a_fixed_address_keeps_its_check(self):
+        # lwz r3,0x3000(0); blr
+        self.assertIn("rd32((uint32_t)(12288))", self.text([0x80603000, 0x4e800020]))
+
+    def test_stmw_and_lmw_still_go_to_locals(self):
+        # stmw r30,8(r1); lmw r30,8(r1); blr
+        saved = emit_module.REGISTERS_AS_LOCALS
+        emit_module.REGISTERS_AS_LOCALS = True
+        try:
+            text = emit_module.localize(self.text([0xbfc10008, 0xbbc10008, 0x4e800020]))
+        finally:
+            emit_module.REGISTERS_AS_LOCALS = saved
+        self.assertIn("wr32u(", text)
+        self.assertNotIn("cpu.r[i]", text)
+        self.assertIn("r_31", text)
+
+    def test_the_title_says_it_defers_interrupts(self):
+        for flat, locals_, charged, marked in ((0, 0, 0, False), (1, 0, 0, True), (0, 1, 0, True), (1, 1, 1, False)):
+            saved = emit_module.FLAT_MEMORY, emit_module.REGISTERS_AS_LOCALS, emit_module.CHARGED
+            emit_module.FLAT_MEMORY, emit_module.REGISTERS_AS_LOCALS, emit_module.CHARGED = bool(flat), bool(locals_), bool(charged)
+            try:
+                text = emit_module.title_description(b"\0" * 0x100, (0x00010000, 0x52534b45, 0x38), {}, 1, 0, (0, 0, 0))
+            finally:
+                emit_module.FLAT_MEMORY, emit_module.REGISTERS_AS_LOCALS, emit_module.CHARGED = saved
+            self.assertEqual("wii_recomp_title_defers_interrupts" in text, marked, (flat, locals_, charged))
+
+    def test_off_by_default_and_for_charged_titles(self):
+        words = [0x80a60000, 0x4e800020]
+        self.assertIn("rd32(", self.text(words, flat=False))
+        self.assertIn("rd32(", self.text(words, charged=True))
+        self.assertIn("rd32u(", self.text(words))
+
+
 class ReplacedCheck(unittest.TestCase):
     def test_merged_address_fails_loudly(self):
         with self.assertRaises(SystemExit) as caught:

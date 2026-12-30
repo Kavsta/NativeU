@@ -132,9 +132,15 @@ void gx_recipes_start(void) {
           from_disc > 0 ? from_disc : 0);
 }
 
+void (*gx_recipe_harvest_hook)(const void *header, size_t header_bytes, const void *record, size_t record_bytes);
+
 void gx_recipe_note(GxShader shader, const GxRenderState *state) {
   GxRecipe recipe;
   if (!file || !gx_shader_recipe(shader, state, &recipe) || !keep(&recipe)) return;
   fwrite(&recipe, sizeof recipe, 1, file);
   fflush(file);
+  if (gx_recipe_harvest_hook) {
+    RecipeHeader header = own_header();
+    gx_recipe_harvest_hook(&header, sizeof header, &recipe, sizeof recipe);
+  }
 }

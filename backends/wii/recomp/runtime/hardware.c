@@ -133,6 +133,7 @@ static void note_unmodelled(uint32_t address, int on, int first) {
   }
 }
 
+unsigned hw_registers_written;
 uint32_t hw_peek(uint32_t address, int bytes) { return get(address, bytes); }
 void hw_poke(uint32_t address, uint32_t value, int bytes) { put(address, value, bytes); }
 
@@ -338,6 +339,7 @@ static uint32_t dtv_status(void) {
 
 uint32_t hw_read(uint32_t address, int bytes) {
   uint32_t value;
+  if (gx_linear_active) gx_linear_settle(0);
   if (gx_efb_pokes_waiting) gx_efb_send_pokes();
   if (gx_efb_read(address, bytes, &value)) return value;  // The picture's own memory: EFB peeks.
   value = get(address, bytes);
@@ -362,7 +364,9 @@ void hw_write(uint32_t address, uint32_t value, int bytes) {
     graphics_pipe_write(value, bytes);
     return;
   }
+  if (gx_linear_active) gx_linear_settle(1);
   if (gx_efb_write(address, value, bytes)) return;
+  hw_registers_written++;  // gx_fifo.c's fast bursts read the FIFO registers again after any.
   if (gx_efb_pokes_waiting) gx_efb_send_pokes();
   note_unmodelled(address, WRITES, first_touch("write", address, value));
   if (address == PI_CAUSE) {

@@ -58,7 +58,7 @@ tools/nulauncher/nu titles
 tools/nulauncher/nu build yoshi --target mac --game "/path/to/Wii U dump"
 ```
 
-**Switch 1.** The Switch builds are a separate devkitPro cross-build. Prepare a verified source tree with `backends/switch-pmcs/prepare.py`, generate code from your own game, and build the NRO with the devkitA64 toolchain. Follow the [Woolly World](backends/switch-swhd/docs/BUILDING-switch-yoshi.md) or [Color Splash EU](backends/switch-pmcs/docs/BUILDING-switch-pmcs.md) guide.
+**Switch 1.** The Switch builds are a separate devkitPro cross-build. Prepare a verified source tree with `backends/switch-pmcs/prepare.py`, generate code from your own game, and build the NRO with the devkitA64 toolchain. Follow the [Woolly World](backends/switch-swhd/docs/BUILDING-switch-yoshi.md) or [Color Splash EU](backends/switch-pmcs/docs/BUILDING-switch-pmcs.md) guide. Wii games use the Wii backend's own Switch target: see [Wii games on Switch 1](backends/wii/docs/switch.md).
 
 **Shaders.** No shaders are distributed. Repository lists contain only hashes, keys and pipeline state. Every shader cache, shader pack and translated shader (MSL, SPIR-V, DKSH) is built on your own machine from your own copy of the game. Keep them private.
 

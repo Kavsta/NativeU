@@ -5,6 +5,7 @@
 #pragma once
 #include <stddef.h>
 #include "input.h"
+#include "pad_map.h"
 
 enum { SOURCE_KEYBOARD = 1, SOURCE_MOUSE = 2, SOURCE_PAD = 4 };
 enum { POINTER_MOUSE = 1, POINTER_GYRO = 2, POINTER_STICK = 4 };
@@ -18,6 +19,7 @@ typedef struct {
   int pointer;          // POINTER_*: what moves the pointer.
   float gyro_speed;
   char recenter[16];    // The controller button that brings the pointer back to the middle.
+  PadButtonMap buttons; // The player's own buttons (pad_map.h), over the layout's.
 } PlayerSettings;
 
 // The keyboard's controls, each bound to keys in [keys].
@@ -36,6 +38,12 @@ void controllers_start(void);
 // with why in `error`. For tests, and used by controllers_start.
 int controllers_load_text(const char *text, char *error, size_t error_bytes);
 const char *controllers_default_text(void);
+enum { CONTROLLERS_ACROSS_LINES = -1000000 };  // A mistake across lines (only one keyboard...).
+// A title's preset (the same format) under the file: defaults, then `preset`, then `text`.
+// Returns 0, or the line that's wrong (negative: the preset's line) with why in `error`.
+int controllers_load_layers(const char *preset, const char *text, char *error, size_t error_bytes);
+// The preset built into the program, or 0 (a build option; weak).
+extern const char *controllers_preset;
 
 const PlayerSettings *controllers_player(int player);
 int controllers_keyboard_player(void);  // Which player the keyboard drives, or -1.

@@ -19,6 +19,7 @@
 #include "hardware.h"
 #include "vi.h"
 #include "net.h"
+#include "gx_zones.h"
 
 #define CHECK_EVERY 2000
 // A title that counts its work (hardware.h) counts down cycles: this many between checks,
@@ -85,7 +86,12 @@ void time_start(void) {
 #else
   struct tm local;
   localtime_r(&now, &local);
-  time_base_offset = wii_ticks_at(now, local.tm_gmtoff) - monotonic_ticks();
+#ifdef __SWITCH__
+  long utc_offset = 0;  // TODO(switch): the console's time zone (timeGetCurrentTimeZone...); newlib's tm has no tm_gmtoff.
+#else
+  long utc_offset = local.tm_gmtoff;
+#endif
+  time_base_offset = wii_ticks_at(now, utc_offset) - monotonic_ticks();
 #endif
 }
 
@@ -134,6 +140,7 @@ void interrupts_turned_on_soon(void) {
   if (!something_due() || interrupt_budget <= 0) return;
   slice_length -= interrupt_budget;  // The rest of the count wasn't run, and mustn't read as work.
   interrupt_budget = 0;
+  cpu.preempt = 1;  // Code from SWHD's translator checks this instead (swhd/swhd_ppc.h).
 }
 
 uint64_t work_cycles_taken(void) { return atomic_exchange_explicit(&work_cycles, 0, memory_order_relaxed); }
@@ -143,6 +150,10 @@ static unsigned long long interrupts_taken, interrupt_polls, interrupt_polls_mas
 void interrupts_describe(void) {
   fprintf(stderr, "state: %llu checks, %llu with interrupts off, %llu interrupts taken\n", interrupt_polls, interrupt_polls_masked, interrupts_taken);
 }
+
+// io_worker.c places these (a program built without it has no worker): its poll, and whether a read is out.
+void (*interrupts_io_poll)(void);
+int (*interrupts_io_busy)(void);
 
 void poll_interrupts(void) {
   interrupt_polls++;
@@ -156,6 +167,7 @@ void poll_interrupts(void) {
   vi_update(now);  // Display interrupts and retraces, as the beam passes them.
   net_update(now);
   if (title->virtual_bluetooth) bluetooth_update(now);
+  if (interrupts_io_poll) interrupts_io_poll();  // A disc read a worker finished becomes its reply or interrupt here (io_worker.c).
   ipc_update();
   graphics_update();
   audio_update(now);
@@ -205,7 +217,7 @@ void idle_wait(void) {
   wait = sooner(wait, now, graphics_next_due());
   wait = sooner(wait, now, audio_next_due());
   wait = sooner(wait, now, dsp_next_due());
-  if (graphics_busy() || net_waiting()) wait = sooner(wait, now, now + BUSY_SLEEP_TICKS);  // A signal may come at any time.
+  if (graphics_busy() || net_waiting() || (interrupts_io_busy && interrupts_io_busy())) wait = sooner(wait, now, now + BUSY_SLEEP_TICKS);  // A signal may come at any time.
   // An interrupt is taken ahead of the timer, and most sleeps end by raising one, so
   // sleeping past a timer that's due could put it off for good.
   int timer_due = decrementer_armed && decrementer_deadline <= now;
@@ -215,9 +227,98 @@ void idle_wait(void) {
       idle_callers(calls);
       timeline_mark_calls("game idle", 'B', calls);
     }
-    host_sleep(wait * NANOSECONDS / TIME_BASE_HZ);  // Not a plain nanosleep, which a Mac can stretch (host_sleep.h).
+    int zone = gx_zone_enter(ZONE_GAME_IDLE);
+    host_sleep(wait * NANOSECONDS / TIME_BASE_HZ);
+    gx_zone_leave(zone);  // Not a plain nanosleep, which a Mac can stretch (host_sleep.h).
     TIMELINE_END("game idle");
     stage_add(STAGE_IDLE, time_base() - now);
   }
   poll_interrupts();
+}
+
+// Whether interrupts_turned_on would run a check now (swhd_wii.py's WII_SWHD_HOOK_LAZY_CR hooks ask first, so that
+// the condition register is moved only for a check that runs). Once true it stays so until a check.
+int interrupts_due_now(void) { return something_due(); }
+
+// --- The deadline ticker (NX_WII_TICK_DEADLINE=1, swhd/swhd_glue_title.h) ---
+// Code from SWHD's translator checks for interrupts when a ticker thread has set cpu.preempt. With the word on the
+// ticker still wakes every 250 us, but asks interrupts_tick_due() and sets it only for a reason below, so a timed
+// event is delivered at the same tick as before and the checks between that find nothing are gone. The game's
+// thread says what is next as each check ends (interrupts_tick_settled); all it may change after that without a
+// check is seen live: the decrementer, an interrupt line up (irq_pending), any hardware register written (a new
+// display interrupt, audio or DSP timer, IPC request), a check made elsewhere. What has no time to give (the
+// commands ring's unshown bytes, input, the reset button, a disc change, reports) waits for the floor, which keeps
+// checks at most TICK_FLOOR apart. Another thread that makes something due calls interrupts_signal_sent.
+#define TICK_FLOOR (TIME_BASE_HZ / 1000)
+#define AI_CONTROL_REGISTER 0xcc006c00u
+#define AI_COUNTS_TO_INTERRUPT 5u  // Playing, with the sample counter's interrupt enabled.
+enum { TICK_NOTHING, TICK_CHECKING, TICK_CHECKED_ELSEWHERE, TICK_REGISTER_WRITTEN, TICK_LINE_UP, TICK_DECREMENTER, TICK_TIMED, TICK_BUSY,
+       TICK_FLOOR_REACHED };
+extern unsigned hw_registers_written;  // hardware.c
+
+static struct {
+  _Atomic uint32_t turn;  // Odd from a check's start until what follows it is worked out: every tick asks then.
+  _Atomic uint64_t due, settled_at;
+  _Atomic unsigned long long polls;
+  _Atomic unsigned registers;
+  _Atomic int busy;
+} tick = {.turn = 1};
+static _Atomic int tick_in_use;
+
+// As a check begins, after cpu.preempt is cleared. A handler that switches threads leaves the turn open.
+void interrupts_tick_opened(void) {
+  atomic_store_explicit(&tick_in_use, 1, memory_order_relaxed);
+  atomic_store_explicit(&tick.turn, atomic_load_explicit(&tick.turn, memory_order_relaxed) | 1, memory_order_relaxed);
+  atomic_thread_fence(memory_order_seq_cst);  // The clear is seen before this check looks: see interrupts_signal_sent.
+}
+
+static uint64_t earlier(uint64_t due, uint64_t other) { return other && other < due ? other : due; }
+
+// As the check ends, on the game's thread.
+void interrupts_tick_settled(void) {
+  uint64_t now = time_base(), due = earlier(UINT64_MAX, vi_next_due(now));
+  due = earlier(due, graphics_next_due());
+  due = earlier(due, audio_next_due());
+  due = earlier(due, dsp_next_due());  // Soon, while a mix is out on its worker.
+  // Nobody can say when: a DSP program the interpreter runs (only in checks), a disc read on its worker, a held network request, the audio interface's sample counter.
+  int busy = dsp_interpreting() || (interrupts_io_busy && interrupts_io_busy()) || net_waiting() ||
+             (hw_peek(AI_CONTROL_REGISTER, 4) & AI_COUNTS_TO_INTERRUPT) == AI_COUNTS_TO_INTERRUPT;
+  uint32_t open = atomic_load_explicit(&tick.turn, memory_order_relaxed) | 1;
+  atomic_store_explicit(&tick.turn, open, memory_order_relaxed);
+  atomic_thread_fence(memory_order_release);
+  atomic_store_explicit(&tick.due, due, memory_order_relaxed);
+  atomic_store_explicit(&tick.settled_at, now, memory_order_relaxed);
+  atomic_store_explicit(&tick.polls, interrupt_polls, memory_order_relaxed);
+  atomic_store_explicit(&tick.registers, hw_registers_written, memory_order_relaxed);
+  atomic_store_explicit(&tick.busy, busy, memory_order_relaxed);
+  atomic_store_explicit(&tick.turn, open + 1, memory_order_release);
+}
+
+// On the ticker's thread, every tick_us: why the game should check now, or 0. The floor's tick is the last inside it. The game's own variables are read as they stand; one
+// changed at this very moment is seen a tick later, as it would be had it changed just after the tick.
+int interrupts_tick_due(long tick_us) {
+  uint32_t turn = atomic_load_explicit(&tick.turn, memory_order_acquire);
+  uint64_t due = atomic_load_explicit(&tick.due, memory_order_relaxed), settled = atomic_load_explicit(&tick.settled_at, memory_order_relaxed);
+  unsigned long long polls = atomic_load_explicit(&tick.polls, memory_order_relaxed);
+  unsigned registers = atomic_load_explicit(&tick.registers, memory_order_relaxed);
+  int busy = atomic_load_explicit(&tick.busy, memory_order_relaxed);
+  atomic_thread_fence(memory_order_acquire);
+  if ((turn & 1) || atomic_load_explicit(&tick.turn, memory_order_relaxed) != turn) return TICK_CHECKING;
+  if (__atomic_load_n(&interrupt_polls, __ATOMIC_RELAXED) != polls) return TICK_CHECKED_ELSEWHERE;
+  if (__atomic_load_n(&hw_registers_written, __ATOMIC_RELAXED) != registers) return TICK_REGISTER_WRITTEN;
+  if (irq_pending()) return TICK_LINE_UP;
+  uint64_t now = time_base();
+  if (__atomic_load_n(&decrementer_armed, __ATOMIC_RELAXED) && now >= __atomic_load_n(&decrementer_deadline, __ATOMIC_RELAXED)) return TICK_DECREMENTER;
+  if (now >= due) return TICK_TIMED;
+  if (busy) return TICK_BUSY;
+  if (now + (uint64_t)tick_us * TIME_BASE_HZ / 1000000 >= settled + TICK_FLOOR) return TICK_FLOOR_REACHED;
+  return TICK_NOTHING;
+}
+
+// From any other thread, just after it stores something for the game's next check (gx_fifo.c's token_due and
+// finish_due): that check comes at once and learns when it's due. Nothing with the word off. The fence pairs with
+// interrupts_tick_opened's: either that check sees what was stored, or this request outlives its clear.
+void interrupts_signal_sent(void) {
+  atomic_thread_fence(memory_order_seq_cst);
+  if (atomic_load_explicit(&tick_in_use, memory_order_relaxed)) cpu.preempt = 1;
 }

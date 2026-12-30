@@ -129,6 +129,16 @@ def interface_check(runtime):
     return f"-DTITLE_INTERFACE=0x{digest.hexdigest()[:16]}ull"
 
 
+# Extra compiler flags for the title's code and its link, from WII_RECOMP_TITLE_FLAGS: how a
+# profile-guided build is made. -fprofile-instr-generate gives a title that counts where its
+# time goes (the console's power-off uses _exit, so run it with LLVM_PROFILE_FILE=<name>%c.profraw,
+# continuous mode, where the counts live in the file as they change);
+# -fprofile-instr-use=<merged .profdata> builds the title laid out and inlined by them.
+# Unset, the build file is as before.
+def title_flags():
+    return os.environ.get("WII_RECOMP_TITLE_FLAGS", "").strip()
+
+
 def main():
     build = Path(sys.argv[1])
     interface = interface_check(build / "../runtime")
@@ -150,6 +160,9 @@ def main():
     python = command_path(Path(sys.executable).as_posix())
     embed = command_path(Path(__file__).resolve().with_name("embed.py").as_posix())
     runtime_flags = "-include ../runtime/win/win_compat.h" if WINDOWS else ""
+    # (kirbyyoshicpu) WII_RECOMP_RUNTIME_FLAGS: extra flags for the console's own files (e.g. -DWII_CPU_LAYOUT_YOSHI,
+    # which the title must be built with too: title.c refuses a title whose Cpu layout differs).
+    runtime_flags = (runtime_flags + " " + os.environ.get("WII_RECOMP_RUNTIME_FLAGS", "")).strip()
     title_inputs = ""  # The console is built first (add_game.py); its import library is in recomp/build.
     console_outputs = " | libconsole.a" if WINDOWS else ""
     lines = [f"cflags = {FLAGS}", "",
@@ -161,13 +174,14 @@ def main():
              "rule embed", f"  command = {python} {embed} $in $out $symbol",
              "  description = $in", "",
              "rule link", f"  command = {CLANG} $in -o $out {link_flags} {CONSOLE_LINK_FLAGS[sys.platform]}", "",
-             "rule link_title", f"  command = {CLANG} $in -o $out {TITLE_LINK_FLAGS[sys.platform]}", ""]
+             "rule link_title", f"  command = {CLANG} $in -o $out {TITLE_LINK_FLAGS[sys.platform]}{' ' + title_flags() if title_flags() else ''}", ""]
     title_objects, objects = [], []
     for source in generated:
         target = f"obj/{source.stem}.o"
         # Hidden, so calls within the title stay direct; only its description is exported.
         optimization = QUICK_OPTIMIZATION if re.match(r"(m\d+_)?cold", source.name) else GAME_OPTIMIZATION
-        lines.append(f"build {target}: cc generated/{source.name}\n  cflags = {optimization} {FLAGS} -fPIC -fvisibility=hidden {interface}")
+        extra = f" {title_flags()}" if title_flags() else ""
+        lines.append(f"build {target}: cc generated/{source.name}\n  cflags = {optimization} {FLAGS} -fPIC -fvisibility=hidden {interface}{extra}")
         title_objects.append(target)
     runtime_sources = sorted(Path(build / "../runtime").glob("*.c")) + (sorted(Path(build / "../runtime").glob("*.m")) if sys.platform == "darwin" else [])
     for source in runtime_sources:

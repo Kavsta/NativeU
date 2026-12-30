@@ -6,11 +6,13 @@ layouts: RGB565 is big-endian 5, 6 and 5 bits, RGBA8 a block of alpha and red pa
 one of green and blue, and intensity is Y = (66 R + 129 G + 25 B + 4096) / 256, rounded.
 """
 import mmap
+import os
 import shutil
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from test_recomp_replay import bp_command, program, show_frame, write_dff
 from test_recomp_replay_features import copy_picture, flat_quad, textured_quad, textured_state, use_texture
@@ -158,6 +160,79 @@ class CopiesInMemory(Played):
         self.assertEqual(data[512:514], bytes([0x15, 0xa5]))  # The small one's second row of tiles.
         self.assertEqual(data[8 * 512:8 * 512 + 2], bytes([0xc8, 0xe7]))  # The big one's, past the small one's rows.
         self.assertIn("1 kept apart from a later one, 0 landed early, 0 waited for", self.log)
+
+
+@unittest.skipUnless(shutil.which("clang") and shutil.which("make"), "needs clang and make")
+class CopiesWhereMemoryCantBeHeld(Played):
+    """As on the Switch, where no fault catches a touch (WII_RECOMP_NO_WATCH=1 here). Each copy
+    lands as it's made, waiting for the card, unless WII_RECOMP_READBACK_ASYNC=1 lets it land
+    as a later picture is shown."""
+
+    def setUp(self):
+        super().setUp()
+        patch = mock.patch.dict(os.environ, {"WII_RECOMP_NO_WATCH": "1"})
+        patch.start()
+        self.addCleanup(patch.stop)
+        os.environ.pop("WII_RECOMP_READBACK_ASYNC", None)
+
+    def asynchronous(self):
+        os.environ["WII_RECOMP_READBACK_ASYNC"] = "1"
+
+    def test_without_the_word_each_copy_waits_for_the_card(self):
+        made = flat_quad(RED, 0, 0, 64, 64) + copy_picture(TARGET, COPY_RGB565)
+        self.assertEqual(self.memory([made, made], TARGET, 64 * 64 * 2), bytes([0xc8, 0xe7]) * (64 * 64))
+        self.assertEqual(self.log.count("as memory can't be held"), 2)
+        self.assertNotIn("read back without waiting", self.log)
+
+    def test_with_the_word_a_copy_lands_as_the_picture_is_shown_without_waiting(self):
+        self.asynchronous()
+        made = flat_quad(RED, 0, 0, 64, 64) + copy_picture(TARGET, COPY_RGB565)
+        self.assertEqual(self.memory([made, b""], TARGET, 64 * 64 * 2), bytes([0xc8, 0xe7]) * (64 * 64))
+        self.assertNotIn("waited for the card", self.log)
+        self.assertIn("1 landed early, 0 waited for", self.log)
+        self.assertIn("1 read back without waiting as memory can't be held, 0 of them waited for a picture later", self.log)
+
+    def test_with_the_word_memory_keeps_the_copy_before_until_the_picture_is_shown(self):
+        # Peeked at by the game between the copy and the picture's end, memory still has
+        # what was there: the bytes the game left (here, nothing).
+        self.asynchronous()
+        made = flat_quad(RED, 0, 0, 64, 64) + copy_picture(TARGET, COPY_RGB565)
+        path = self.folder / "early.bin"
+        self.play([made], "--memory", f"{TARGET:#x}:4:{path}", show_last=False)
+        self.assertEqual(path.read_bytes(), bytes(4))
+
+    def test_with_the_word_a_page_the_game_wrote_into_keeps_the_games_bytes(self):
+        # Written after the copy was made and before it landed: the game's bytes win, and the
+        # whole page is kept from the copy, as for a copy let go early.
+        self.asynchronous()
+        made = flat_quad(RED, 0, 0, 64, 64) + copy_picture(TARGET, COPY_RGB565)
+        updates = [(len(made), TARGET + 0x40, b"\x11\x22\x33\x44")]
+        data = self.memory([(made, updates), b""], TARGET, 0x100)
+        self.assertEqual(data[0x40:0x44], b"\x11\x22\x33\x44")
+        self.assertEqual(data[:0x40], bytes(0x40))
+        self.assertIn("1 pages kept from a copy as the game wrote into them", self.log)
+
+    def test_with_the_word_the_last_of_copies_made_every_picture_lands(self):
+        self.asynchronous()
+        made = [flat_quad(RED if i < 5 else GREEN, 0, 0, 64, 64) + copy_picture(TARGET, COPY_RGB565) for i in range(6)]
+        self.assertEqual(self.memory(made + [b""], TARGET, 64 * 64 * 2), bytes([0x15, 0xa5]) * (64 * 64))
+        self.assertNotIn("waited for the card", self.log)
+
+    def test_with_the_word_a_copy_outside_memory_is_left_alone(self):
+        # Past MEM1 and before MEM2: no memory to note or land in; it goes the old way (a gap).
+        self.asynchronous()
+        made = flat_quad(RED, 0, 0, 64, 64) + copy_picture(0x01f00000, COPY_RGB565)
+        self.play([made, b""])
+        self.assertIn("0 read back without waiting", self.log)
+
+    def test_with_the_word_a_copy_read_as_a_texture_at_once_waits_and_is_right(self):
+        # A smaller texture there reads memory in the picture the copy is made in: that one
+        # waits for the card, and memory has the copy's bytes.
+        self.asynchronous()
+        made = (flat_quad(RED, 0, 0, 64, 64) + copy_picture(TARGET, COPY_RGB565) + use_texture(TARGET, 32, 32, 4)
+                + textured_quad(200, 200, 300, 300))
+        self.assertEqual(self.memory([made, b""], TARGET, 2), bytes([0xc8, 0xe7]))
+        self.assertEqual(self.log.count("waited for the card"), 1)
 
 
 @unittest.skipUnless(shutil.which("clang") and shutil.which("make"), "needs clang and make")

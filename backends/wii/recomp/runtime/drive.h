@@ -9,7 +9,11 @@
 // Puts a disc in the drive: an image file, or a folder holding boot.bin, fst.bin and
 // main.dol beside a files folder. A folder whose boot.bin has no game ID, as a system
 // title's has, leaves the drive empty. Returns 0, leaving it empty, if it can't be read.
+// A disc pack's index (disc_pack.h, recomp/tools/pack_disc.py) is read like the folder it
+// was packed from.
 int drive_insert(const char *path);
+// Whether the disc in the drive is read from a disc pack.
+int drive_is_pack(void);
 void drive_eject(void);
 int drive_has_disc(void);
 // Whether the disc in the drive is a GameCube disc (its ID's mark at 0x1c), which the
@@ -37,3 +41,28 @@ void *drive_shaders(size_t *bytes);
 
 // This platform's name in an image, such as darwin-x86_64.
 const char *drive_platform(void);
+// Set by a platform to hear each disc file the game starts reading (its name in the disc folder or pack).
+extern void (*drive_file_read_hook)(const char *name);
+
+// For the I/O worker (io_worker.c), which reads the disc on a thread of its own.
+// Called once before it starts: from then on the files are read under a lock.
+void drive_share(void);
+// The part of drive_read that belongs to the game's thread (the log, the file hook, opening
+// watched pages), done when a read is handed over; and the rest of it, for the worker.
+void drive_read_started(uint64_t offset, uint32_t bytes, uint8_t *out);
+int drive_read_quietly(uint64_t offset, uint32_t bytes, uint8_t *out);
+// Where the file holding `offset` starts and (returned) ends; 0 between files.
+uint64_t drive_file_end(uint64_t offset, uint64_t *start);
+// Called before the disc goes, so nothing is still reading it.
+extern void (*drive_eject_hook)(void);
+
+// Reads that finish later (0: none do, and every read is done when it's asked for). dvd.c and
+// di.c offer each request to their hook first.
+extern int (*dvd_later)(uint32_t command, uint32_t request);
+extern int (*di_read_later)(uint64_t offset, uint32_t bytes, uint8_t *out);  // 1 if taken.
+extern void (*di_read_settle)(void);  // Waits for the read taken and finishes it.
+int dvd_answer(uint32_t command, uint32_t request);  // The request, answered now.
+// Whether a request is a read that would go to the drive, and if so what it reads where.
+int dvd_is_read(uint32_t command, uint32_t request, uint64_t *offset, uint32_t *bytes, uint8_t **out);
+int dvd_read_result(int ok);  // What the request is answered with.
+void di_read_done(int ok);

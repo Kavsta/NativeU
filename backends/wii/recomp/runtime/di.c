@@ -4,7 +4,8 @@
 // drive states and error codes from Dolphin's DVDInterface.cpp (GPL-2.0+).
 //
 // Commands finish at once: the data is in memory and the interrupt raised before the
-// write that started them returns. The drive's motor isn't modelled, so a stopped motor
+// write that started them returns. Only a read may be taken by the I/O worker (di_read_later):
+// the start bit then stays set, and address and length as they were, until it's done. The drive's motor isn't modelled, so a stopped motor
 // still reads. Audio streamed from the disc isn't played: a game that asks for it is
 // told no stream is playing, and it's reported.
 #include <stdint.h>
@@ -44,6 +45,9 @@ enum {
 
 static uint32_t status, cover, commands[3], dma_address, dma_length, control, immediate;
 static uint32_t error;          // The last command's, for REQUEST_ERROR.
+int (*di_read_later)(uint64_t offset, uint32_t bytes, uint8_t *out);
+void (*di_read_settle)(void);
+static int reading;             // A read taken and not finished.
 static int streaming_allowed;   // The disc header asks for audio streaming, so the drive set it up.
 
 static void update_interrupt(void) {
@@ -62,21 +66,40 @@ void di_start(void) {
 
 // Copies disc bytes to memory at the DMA address. A read past the disc's end, or out of
 // memory, fails as the drive would.
+enum { READ_FAILED, READ_DONE, READ_TAKEN };
 static int read_to_memory(uint64_t offset, uint32_t bytes) {
   uint32_t address = dma_address & ADDRESS_BITS;
-  if (!bytes) return 1;
+  if (!bytes) return READ_DONE;
   uint8_t *start = host(0x80000000u | address), *last = host(0x80000000u | (address + bytes - 1));
   if (!start || last != start + bytes - 1) {
     gap_hit("hw.di_command", address);
-    return 0;
+    return READ_FAILED;
   }
-  return drive_read(offset, bytes, start);
+  if (di_read_later && di_read_later(offset, bytes, start)) return READ_TAKEN;
+  return drive_read(offset, bytes, start) ? READ_DONE : READ_FAILED;
 }
 
 static void write_word(uint32_t at, uint32_t value) { wr32(0x80000000u | (at & 0x03fffffc), value); }
 
+static void answer(uint32_t done) {
+  if (done == TRANSFER_DONE) {  // As Dolphin's: the whole length counts as moved.
+    dma_address += dma_length;
+    dma_length = 0;
+  }
+  control &= ~START;
+  status |= done;
+  update_interrupt();
+}
+
+void di_read_done(int ok) {
+  reading = 0;
+  if (!ok) error = BLOCK_OUT_OF_BOUNDS;
+  answer(ok ? TRANSFER_DONE : ERROR_DONE);
+}
+
 // Runs the command in the command registers and answers with an interrupt.
 static void execute(void) {
+  control |= START;
   uint32_t command = commands[0] >> 24, done = TRANSFER_DONE;
   if (command != REQUEST_ERROR) error = NO_ERROR;
   if (!drive_has_disc() && command != REQUEST_ERROR && command != INQUIRY) {
@@ -96,9 +119,11 @@ static void execute(void) {
         gap_hit("hw.di_command", commands[0]);
         error = INVALID_COMMAND;
         done = ERROR_DONE;
-      } else if (!read_to_memory(offset, bytes)) {
-        error = BLOCK_OUT_OF_BOUNDS;
-        done = ERROR_DONE;
+      } else switch (read_to_memory(offset, bytes)) {
+        case READ_TAKEN: reading = 1; return;
+        case READ_FAILED:
+          error = BLOCK_OUT_OF_BOUNDS;
+          done = ERROR_DONE;
       }
       break;
     }
@@ -129,13 +154,7 @@ static void execute(void) {
       error = INVALID_COMMAND;
       done = ERROR_DONE;
   }
-  if (done == TRANSFER_DONE) {  // As Dolphin's: the whole length counts as moved.
-    dma_address += dma_length;
-    dma_length = 0;
-  }
-  control &= ~START;
-  status |= done;
-  update_interrupt();
+  answer(done);
 }
 
 int di_read(uint32_t address, uint32_t *value) {
@@ -158,7 +177,11 @@ int di_read(uint32_t address, uint32_t *value) {
 
 int di_write(uint32_t address, uint32_t value) {
   if (!gamecube_mode) return 0;
-  switch (address & BLOCK_MASK) {
+  // The command and transfer registers are the drive's while it reads: a program that writes
+  // one before the start bit clears gets the read finished first.
+  uint32_t at = address & BLOCK_MASK;
+  if (reading && at >= COMMAND_0 && at <= IMMEDIATE) di_read_settle();
+  switch (at) {
     case STATUS:
       if (value & BREAK) gap_hit("hw.di_command", value);  // Stopping a command midway.
       status = (status & STATUS_INTERRUPTS & ~value) | (value & STATUS_MASKS & ~BREAK);
