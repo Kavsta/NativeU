@@ -840,6 +840,9 @@ public:
             }
         }
         cafe_.set_vpad_input(input_controls_.read(menu_controls_));
+        if (input_controls_.players_active()) {  // macyoshi2p NWIIU_PLAYERS
+            cafe_.set_player_inputs(input_controls_.read_players(SDL_GetTicks()));
+        }
         return true;
     }
 

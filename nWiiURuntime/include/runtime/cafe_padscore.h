@@ -4,10 +4,12 @@
 
 #include "runtime/cafe_input.h"
 #include "runtime/kpad_pro.h"
+#include "runtime/mac_players.h"
 
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 
 namespace nwii::runtime {
 class CafeRuntime;
@@ -69,7 +71,14 @@ struct KpadProHooks {
     // (WPAD_ERR_NONE = 0 connected, WPAD_ERR_NO_CONTROLLER = -1 disconnected).
     std::function<void(uint32_t function, uint32_t channel, uint32_t reason)> queue_connect;
     std::function<uint64_t()> now_ticks;
+    // macyoshi2p NWIIU_PLAYERS: host player p (1..3 = players 2-4): false = no
+    // controller for that player now.
+    std::function<bool(int player, kpad_pro::Input&)> player_input;
 };
+
+// macyoshi2p NWIIU_PLAYERS of this process (1..4, cached), test override first.
+int players_count();
+void players_set_count_for_test(int count);  // 0 = environment
 
 // NWIIU_KPAD_PRO mode of this process (cached), test override first.
 kpad_pro::Mode kpad_pro_mode();
@@ -104,6 +113,15 @@ public:
     // Controller the game disconnected reconnects when one of its buttons is
     // held (hardware: pressing a button on a Pro Controller connects it).
     void kpad_pro_tick();
+    // macyoshi2p NWIIU_PLAYERS > 1: players 2-4 as Pro Controllers on KPAD
+    // channels (mac_players.h). Host player of a channel, -1 = none.
+    int channel_player(uint32_t chan) const;
+    // Connected now (a controller for the player, not dropped by the game).
+    bool player_connected(uint32_t chan);
+    // Once per controller read (VPADRead channel 0, KPADRead(Ex)): queues the
+    // connect callbacks of every player channel that came or went, and
+    // reconnects a channel the game dropped (WPADDisconnect) on a button.
+    void players_tick();
 
     // The generic VPADRead adapter applies configured orientation only to the
     // direction field. Gyro samples remain the host-provided raw values.
@@ -119,5 +137,15 @@ private:
     std::array<cafe_input::VpadParameters, 2> vpad_params_{};
     KpadProHooks pro_hooks_;
     kpad_pro::Reader pro_reader_;
+    // macyoshi2p: host-side connection state, deliberately NOT in state_ (not
+    // part of savestates; after a load the game hears its players again).
+    uint32_t read_player(GuestMemory& memory, uint32_t pc, uint32_t chan, uint32_t buffer,
+                         uint32_t length, uint32_t error_out);
+    bool player_input(uint32_t chan, kpad_pro::Input& out);
+    std::mutex players_mu_;
+    std::array<kpad_pro::Reader, 4> chan_reader_{};
+    mac_players::Notifier notifier_;
+    std::array<bool, 4> chan_dropped_{};
+    std::array<uint32_t, 4> player_samples_{};
 };
 } // namespace nwii::runtime

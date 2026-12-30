@@ -925,13 +925,17 @@ void test_yoshi_fast_profile() {
     // macyoshi-1230: yoshi-4k = yoshi-direct + MetalFX spatial 3x present (opt-in) with the deferred present
     // (USER 12-30, +1 frame latency); no internal res scale, and no other profile picks up the upscaler.
     const auto k4 = title_profile_vars("yoshi-4k", path.c_str());
-    test::require(k4.found && k4.error.empty() && k4.vars.size() == direct.vars.size() + 5, "yoshi-4k parses");
+    test::require(k4.found && k4.error.empty() && k4.vars.size() == direct.vars.size() + 6, "yoshi-4k parses");
     for (const auto& [k, v] : direct.vars)
         test::require(has(k4.vars, k.c_str(), v.c_str()), "yoshi-4k keeps every yoshi-direct row: " + k);
     test::require(has(k4.vars, "NWIIU_UPSCALE", "metalfx") && has(k4.vars, "NWIIU_UPSCALE_SCALE", "3") &&
                       has(k4.vars, "NWIIU_UPSCALE_ZEROCOPY", "1") && has(k4.vars, "NWIIU_UPSCALE_SHARPEN", "0.3") &&
                       has(k4.vars, "NWIIU_UPSCALE_DEFER", "1"),
                   "yoshi-4k: MetalFX 3x zero-copy, sharpen 0.3, deferred present");
+    // macyoshi2p: 2-4 players on the TV profile only (automatic; one controller = as before)
+    test::require(has(k4.vars, "NWIIU_PLAYERS", "4"), "yoshi-4k: NWIIU_PLAYERS=4");
+    for (const auto* vars : {&plain.vars, &fast.vars, &direct.vars})
+        for (const auto& [kk, vv] : *vars) test::require(kk != "NWIIU_PLAYERS", "only yoshi-4k sets NWIIU_PLAYERS");
     for (const char* k : {"NWIIU_RES_SCALE"})
         for (const auto& [kk, vv] : k4.vars) test::require(kk != k, std::string("yoshi-4k does not set ") + k);
     for (const auto* vars : {&plain.vars, &fast.vars, &direct.vars})
