@@ -137,7 +137,8 @@ static int fx_n, fx_ok;
 static uint32_t fx_state[20];
 static unsigned long long fx_frames, fx_alike, fx_nan_words, fx_differ, fx_skipped;
 void wii_nl_fx_counts(unsigned long long out[4]) { out[0] = fx_frames; out[1] = fx_alike; out[2] = fx_differ; out[3] = fx_nan_words; }
-static void fx_report(void) {
+void wii_nl_fx_report(void) {
+  if (!fx_before) return;  // The check (WII_RECOMP_AX_FX_FAST=2) never ran.
   fprintf(stderr, "[native] ax fx check: frames %llu, alike %llu, differ %llu, NaN-against-NaN words %llu, too large %llu\n",
           fx_frames, fx_alike, fx_differ, fx_nan_words, fx_skipped);
 }
@@ -146,7 +147,7 @@ void wii_nl_fx_save(const uint8_t* B, const uint64_t* lo, const uint64_t* hi, co
   for (int i = 0; i < n; i++) bytes += hi[i] - lo[i];
   if (!fx_before) {
     fx_before = malloc(FX_BYTES); fx_fast = malloc(FX_BYTES);
-    atexit(fx_report);
+    atexit(wii_nl_fx_report);
   }
   fx_ok = fx_before && fx_fast && n <= FX_SPANS && bytes <= FX_BYTES;
   if (!fx_ok) { fx_skipped++; return; }
@@ -206,5 +207,5 @@ void wii_nl_fx_compare(const uint8_t* B, const uint32_t* state, int words) {
   } else {
     fx_alike++;
   }
-  if (fx_frames % 1000 == 0) fx_report();
+  if (fx_frames % 1000 == 0) wii_nl_fx_report();
 }

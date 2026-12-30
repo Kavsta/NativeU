@@ -49,7 +49,7 @@ def build(program, test, sources, *flags, replace=None, runtime=RUNTIME):
 def drive_stub(folder):
     """memory_watch.c wants the guest memory's own file; the tests watch nothing."""
     path = folder / "watch_stub.c"
-    path.write_text("#include <stddef.h>\nint guest_flat;\nvoid watch_before_write(const void *at, size_t bytes) {}\n")
+    path.write_text("#include <stddef.h>\nint guest_flat;\nint guest_yoshi_mem;\nvoid watch_before_write(const void *at, size_t bytes) {}\n")
     return path
 
 

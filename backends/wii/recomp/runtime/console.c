@@ -176,6 +176,7 @@ void console_power_off(const char *how) {
   io_worker_stop();  // The workers end before the process does (io_worker.c, tex_worker.c).
   tex_worker_stop();
   wii_nl_report();
+  wii_nl_fx_report();
 #ifdef GX_WITH_VULKAN
   gx_vulkan_save_cache();
 #endif
