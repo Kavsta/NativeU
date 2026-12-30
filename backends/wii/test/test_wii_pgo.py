@@ -72,5 +72,50 @@ class PgoProfileTest(unittest.TestCase):
         self.assertTrue(Path(looked).is_symlink(), looked)
 
 
+SWITCH = Path(__file__).parent.parent / "platform/switch"
+PROGRAM = """typedef int (*fn)(int);
+__attribute__((noinline)) int twice(int a) { return a * 2; }
+__attribute__((noinline)) int call(fn f, int a) { return f(a); }
+int main(void) { return call(twice, 3); }
+"""
+
+
+class PgoThreadPointerTest(unittest.TestCase):
+    """devkitA64's libgcov reads TPIDR_EL0, which Horizon leaves at 0 (libnx: -mtp=soft): src/nx_pgo_tls.c replaces it."""
+
+    def test_in_the_program_not_the_instrumented_library(self):
+        text = (SWITCH / "CMakeLists.txt").read_text()
+        block = text[text.index("if(NX_WII_PGO_GEN)\n    message"):]
+        block = block[:block.index("elseif(NX_WII_PGO_USE)")]
+        self.assertIn("target_sources(${NX_WII_NAME} PRIVATE ${S}/nx_pgo_tls.c)", block)
+        self.assertNotRegex(text, r"wii_runtime_nx[^)]*nx_pgo_tls")
+        self.assertNotRegex(text, r"wii_title_nx[^)]*nx_pgo_tls")
+
+    @unittest.skipUnless(GCC.exists(), "needs devkitA64 (DEVKITPRO)")
+    def test_link_reads_no_hardware_thread_pointer(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        root = Path(folder.name)
+        (root / "program.c").write_text(PROGRAM)
+        tls = ["-O2", "-mtp=soft", "-ftls-model=local-exec", "-c"]
+        for args in ([str(root / "program.c"), "-fprofile-generate", "-fprofile-update=single", "-o", "program.o"],
+                     [str(SWITCH / "src/nx_pgo_tls.c"), "-o", "tls.o"]):
+            r = subprocess.run([str(GCC)] + tls + args, cwd=root, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+
+        def link(objects):
+            out = root / "a.elf"
+            r = subprocess.run([str(GCC), "-nostdlib", "-Wl,--unresolved-symbols=ignore-all", "-Wl,-e,main"] + objects
+                               + ["-lgcov", "-o", str(out)], cwd=root, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            objdump = str(GCC).replace("-gcc", "-objdump")
+            return subprocess.run([objdump, "-d", str(out)], capture_output=True, text=True, check=True).stdout
+
+        self.assertIn("tpidr_el0", link(["program.o"]))  # The fault: libgcov's own profiler.
+        code = link(["program.o", "tls.o"])
+        self.assertNotIn("tpidr_el0", code)
+        self.assertEqual(code.count("<__gcov_indirect_call_profiler_v4>:"), 1)  # Ours: libgcov's member was not pulled.
+
+
 if __name__ == "__main__":
     unittest.main()
