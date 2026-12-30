@@ -27,7 +27,7 @@ cmake -S . -B build/switch -G Ninja \
 cmake --build build/switch --target scbl_nro --parallel 5
 ~~~
 
-The prepared source tree ID is `a43675d7dc2de08e718436034949c5119921314f`. The variant supplies the player sources. The CMake option enables the player in this build. Keep both settings. You can supply your own 256×256 JPEG through `SCBL_ICON`.
+The prepared source tree ID is `11cdabc4ae48fb130deaeb1a089cce65cd773601`. The variant supplies the player sources. The CMake option enables the player in this build. Keep both settings. You can supply your own 256×256 JPEG through `SCBL_ICON`.
 
 ## Use a private installation
 
