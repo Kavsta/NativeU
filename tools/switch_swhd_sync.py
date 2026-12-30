@@ -8,6 +8,7 @@ repository (an export branch with the public, workspace-neutral form of the Swit
   replay  copy each source commit of a range into backends/switch-swhd as one NativeU commit with the
           source commit's author, date and message, plus a "Switch-Source-Commit:" trailer; updates
           source-paths.txt and SOURCE.txt (base and last synced source commit) in the same commit.
+          Preview the range with --dry-run. Actual replay needs a clean index and Switch overlay.
   check   compare backends/switch-swhd with one source commit: every path that differs from the base is
           present with the same bytes and mode, nothing else is listed. Exit 1 on any drift.
   pins    print the base / assembled tree ids that prepare.py checks (shared tree = base + overlay, both titles).
@@ -21,7 +22,6 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
 
 OVERLAY = Path("backends/switch-swhd")
 LIST = "source-paths.txt"
@@ -71,21 +71,31 @@ def write_list(dest, rows):
 
 def safe_rel(rel):
     p = Path(rel)
-    if p.is_absolute() or ".." in p.parts or ".git" in p.parts:
+    if p.is_absolute() or ".." in p.parts or any(name.casefold() == ".git" for name in p.parts):
         raise ValueError(f"unsafe path {rel}")
     return p
 
 
-def apply_path(src, commit, base, dest, rows, rel):
+def overlay_path(dest, rel):
+    path = dest
+    for part in (OVERLAY / safe_rel(rel)).parts:
+        path /= part
+        if path.is_symlink():
+            raise ValueError(f"{rel}: symlink in the overlay")
+    return path
+
+
+def apply_path(src, commit, base, dest, rows, rel, dry=False):
     """Bring one path of the overlay to its state at `commit`. Returns a description or None."""
-    p = safe_rel(rel)
+    target = overlay_path(dest, rel)
     now, orig = entry(src, commit, rel), entry(src, base, rel)
-    target = dest / OVERLAY / p
     if now is None and orig is not None:
         raise ValueError(f"{rel}: deleted from the base tree; an overlay cannot express that")
     if now is None or now == orig:
         if rel in rows:
             del rows[rel]
+            if dry:
+                return f"drop {rel}"
             if target.exists():
                 target.unlink()
             top = dest / OVERLAY
@@ -98,12 +108,11 @@ def apply_path(src, commit, base, dest, rows, rel):
     mode, blob = now
     if mode not in ("100644", "100755"):
         raise ValueError(f"{rel}: mode {mode} not supported in the overlay")
-    data = git(src, "cat-file", "blob", blob)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    if target.is_symlink():
-        raise ValueError(f"{rel}: symlink in the overlay")
-    target.write_bytes(data)
-    target.chmod(0o755 if mode == "100755" else 0o644)
+    if not dry:
+        data = git(src, "cat-file", "blob", blob)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        target.chmod(0o755 if mode == "100755" else 0o644)
     verb = "set" if rel in rows else "add"
     rows[rel] = mode
     return f"{verb} {rel}"
@@ -125,19 +134,26 @@ def write_source(dest, base, commit, origin):
 
 
 def replay(src, rng, base, dest, dry=False):
+    if not dry:
+        if git(dest, "diff", "--cached", "--name-only"):
+            raise ValueError("Replay refused because the index contains staged changes")
+        if git(dest, "status", "--porcelain", "--untracked-files=all", "--", str(OVERLAY)):
+            raise ValueError("Replay requires a clean Switch overlay")
+    for name in (LIST, SOURCE):
+        overlay_path(dest, name)
+    rows = read_list(dest)
     commits = text(src, "rev-list", "--reverse", "--first-parent", rng).split()
     done = []
     for c in commits:
         parent = text(src, "rev-parse", f"{c}^1")
         paths = git(src, "diff-tree", "-r", "-z", "--no-renames", "--name-only", parent, c).decode().split("\0")
-        rows = read_list(dest)
-        changes = [d for d in (apply_path(src, c, base, dest, rows, rel) for rel in paths if rel) if d]
-        write_list(dest, rows)
-        origin = origin_of(src, c)
-        write_source(dest, base, c, origin)
+        changes = [d for d in (apply_path(src, c, base, dest, rows, rel, dry) for rel in paths if rel) if d]
         if dry:
             done.append((c, changes))
             continue
+        write_list(dest, rows)
+        origin = origin_of(src, c)
+        write_source(dest, base, c, origin)
         git(dest, "add", "-A", "--", str(OVERLAY))
         fmt = text(src, "log", "-1", "--format=%an%x00%ae%x00%aI", c).split("\0")
         msg = git(src, "log", "-1", "--format=%B", c).decode().rstrip("\n")
@@ -147,7 +163,7 @@ def replay(src, rng, base, dest, dry=False):
         if r.returncode == 0:
             done.append((c, ["(no overlay change)"]))
             continue
-        git(dest, "commit", "-q", "-F", "-", env=env, data=msg.encode())
+        git(dest, "commit", "-q", "--only", "-F", "-", "--", str(OVERLAY), env=env, data=msg.encode())
         done.append((c, changes))
     return done
 
@@ -206,7 +222,7 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("replay")
     r.add_argument("range", help="source commits, e.g. OLD..NEW")
-    r.add_argument("--dry-run", action="store_true")
+    r.add_argument("--dry-run", action="store_true", help="preview the range without writing or committing")
     c = sub.add_parser("check")
     c.add_argument("commit")
     p = sub.add_parser("pins")

@@ -65,6 +65,43 @@ class SyncTest(unittest.TestCase):
     def test_initial_import_in_sync(self):
         self.assertEqual(sync.check(self.src, self.first, self.base, self.dest), [])
 
+    def test_preview_models_multiple_commits_without_writing(self):
+        first = commit(self.src, "add", files={"dir/add.cpp": "add\n", "s.sh": "changed\n"})
+        last = commit(self.src, "drop", delete=("dir/add.cpp",))
+        before = run(self.dest, "rev-parse", "HEAD")
+        preview = sync.replay(self.src, f"{self.first}..{last}", self.base, self.dest, dry=True)
+        self.assertEqual([c for c, _ in preview], [first, last])
+        self.assertEqual(preview[-1][1], ["drop dir/add.cpp"])
+        self.assertEqual(run(self.dest, "status", "--porcelain"), "")
+        self.assertEqual(run(self.dest, "rev-parse", "HEAD"), before)
+        self.assertEqual(sync.replay(self.src, f"{self.first}..{last}", self.base, self.dest), preview)
+
+    def test_replay_leaves_existing_work_alone(self):
+        change = commit(self.src, "update", files={"a.txt": "updated\n"})
+        before = run(self.dest, "rev-parse", "HEAD")
+        (self.dest / "unrelated").write_text("keep")
+        run(self.dest, "add", "unrelated")
+        with self.assertRaisesRegex(ValueError, "staged"):
+            sync.replay(self.src, f"{self.first}..{change}", self.base, self.dest)
+        self.assertEqual(run(self.dest, "diff", "--cached", "--name-only"), "unrelated")
+        run(self.dest, "restore", "--staged", "unrelated")
+        target = self.dest / sync.OVERLAY / "a.txt"
+        target.write_text("my edit")
+        with self.assertRaisesRegex(ValueError, "overlay"):
+            sync.replay(self.src, f"{self.first}..{change}", self.base, self.dest)
+        self.assertEqual(target.read_text(), "my edit")
+        self.assertEqual(run(self.dest, "rev-parse", "HEAD"), before)
+
+    def test_replay_rejects_symlink_parent(self):
+        folder = self.dest / "local"
+        folder.mkdir()
+        (self.dest / sync.OVERLAY / "subdir").symlink_to(folder, target_is_directory=True)
+        commit(self.dest, "directory link")
+        change = commit(self.src, "add", files={"subdir/a.h": "a"})
+        with self.assertRaisesRegex(ValueError, "symlink"):
+            sync.replay(self.src, f"{self.first}..{change}", self.base, self.dest)
+        self.assertFalse((folder / "a.h").exists())
+
     def test_replay_keeps_author_and_message_and_tracks_paths(self):
         c1 = commit(self.src, "add d.h, modify c.cpp\n\nbody line", author=("Ann", "ann@example.invalid"),
                     files={"d.h": "d\n", "b/c.cpp": "c2\n"})
