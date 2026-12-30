@@ -2253,9 +2253,9 @@ void copy_surface(uint32_t srcAddr, uint32_t srcMip, uint32_t srcSlice, uint32_t
                 uint32_t(d->aa), (unsigned long long)tiles, tileMs);
         if (tileLog.add(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(tileEnd.time_since_epoch()).count()),
                         tiles, tileMs)) {
-            LOG("[dk] CPU copy by micro tile: %llu copies, %llu whole tiles, %.2f ms (max %.2f ms) in the last second%s",
+            LOG("[dk] CPU copy by micro tile: %llu copies, %llu whole tiles, %.2f ms (max %.2f ms) in %.2f s%s",
                 (unsigned long long)tileLog.copies, (unsigned long long)tileLog.tiles, tileLog.ms, tileLog.maxMs,
-                tileLog.full ? "; pair list full" : "");
+                tileLog.windowNs / 1e9, tileLog.full ? "; pair list full" : "");
             tileLog.reset();
         }
     } else {

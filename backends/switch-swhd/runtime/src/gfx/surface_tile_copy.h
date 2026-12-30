@@ -9,7 +9,7 @@
 // one slice in one run of 64 x element-size bytes. With elements of at most 4 bytes that run is at most 256 bytes,
 // and it starts on a multiple of its size, so the pipe and bank bits (address bits 8 and up) never fall inside it.
 // The order of the elements inside the run depends only on the element size and on depth vs colour. So when both
-// sides have the same element size, the same depth/colour order and no multisampling, a whole micro tile is one
+// sides have the same element size and the same depth/colour order (one sample addressed: below), a micro tile is one
 // memcpy from the source's run to the destination's run, whatever the two tile modes, pitches and swizzles. Elements
 // in partial micro tiles at the right and bottom edges are copied one by one, as before.
 //
@@ -94,10 +94,11 @@ struct Log {
     // the second's sums
     uint64_t copies = 0, tiles = 0;
     double ms = 0, maxMs = 0;
-    uint64_t windowStartNs = 0;
+    uint64_t windowStartNs = 0, windowNs = 0;  // windowNs: the window's length when add() returned true
     bool windowOpen = false;
-    // one copy at nowNs (a steady clock); true when a second has passed since the window's first copy: the caller
-    // logs copies/tiles/ms/maxMs, then calls reset()
+    // one copy at nowNs (a steady clock); true when a second or more has passed since the window's first copy (the
+    // window closes at the next copy, so it can be longer): the caller logs copies/tiles/ms/maxMs/windowNs, then
+    // calls reset()
     bool add(uint64_t nowNs, uint64_t copyTiles, double copyMs) {
         if (!windowOpen) {
             windowOpen = true;
@@ -107,7 +108,8 @@ struct Log {
         tiles += copyTiles;
         ms += copyMs;
         if (copyMs > maxMs) maxMs = copyMs;
-        return nowNs - windowStartNs >= 1000000000ull;
+        windowNs = nowNs - windowStartNs;
+        return windowNs >= 1000000000ull;
     }
     void reset() {
         copies = tiles = 0;

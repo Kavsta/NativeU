@@ -248,13 +248,18 @@ int main() {
         CHECK(!l.add(t0 + 500000000ull, 14400, 2.5));
         CHECK(!l.add(t0 + 999999999ull, 0, 0.5));
         CHECK(l.add(t0 + 1000000000ull, 14400, 1.0));
-        CHECK(l.copies == 4 && l.tiles == 3 * 14400ull && l.ms == 5.5 && l.maxMs == 2.5);
+        CHECK(l.copies == 4 && l.tiles == 3 * 14400ull && l.ms == 5.5 && l.maxMs == 2.5 && l.windowNs == 1000000000ull);
         l.reset();
         CHECK(l.copies == 0 && l.tiles == 0 && l.ms == 0 && l.maxMs == 0);
         CHECK(!l.add(t0 + 3000000000ull, 7, 0.25));  // a new window starts at its first copy
         CHECK(l.copies == 1 && l.tiles == 7 && l.maxMs == 0.25);
         CHECK(!l.add(t0 + 3900000000ull, 7, 0.25));
         CHECK(l.add(t0 + 4000000000ull, 7, 0.25));
+        CHECK(l.windowNs == 1000000000ull);
+        l.reset();
+        CHECK(!l.add(t0 + 9000000000ull, 1, 0.1));
+        CHECK(l.add(t0 + 69000000000ull, 1, 0.1));  // copies a minute apart: one window, its real length
+        CHECK(l.windowNs == 60000000000ull);
     }
 
     if (g_fail) {
