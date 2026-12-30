@@ -23,6 +23,9 @@ public:
         // macyoshi2p NWIIU_JOYCON_SPLIT=1: each Joy-Con of a pair is its own
         // (sideways) controller instead of SDL's combined pair.
         if (split_joycons) SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_COMBINE_JOY_CONS, "0");
+        // DualSense / Xbox: SDL defaults (HIDAPI + the GameController framework) are
+        // already on; the playtest log saw the Xbox pad. Duplicates are merged in
+        // mac_players (same_pad_other_driver).
         if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
             std::fprintf(stderr, "CONTROLLER SDL unavailable: %s\n", SDL_GetError());
             return;

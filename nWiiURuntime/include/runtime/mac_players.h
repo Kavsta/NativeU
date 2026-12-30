@@ -58,7 +58,22 @@ struct DeviceInfo {
     std::string key;   // stable identity across reconnects
     Kind kind{Kind::full};
     std::string name;
+    // USB vendor << 16 | product (0 = unknown) and the SDL driver that reports
+    // it (GUID byte 14: 'h' HIDAPI, 'm' MFi / GameController framework, ...).
+    // The same pad seen by two drivers at once is ONE player (playtest 12-30:
+    // a virtual Xbox pad showed up twice, as P1 and P3).
+    uint32_t vidpid{};
+    char backend{};
 };
+
+inline bool same_pad_other_driver(const DeviceInfo& a, const DeviceInfo& b) {
+    return a.vidpid != 0 && a.vidpid == b.vidpid && a.backend != b.backend && a.id != b.id;
+}
+
+inline std::string lower(std::string text) {
+    for (char& c : text) c = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+    return text;
+}
 
 // NWIIU_PLAYERS: 1..4, anything else = 1.
 inline int players_from(const char* value) {
@@ -110,6 +125,14 @@ public:
     // A Joy-Con slot whose device went this recently is taken by the next
     // Joy-Con style newcomer (SDL swaps a pair <-> two singles as new devices).
     static constexpr uint64_t kJoyconSwapMs = 1500;
+    // A slot whose device just went is held this long for its return (a pad
+    // that flaps, a driver that re-enumerates): newcomers go elsewhere first,
+    // and player 1 is not refilled by a newcomer meanwhile.
+    static constexpr uint64_t kHoldMs = 2000;
+
+    // NWIIU_P1_PAD=<name substring>: that pad is player 1; other pads never
+    // take player 1 (the keyboard drives it until the pinned pad is there).
+    void set_p1_pin(const char* pin) { pin_ = pin ? lower(pin) : std::string(); }
 
     explicit Assigner(int max_players)
         : max_(max_players < 1 ? 1 : (max_players > kMaxPlayers ? kMaxPlayers : max_players)) {}
@@ -123,6 +146,14 @@ public:
         if (const int s = live_slot_of(device.id); s >= 0) return s;
         for (const auto& w : waiting_) {
             if (w.id == device.id) return -1;
+        }
+        if (!pin_.empty()) {
+            const bool pinned = lower(device.name).find(pin_) != std::string::npos;
+            if (pinned && allow_p1 && !slots_[0].live) {
+                bind(0, device);
+                return 0;
+            }
+            if (!pinned) allow_p1 = false;
         }
         // the same controller returns to its own slot
         for (int s = 0; s < max_; ++s) {
@@ -145,7 +176,7 @@ public:
                 }
             }
         }
-        const int s = newcomer_slot(allow_p1);
+        const int s = newcomer_slot(allow_p1, now_ms);
         if (s < 0) {
             waiting_.push_back(device);
             return -1;
@@ -172,15 +203,20 @@ public:
 
     // After a removal: the first waiting device takes a free slot. Returns the
     // slot (and *device) or -1.
-    int promote(DeviceInfo* device) {
+    int promote(DeviceInfo* device, uint64_t now_ms = 0) {
         if (waiting_.empty()) return -1;
-        const int s = newcomer_slot();
+        const bool allow_p1 = pin_.empty() || lower(waiting_.front().name).find(pin_) != std::string::npos;
+        const int s = newcomer_slot(allow_p1, now_ms);
         if (s < 0) return -1;
         *device = waiting_.front();
         waiting_.erase(waiting_.begin());
         bind(s, *device);
         return s;
     }
+
+    // The same pad through another driver takes over slot s (its first
+    // device went, the alias is still there).
+    void take_over(int s, const DeviceInfo& device) { bind(s, device); }
 
     // Device of a live slot, 0 = none.
     uint32_t device(int slot) const {
@@ -197,14 +233,23 @@ private:
         }
         return -1;
     }
-    int newcomer_slot(bool allow_p1 = true) const {
-        if (allow_p1 && !slots_[0].live) return 0;  // player 1 is never left empty
+    bool held(int s, uint64_t now_ms) const {
+        const Slot& slot = slots_[s];
+        return slot.used && !slot.live && now_ms >= slot.left_ms && now_ms - slot.left_ms < kHoldMs;
+    }
+    int newcomer_slot(bool allow_p1, uint64_t now_ms) const {
+        // player 1 is never left empty (unless its own pad just went: held)
+        if (allow_p1 && !slots_[0].live && !held(0, now_ms)) return 0;
         for (int s = 1; s < max_; ++s) {
             if (!slots_[s].used) return s;
         }
         for (int s = 1; s < max_; ++s) {
+            if (!slots_[s].live && !held(s, now_ms)) return s;
+        }
+        for (int s = 1; s < max_; ++s) {
             if (!slots_[s].live) return s;
         }
+        if (allow_p1 && !slots_[0].live) return 0;
         return -1;
     }
     void bind(int s, const DeviceInfo& device) {
@@ -217,6 +262,7 @@ private:
     }
 
     int max_;
+    std::string pin_;
     std::array<Slot, kMaxPlayers> slots_{};
     std::vector<DeviceInfo> waiting_;
 };
@@ -243,7 +289,10 @@ inline VpadInput synth_input(uint64_t ms_since_start) {
 template <class Backend>
 class Players {
 public:
-    Players(Backend& backend, int max_players) : backend_(backend), assigner_(max_players) {}
+    Players(Backend& backend, int max_players, const char* p1_pin = nullptr)
+        : backend_(backend), assigner_(max_players) {
+        assigner_.set_p1_pin(p1_pin);
+    }
     ~Players() {
         for (auto& h : handles_) {
             if (h != nullptr) backend_.close(h);
@@ -273,7 +322,22 @@ public:
         for (int s = 0; s < assigner_.max_players(); ++s) {
             if (assigner_.device(s) == id) return;
         }
+        for (const auto& a : aliases_) {
+            if (a.id == id) return;
+        }
         const DeviceInfo device = backend_.info(id);
+        // the same pad through a second driver: one player, not two
+        for (int s = 0; s < assigner_.max_players(); ++s) {
+            if (assigner_.live(s) && same_pad_other_driver(info_[s], device)) {
+                aliases_.push_back(device);
+                char line[256];
+                std::snprintf(line, sizeof line, "[players] %s (driver %c): the same pad as P%d (driver %c), not a new player",
+                              device.name.c_str(), device.backend ? device.backend : '?', s + 1,
+                              info_[s].backend ? info_[s].backend : '?');
+                backend_.log(line);
+                return;
+            }
+        }
         const size_t waiting = assigner_.waiting();
         const int s = assigner_.added(device, true, now_ms_);
         if (s < 0 && assigner_.waiting() == waiting) return;  // already waiting
@@ -281,6 +345,27 @@ public:
     }
 
     void on_removed(uint32_t id) {
+        for (size_t i = 0; i < aliases_.size(); ++i) {
+            if (aliases_[i].id == id) {
+                aliases_.erase(aliases_.begin() + static_cast<long>(i));
+                return;  // its pad's other driver still holds the player
+            }
+        }
+        // a player's device went but the same pad is still there through the
+        // other driver: that one takes over, the game sees no change
+        for (int slot = 0; slot < assigner_.max_players(); ++slot) {
+            if (assigner_.device(slot) != id) continue;
+            for (size_t i = 0; i < aliases_.size(); ++i) {
+                if (!same_pad_other_driver(aliases_[i], info_[slot])) continue;
+                const DeviceInfo alias = aliases_[i];
+                aliases_.erase(aliases_.begin() + static_cast<long>(i));
+                if (handles_[slot] != nullptr) backend_.close(handles_[slot]);
+                handles_[slot] = nullptr;
+                assigner_.take_over(slot, alias);
+                place(alias, slot);
+                return;
+            }
+        }
         const int s = assigner_.removed(id, now_ms_);
         if (s >= 0) {
             if (handles_[s] != nullptr) backend_.close(handles_[s]);
@@ -291,7 +376,7 @@ public:
         }
         DeviceInfo next;
         while (true) {
-            const int p = assigner_.promote(&next);
+            const int p = assigner_.promote(&next, now_ms_);
             if (p < 0) break;
             place(next, p);
         }
@@ -303,7 +388,7 @@ public:
         if (synth_at_ >= 0 && !synth_added_ && now_ms >= static_cast<uint64_t>(synth_at_)) {
             synth_added_ = true;
             DeviceInfo synth{kSynthId, "synth", Kind::full, "scripted player (NWIIU_P2_SYNTH)"};
-            const int s = assigner_.added(synth, false);
+            const int s = assigner_.added(synth, false, now_ms_);
             place(synth, s);
         }
     }
@@ -324,10 +409,12 @@ public:
         return id == kSynthId ? 0 : id;
     }
     const Assigner& assigner() const { return assigner_; }
+    size_t aliases() const { return aliases_.size(); }
 
 private:
     void place(const DeviceInfo& device, int s) {
         char line[256];
+        if (s >= 0) info_[s] = device;
         if (s < 0) {
             std::snprintf(line, sizeof line, "[players] %s: waiting (all %d players taken)",
                           device.name.c_str(), assigner_.max_players());
@@ -346,6 +433,8 @@ private:
     Backend& backend_;
     Assigner assigner_;
     std::array<void*, kMaxPlayers> handles_{};
+    std::array<DeviceInfo, kMaxPlayers> info_{};
+    std::vector<DeviceInfo> aliases_;  // second-driver views of pads already playing
     int64_t synth_at_{-1};
     bool synth_added_{};
     uint64_t now_ms_{};
