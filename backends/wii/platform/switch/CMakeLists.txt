@@ -47,6 +47,12 @@ option(NX_WII_SWHD_FIND_CACHE "SWHD code: a lookup table in front of the functio
 set(NX_WII_HOT_ORDER "" CACHE FILEPATH "a section ordering file for the link (tools/wii_hot_order.py)")
 set(NX_WII_HOT_ALIGN "" CACHE STRING "function alignment for the title's code, e.g. 64")
 set(NX_WII_SPEED_FLAGS)
+# NX_WII_CPU_LAYOUT_YOSHI (kirbyyoshicpu): cpu.h's Cpu with SWHD's hot fields first (Yoshi's order), for the whole
+# program (runtime and title alike).
+option(NX_WII_CPU_LAYOUT_YOSHI "Cpu fields in Yoshi's order (crb, preempt, pc before spr[])" OFF)
+if(NX_WII_CPU_LAYOUT_YOSHI)
+    add_compile_definitions(WII_CPU_LAYOUT_YOSHI)
+endif()
 if(NX_WII_HIDDEN)
     list(APPEND NX_WII_SPEED_FLAGS -fvisibility=hidden "SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/include/nx_hidden.h")
 endif()
@@ -54,7 +60,8 @@ if(NX_WII_BASE_REG)
     list(APPEND NX_WII_SPEED_FLAGS -ffixed-x28)
 endif()
 message(STATUS "switch: speed options hidden=${NX_WII_HIDDEN} base_reg=${NX_WII_BASE_REG} mem_inline=${NX_WII_SWHD_MEM_INLINE} "
-               "find_cache=${NX_WII_SWHD_FIND_CACHE} wb_saved=${NX_WII_SWHD_WB_SAVED} hot_order=${NX_WII_HOT_ORDER} hot_align=${NX_WII_HOT_ALIGN}")
+               "find_cache=${NX_WII_SWHD_FIND_CACHE} wb_saved=${NX_WII_SWHD_WB_SAVED} hot_order=${NX_WII_HOT_ORDER} hot_align=${NX_WII_HOT_ALIGN} "
+               "cpu_layout_yoshi=${NX_WII_CPU_LAYOUT_YOSHI}")
 
 # ---- the runtime ----
 file(GLOB RUNTIME_SOURCES ${R}/*.c)

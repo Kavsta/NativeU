@@ -40,6 +40,12 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 
+# (kirbyyoshicpu) WII_CPU_MODEL=yoshi: the Yoshi port's memory model (yoshicpu.py). Before any other word is read.
+sys.path.insert(0, str(HERE))
+import yoshicpu  # noqa: E402
+if yoshicpu.active():
+    yoshicpu.drop_codegen2_words()
+
 
 def option(name, default=None):
     return sys.argv[sys.argv.index(name) + 1] if name in sys.argv else default
@@ -515,6 +521,8 @@ def main():
     print(wii_nativelib.report(expected), end="")
     # The cases a switch took back keep emit.py's functions, for anything that still enters one by its address.
     write_title(generated, swhd_out, r, bodies, kept | (r.merged & set(bodies)))
+    if yoshicpu.active():  # (kirbyyoshicpu)
+        yoshicpu.apply(generated, data, r.sorted_entries, r.hooks)
 
 
 def write_title(generated, swhd_out, r, bodies, kept):
@@ -562,7 +570,10 @@ def write_title(generated, swhd_out, r, bodies, kept):
             parts.append(list(glue))
         parts[-1].append("void f_%08x(void) { SWHD_ENTER_FROM_RUNTIME(s_%08X); }" % (a, a))
     hook_part = list(glue) + ['#include "../../runtime/swhd/swhd_glue_title.h"',
-                              "__attribute__((visibility(\"default\"))) const int wii_recomp_title_defers_interrupts = 1;"]
+                              "__attribute__((visibility(\"default\"))) const int wii_recomp_title_defers_interrupts = 1;",
+                              # (kirbyyoshicpu) the Cpu layout it was built with (title.c compares it with the console's)
+                              "__attribute__((visibility(\"default\"))) const int wii_recomp_title_cpu_crb_at = "
+                              "(int)__builtin_offsetof(Cpu, crb);"]
     for a in hooks:
         hook_part.append("void hook_%08X(Cpu* c) { SWHD_CR_OUT(c); f_%08x(); SWHD_CR_IN(c); }" % (a, a))
     for name, body in sorted(HOOK_BODIES.items()):

@@ -272,7 +272,12 @@ static inline __attribute__((always_inline)) uint32_t f32_as_u32(float f) { uint
 #define snan_chk64(d, ea, kind) (d)
 
 /* (wii) single-precision loads and stores: emit.py's conversions (cpu.h), which keep a NaN's bits */
-#ifdef WII_SWHD_MEM_INLINE
+#if defined(WII_YOSHI_HOST_F32)
+/* (kirbyyoshicpu) WII_CPU_MODEL=yoshi + WII_YOSHI_HOST_F32 (yoshi_mem.h): Yoshi's Switch form, the host's conversions.
+ * NOT exact: a signalling NaN comes back quiet, and a double that isn't a single is rounded, not truncated. */
+static inline __attribute__((always_inline)) double ppc_lfs_value(uint32_t v) { return (double)u32_as_f32(v); }
+static inline __attribute__((always_inline)) uint32_t ppc_stfs_bits(double d) { return f32_as_u32((float)d); }
+#elif defined(WII_SWHD_MEM_INLINE)
 /* (wii) cpu.h's single_to_double / double_to_single, always inline (GCC left single_to_double out of line in the
  * hw9 NRO's large functions: 137 calls in 80244DD8); test_swhd_glue.c and test_swhd_mem.c compare them with cpu.h's */
 static inline __attribute__((always_inline)) double ppc_lfs_value(uint32_t v) {
@@ -581,3 +586,9 @@ static inline __attribute__((always_inline)) void psq_load(Cpu* c, int fd, uint3
 static inline __attribute__((always_inline)) void psq_store(Cpu* c, int fs, uint32_t ea, int w, int i) {
     psq_store_l(c, c->f[fs], c->p[fs], ea, w, i);
 }
+
+/* (kirbyyoshicpu) WII_CPU_MODEL=yoshi: the unchecked accessors translate/yoshicpu.py writes (swhd_funcs.h defines the
+ * word before including this header). */
+#ifdef WII_CPU_MODEL_YOSHI
+#include "yoshi_mem.h"
+#endif

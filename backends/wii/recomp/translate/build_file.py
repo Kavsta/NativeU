@@ -157,6 +157,9 @@ def main():
     python = command_path(Path(sys.executable).as_posix())
     embed = command_path(Path(__file__).resolve().with_name("embed.py").as_posix())
     runtime_flags = "-include ../runtime/win/win_compat.h" if WINDOWS else ""
+    # (kirbyyoshicpu) WII_RECOMP_RUNTIME_FLAGS: extra flags for the console's own files (e.g. -DWII_CPU_LAYOUT_YOSHI,
+    # which the title must be built with too: title.c refuses a title whose Cpu layout differs).
+    runtime_flags = (runtime_flags + " " + os.environ.get("WII_RECOMP_RUNTIME_FLAGS", "")).strip()
     title_inputs = ""  # The console is built first (add_game.py); its import library is in recomp/build.
     console_outputs = " | libconsole.a" if WINDOWS else ""
     lines = [f"cflags = {FLAGS}", "",

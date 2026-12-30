@@ -6,6 +6,26 @@
 
 #include "guest_memory.h"
 
+#ifdef WII_CPU_LAYOUT_YOSHI
+// (kirbyyoshicpu) The same fields, SWHD's hot ones first, as Yoshi's Cpu has them (ppc.h): the condition register
+// bits, preempt and pc near the start, so code with registers in locals reaches them with a short offset from c
+// (after spr[1024] they need c + 0x1000 in a register of their own). The whole program is built with or without it
+// (Switch: NX_WII_CPU_LAYOUT_YOSHI; Mac: WII_RECOMP_RUNTIME_FLAGS and WII_RECOMP_TITLE_FLAGS); title.c refuses a title
+// built the other way (wii_recomp_title_cpu_crb_at).
+typedef struct {
+  uint32_t r[32];
+  uint8_t crb[32];
+  volatile uint8_t preempt;
+  uint32_t pc, res_addr, res_val;
+  uint8_t cr[8];
+  uint32_t lr, ctr, ca, so, msr, fpscr;
+  double f[32];
+  double p[32];
+  uint32_t ov, xer_string;
+  uint32_t sr[16];
+  uint32_t spr[1024];
+} Cpu;
+#else
 typedef struct {
   uint32_t r[32];
   double f[32];   // Paired singles: first value.
@@ -23,6 +43,7 @@ typedef struct {
   volatile uint8_t preempt;
   uint32_t pc, res_addr, res_val;
 } Cpu;
+#endif
 
 #ifdef _WIN32
 #define cpu (*(Cpu *)HOST_STATE_ADDRESS)

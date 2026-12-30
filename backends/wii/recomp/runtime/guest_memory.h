@@ -86,6 +86,16 @@ int guest_mmio_apply(uint32_t word, uint64_t registers[32], uintptr_t at);
 uint64_t guest_mmio_bytes_loaded(uint32_t address, int bytes);
 void guest_mmio_bytes_stored(uint32_t address, uint64_t raw, int bytes);
 
+// (kirbyyoshicpu) A title translated with WII_CPU_MODEL=yoshi (translate/yoshicpu.py; it says so with the symbol
+// wii_recomp_title_yoshi_mem): loads and stores the translation shows can't reach the hardware skip the hardware test.
+// The window's hardware block (0x08000000-0x0fffffff: the registers and the picture memory) must stay unmapped, so
+// one the rules missed faults instead of reading or writing plain memory: the runtime refuses such a title unless
+// guest_hardware_block_closed() says so. The Mac's fault handler does a missed access through hw_read / hw_write and
+// logs it ("yoshi-mmio", the verify run); WII_YOSHI_STRICT=1 makes it a crash there too, as on the Switch.
+extern int guest_yoshi_mem;  // Defined in memory_watch.c (with guest_flat).
+int guest_hardware_block_closed(void);  // 1: no page of the window's hardware block can be read or written.
+void guest_yoshi_check(void);           // Stops the program (exit 11) for a yoshi title if the block isn't closed.
+
 // Reserves the window and opens its three memories, all zero. Calling it again starts
 // them over at zero, which tests use. Stops the program if the address is taken. Files
 // that ask for strict POSIX (threads.c) don't see MAP_ANON on macOS, and don't need this.
