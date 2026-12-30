@@ -122,10 +122,24 @@ int swhd_emit_form(Cpu* c, uint32_t address);
 /* (wii, kirbygoto) translate/entryhooks.py: the first line of each function a title's profile names (`hook ADDR ROLE`),
  * before the interrupt check and the argument loads. The pointer lives in the title's last glue part; 0 = nothing. */
 extern void (*volatile wii_entry_hook)(Cpu* c, uint32_t address);
+/* (kirbysmooth) a second pointer for the same entries, so a watcher (runtime/smooth.c: which stage starts) and the
+ * hook's owner (the direct level entry) don't have to know each other. */
+extern void (*volatile wii_entry_watch)(Cpu* c, uint32_t address);
 #define PPC_ENTRY_HOOK(c, a) do {                                             \
         void (*h_)(Cpu*, uint32_t) = wii_entry_hook;                          \
         if (__builtin_expect(h_ != 0, 0)) h_((c), (a));                       \
+        void (*w_)(Cpu*, uint32_t) = wii_entry_watch;                         \
+        if (__builtin_expect(w_ != 0, 0)) w_((c), (a));                       \
     } while (0)
+/* (kirbysmooth) `skip ADDR ROLE` profile lines: the runtime may have the function return at its entry (it sets the
+ * result registers itself). 0 until the runtime sets it; nonzero result = return now. Used as
+ * `if (PPC_ENTRY_SKIP(c, a)) return;` before anything else in the body. */
+extern int (*volatile wii_entry_skip)(Cpu* c, uint32_t address);
+static inline __attribute__((always_inline)) int ppc_entry_skip(Cpu* c, uint32_t a) {
+    int (*s_)(Cpu*, uint32_t) = wii_entry_skip;
+    return __builtin_expect(s_ != 0, 0) && s_(c, a);
+}
+#define PPC_ENTRY_SKIP(c, a) ppc_entry_skip((c), (a))
 /* (wii) interrupts at a function entry: cpu.preempt, not a count kept in memory */
 #define PPC_ENTER(a) do {                                                     \
         SWHD_BISECT_CHECK(a);                                                 \

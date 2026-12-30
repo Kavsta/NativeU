@@ -36,6 +36,7 @@
 #include "nx_wii.h"
 
 void nx_clocks_put_back(void);  // nx_clocks.c
+void nx_clocks_crash_put_back(void);  // (kirbysmooth) from a crash: the clock thread does it
 
 static NxRemoteArgs args;
 static int remote, fresh_word, dry, plan = NX_EXIT_NONE, chord_on;
@@ -594,6 +595,7 @@ void __wrap_abort(void) {
   char detail[64];
   snprintf(detail, sizeof detail, "abort() called from %p", __builtin_return_address(0));
   say("[crash] %s, picture %u", detail, nx_census_pictures());
+  nx_clocks_crash_put_back();
   if (remote) nx_remote_leave(NX_END_ABORT, 134, detail);
   __real_abort();
 }
@@ -616,6 +618,7 @@ void __libnx_exception_handler(ThreadExceptionDump *context) {
     return;
   }
   say("[crash] %s, picture %u", detail, nx_census_pictures());
+  nx_clocks_crash_put_back();
   if (remote) nx_remote_leave(NX_END_CRASH, 139, detail);
 }
 
@@ -625,6 +628,7 @@ void __wrap_diagAbortWithResult(Result rc) {
   char detail[64];
   snprintf(detail, sizeof detail, "diagAbortWithResult(%#x) from %p", rc, __builtin_return_address(0));
   say("[crash] %s, picture %u", detail, nx_census_pictures());
+  nx_clocks_crash_put_back();
   if (remote) nx_remote_leave(NX_END_ABORT, 134, detail);
   __real_diagAbortWithResult(rc);
 }
