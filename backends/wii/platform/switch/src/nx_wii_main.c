@@ -167,6 +167,8 @@ int main(int count, char **arguments) {
   const char *env_file = NX_WII_ROOT "/env.txt";
   if (launch.overlay) env_file = nx_wii_overlay_file(launch.overlay, overlay_file, sizeof overlay_file);
   int read = nx_wii_load_env(env_file);
+  if (rig_found < 0)  // logged here, after the log file is open (review 12-30)
+    nx_wii_log("env value truncated: NX_WII_RIG_ARGV is over %d characters: NOT used", (int)sizeof rig_text - 1);
   const char *cut_first;
   if (nx_wii_env_cut(&cut_first))
     nx_wii_log("env value truncated: %d line(s) over %d characters NOT set, first %s. Put long values in a file (routes: "
