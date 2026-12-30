@@ -9,7 +9,11 @@
 // Mac, so tilting the Switch tilts the remote (Kirby's tank in 2-1). Held sideways the remote's front is
 // at the left, as the sideways D-pad has it; NX_WII_TILT_INVERT=1 puts it at the right (the Mac's turn,
 // pad_remote_axes). NX_WII_MOTION=0 turns motion off (the remote then reads flat and still).
-// TODO(switch): the gyro pointer for games that point; rumble (hidSendVibrationValues); players 2-4.
+// (nxinput-1230) NX_PLAYERS=2..4: every controller its own player through nxplayers.h, the player assignment shared
+// with swhd-base's Wii U runtime (connection order, stable slots, a single Joy-Con sideways, SL + SR splits a Joy-Con
+// pair, L + R + Minus 1 s the controller applet); players 2-4 join their Wii Remotes (input_connect) as their
+// controllers come and leave as they go. NX_PLAYERS=1 (default): the old single-controller path.
+// TODO(switch): the gyro pointer for games that point; rumble (hidSendVibrationValues).
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,6 +26,21 @@
 #include "../../../recomp/runtime/pads.h"
 #include "nx_remote.h"
 #include "nx_wii.h"
+#define NXPLAYERS_IMPLEMENTATION
+#include "nxplayers.h"
+
+_Static_assert(NXP_A == HidNpadButton_A && NXP_DOWN == HidNpadButton_Down && NXP_RIGHT_SR == HidNpadButton_RightSR,
+               "nxplayers' buttons are libnx's");
+_Static_assert(NXP_STYLE_JOYRIGHT == HidNpadStyleTag_NpadJoyRight && NXP_STYLE_HANDHELD == HidNpadStyleTag_NpadHandheld,
+               "nxplayers' styles are libnx's");
+static NxpHost nxp;
+static int nxp_players = 1;
+static int nxp_joined[NXP_MAX_PLAYERS];
+static uint32_t nxp_last_stick[NXP_MAX_PLAYERS], nxp_last_buttons[NXP_MAX_PLAYERS];
+static void nxp_log_line(void *user, const char *line) {
+  (void)user;
+  nx_wii_log("%s", line);
+}
 
 static PadState pad;
 static uint32_t last_buttons, last_stick;
@@ -151,7 +170,15 @@ uint32_t nx_pad_buttons(uint64_t held) {
 static float stick_axis(int32_t value) { return (float)value / (float)JOYSTICK_MAX; }
 
 void pads_start(void) {
-  padConfigureInput(1, HidNpadStyleSet_NpadStandard);
+  nxp_players = nxp_players_word(getenv("NX_PLAYERS"));
+  if (nxp_players > 1) {
+    nxp_host_start(&nxp, nxp_players);
+    nx_wii_log("controllers: NX_PLAYERS=%d: each controller its own player (single Joy-Cons sideways%s); SL + SR on a Joy-Con pair "
+               "splits it, L + R + Minus 1 s opens the controller applet%s",
+               nxp_players, nxp.core.rotate_single ? "" : ", NX_JOY_ROTATE=0: unturned", nxp.synth ? "; NX_P2_SYNTH=1: scripted P2" : "");
+  } else {
+    padConfigureInput(1, HidNpadStyleSet_NpadStandard);
+  }
   padInitializeDefault(&pad);
   started = 1;
   nx_wii_log("controllers: libnx pads, player 1 = handheld or first controller");
@@ -261,20 +288,59 @@ static void run_script(void) {
   if (script_pressed && now >= script_press_until) script_pressed = 0;
 }
 
+// (nxinput-1230) players 2-4: join / leave with their controllers; buttons and sticks through the player's mapping
+// (pad_map.c), as player 1's; motion stays flat for them.
+static void other_players(void) {
+  for (int player = 1; player < nxp_players; player++) {
+    const NxpPlayer *p = &nxp.core.players[player];
+    if (p->connected != nxp_joined[player]) {
+      nxp_joined[player] = p->connected;
+      if (!p->connected) input_pad_buttons(player, 0);
+      input_connect(player, p->connected);
+      nx_wii_log("controllers: player %d %s", player + 1, p->connected ? nxp_style_name(p->style) : "left");
+    }
+    if (!p->connected) continue;
+    const PlayerSettings *settings = controllers_player(player);
+    int sideways = p->single || settings->sideways;
+    PadLayout layout = pad_layout(input_attachment(player), sideways);
+    PadInput state = {0};
+    state.buttons = nx_pad_buttons(p->buttons);
+    state.left[0] = p->lx, state.left[1] = p->ly, state.right[0] = p->rx, state.right[1] = p->ry;
+    state.stick = nxp_last_stick[player] = pad_stick_dpad(state.left[0], state.left[1], nxp_last_stick[player]);
+    state.triggers[0] = (p->buttons & NXP_ZL) ? 1.0f : 0.0f;
+    state.triggers[1] = (p->buttons & NXP_ZR) ? 1.0f : 0.0f;
+    uint32_t pressed = state.buttons & ~nxp_last_buttons[player];
+    nxp_last_buttons[player] = state.buttons;
+    input_pad_buttons(player, pad_wii_buttons_mapped(&state, layout, &settings->buttons));
+    if (layout == PAD_AS_CLASSIC) input_classic_sticks(player, state.left, state.right);
+    else if (layout == PAD_AS_REMOTE) input_nunchuk_stick(player, state.left[0], state.left[1]);
+    if (pressed & pad_shake_buttons(layout, &settings->buttons)) input_shake(player);
+    input_pad_sampled(player);
+  }
+}
+
 void pads_poll(void) {
   if (!started) return;
   run_script();
   padUpdate(&pad);
-  if (!padIsConnected(&pad)) return;
+  const NxpPlayer *p1 = 0;
+  if (nxp_players > 1) {
+    nxp_host_poll(&nxp, nxp_log_line, 0);
+    other_players();
+    p1 = &nxp.core.players[0];
+    if (!p1->connected) return;
+  } else if (!padIsConnected(&pad)) {
+    return;
+  }
   int player = 0;
   const PlayerSettings *settings = controllers_player(player);
   Attachment attachment = input_attachment(player);
   uint32_t style = padGetStyleSet(&pad);
-  int single_joycon = (style & (HidNpadStyleTag_NpadJoyLeft | HidNpadStyleTag_NpadJoyRight)) != 0;
+  int single_joycon = p1 ? p1->single : (style & (HidNpadStyleTag_NpadJoyLeft | HidNpadStyleTag_NpadJoyRight)) != 0;
   int sideways = single_joycon || settings->sideways;
   PadLayout layout = pad_layout(attachment, sideways);
   PadInput state = {0};
-  uint64_t held = padGetButtons(&pad);
+  uint64_t held = p1 ? p1->buttons : padGetButtons(&pad);
   uint32_t scripted = script_held | script_pressed;
   // The exit combos, from the real buttons and a rig route's Plus / Up.
   uint64_t exit_keys = nx_remote_buttons(nx_exit_keys(held, (scripted & PAD_PLUS) != 0, (scripted & PAD_UP) != 0));
@@ -295,6 +361,7 @@ void pads_poll(void) {
   HidAnalogStickState left = padGetStickPos(&pad, 0), right = padGetStickPos(&pad, 1);
   state.left[0] = stick_axis(left.x), state.left[1] = stick_axis(left.y);  // libnx's y already grows up.
   state.right[0] = stick_axis(right.x), state.right[1] = stick_axis(right.y);
+  if (p1) state.left[0] = p1->lx, state.left[1] = p1->ly, state.right[0] = p1->rx, state.right[1] = p1->ry;
   if (script_stick_on) state.left[0] = script_stick[0], state.left[1] = script_stick[1];
   state.stick = last_stick = pad_stick_dpad(state.left[0], state.left[1], last_stick);
   state.triggers[0] = (held & HidNpadButton_ZL) ? 1.0f : 0.0f;
