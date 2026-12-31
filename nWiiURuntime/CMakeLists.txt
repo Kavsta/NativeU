@@ -1927,6 +1927,7 @@ add_test(NAME rdv_direct_rdv3_test COMMAND rdv_direct_test rdv3)
 add_test(NAME rdv_direct_save_test COMMAND rdv_direct_test save)
 add_test(NAME rdv_direct_stress_test COMMAND rdv_direct_test stress)
 add_test(NAME rdv_direct_native_test COMMAND rdv_direct_test native)  # yoshirdv: the rig freeze shape
+add_test(NAME rdv_direct_ctx_test COMMAND rdv_direct_test ctx)  # asa-gcctx: OSContext after a hand-off
 if(NWIIU_TSAN)
     set_tests_properties(rdv_direct_order_test rdv_direct_rdv3_test rdv_direct_save_test rdv_direct_stress_test
                          rdv_direct_native_test

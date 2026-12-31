@@ -22,6 +22,8 @@
 //                           two fresh machines (word on / off): identical continuation, all passes complete in order.
 //   rdv_direct_test stress  three workers, mask 7, 2000 passes, lower sync threads on cores 0 / 2, word + level 2 +
 //                           spin 100 + SYNC_DIRECT, 3 rounds (TSan build: no report).
+//   rdv_direct_test ctx     asa-gcctx: 400 short runs (word on); after each, every live rendezvous thread's guest
+//                           OSContext holds its registers, also for a thread that last stopped at a hand-off.
 //   rdv_direct_test native  yoshirdv: the rig freeze. The rendezvous loop's first six words run as pinned blocks in the
 //                           --direct-imports form (P: r3 = r28, r4 = r23, bl OSWaitRendezvous; Q: r20 = r3 << 16,
 //                           r3 = r22, bl OSLockMutex) and P is entered only through a generated-style shard
@@ -779,6 +781,22 @@ void test_stress() {
 }
 }  // namespace
 
+// asa-gcctx: many short runs over the rendezvous passes (word on), so run() also ends while a thread that released the
+// rendezvous and handed its worker over is still ready (it stopped at the hand-off, no slice end since): World::run
+// checks every live rendezvous thread's OSContext after each run.
+void test_ctx() {
+    Shape alone;
+    Words on;
+    on.rdv = 1;
+    apply(on);
+    World w;
+    w.build(alone);
+    for (int i = 0; i < 400; ++i) w.run(3000);
+    reset_words();
+    test::require(w.r.handoff > 0, "ctx: hand-offs happen");
+    std::printf("ctx: 400 runs checked, handoff %llu\n", static_cast<unsigned long long>(w.r.handoff));
+}
+
 int main(int argc, char** argv) {
     ::setenv("NWIIU_GMEM_FAST", "1", 1);  // yoshirdv native mode: the pinned table (Switch memory layout)
     const std::string mode = argc > 1 ? argv[1] : "unit";
@@ -789,6 +807,7 @@ int main(int argc, char** argv) {
     else if (mode == "save") test_save();
     else if (mode == "stress") test_stress();
     else if (mode == "native") test_native();
+    else if (mode == "ctx") test_ctx();
     else {
         std::fprintf(stderr, "unknown mode %s\n", mode.c_str());
         return 2;
