@@ -1,0 +1,171 @@
+// SPDX-License-Identifier: MPL-2.0
+// macyoshi-gs4: nwiiu_gs_rows - GS rows (<list>.nwgs) derived offline from a title's model + shader files.
+//
+//   nwiiu_gs_rows --content DIR [--content DIR...] --model-prefix P [--model-prefix P...]
+//                 [--merge FILE.nwgs] [--out FILE.nwgs] [--check FILE.nwgs] [--no-build] [--list-groups]
+//
+//   --content       title content root(s): *.bfsha (shader archives, by file stem), *.bfres and *.gfa (models)
+//   --model-prefix  shading-model name prefixes that use a GS (title knowledge, e.g. the title config's list)
+//   --merge         rows kept as they are (e.g. the shipped .nwgs); the output is the union
+//   --check         every row of this file must be derived (exit 3 when one is not): the proof against
+//                   rows the runtime journalled from real draws
+//   --no-build      skip the kernel translation check (faster; rows the translator refuses are kept)
+//   --list-groups   one line per GS group: archive, record, ES semantics, ring vertices
+// Reads only; numbers-only output (no shader code), see gs_prep.h.
+#include "runtime/gs_rows.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+namespace fs = std::filesystem;
+using namespace nwii::runtime;
+
+namespace {
+
+bool read_file(const fs::path& p, std::vector<uint8_t>& out) {
+    std::ifstream in(p, std::ios::binary | std::ios::ate);
+    if (!in) return false;
+    const auto size = in.tellg();
+    if (size < 0) return false;
+    out.resize(static_cast<size_t>(size));
+    in.seekg(0);
+    in.read(reinterpret_cast<char*>(out.data()), size);
+    return static_cast<bool>(in);
+}
+
+int usage() {
+    std::fprintf(stderr,
+                 "usage: nwiiu_gs_rows --content DIR --model-prefix P [--merge F] [--out F] [--check F] "
+                 "[--no-build] [--list-groups]\n");
+    return 2;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    std::vector<fs::path> roots;
+    std::vector<std::string> prefixes;
+    fs::path merge, out, check;
+    bool build = true, list = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        const auto next = [&]() -> std::string {
+            if (i + 1 >= argc) throw std::runtime_error("missing value for " + a);
+            return argv[++i];
+        };
+        try {
+            if (a == "--content") roots.emplace_back(next());
+            else if (a == "--model-prefix") prefixes.push_back(next());
+            else if (a == "--merge") merge = next();
+            else if (a == "--out") out = next();
+            else if (a == "--check") check = next();
+            else if (a == "--no-build") build = false;
+            else if (a == "--list-groups") list = true;
+            else return usage();
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "%s\n", e.what());
+            return usage();
+        }
+    }
+    if (roots.empty() || prefixes.empty()) return usage();
+
+    std::vector<fs::path> shader_files, model_files;
+    for (const auto& root : roots) {
+        std::error_code ec;
+        for (fs::recursive_directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+            if (!it->is_regular_file(ec)) continue;
+            const auto ext = it->path().extension().string();
+            if (ext == ".bfsha") shader_files.push_back(it->path());
+            else if (ext == ".bfres" || ext == ".gfa") model_files.push_back(it->path());
+        }
+    }
+    std::sort(shader_files.begin(), shader_files.end());
+    std::sort(model_files.begin(), model_files.end());
+
+    gsrows::Report rep;
+    std::vector<gsrows::Archive> archives;
+    for (const auto& f : shader_files) {
+        std::vector<uint8_t> bytes;
+        if (!read_file(f, bytes)) continue;
+        ++rep.files;
+        gsrows::Archive a;
+        a.name = f.stem().string();
+        a.groups = gsprep::find_groups(bytes);
+        a.locations = gsrows::attrib_locations(bytes, &rep.loc_conflicts);
+        if (list) {
+            for (const auto& g : a.groups) {
+                std::printf("GROUP %s gs@%x ring_verts=%u es_semantics=", a.name.c_str(), g.record,
+                            latte_gs_ring_vertices(g.gs_program));
+                const auto sem = gsrows::es_semantics(g);
+                for (size_t i = 0; i < sem.size(); ++i) std::printf("%s%u", i ? "," : "", sem[i]);
+                std::printf("\n");
+            }
+        }
+        if (!a.groups.empty()) archives.push_back(std::move(a));
+    }
+    std::vector<gsrows::Shape> shapes;
+    for (const auto& f : model_files) {
+        std::vector<uint8_t> bytes;
+        if (!read_file(f, bytes)) continue;
+        ++rep.files;
+        for (const auto& fres : gsrows::fres_members(bytes)) {
+            ++rep.fres;
+            std::string why;
+            auto s = gsrows::fres_shapes(fres, &why);
+            if (!why.empty() && rep.errors.size() < 8) rep.errors.push_back(f.filename().string() + ": " + why);
+            for (auto& x : s) {
+                if (list && std::any_of(prefixes.begin(), prefixes.end(),
+                                        [&](const std::string& p) { return x.shading_model.rfind(p, 0) == 0; }))
+                    std::printf("SHAPE %s %s %s %s prim=%u attribs=%zu\n", f.filename().string().c_str(),
+                                x.shape.c_str(), x.archive.c_str(), x.shading_model.c_str(), x.primitive,
+                                x.attribs.size());
+                shapes.push_back(std::move(x));
+            }
+        }
+    }
+    auto rows = gsrows::derive_rows(archives, shapes, prefixes, rep, build);
+    std::printf("%s\n", rep.line().c_str());
+    for (const auto& e : rep.errors) std::printf("  error: %s\n", e.c_str());
+
+    int rc = 0;
+    if (!check.empty()) {
+        std::vector<gsprep::Row> want;
+        const auto why = gsprep::read_rows(check, want);
+        if (!why.empty() || want.empty()) {
+            std::fprintf(stderr, "check file: %s\n", why.empty() ? "no rows" : why.c_str());
+            return 2;
+        }
+        size_t hit = 0;
+        for (const auto& w : want) {
+            const bool ok = std::find(rows.begin(), rows.end(), w) != rows.end();
+            hit += ok ? 1 : 0;
+            std::printf("CHECK %s %s\n", w.id.hex().c_str(), ok ? "derived" : "MISSING");
+        }
+        std::printf("CHECK %zu/%zu derived\n", hit, want.size());
+        if (hit != want.size()) rc = 3;
+    }
+    if (!merge.empty()) {
+        std::vector<gsprep::Row> keep;
+        const auto why = gsprep::read_rows(merge, keep);
+        if (!why.empty()) {
+            std::fprintf(stderr, "merge file: %s\n", why.c_str());
+            return 2;
+        }
+        rows.insert(rows.end(), keep.begin(), keep.end());
+    }
+    if (!out.empty()) {
+        std::vector<gsprep::Row> sorted;
+        (void)gsprep::parse_rows(gsprep::serialize_rows(rows), sorted);
+        if (!gsprep::write_rows(out, sorted)) {
+            std::fprintf(stderr, "cannot write %s\n", out.string().c_str());
+            return 2;
+        }
+        std::printf("wrote %s rows=%zu\n", out.string().c_str(), sorted.size());
+    }
+    return rc;
+}

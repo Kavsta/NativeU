@@ -1128,6 +1128,8 @@ private:
                     throw std::runtime_error("unsupported Latte GS ring fetch form");
                 }
                 gs_fetch_end_ = std::max(gs_fetch_end_, offset + 16u);
+                if (source_gpr == 0) ring_src_mask_ |= 1u << ((w0 >> 24) & 3u);  // macyoshi-gs4: R0 lanes read
+                else ring_src_other_ = true;
                 output << "  { vec4 ringv = esRing[clamp((floatBitsToInt(R[" << source_gpr << "]."
                        << kChannel[(w0 >> 24) & 3u] << ") + " << offset
                        << ") >> 4, 0, esRing.length() - 1)];\n";
@@ -1404,6 +1406,9 @@ public:
     uint32_t gs_fetch_end() const { return gs_fetch_end_; }  // GS: bytes read per vertex
     uint32_t emits() const { return emits_; }
     bool has_loops() const { return has_loops_; }
+    // macyoshi-gs4: GS ring fetches whose vertex offset is an R0 lane (bit = lane), and whether any reads another GPR
+    uint32_t ring_src_mask() const { return ring_src_mask_; }
+    bool ring_src_other() const { return ring_src_other_; }
 
 private:
     Ring ring_{Ring::none};
@@ -1412,6 +1417,8 @@ private:
     uint32_t gs_fetch_end_{};
     uint32_t emits_{};
     bool has_loops_{};
+    uint32_t ring_src_mask_{};
+    bool ring_src_other_{};
 
     void emit_export(std::ostringstream& output, uint32_t w0, uint32_t w1) {
         const uint32_t base0 = w0 & 0x1FFFu;
@@ -2725,6 +2732,24 @@ std::string gs_uniform_rename(const std::string& text) {
 }  // namespace
 
 std::string latte_gs_uniform_rename_for_test(const std::string& text) { return gs_uniform_rename(text); }
+
+uint32_t latte_gs_ring_vertices(std::span<const uint8_t> gs_program) {
+    // R0 = (vertex 0, vertex 1, primitive id, vertex 2) ring offsets: the highest vertex lane read is the input
+    // primitive's size. A ring read through any other GPR (a copied offset) or none at all: unknown (0).
+    try {
+        Emitter gs("geometry", gs_program);
+        gs.set_ring(Emitter::Ring::gs, 4);
+        std::ostringstream body;
+        gs.emit(body);
+        const uint32_t m = gs.ring_src_mask();
+        if (gs.ring_src_other() || m == 0 || (m & 1u) == 0) return 0;
+        if ((m & 8u) != 0) return 3;
+        if ((m & 2u) != 0) return 2;
+        return 1;
+    } catch (const std::exception&) {
+        return 0;
+    }
+}
 
 LatteGsKernel translate_gs_expand(std::span<const uint8_t> es_program, std::span<const uint32_t> es_regs,
                                   std::span<const LatteVertexInput> es_inputs,
