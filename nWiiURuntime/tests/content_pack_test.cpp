@@ -413,6 +413,7 @@ static void test_chunked_words() {
 // the urgent queue, and the stale job waits 200 ms so drain() is surely asleep on the condition variable first.
 static std::atomic<const cpak::Pack*> g_drain_pack{nullptr};
 static std::atomic<int> g_drain_stale{0};
+static std::atomic<bool> g_drain_called{false};
 static void drain_hook(cpak::WorkerJob kind) {
     using namespace std::chrono;
     if (kind == cpak::WorkerJob::ahead) {
@@ -424,6 +425,8 @@ static void drain_hook(cpak::WorkerJob kind) {
             std::this_thread::sleep_for(milliseconds(1));
     } else if (kind == cpak::WorkerJob::stale) {
         g_drain_stale.fetch_add(1);
+        const auto t0 = steady_clock::now();
+        while (!g_drain_called && steady_clock::now() - t0 < seconds(5)) std::this_thread::sleep_for(milliseconds(1));
         std::this_thread::sleep_for(milliseconds(200));
     }
 }
@@ -453,6 +456,7 @@ static void test_drain_stale_job() {
     require(pk->read(0, 4 * 4096 + 10, b.data(), 100) == 100 && b == text.substr(4 * 4096 + 10, 100), "drain: read chunk 4");
     std::atomic<bool> drained{false};
     std::thread t([&] {
+        g_drain_called = true;  // the stale job's 200 ms start here, not before the drain thread runs
         pk->drain();
         drained = true;
     });

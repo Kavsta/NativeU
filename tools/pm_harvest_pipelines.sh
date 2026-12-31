@@ -17,6 +17,7 @@
 #     (vs_id, ps_full) are computed under the profile's gates (NWIIU_SPI_MAP,
 #     NWIIU_CUBE, NWIIU_SHADER_MASK) exactly as the game computes them; ids
 #     harvested under other gates do not resolve on a player's machine.
+#   NWIIU_TITLE_CONFIG defaults to PM_SCAN_PROFILE (the profile rows live there).
 #   PM_TITLE_ROOT=<dump root> PM_SCAN_PROFILE=<toml with [shader_scan]> [PM_SCAN=<nwiiu_shader_scan>]
 #     also write <list>.nwvr: for every cache dir with src/ blobs, a vertex program the dump
 #     contains but the game submitted with other register words (semantic table, ...) becomes a

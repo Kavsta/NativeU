@@ -1980,6 +1980,22 @@ void M1_merge_refuses_unreadable_inputs() {
     check(run_merge(base + "--add " + q(list) + "--out " + q(out4) + q(dir2)) == 0 &&
               plist::read_list(out4, back).empty() && back.size() == 2,
           "M1 --add list records kept with the new dir's");
+    // a profile that loads no rows (no title config) is refused, merge and sigs alike
+    setenv("NWIIU_PROFILE", "no-such-title", 1);
+    unsetenv("NWIIU_TITLE_CONFIG");
+    const auto out5 = tmp.path() / "out5.nwpl";
+    check(run_merge(base + "--out " + q(out5) + q(dir)) == 1 && !std::filesystem::exists(out5) &&
+              run_merge("sigs --out " + q(tmp.path() / "s5.nwsg") + q(dir)) == 1,
+          "M1 an unloadable profile fails merge and sigs");
+    write_bytes(tmp.path() / "t.toml", {});
+    {
+        std::ofstream t(tmp.path() / "t.toml");
+        t << "[env_profile.no-such-title]\nNWIIU_CUBE = \"1\"\n";
+    }
+    setenv("NWIIU_TITLE_CONFIG", (tmp.path() / "t.toml").c_str(), 1);
+    check(run_merge(base + "--out " + q(out5) + q(dir)) == 0, "M1 the same profile with its config merges");
+    unsetenv("NWIIU_PROFILE");
+    unsetenv("NWIIU_TITLE_CONFIG");
 }
 
 void M2_merge_output_independent_of_argument_order() {
