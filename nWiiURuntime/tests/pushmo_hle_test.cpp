@@ -303,7 +303,8 @@ void test_fs_remove_rename() {
     Dirs dirs;
     Rig rig({{"coreinit", "FSInit"}, {"coreinit", "FSAddClient"}, {"coreinit", "FSInitCmdBlock"},
              {"coreinit", "FSMakeDir"}, {"coreinit", "FSRemove"}, {"coreinit", "FSRename"},
-             {"coreinit", "FSCancelAllCommands"}},
+             {"coreinit", "FSCancelAllCommands"}, {"nn_save", "SAVEInit"},
+             {"nn_save", "SAVEInitSaveDir"}},
             dirs.title, dirs.save);
     constexpr uint32_t client = kData + 0x10000, block = kData + 0x12000;
     constexpr uint32_t a = kData + 0x14000, b = kData + 0x14100, c = kData + 0x14200,
@@ -311,14 +312,17 @@ void test_fs_remove_rename() {
     rig.call("FSInit");
     rig.call("FSAddClient", {client, 0});
     rig.call("FSInitCmdBlock", {block});
+    rig.call("SAVEInit");
+    rig.call("SAVEInitSaveDir", {0});  // FSMakeDir / FSRemove / FSRename resolve /vol/save in slot 0
     rig.str(a, "/vol/save/dirA");
     rig.str(b, "/vol/save/dirB");
     rig.str(c, "/vol/save/dirC");
     rig.str(ro, "/vol/content/data.bin");
     rig.str(root, "/vol/save");
     rig.call("FSMakeDir", {client, block, a, 0xFFFFFFFF});
+    test::require(rig.r3() == 0, "setup: save dir A");
     rig.call("FSMakeDir", {client, block, c, 0xFFFFFFFF});
-    test::require(rig.r3() == 0, "setup: two save dirs");
+    test::require(rig.r3() == 0, "setup: save dir C");
     rig.call("FSRename", {client, block, a, b, 0xFFFFFFFF});
     test::require(rig.r3() == 0, "FSRename in the save volume: OK");
     rig.call("FSRename", {client, block, a, b, 0xFFFFFFFF});
