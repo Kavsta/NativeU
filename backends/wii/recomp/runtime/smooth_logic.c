@@ -18,6 +18,23 @@ int smooth_init(Smooth *s, int mode, int max_skip, double step) {
   return 1;
 }
 
+int smooth_hold(Smooth *s, int on) {
+  if ((on != 0 && on != 1) || (on && s->cfg.mode != 1)) return 0;
+  s->cfg.hold = on;
+  if (!on) s->held = 0;
+  return 1;
+}
+
+double smooth_free_rate(const Smooth *s) {
+  double step = s->cfg.step, drawn = s->draw_cost, left = s->step_cost;
+  if (!(drawn > 0) || !(left > 0)) return -1;
+  double least = 1.0 / (s->cfg.max_skip + 1);
+  double f = drawn <= step ? 1.0 : left >= step ? least : (step - left) / (drawn - left);
+  // f is never over 1 here: past the two ends the drawn step is over budget and the left-out one under
+  if (f < least) f = least;
+  return f / step;
+}
+
 static void cost(double *running, double sample) {
   *running = *running > 0 ? *running + (sample - *running) * SMOOTH_COST_SHARE : sample;
 }
@@ -53,11 +70,28 @@ int smooth_step(Smooth *s, double wall, double work) {
         s->over_run = 0;
       }
     }
+    if (s->cfg.mode == 1 && s->cfg.hold) {
+      double fr = smooth_free_rate(s);
+      s->hold_want_run = fr >= 0 && fr < SMOOTH_HOLD_RATE ? s->hold_want_run + 1 : 0;
+      s->hold_leave_run = s->draw_cost < step * SMOOTH_HOLD_LEAVE_BELOW || fr >= SMOOTH_HOLD_LEAVE_RATE ? s->hold_leave_run + 1 : 0;
+      if (!s->held && s->over_run >= SMOOTH_LOCK_AFTER && s->hold_want_run >= SMOOTH_HOLD_ENTER_AFTER) {
+        s->held = 1;
+        s->holds++;
+        s->hold_leave_run = 0;
+      } else if (s->held && s->hold_leave_run >= SMOOTH_HOLD_LEAVE_AFTER) {
+        s->held = 0;
+        s->over_run = 0;
+        s->hold_want_run = 0;
+      }
+    }
   }
   s->last_wall = wall;
   s->last_work = work;
   int skip = 0;
-  if (s->cfg.mode > 0 && s->skips_in_row < s->cfg.max_skip) {
+  if (s->held) {  // (only mode 1 holds: smooth_hold)
+    // never two drawn in a row; more left out in a row only as mode 1 would (max_skip > 1 and the debt says so)
+    skip = !s->last_skipped || (s->skips_in_row < s->cfg.max_skip && s->debt >= step * SMOOTH_LATE);
+  } else if (s->cfg.mode > 0 && s->skips_in_row < s->cfg.max_skip) {
     skip = s->debt >= step * SMOOTH_LATE || (s->locked && !s->last_skipped);
   }
   if (skip) {
