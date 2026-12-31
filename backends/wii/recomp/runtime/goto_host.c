@@ -10,7 +10,7 @@
 // (stageNNN, stageNNN/S or the game's 4-character code). Only the game's own start path is used: its stage code /
 // section (or the start config) are swapped at the entry of the function. No list, counter or timed exit here: the
 // caller's run script ends the run.
-#ifndef __SWITCH__
+#if defined(WII_RECOMP_DEV) && !defined(__SWITCH__)
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -125,5 +125,5 @@ int goto_host_start(void) {
   return 1;
 }
 #else
-typedef int goto_host_unused_on_switch;  // the Switch has nx_goto_nx.c
+typedef int goto_host_left_out;  // a release build, or the Switch (nx_goto_nx.c)
 #endif

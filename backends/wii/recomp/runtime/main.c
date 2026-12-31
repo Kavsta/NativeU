@@ -117,8 +117,8 @@ static void *run(void *unused) {
   stage_sample_thread(0);
   cpu_log_thread(CPU_LOG_GAME);
   smooth_start();  // WII_RECOMP_SMOOTH / _CPU_BOOST (smooth.h): off unless asked.
-#ifndef __SWITCH__
-  goto_host_start();  // WII_RECOMP_GOTO_STAGE (goto_host.h): off unless asked.
+#if defined(WII_RECOMP_DEV) && !defined(__SWITCH__)
+  goto_host_start();  // WII_RECOMP_GOTO_STAGE (goto_host.h): dev builds only, off unless asked.
 #endif
 #ifdef __SWITCH__
   nx_census_thread("game");

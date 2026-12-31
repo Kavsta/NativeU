@@ -160,6 +160,9 @@ def main():
     # (kirbyyoshicpu) WII_RECOMP_RUNTIME_FLAGS: extra flags for the console's own files (e.g. -DWII_CPU_LAYOUT_YOSHI,
     # which the title must be built with too: title.c refuses a title whose Cpu layout differs).
     runtime_flags = (runtime_flags + " " + os.environ.get("WII_RECOMP_RUNTIME_FLAGS", "")).strip()
+    # WII_RECOMP_DEV=1: the console's developer aids (goto_host.c's direct level entry). Off in release builds.
+    if os.environ.get("WII_RECOMP_DEV") == "1":
+        runtime_flags = (runtime_flags + " -DWII_RECOMP_DEV").strip()
     title_inputs = ""  # The console is built first (add_game.py); its import library is in recomp/build.
     console_outputs = " | libconsole.a" if WINDOWS else ""
     lines = [f"cflags = {FLAGS}", "",

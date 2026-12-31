@@ -3,8 +3,7 @@
 # title's build is expected to have a row (the translation log reports MISSING when the code there differs).
 # `batch NAME on|off`: a batch of rows is placed only when it is on here (or in WII_RECOMP_NATIVELIB_BATCH=gx1,... at
 # translation). At run time WII_NATIVE_OFF takes row and batch names (WII_NATIVE_OFF=gx3,gx_begin).
-# Batches on = the Switch play line's profile (play1230 native.sdkx.txt + spline1; kirbymac-parity 12-31: the same
-# profile for the Mac, Mac before/after in work/research/kirbynx-2026-12-22.md). Addresses only: no game code here.
+# The batches on are those the Switch and the Mac play builds both use. Addresses only: no game code here.
 nativelib on
 80681680 axfx_reverb_kernel
 8066E910 ps_mtx_concat
@@ -82,14 +81,14 @@ batch sdk2 on
 # WII_NATIVE_OFF=nw4r1 gives the rows back). ps_mtx_concat_v: PSMTXConcat with fused multiply-adds (8066E910 above).
 batch nw4r1 on
 
-# spline1 (kirbyyarnnative): the game's own planar cubic B-spline point (the yarn strands' subdivision evaluates it
+# spline1 (yarn): the game's own planar cubic B-spline point (the yarn strands' subdivision evaluates it
 # for every new point): one native body for the function and the four basis functions it calls.
-# ON by default (kirbyyarnfull 12-30): bit-exact vs the translation (random differential + 2.3 M real stage-307 calls
+# On by default: bit-exact vs the translation (random differential + 2.3 M real stage-307 calls
 # both ways) and faster on the Switch (HW A/B, boss 307: game CPU p50 -1.0 ms). WII_NATIVE_OFF=bspline2_eval turns it off.
 batch spline1 on
 80013E7C bspline2_eval
 
-# yarn2 (kirbyyarnfull): the yarn strands' adaptive subdivision (the recursion that calls the spline point above for
+# yarn2 (yarn): the yarn strands' adaptive subdivision (the recursion that calls the spline point above for
 # every new mid point): a native recursion that lays the game's frames itself and calls the spline row's body
 # directly. Off until its HW A/B (WII_NATIVE_OFF=yarn_subdiv is the A arm of a build with it on).
 batch yarn2 off

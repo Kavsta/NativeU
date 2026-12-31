@@ -91,7 +91,7 @@ class GotoHost(unittest.TestCase):
         source = Path(cls.folder.name) / "t.c"
         source.write_text(HARNESS.replace("PROFILE_TEXT", c_string(PROFILE.read_text())))
         cls.program = Path(cls.folder.name) / "t"
-        subprocess.run(["clang", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-O1", "-g",
+        subprocess.run(["clang", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-O1", "-g", "-DWII_RECOMP_DEV",
                         "-fsanitize=undefined", "-fno-sanitize-recover=all", f"-I{RUNTIME}", str(source), "-o",
                         str(cls.program)], check=True, capture_output=True, text=True)
 
@@ -141,14 +141,25 @@ class Wiring(unittest.TestCase):
     def test_console_calls_it_off_the_switch_only(self):
         main = (RUNTIME / "main.c").read_text()
         at = main.index("goto_host_start();")
-        self.assertIn("#ifndef __SWITCH__", main[at - 80:at])
+        self.assertIn("#if defined(WII_RECOMP_DEV) && !defined(__SWITCH__)", main[at - 100:at])
         self.assertLess(main.index("smooth_start();"), at)
         self.assertLess(at, main.index("dispatch(entry);"))
         self.assertIn('#include "goto_host.h"', main)
 
     def test_whole_file_is_empty_on_the_switch(self):
         text = (RUNTIME / "goto_host.c").read_text()
-        self.assertLess(text.index("#ifndef __SWITCH__"), text.index("#include"))
+        self.assertLess(text.index("#if defined(WII_RECOMP_DEV) && !defined(__SWITCH__)"), text.index("#include"))
+
+    @unittest.skipUnless(shutil.which("clang") and shutil.which("nm"), "needs clang and nm")
+    def test_a_release_build_has_none_of_it(self):
+        with tempfile.TemporaryDirectory() as folder:
+            object_file = str(Path(folder) / "goto_host.o")
+            subprocess.run(["clang", "-w", "-c", str(RUNTIME / "goto_host.c"), f"-I{RUNTIME}", "-o", object_file], check=True)
+            names = subprocess.run(["nm", object_file], check=True, capture_output=True, text=True).stdout
+            self.assertNotIn("goto", names.replace(object_file, ""))
+        build = (TRANSLATE / "build_file.py").read_text()
+        self.assertIn('if os.environ.get("WII_RECOMP_DEV") == "1":', build)
+        self.assertEqual(build.count("-DWII_RECOMP_DEV"), 1)
 
     def test_hook_pointer_is_exported_for_a_library_title(self):
         text = (TRANSLATE / "entryhooks.py").read_text()

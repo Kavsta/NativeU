@@ -2,6 +2,9 @@
 """Kirby's Mac profile (configs/wii-epic-yarn/mac-play.env + mac-build.env, kirbymac-parity 12-31): every word is one
 the Mac runtime / translator / title build reads, the Switch play line's levers are all there, and no Switch-only word is."""
 import re
+import shutil
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -78,6 +81,48 @@ class MacBuild(unittest.TestCase):
         self.assertTrue(2 <= int(icache[0].split("=")[1]) <= 8)
         self.assertNotIn("-ffixed-x28", flags)  # BASE_REG is Switch-only (the Mac window is a constant)
         self.assertFalse(any(f.startswith("-mcpu=cortex") for f in flags))
+
+
+class Launcher(unittest.TestCase):
+    """configs/wii-epic-yarn/mac-launch.sh is what reads mac-play.env: run it around a stand-in console."""
+
+    def launch(self, extra=None, seed=False):
+        with tempfile.TemporaryDirectory() as folder:
+            top = Path(folder) / "Game.app/Contents"
+            (top / "MacOS").mkdir(parents=True)
+            (top / "Resources/disc/sys").mkdir(parents=True)
+            shutil.copy(CONFIG / "mac-launch.sh", top / "MacOS/Launch")
+            shutil.copy(CONFIG / "mac-play.env", top / "Resources/mac-play.env")
+            if seed:
+                (top / "Resources/shader-seed.bin").write_bytes(b"x")
+            console = top / "MacOS/wii-recomp"
+            console.write_text('#!/bin/sh\nenv; echo "ARG=$1"\n')
+            console.chmod(0o755)
+            data = Path(folder) / "data"
+            env = {"HOME": folder, "PATH": "/usr/bin:/bin", "WII_RECOMP_USER_DIR": str(data), **(extra or {})}
+            subprocess.run(["/bin/bash", str(top / "MacOS/Launch")], env=env, check=True, capture_output=True, timeout=20)
+            got = dict(line.split("=", 1) for line in (data / "latest.log").read_text().splitlines() if "=" in line)
+            self.assertTrue((data / "shader-cache").is_dir())  # The console makes only the last level.
+            return got
+
+    def test_every_play_word_is_exported(self):
+        got = self.launch()
+        for key, value in words(CONFIG / "mac-play.env").items():
+            self.assertEqual(got.get(key), value, key)
+        self.assertTrue(got["ARG"].endswith("Resources/disc/sys"), got["ARG"])
+        self.assertNotIn("WII_RECOMP_SHADER_SEED", got)
+
+    def test_the_players_word_wins_and_the_seed_is_named_when_shipped(self):
+        got = self.launch({"WII_RECOMP_RENDERER": "vulkan"}, seed=True)
+        self.assertEqual(got["WII_RECOMP_RENDERER"], "vulkan")
+        self.assertTrue(got["WII_RECOMP_SHADER_SEED"].endswith("Resources/shader-seed.bin"))
+
+
+class Comments(unittest.TestCase):
+    def test_configs_cite_no_working_notes(self):
+        for path in sorted(CONFIG.iterdir()):
+            self.assertNotRegex(path.read_text(), r"research/|\bUSER\b|\b1[0-2]-[0-3]\d\b|kirby(nx|mac|goto|smooth|yarn|swap)|play\d{4}|ymbyf",
+                                path.name)
 
 
 class NativeProfile(unittest.TestCase):
