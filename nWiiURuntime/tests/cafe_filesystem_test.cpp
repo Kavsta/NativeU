@@ -1191,7 +1191,9 @@ std::string fs_transcript(const std::filesystem::path& title, const TempTree& tr
         const auto handle = fixture.handle();
         // asa: FSIsEof must agree across folder / .wua / pack backends (pack streams probe the stream end).
         const auto eof = [&] { return fixture.call("FSIsEof", {kClientA, kCmdA, handle, kAllErrors}); };
-        note("  eof at 0", eof());
+        const auto eof0 = eof();
+        test::require(eof0 == 0, "FSIsEof is 0 at position 0 of a non-empty file");
+        note("  eof at 0", eof0);
         // read across the 64 KiB block boundary in odd sizes, then seek back
         uint64_t total = 0;
         uint32_t sum = 0;
@@ -1206,7 +1208,9 @@ std::string fs_transcript(const std::filesystem::path& title, const TempTree& tr
             total += static_cast<uint64_t>(got);
         }
         note("  read total", static_cast<int64_t>(total));
-        note("  eof after reads", eof());
+        const auto eof_end = eof();
+        test::require(eof_end == -2, "FSIsEof is FS_STATUS_END after reading a file to its end");
+        note("  eof after reads", eof_end);
         note("  read sum", sum);
         fixture.call("FSSetPosFile", {kClientA, kCmdA, handle, 65530, kAllErrors});
         const auto got = fixture.call("FSReadFile", {kClientA, kCmdA, kBuffer, 1, 12, handle, 0, kAllErrors});

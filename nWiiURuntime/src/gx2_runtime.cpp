@@ -8071,17 +8071,14 @@ runtime.register_handler(
                 cpu.gpr[3] = pitch;
                 return HleAction::return_to_lr;
             }
-            // Cemu: GX2CalculateSurfaceInfo(surface, level).pitch: the whole descriptor (dim, depth,
-            // AA, use), so 3D thick / array / cube chains get their own alignment.
-            const auto field = [&](uint32_t offset) { return read_be32(memory_, surface + offset, cpu.pc); };
-            LatteSurfaceDescriptor desc{field(0x00), field(0x04), field(0x08), field(0x0C), field(0x10),
-                                        field(0x14), field(0x18), field(0x1C), field(0x30), field(0x34)};
-            if (const auto full = latte_surface_mip_pitch(desc, level)) {
-                cpu.gpr[3] = *full;
-                return HleAction::return_to_lr;
-            }
-            const auto mip = latte_mip_level_layout(desc.tile_mode, desc.format, desc.width,
-                                                    desc.height, level);
+            const auto mip = latte_mip_level_layout(read_be32(memory_, surface + 0x30, cpu.pc),
+                                                    read_be32(memory_, surface + 0x14, cpu.pc),
+                                                    read_be32(memory_, surface + 0x04, cpu.pc),
+                                                    read_be32(memory_, surface + 0x08, cpu.pc), level);
+            // KNOWN GAP (asa review 3): AddrLib/Cemu round levels > 0 up to powers of two
+            // (ComputeMipLevelDimensions / _ComputeSurfaceInfo* NextPow2), drop thick to thin under 4
+            // slices and refuse 1D MSAA; latte_surface.cpp does none of these yet, so non-power-of-two,
+            // 3D thick and array chains can differ here and in GX2CalcSurfaceSizeAndAlignment offsets.
             cpu.gpr[3] = mip ? mip->pitch : std::max<uint32_t>(pitch >> level, 1u);
             return HleAction::return_to_lr;
         });

@@ -5,7 +5,6 @@
 #include <limits>
 #include <optional>
 #include <utility>
-#include <variant>
 
 namespace nwii::runtime {
 LatteByteCountResult
@@ -257,12 +256,8 @@ std::optional<uint32_t> gx2_surface_format_bits(uint32_t format) {
 // Tiled1DThin1, writing back the computed image size / alignment / pitch /
 // tile mode / swizzle. Only the authenticated reached feature subset is
 // implemented; anything else returns a structured unsupported result.
-namespace {
-// level_pitches (optional): the AddrLib pitch of every level, after the same
-// tile-mode degrades as the offsets (asa: GX2GetSurfaceMipPitch).
 LatteSurfaceComputeResult
-calculate_surface_impl(const LatteSurfaceDescriptor& surface,
-                       std::array<uint32_t, 14>* level_pitches) {
+calculate_surface_size_and_alignment(const LatteSurfaceDescriptor& surface) {
     // GX2AAMode 1X/2X/4X/8X -> 1 << aa samples (Cemu GX2CalculateSurfaceInfo).
     // Multisampled surfaces: single level, thin tiling, 2D (array) only.
     const uint32_t num_samples = surface.aa <= 3 ? (1u << surface.aa) : 0u;
@@ -407,7 +402,6 @@ calculate_surface_impl(const LatteSurfaceDescriptor& surface,
     if (info.surf_size > std::numeric_limits<uint32_t>::max()) {
         return surface_error(LatteSurfaceComputeErrorCode::overflow, surface);
     }
-    if (level_pitches != nullptr) (*level_pitches)[0] = info.pitch;
 
     LatteSurfaceLayout layout{tile_mode,
                               swizzle,
@@ -464,7 +458,6 @@ calculate_surface_impl(const LatteSurfaceDescriptor& surface,
                 static_cast<uint32_t>(offset);
         }
         previous_size = level_layout.surf_size;
-        if (level_pitches != nullptr) (*level_pitches)[level] = level_layout.pitch;
     }
     if (mip_levels > 1) {
         layout.mip_level_offsets[0] = offset0;
@@ -477,21 +470,6 @@ calculate_surface_impl(const LatteSurfaceDescriptor& surface,
         layout.mipmap_size = static_cast<uint32_t>(mipmap_size);
     }
     return layout;
-}
-}  // namespace
-
-LatteSurfaceComputeResult
-calculate_surface_size_and_alignment(const LatteSurfaceDescriptor& surface) {
-    return calculate_surface_impl(surface, nullptr);
-}
-
-std::optional<uint32_t> latte_surface_mip_pitch(const LatteSurfaceDescriptor& surface,
-                                                uint32_t level) {
-    std::array<uint32_t, 14> pitches{};
-    const auto result = calculate_surface_impl(surface, &pitches);
-    const auto* layout = std::get_if<LatteSurfaceLayout>(&result);
-    if (layout == nullptr || level >= layout->mip_levels) return std::nullopt;
-    return pitches[level];
 }
 
 // pmgrain NWIIU_TEX_GUEST_MIPS: layout of mip `level` of a 2D texture whose

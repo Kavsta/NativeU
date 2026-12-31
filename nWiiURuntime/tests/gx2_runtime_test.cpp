@@ -5389,20 +5389,6 @@ void test_init_regs_and_queries() {
     cpu.gpr[4] = 0;
     invoke(pitch);
     test::require(cpu.gpr[3] == 256, "GX2GetSurfaceMipPitch level 0 is the surface pitch");
-    // level > 0 uses the whole descriptor: 3D 2D-thick R8 300x64x8, 4 levels -> level 2 pitch 96
-    // (pitch 320 >> 2 would be 80).
-    const uint32_t thick_fields[][2] = {{0x00, 2}, {0x04, 300}, {0x08, 64}, {0x0C, 8}, {0x10, 4},
-                                       {0x14, 0x01}, {0x18, 0}, {0x1C, 1}, {0x30, 7}, {0x34, 0}, {0x3C, 320}};
-    for (const auto& f : thick_fields) image.memory.write32(surface + f[0], f[1], 0);
-    cpu.gpr[3] = surface;
-    cpu.gpr[4] = 2;
-    invoke(pitch);
-    test::require(cpu.gpr[3] == 96, "GX2GetSurfaceMipPitch level 2 of a 3D thick surface is AddrLib's");
-    image.memory.write32(surface + 0x14, 0x3F, 0);  // unknown format: old fallback (pitch >> level)
-    cpu.gpr[3] = surface;
-    cpu.gpr[4] = 2;
-    invoke(pitch);
-    test::require(cpu.gpr[3] == 80, "an unsupported descriptor falls back to pitch >> level");
 }
 
 void test_draw_done_flushes_and_reports_completion() {

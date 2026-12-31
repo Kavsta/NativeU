@@ -96,11 +96,6 @@ using LatteSurfaceComputeResult =
 LatteSurfaceComputeResult
 calculate_surface_size_and_alignment(const LatteSurfaceDescriptor& surface);
 std::optional<uint32_t> gx2_surface_format_bits(uint32_t format);
-// asa: pitch (elements) of mip `level` as GX2CalculateSurfaceInfo computes it: every dim
-// (3D thick, arrays, cube), AA samples, and the 2D -> 1D degrade of small levels. nullopt
-// for an unsupported surface or a level past its chain.
-std::optional<uint32_t> latte_surface_mip_pitch(const LatteSurfaceDescriptor& surface,
-                                                uint32_t level);
 
 // pmgrain: one mip level of a 2D texture (elements = 4x4 blocks for BC).
 struct LatteMipLevelLayout {

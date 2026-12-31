@@ -404,35 +404,7 @@ void test_mip_level_layout_degrades_2d_to_1d() {
     test::require(!latte_mip_level_layout(4, 0x1A, 64, 64, 14), "level 14 rejected");
 }
 
-// asa review: GX2GetSurfaceMipPitch level > 0 = GX2CalculateSurfaceInfo(surface, level).pitch.
-void test_surface_mip_pitch_full_descriptor() {
-    using nwii::runtime::latte_surface_mip_pitch;
-    // 2D thin chains agree with the per-level helper (incl. the 2D -> 1D degrade).
-    for (const uint32_t format : {0x34u, 0x1Au}) {
-        const nwii::runtime::LatteSurfaceDescriptor d{1, 64, 64, 1, 7, format, 0, 1, 4, 0};
-        for (uint32_t level = 0; level < 7; ++level) {
-            const auto full = latte_surface_mip_pitch(d, level);
-            const auto lay = latte_mip_level_layout(4, format, 64, 64, level);
-            test::require(full && lay && *full == lay->pitch, "2D mip pitch matches the level helper");
-        }
-    }
-    // 3D 2D-thick R8 300x64x8: pitch align 32 at every thick level, so level 2 (75 wide) is 96,
-    // not the level-0 pitch shifted (320 >> 2 = 80).
-    const nwii::runtime::LatteSurfaceDescriptor thick{2, 300, 64, 8, 4, 0x01, 0, 1, 7, 0};
-    test::require(latte_surface_mip_pitch(thick, 0) == 320u, "3D thick level 0 pitch 320");
-    test::require(latte_surface_mip_pitch(thick, 1) == 160u, "3D thick level 1 pitch 160");
-    test::require(latte_surface_mip_pitch(thick, 2) == 96u, "3D thick level 2 pitch 96 (aligned, not shifted)");
-    test::require(!latte_surface_mip_pitch(thick, 4), "a level past the chain has no pitch");
-    // 2x MSAA R8 1D thin1 (single level): samples shrink the pitch alignment (32 -> 16), so 40 wide = 48.
-    const nwii::runtime::LatteSurfaceDescriptor msaa{1, 40, 40, 1, 1, 0x01, 1, 1, 2, 0};
-    const nwii::runtime::LatteSurfaceDescriptor single{1, 40, 40, 1, 1, 0x01, 0, 1, 2, 0};
-    test::require(latte_surface_mip_pitch(msaa, 0) == 48u && latte_surface_mip_pitch(single, 0) == 64u,
-                  "AA samples change the pitch alignment");
-    test::require(!latte_surface_mip_pitch({1, 40, 40, 1, 1, 0x01, 7, 1, 2, 0}, 0), "bad AA mode refused");
-}
-
 int main() {
-    test_surface_mip_pitch_full_descriptor();
     test_surface_msaa_2x_color_target();
     test_wide_1080p_rgba8_double_scan_buffer();
     test_double_drc_rgba8_scan_buffer();
