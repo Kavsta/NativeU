@@ -571,22 +571,24 @@ void gx_clear(void) {
   gx_efb_changed();
 }
 
-// With WII_RECOMP_FPS_LOG set, the frames shown in each second of real time.
+// The frames shown in each second of real time: the title bar's, and with WII_RECOMP_FPS_LOG set the log's.
 static void log_frame_rate(void) {
   static int wanted = -1;
   static struct timespec second_began;
   static unsigned shown;
   if (wanted < 0) wanted = getenv("WII_RECOMP_FPS_LOG") != 0;
-  if (!wanted) return;
   struct timespec now;
   clock_gettime(CLOCK_MONOTONIC, &now);
   if (!second_began.tv_sec) second_began = now;
   shown++;
   double seconds = (double)(now.tv_sec - second_began.tv_sec) + (now.tv_nsec - second_began.tv_nsec) / 1e9;
   if (seconds < 1) return;
-  fprintf(stderr, "fps %.1f\n", shown / seconds);
-  cpu_log_second(shown);
-  gx_zones_second(shown);
+  window_title_frames(shown / seconds);
+  if (wanted) {
+    fprintf(stderr, "fps %.1f\n", shown / seconds);
+    cpu_log_second(shown);
+    gx_zones_second(shown);
+  }
   shown = 0;
   second_began = now;
 }

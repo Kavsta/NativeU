@@ -331,3 +331,4 @@ struct GLFWwindow *window_handle(void);
 void window_refresh_size(void);
 void window_size(int *width, int *height);
 void window_run(void);
+void window_title_frames(double fps);  // Once a second, from any thread: the frame rate for the title bar.

@@ -263,7 +263,7 @@ const char *controllers_default_text(void) {
   static char text[8192];
   size_t at = 0;
 #define PUT(...) at += (size_t)snprintf(text + at, sizeof text - at, __VA_ARGS__)
-  PUT("# Wii Recomp's controllers. Every setting is shown at its default, after a #. To change\n"
+  PUT("# NativeU's controllers. Every setting is shown at its default, after a #. To change\n"
       "# one, take its # away and edit it. The environment variables WII_RECOMP_REMOTES and\n"
       "# WII_RECOMP_ATTACHMENT, when set, win over [remotes] mode and player 1's attachment.\n\n"
       "[remotes]\n"

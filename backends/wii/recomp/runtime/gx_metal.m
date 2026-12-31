@@ -26,6 +26,7 @@
 #include "gx_backend.h"
 #include "gx_metal_shader.h"
 #include "gx_shot.h"
+#include "window_title.h"
 
 #define EFB_PIXEL_WIDTH (EFB_WIDTH * EFB_SCALE)
 #define EFB_PIXEL_HEIGHT (EFB_HEIGHT * EFB_SCALE)
@@ -687,6 +688,11 @@ static void card_picture(uint8_t *bgra, size_t width, size_t height, unsigned do
   NSString *line = [NSString stringWithFormat:@"Compiling shaders  %u / %u", done, total];
   NSDictionary *style = @{NSFontAttributeName : [NSFont systemFontOfSize:height / 28.0], NSForegroundColorAttributeName : NSColor.whiteColor};
   [line drawAtPoint:NSMakePoint((width - [line sizeWithAttributes:style].width) / 2, bottom + bar_height * 2) withAttributes:style];
+  char title[WII_TITLE_BYTES];  // Whose card it is, above the progress line.
+  wii_title(title, sizeof title);
+  NSString *heading = [NSString stringWithUTF8String:title];
+  [heading drawAtPoint:NSMakePoint((width - [heading sizeWithAttributes:style].width) / 2, bottom + bar_height * 2 + height / 16.0)
+        withAttributes:style];
   [NSGraphicsContext restoreGraphicsState];
   CGContextRelease(canvas);
 }
