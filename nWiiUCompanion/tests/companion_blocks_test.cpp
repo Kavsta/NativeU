@@ -368,6 +368,58 @@ void test_lockstep() {
                       cpu.instruction_count == reference.cpu.instruction_count,
                       "the guest keeps the interpreter's result");
     }
+    // A read-modify-write block: the block must see the memory of the entry (the interpreter's
+    // store undone), and a wrong register alone is reported too.
+    {
+        static const uint32_t kRmw[] = {0x80C50040, 0x38C60001, 0x90C50040};  // lwz r6,0x40(r5); addi r6,r6,1; stw r6,0x40(r5)
+        static uint8_t rmw_bytes[12];
+        for (int i = 0; i < 3; ++i)
+            for (int k = 0; k < 4; ++k) rmw_bytes[i * 4 + k] = static_cast<uint8_t>(kRmw[i] >> (24 - 8 * k));
+        static uint32_t r6_error;
+        const NativeThunk block = [](CPUContext& cpu, GuestMemory& memory) {
+            const uint32_t value = memory.read32(cpu.gpr[5] + 0x40, cpu.pc) + 1;
+            memory.write32(cpu.gpr[5] + 0x40, value, cpu.pc);
+            cpu.gpr[6] = value + r6_error;
+            cpu.pc += 12;
+            cpu.instruction_count += 3;
+        };
+        const NativeThunk checked = [](CPUContext& cpu, GuestMemory& memory) {
+            run_companion_checked(cpu, memory, rmw_bytes, 3, [](CPUContext& c, GuestMemory& m) {
+                const uint32_t value = m.read32(c.gpr[5] + 0x40, c.pc) + 1;
+                m.write32(c.gpr[5] + 0x40, value, c.pc);
+                c.gpr[6] = value + r6_error;
+                c.pc += 12;
+                c.instruction_count += 3;
+            });
+        };
+        for (const uint32_t error : {0u, 1u}) {
+            r6_error = error;
+            ExecutionImage image;
+            std::vector<uint8_t> code(rmw_bytes, rmw_bytes + 12);
+            code.resize(0x80, 0);
+            code[12] = 0x60;  // nop at +12
+            image.memory.map(kText, 0x80, {true, false, true}, code);
+            image.memory.map(kData, 0x100, {true, true, false});
+            Executor executor(image);
+            executor.register_native(kText + 12, 1, native_exit);
+            const CompanionBlock row[] = {{kText, 3, rmw_bytes, block, checked}};
+            test::require(install_companion_blocks(executor, image, row, true).installed == 1, "the rmw block installs");
+            image.memory.write32(kData + 0x40, 5, 0);
+            set_companion_lockstep(&executor);
+            const auto before = companion_lockstep_counts();
+            CPUContext cpu;
+            cpu.pc = kText;
+            cpu.gpr[5] = kData;
+            static_cast<void>(executor.run_slice(cpu, 100));
+            set_companion_lockstep(nullptr);
+            const auto after = companion_lockstep_counts();
+            test::require(after.blocks - before.blocks == 1 && after.mismatches - before.mismatches == error,
+                          error ? "a wrong register alone is reported"
+                                : "a read-modify-write block sees the entry memory (stores undone)");
+            test::require(image.memory.read32(kData + 0x40, 0) == 6 && cpu.gpr[6] == 6,
+                          "one increment, the interpreter's result");
+        }
+    }
     // The store ranges the check undoes.
     CPUContext cpu;
     cpu.gpr[1] = 0x1000;

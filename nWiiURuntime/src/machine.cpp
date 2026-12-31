@@ -194,6 +194,10 @@ Machine::Machine(ExecutionImage& image, std::filesystem::path title_root,
             // Diagnostic: every block entry is compared with the interpreter (single guest core only:
             // another core's stores between the two executions would read as differences).
             set_companion_lockstep(&executor_);
+            if (const char* cores = std::getenv("NWIIU_GUEST_CORES"); cores == nullptr || std::string_view(cores) != "1") {
+                std::fprintf(stderr, "COMPANION-LOCKSTEP needs NWIIU_GUEST_CORES=1: differences reported with more "
+                                     "guest cores are not reliable\n");
+            }
             std::atexit([] {
                 const auto counts = companion_lockstep_counts();
                 std::fprintf(stderr, "COMPANION-LOCKSTEP blocks=%llu distinct=%llu mismatches=%llu bails=%llu left=%llu unbounded=%llu\n",

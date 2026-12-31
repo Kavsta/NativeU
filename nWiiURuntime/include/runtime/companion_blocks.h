@@ -75,11 +75,14 @@ void run_companion_checked(CPUContext& cpu, GuestMemory& memory, const uint8_t* 
 // registers and every stored byte. A difference is logged (`COMPANION-LOCKSTEP mismatch ...`,
 // the first 32) and counted. A block with a store form the check cannot bound is interpreted
 // only (`unbounded`). Slow; never in a measurement.
+// Limits: only the byte ranges the interpreter stored to are compared and put back, so a block
+// that also wrote somewhere else is not seen (and that write stays); and it must run with one
+// guest core, or another core's stores between the two executions read as differences.
 struct CompanionLockstep {
     uint64_t blocks{};      // compared
     uint64_t mismatches{};
     uint64_t bails{};       // the block handed back to the interpreter mid-way: not compared
-    uint64_t left{};        // the interpreter left the block early (exception / fault): not compared
+    uint64_t left{};        // the interpreter left the block early or faulted in it: not compared
     uint64_t unbounded{};   // interpreted only
     uint64_t distinct{};    // different blocks compared at least once (coverage of the catalog)
 };

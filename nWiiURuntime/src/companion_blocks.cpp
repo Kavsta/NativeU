@@ -210,6 +210,8 @@ bool lockstep_same(uint32_t pc, uint32_t count, const CPUContext& a, const CPUCo
         {"reservation_valid", a.reservation_valid, b.reservation_valid},
         {"reservation_address", a.reservation_valid ? a.reservation_address : 0,
          b.reservation_valid ? b.reservation_address : 0},
+        {"reservation_value", a.reservation_valid ? a.reservation_value : 0,
+         b.reservation_valid ? b.reservation_value : 0},
         {"running", a.running, b.running},
     };
     for (const auto& scalar : scalars) {
@@ -252,10 +254,20 @@ void lockstep_block(Executor& executor, CPUContext& cpu, GuestMemory& memory, co
                     stored.bytes = length;
                     std::memcpy(stored.before.data(), stored.at, length);
                     stores.push_back(stored);
+                } else {
+                    // The probe is the widest the store can be (a quantized store may write less):
+                    // if the step below succeeds anyway, its bytes were not saved. Interpret only.
+                    bounded = false;
                 }
             }
         }
-        executor.step(cpu);  // a fault propagates: the interpreter's state stands, nothing compared
+        try {
+            executor.step(cpu);
+        } catch (...) {
+            // The interpreter's state stands (nothing was undone yet); nothing is compared.
+            g_lockstep.left.fetch_add(1, std::memory_order_relaxed);
+            throw;
+        }
     }
     if (!bounded) {
         g_lockstep.unbounded.fetch_add(1, std::memory_order_relaxed);
@@ -273,8 +285,8 @@ void lockstep_block(Executor& executor, CPUContext& cpu, GuestMemory& memory, co
     bool faulted = false;
     try {
         thunk(shadow, memory);
-    } catch (const GuestFault&) {
-        faulted = true;
+    } catch (...) {
+        faulted = true;  // reported below; the interpreter's bytes still go back
     }
     if (faulted) {
         lockstep_report(start, count, "block-fault", 0, 1);
