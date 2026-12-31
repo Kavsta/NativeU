@@ -731,6 +731,51 @@ void test_save_write_preflights_entire_guest_buffer() {
                   "guest fault cannot partially write a save file");
 }
 
+// Unity opens "/playerPrefs.dat": a save path with a leading '/' is inside the slot, not a host path.
+void test_save_paths_with_a_leading_slash() {
+    TempTree tree;
+    Fixture fixture(tree.title, tree.save);
+    fixture.initialize();
+    test::require(fixture.call("SAVEInit") == kOk &&
+                      fixture.call("SAVEInitSaveDir", {1}) == kOk,
+                  "save fixture initialized");
+    const auto slot = tree.save / "slot-1";
+    const auto open = [&](std::string_view path, std::string_view mode) {
+        fixture.string(kPath, path);
+        fixture.string(kMode, mode);
+        return fixture.call("SAVEOpenFile", {kClientA, kCmdA, 1, kPath, kMode,
+                                             kHandle, kAllErrors});
+    };
+    const auto close = [&] {
+        return fixture.call("FSCloseFile", {kClientA, kCmdA, fixture.handle(),
+                                            kAllErrors});
+    };
+    test::require(open("/x.dat", "w") == kOk && close() == kOk &&
+                      std::filesystem::is_regular_file(slot / "x.dat"),
+                  "'/x.dat' is written to slot-1/x.dat");
+    TempTree::write(slot / "x.dat", "saved");
+    test::require(open("//x.dat", "r") == kOk && close() == kOk,
+                  "every leading '/' is dropped");
+    fixture.string(kPath, "/x.dat");
+    test::require(fixture.call("SAVEGetStat", {kClientA, kCmdA, 1, kPath, kStat,
+                                               kAllErrors}) == kOk &&
+                      fixture.image.memory.read32(kStat + 0x10, 0) == 5,
+                  "SAVEGetStat takes the same path");
+    fixture.string(kPath, "/");
+    test::require(fixture.call("SAVEOpenDir", {kClientA, kCmdA, 1, kPath, kHandle,
+                                               kAllErrors}) == kOk,
+                  "'/' is the slot directory");
+    TempTree::write(tree.save / "outside.dat", "outside");
+    for (const auto path : {"..", "/..", "/../outside.dat", "//../outside.dat",
+                            "../outside.dat", "\\outside.dat", "/\\outside.dat",
+                            "/x/../../outside.dat"}) {
+        test::require(open(path, "r") != kOk && open(path, "w") != kOk,
+                      std::string{"refused: "} + path);
+    }
+    test::require(TempTree::read(tree.save / "outside.dat") == "outside",
+                  "nothing outside the slot was touched");
+}
+
 void test_save_init_dir_uses_declared_save_status() {
     TempTree tree;
     Fixture fixture(tree.title, tree.save);
@@ -1389,6 +1434,7 @@ int main() {
     test_save_open_preflights_output_handle_before_host_io();
     test_save_write_preflights_entire_guest_buffer();
     test_save_init_dir_uses_declared_save_status();
+    test_save_paths_with_a_leading_slash();
     test_modes_save_absence_state_and_exception_translation();
     test_early_init_gate();
     // hitches NWIIU_FS_READ_BULK: the end-to-end reads give the same results

@@ -869,6 +869,11 @@ std::optional<CafeFilesystem::ResolvedPath> CafeFilesystem::resolve_save(
             detail = error ? error_from_code(error) : kErrorNotFound;
             return std::nullopt;
         }
+        // A save path is relative to the slot: the console (and Cemu) append it to
+        // /vol/save/<id>, so leading '/' stay inside the slot (Unity opens
+        // "/playerPrefs.dat"). Only here: ".." and '\\' are still refused.
+        guest_path.remove_prefix(
+            std::min(guest_path.find_first_not_of('/'), guest_path.size()));
         const auto path = resolve_under(*root, guest_path, allow_missing,
                                         detail);
         if (!path) {
