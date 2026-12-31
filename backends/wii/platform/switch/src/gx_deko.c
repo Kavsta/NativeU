@@ -473,7 +473,7 @@ static void prof_log(void) {
   char text[768];
   if (gx_zones_on >= 2) {
     gx_zones_format(ms, text, sizeof text);
-    nx_wii_log("%s", text);
+    nx_wii_log_soon("%s", text);
   }
   nx_wii_prof_format(ms, ZONE_COUNT, &prof_gpu, text, sizeof text);
   for (char *line = text, *next; *line; line = next) {
