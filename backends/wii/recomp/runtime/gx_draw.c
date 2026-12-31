@@ -583,7 +583,7 @@ static void log_frame_rate(void) {
   shown++;
   double seconds = (double)(now.tv_sec - second_began.tv_sec) + (now.tv_nsec - second_began.tv_nsec) / 1e9;
   if (seconds < 1) return;
-  window_title_frames(shown / seconds);
+  window_title_frames(shown, seconds);
   if (wanted) {
     fprintf(stderr, "fps %.1f\n", shown / seconds);
     cpu_log_second(shown);

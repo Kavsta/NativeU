@@ -45,7 +45,7 @@ class Brand(unittest.TestCase):
         self.assertIn('fprintf(stderr, "%s\\n", title);', window)  # The log's banner.
         self.assertIn('fprintf(stderr, "FPS %s\\n", line);', window)
         self.assertIn("glfwSetWindowTitle(window, line)", window)
-        self.assertIn("window_title_frames(shown / seconds);", (RUNTIME / "gx_draw.c").read_text())
+        self.assertIn("window_title_frames(shown, seconds);", (RUNTIME / "gx_draw.c").read_text())
         card = (RUNTIME / "gx_metal.m").read_text()
         self.assertIn("wii_title(title, sizeof title);", card)
         self.assertIn("[heading drawAtPoint:", card)
@@ -54,8 +54,19 @@ class Brand(unittest.TestCase):
 
     def test_switch_names(self):
         cmake = (HERE.parent / "platform/switch/CMakeLists.txt").read_text()
-        self.assertIn('set(NX_WII_DISPLAY_NAME "NativeU - ${NX_WII_NAME}"', cmake)
-        self.assertRegex(cmake, r'nx_generate_nacp\([^)]*NAME "\$\{NX_WII_DISPLAY_NAME\}" AUTHOR "NativeU"')
+        self.assertIn('wii_display_name(_display_name "${NX_WII_DISPLAY_NAME}" "${NX_WII_TITLE_PROFILE}" "${NX_WII_NAME}")', cmake)
+        self.assertRegex(cmake, r'nx_generate_nacp\([^)]*NAME "\$\{_display_name\}" AUTHOR "NativeU"')
+
+    @unittest.skipUnless(shutil.which("cmake"), "needs cmake")
+    def test_switch_menu_name(self):
+        module = HERE.parent / "platform/switch/title_name.cmake"
+        script = self.folder / "name.cmake"
+        script.write_text(f'include("{module}")\nwii_display_name(name "${{GIVEN}}" "${{PROFILE}}" kirby)\nmessage("${{name}}")\n')
+        profile = ROOT / "configs/wii-epic-yarn/title.toml"
+        for given, path, wanted in (("", "", "NativeU - kirby"), ("", profile, NAMES["wii-epic-yarn"]), ("Mine", profile, "Mine")):
+            run = subprocess.run(["cmake", f"-DGIVEN={given}", f"-DPROFILE={path}", "-P", str(script)],
+                                 capture_output=True, text=True, timeout=30)
+            self.assertEqual(run.stderr, wanted + "\n", run.stdout)
 
     def app(self):
         app = self.folder / "BoomBlox.app"

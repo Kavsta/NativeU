@@ -282,7 +282,7 @@ static void on_stop_signal(int number) {
 static pthread_mutex_t title_lock = PTHREAD_MUTEX_INITIALIZER;
 static char title_next[WII_TITLE_BYTES];
 
-void window_title_frames(double fps) {
+void window_title_frames(unsigned frames, double seconds) {
   static unsigned swap;
   static int shown = -1, logged;
   static double logged_at;
@@ -291,10 +291,9 @@ void window_title_frames(double fps) {
     shown = !word || word[0] != '0';
     logged = getenv("WII_RECOMP_FPS_LOG") != 0;
   }
-  swap += (unsigned)(fps + 0.5);
   char base[WII_TITLE_BYTES], line[WII_TITLE_BYTES];
   wii_title(base, sizeof base);
-  wii_title_with_fps(base, fps, swap, line, sizeof line);
+  wii_title_line(base, frames, seconds, &swap, line, sizeof line);
   double now = glfwGetTime();
   if (logged && now - logged_at >= 5) {
     logged_at = now;

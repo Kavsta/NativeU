@@ -15,7 +15,10 @@ set(CMAKE_C_EXTENSIONS ON)
 get_filename_component(R "${CMAKE_CURRENT_SOURCE_DIR}/../../recomp/runtime" ABSOLUTE)
 get_filename_component(T "${CMAKE_CURRENT_SOURCE_DIR}/../../recomp/translate" ABSOLUTE)
 set(NX_WII_NAME "wii_recomp_nx" CACHE STRING "NRO name")
-set(NX_WII_DISPLAY_NAME "NativeU - ${NX_WII_NAME}" CACHE STRING "Homebrew Menu display name")
+set(NX_WII_TITLE_PROFILE "" CACHE FILEPATH "configs/<title>/title.toml, for the game's name in the Homebrew Menu")
+set(NX_WII_DISPLAY_NAME "" CACHE STRING "Homebrew Menu display name (empty: NativeU - <the profile's name, or the NRO's>)")
+include(${CMAKE_CURRENT_LIST_DIR}/title_name.cmake)
+wii_display_name(_display_name "${NX_WII_DISPLAY_NAME}" "${NX_WII_TITLE_PROFILE}" "${NX_WII_NAME}")
 
 # The same interface stamp build_file.py gives the Mac build, so a title built against other headers is refused.
 set(_digest "")
@@ -213,7 +216,7 @@ if(NX_WII_CONTROLLERS_PRESET)
     target_sources(${NX_WII_NAME} PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/controllers_preset.c)
     message(STATUS "switch: controller preset ${NX_WII_CONTROLLERS_PRESET}")
 endif()
-nx_generate_nacp(${NX_WII_NAME}.nacp NAME "${NX_WII_DISPLAY_NAME}" AUTHOR "NativeU" VERSION "0.1-switch1")
+nx_generate_nacp(${NX_WII_NAME}.nacp NAME "${_display_name}" AUTHOR "NativeU" VERSION "0.1-switch1")
 nx_create_nro(${NX_WII_NAME} NACP ${NX_WII_NAME}.nacp)
 
 # ---- the shader pack (deko3d), a standard part of the build when the title's recipes are given ----
