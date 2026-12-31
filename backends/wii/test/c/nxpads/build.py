@@ -27,7 +27,7 @@ def program(folder, name, harness, nx_pads_text, objs):
     src, runtime = tree / "platform/switch/src", tree / "recomp/runtime"
     src.mkdir(parents=True)
     runtime.mkdir(parents=True)
-    for header in ("nx_remote.h", "nx_wii.h", "nxplayers.h"):
+    for header in ("nx_remote.h", "nx_wii.h", "nxplayers.h", "nxpointer.h"):
         shutil.copy(SRC / header, src / header)
     for header in RUNTIME.glob("*.h"):
         shutil.copy(header, runtime / header.name)

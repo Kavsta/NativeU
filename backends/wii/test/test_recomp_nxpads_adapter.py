@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MPL-2.0
 # The Switch adapter of nxplayers.h (platform/switch/src/nx_pads.c, NX_PLAYERS) on a fake libnx: the single-player path
 # byte-identical with the one before it, the 2-4 player checks (c/nxpads/checks.c) and their mutation check.
+import re
 import subprocess
 import sys
 import tempfile
@@ -13,6 +14,14 @@ sys.path.insert(0, str(HERE / "c/nxpads"))
 import build  # noqa: E402
 
 BEFORE = "46fcc046"  # the last commit before nxinput
+# (boomblox-switch-1231) the pointer (nxpointer.h) is new: its start-up reads the four players' settings and logs one
+# line; with no pointer setting (the scripts' players) it sends nothing. Everything else must stay byte-identical.
+POINTER_START = re.compile(rb"(player\? [0-3]\n){4}log controllers: pointer [^\n]*\n")
+
+
+def without_pointer_start(log):
+    stripped, n = POINTER_START.subn(b"", log, count=1)
+    return stripped if n == 1 else log + b"\n(no pointer start block)"
 
 
 class NxPadsAdapter(unittest.TestCase):
@@ -50,7 +59,7 @@ class NxPadsAdapter(unittest.TestCase):
             seen += expected
             for word in (None, "1", "0", "5", "two"):
                 with self.subTest(scenario=scenario, NX_PLAYERS=word):
-                    self.assertEqual(build.golden_log(after, scenario, word), expected)
+                    self.assertEqual(without_pointer_start(build.golden_log(after, scenario, word)), expected)
         for part in (b"\nshake 0", b"\nmotion 0", b"\ngyro 0", b"\nshot", b"\nclassic 0", b"\nnunchuk 0", b"\nrun accel",
                      b"hid hidStopSixAxisSensor", b"buttons 0 0x8000"):
             self.assertIn(part, seen, "the scripts must reach this")

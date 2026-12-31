@@ -47,6 +47,7 @@
 #include "nx_census.h"
 #include "nx_wii.h"
 #include "nx_remote.h"
+#include "nxfps.h"
 
 enum {
   SLOTS = 2, SWAP_IMAGES = 2, SCREEN_WIDTH = 1280, SCREEN_HEIGHT = 720,
@@ -1248,6 +1249,40 @@ static void log_now(void) {
   }
 }
 
+// NX_WII_SHOW_FPS=1 (boomblox-switch-1231): the frames presented each half second, top-left, cleared onto the
+// screen image after the picture's blit (nxfps.h: rectangles, one scissored clear each; no shader). Not in shots.
+static int fps_meter_on = -1;
+static NxFpsMeter fps_meter;
+static void fps_meter_draw(int image) {
+  if (fps_meter_on < 0) {
+    const char *word = getenv("NX_WII_SHOW_FPS");
+    fps_meter_on = word && !strcmp(word, "1");
+    nxfps_reset(&fps_meter);
+    if (fps_meter_on) nx_wii_log("deko: frame-rate meter on (NX_WII_SHOW_FPS=1): frames presented a second, top-left");
+  }
+  if (!fps_meter_on) return;
+  nxfps_frame(&fps_meter, armTicksToNs(armGetSystemTick()), 500000000ull);
+  char text[8];
+  nxfps_text(fps_meter.shown, text);
+  NxFpsRect rects[1 + 7 * 7];
+  int count = nxfps_rects(text, 16, 16, 4, rects, (int)(sizeof rects / sizeof *rects));
+  float rgb[3];
+  nxfps_colour(fps_meter.shown, rgb);
+  dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);  // the blit's writes land before the clears
+  DkImageView view;
+  dkImageViewDefaults(&view, &swap_images[image]);
+  const DkImageView *colors[] = {&view};
+  dkCmdBufBindRenderTargets(cmd, colors, 1, NULL);
+  for (int i = 0; i < count; i++) {
+    DkScissor area = {(uint32_t)rects[i].x, (uint32_t)rects[i].y, (uint32_t)rects[i].w, (uint32_t)rects[i].h};
+    dkCmdBufSetScissors(cmd, 0, &area, 1);
+    if (i == 0) dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, 0, 0, 0, 1);
+    else dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, rgb[0], rgb[1], rgb[2], 1);
+  }
+  targets_dirty = scissor_dirty = 1;  // the game's own target and scissor again for the next draw
+  drawn_since_transfer = 1;
+}
+
 static void present(const GxRectangle *from) {
   TRACE("present");
   if (!started) return;
@@ -1269,6 +1304,7 @@ static void present(const GxRectangle *from) {
     dkCmdBufBlitImage(cmd, &source, &picture, &target, &screen, DkBlitFlag_FilterLinear, 0);
   }
   transfer_end(0);
+  fps_meter_draw(image);
   if (prof_split) dkCmdBufReportCounter(cmd, DkCounter_Timestamp, prof_report_gpu((int)(slot - slots), 1));
   submit();
   dkQueueSignalFence(queue, &slot->fence, true);

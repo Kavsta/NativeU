@@ -79,6 +79,12 @@ void input_motion(int p, const float a[3], float roll) {
   memcpy(g_accel[p], a, sizeof g_accel[p]), g_roll[p] = roll;
 }
 void input_gyro(int p, const float g[3]) { bad_player(p), rec("gyro %d %.6g %.6g %.6g", p, g[0], g[1], g[2]); }
+static float g_pointer[PLAYERS][2];
+static int g_pointer_sent[PLAYERS];
+void input_pointer(int p, float x, float y) {  // (boomblox-switch-1231)
+  bad_player(p), rec("pointer %d %.4g %.4g", p, x, y);
+  g_pointer[p][0] = x, g_pointer[p][1] = y, g_pointer_sent[p]++;
+}
 int input_run_command(const char *command) { return rec("run %s", command), strncmp(command, "nope", 4) != 0; }
 const PlayerSettings *controllers_player(int p) { return bad_player(p), rec("player? %d", p), &g_settings[p]; }
 static uint64_t g_hidden;
@@ -96,7 +102,8 @@ static void harness_reset(void) {
   memset(&nxfake_sixaxis, 0, sizeof nxfake_sixaxis);
   unsetenv("NX_PLAYERS"), unsetenv("NX_JOY_ROTATE"), unsetenv("NX_JOY_AUTOSPLIT"), unsetenv("NX_P2_SYNTH"), unsetenv("NX_P2_SYNTH_START_S");
   unsetenv("NX_WII_INPUT"), unsetenv("NX_WII_INPUT_FILE"), unsetenv("NX_WII_MOTION"), unsetenv("NX_WII_TILT_INVERT");
-  unsetenv("NX_WII_SHOT_CHORD");
+  unsetenv("NX_WII_SHOT_CHORD"), unsetenv("NX_POINTER"), unsetenv("NX_POINTER_SPEED"), unsetenv("NX_POINTER_DEADZONE");
+  unsetenv("NX_POINTER_SMOOTH"), unsetenv("NX_POINTER_RECENTRE");
   if (getenv("NXPADS_PLAYERS")) setenv("NX_PLAYERS", getenv("NXPADS_PLAYERS"), 1);  // golden: the runner's word
 }
 enum { HANDHELD = 8 };  // index of the handheld npad (0..7 = No1..No8)

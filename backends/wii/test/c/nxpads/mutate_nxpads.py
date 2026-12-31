@@ -17,6 +17,20 @@ import build  # noqa: E402
 # PAD_ZL / PAD_ZR button bits only); and motion_sample's style from players[0] vs the default pad minus handheld:
 # that branch runs only with player 1 on No1, where both are No1's style.
 MUTATIONS = [
+    # (boomblox-switch-1231) the pointer glue
+    ("P1 pointer never sent", "pointer_poll(player, sampled ? motion_accel : 0, sampled ? motion_gyro : 0, state.right, pressed, sideways, layout);", ";"),
+    ("P1 pointer without its sample", "pointer_poll(player, sampled ? motion_accel : 0, sampled ? motion_gyro : 0,", "pointer_poll(player, 0, 0,"),
+    ("P1 pointer reads the left stick", "sampled ? motion_gyro : 0, state.right, pressed", "sampled ? motion_gyro : 0, state.left, pressed"),
+    ("P1 recentre never pressed", "sampled ? motion_gyro : 0, state.right, pressed, sideways", "sampled ? motion_gyro : 0, state.right, 0, sideways"),
+    ("other players' pointer never sent", "pointer_poll(player, sample ? accel : 0, sample ? gyro : 0, state.right, pressed, sideways, layout);", ";"),
+    ("route pointer does not win", "if (known && !strncmp(command, \"pointer\", 7)) pointer_scripted = 1;", ";"),
+    ("pointer sent to player 0 only", "    input_pointer(player, out[0], out[1]);", "    input_pointer(0, out[0], out[1]);"),
+    ("pointer words not read", "getenv(\"NX_POINTER\"), getenv(\"NX_POINTER_SPEED\")", "0, getenv(\"NX_POINTER_SPEED\")"),
+    ("P2 motion not sent", "      input_motion(player, remote, sideways && motion_front_left ? -roll : roll);\n      for (int i = 0; i < 3; i++) turn[i] = gyro[i] - pp->bias[i];",
+     "      for (int i = 0; i < 3; i++) turn[i] = gyro[i] - pp->bias[i];"),
+    ("P2 reads No1's sensor", "R_FAILED(hidGetSixAxisSensorHandles(handles, count, nxp_npad_id(d), tag))", "R_FAILED(hidGetSixAxisSensorHandles(handles, count, nxp_npad_id(0), tag))"),
+    ("handheld P2 sensor ignored", "(P1 may use it too)\n    if (!motion_handheld_started) return 0;", "(P1 may use it too)\n    return 0;"),
+    ("motion off still reads P2", "if (!motion_on || d < 0 ||", "if (d < 0 ||"),
     ("P1 also run as an other player", "for (int player = 1; player < nxp_players;", "for (int player = 0; player < nxp_players;"),
     ("join state never remembered", "nxp_joined[player] = p->connected;", "nxp_joined[player] = 0;"),
     ("no release before the disconnect", "if (!p->connected) nxp_release(player);", ";"),

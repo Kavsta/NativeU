@@ -13,7 +13,11 @@
 // with swhd-base's Wii U runtime (connection order, stable slots, a single Joy-Con sideways, SL + SR splits a Joy-Con
 // pair, L + R + Minus 1 s the controller applet); players 2-4 join their Wii Remotes (input_connect) as their
 // controllers come and leave as they go. NX_PLAYERS=1 (default): the old single-controller path.
-// TODO(switch): the gyro pointer for games that point; rumble (hidSendVibrationValues).
+// (boomblox-switch-1231) The Wii Remote's pointer for games that point (nxpointer.h): every player's gyro (P1 through the
+// sensor above; players 2-4 through their own controller's sensor, NX_PLAYERS > 1, which also gives them motion), the
+// right stick when there is no sensor or NX_POINTER says stick, a recentre button; words NX_POINTER, NX_POINTER_SPEED,
+// NX_POINTER_DEADZONE, NX_POINTER_SMOOTH, NX_POINTER_RECENTRE (nxpointer.h). A route's own `pointer` lines win.
+// TODO(switch): rumble (hidSendVibrationValues).
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,6 +32,7 @@
 #include "nx_wii.h"
 #define NXPLAYERS_IMPLEMENTATION
 #include "nxplayers.h"
+#include "nxpointer.h"
 
 _Static_assert(NXP_A == HidNpadButton_A && NXP_DOWN == HidNpadButton_Down && NXP_RIGHT_SR == HidNpadButton_RightSR,
                "nxplayers' buttons are libnx's");
@@ -57,6 +62,18 @@ static HidSixAxisSensorHandle motion_handles[2];  // [0] handheld, [1] the first
 static uint32_t motion_style;                      // The style motion_handles[1] was started for.
 static int motion_handheld_started;
 static PadPointer motion_pointer;
+static float motion_accel[3], motion_gyro[3];  // (boomblox-switch-1231) player 1's sample this poll, for the pointer
+
+// ---- the pointer (nxpointer.h) ----
+static NxPointer pointers[NXP_MAX_PLAYERS];
+static NxPointerConfig pointer_config[NXP_MAX_PLAYERS];
+static uint64_t pointer_tick[NXP_MAX_PLAYERS];
+static int pointer_scripted;
+static int other_published[NXP_MAX_PLAYERS];  // players 2-4: motion sent from their sensor
+// Players 2-4's sensors (NX_PLAYERS > 1), by nxplayers' device: started for the style it had.
+static HidSixAxisSensorHandle device_sensor[NXP_DEVICES];
+static uint32_t device_sensor_style[NXP_DEVICES];
+static uint64_t device_sensor_retry[NXP_DEVICES];
 
 static int word_is(const char *name, const char *value) {
   const char *word = getenv(name);
@@ -145,12 +162,87 @@ static int motion_sample(int player, int sideways) {
   }
   // Gravity, smoothed, for the remote's roll; the gyro's zero while still (pad_map.c).
   pad_pointer_update(&motion_pointer, accel, gyro, (float)pads_wait_seconds(), 1, sideways);
+  memcpy(motion_accel, accel, sizeof motion_accel), memcpy(motion_gyro, gyro, sizeof motion_gyro);
   pad_remote_axes_front_left(accel, sideways, motion_front_left, remote);
   float roll = pad_roll(&motion_pointer, sideways);
   input_motion(player, remote, sideways && motion_front_left ? -roll : roll);
   for (int i = 0; i < 3; i++) turn[i] = gyro[i] - motion_pointer.bias[i];
   pad_remote_axes_front_left(turn, sideways, motion_front_left, turn_remote);
   input_gyro(player, turn_remote);
+  return 1;
+}
+
+static void pointer_start(void) {
+  for (int player = 0; player < NXP_MAX_PLAYERS; player++) {
+    const PlayerSettings *settings = controllers_player(player);
+    nxpointer_reset(&pointers[player]);
+    nxpointer_config(&pointer_config[player], settings->pointer, settings->gyro_speed, pad_button_named(settings->recenter),
+                     getenv("NX_POINTER"), getenv("NX_POINTER_SPEED"), getenv("NX_POINTER_DEADZONE"), getenv("NX_POINTER_SMOOTH"),
+                     getenv("NX_POINTER_RECENTRE"));
+  }
+  const NxPointerConfig *c = &pointer_config[0];
+  nx_wii_log("controllers: pointer %s%s%s (P1), speed %.2f, dead zone %.1f deg/s, smoothing %.2f, recentre %s; the right stick "
+             "moves it when a poll has no six-axis sample (NX_POINTER, NX_POINTER_SPEED / _DEADZONE / _SMOOTH / _RECENTRE)",
+             c->mode ? "" : "off", (c->mode & NXPTR_GYRO) ? "gyro" : "", (c->mode & NXPTR_STICK) ? "+stick" : "", c->speed,
+             c->deadzone, c->smooth, c->recentre ? "on" : "none");
+}
+
+// The player's pointer this poll (accel / gyro: the sample, or 0), sent unless a route points by itself.
+static void pointer_poll(int player, const float *accel, const float *gyro, const float right[2], uint32_t pressed,
+                         int sideways, PadLayout layout) {
+  if (pointer_scripted || layout == PAD_AS_CLASSIC) return;  // a Classic Controller has no pointer; its right stick is its own
+  uint64_t now = armGetSystemTick();
+  float seconds = pointer_tick[player] ? (float)armTicksToNs(now - pointer_tick[player]) / 1e9f : 0;
+  pointer_tick[player] = now;
+  float out[2];
+  if (nxpointer_step(&pointers[player], &pointer_config[player], accel, gyro, right, pressed, seconds, sideways, out))
+    input_pointer(player, out[0], out[1]);
+}
+
+// Starts device d's sensor for its style (a pair: the right Joy-Con's, as for player 1); retried every 2 s if it won't.
+static int other_sensor_start(int d, HidNpadStyleTag tag) {
+  if (device_sensor_style[d]) hidStopSixAxisSensor(device_sensor[d]);
+  device_sensor_style[d] = 0;
+  uint64_t now = armGetSystemTick();
+  if (now < device_sensor_retry[d]) return 0;
+  HidSixAxisSensorHandle handles[2];
+  int count = tag == HidNpadStyleTag_NpadJoyDual ? 2 : 1;
+  if (R_FAILED(hidGetSixAxisSensorHandles(handles, count, nxp_npad_id(d), tag)) || R_FAILED(hidStartSixAxisSensor(handles[count - 1]))) {
+    device_sensor_retry[d] = now + armNsToTicks(2000000000ull);
+    return 0;
+  }
+  device_sensor[d] = handles[count - 1];
+  device_sensor_style[d] = (uint32_t)tag;
+  return 1;
+}
+
+// Players 2-4's six-axis sample (NX_PLAYERS > 1): their own controller's sensor, as motion_sample reads player 1's.
+// 0 when there is none (a single Joy-Con: its axes are not turned for the sideways grip, as for player 1).
+static int other_sample(const NxpPlayer *p, float accel[3], float gyro[3]) {
+  int d = p->device;
+  if (!motion_on || d < 0 || d >= NXP_DEVICES || d > NXP_HANDHELD) return 0;
+  uint32_t style = p->style;
+  HidNpadStyleTag tag = (style & HidNpadStyleTag_NpadFullKey) ? HidNpadStyleTag_NpadFullKey
+                        : (style & HidNpadStyleTag_NpadJoyDual) ? HidNpadStyleTag_NpadJoyDual : 0;
+  HidSixAxisSensorHandle handle;
+  if (d == NXP_HANDHELD) {  // the console's own sensor: motion_start's, started once and never stopped (P1 may use it too)
+    if (!motion_handheld_started) return 0;
+    handle = motion_handles[0];
+  } else if (!tag) {
+    return 0;
+  } else {
+    if (device_sensor_style[d] != (uint32_t)tag && !other_sensor_start(d, tag)) return 0;
+    handle = device_sensor[d];
+  }
+  HidSixAxisSensorState state;
+  if (hidGetSixAxisSensorStates(handle, &state, 1) < 1 || !(state.attributes & HidSixAxisSensorAttribute_IsConnected))
+    return 0;
+  float pull = state.acceleration.x * state.acceleration.x + state.acceleration.y * state.acceleration.y +
+               state.acceleration.z * state.acceleration.z;
+  if (pull < 0.01f) return 0;
+  float nx_accel[3] = {state.acceleration.x, state.acceleration.y, state.acceleration.z};
+  float nx_turns[3] = {state.angular_velocity.x, state.angular_velocity.y, state.angular_velocity.z};
+  pad_from_nx_sixaxis(nx_accel, nx_turns, accel, gyro);
   return 1;
 }
 
@@ -188,6 +280,7 @@ void pads_start(void) {
   started = 1;
   nx_wii_log("controllers: libnx pads, player 1 = handheld or first controller");
   motion_start();
+  pointer_start();
   const char *chord = getenv("NX_WII_SHOT_CHORD");
   shot_chord_on = chord && !strcmp(chord, "1");
   if (shot_chord_on) nx_wii_log("controllers: Minus + D-pad Down takes a picture (NX_WII_SHOT_CHORD=1, up to %d a run)", NX_WII_SHOT_CHORD_MAX);
@@ -233,6 +326,7 @@ static int pad_script_command(const char *command) {
 static void run_script_command(const char *command, void *user) {
   (void)user;
   int known = !strncmp(command, "pad ", 4) ? pad_script_command(command) : input_run_command(command);
+  if (known && !strncmp(command, "pointer", 7)) pointer_scripted = 1;
   if (known && (!strncmp(command, "accel", 5) || !strncmp(command, "roll", 4) || !strncmp(command, "gyro", 4) || !strncmp(command, "motion", 6)))
     motion_scripted = 1;
   nx_wii_log("input: %s%s", command, known ? "" : " (not known)");
@@ -335,6 +429,26 @@ static void other_players(void) {
     if (layout == PAD_AS_CLASSIC) input_classic_sticks(player, state.left, state.right);
     else if (layout == PAD_AS_REMOTE) input_nunchuk_stick(player, state.left[0], state.left[1]);
     if (pressed & pad_shake_buttons(layout, &settings->buttons)) input_shake(player);
+    // (boomblox-switch-1231) their own sensor: motion (was flat) and the pointer; gravity / the gyro's zero from the pointer's
+    float accel[3], gyro[3];
+    int sample = !motion_scripted && other_sample(p, accel, gyro);
+    pointer_poll(player, sample ? accel : 0, sample ? gyro : 0, state.right, pressed, sideways, layout);
+    if (!sample && other_published[player]) {  // lost (controller changed, sensor gone): flat and still, not the last tilt
+      other_published[player] = 0;
+      input_motion(player, (const float[3]){0, 0, 1}, 0);
+      input_gyro(player, (const float[3]){0, 0, 0});
+    }
+    if (sample) {
+      other_published[player] = 1;
+      float remote[3], turn[3], turn_remote[3];
+      const PadPointer *pp = &pointers[player].pad;
+      pad_remote_axes_front_left(accel, sideways, motion_front_left, remote);
+      float roll = pad_roll(pp, sideways);
+      input_motion(player, remote, sideways && motion_front_left ? -roll : roll);
+      for (int i = 0; i < 3; i++) turn[i] = gyro[i] - pp->bias[i];
+      pad_remote_axes_front_left(turn, sideways, motion_front_left, turn_remote);
+      input_gyro(player, turn_remote);
+    }
     input_pad_sampled(player);
   }
 }
@@ -425,6 +539,7 @@ void pads_poll(void) {
   if (layout == PAD_AS_CLASSIC) input_classic_sticks(player, state.left, state.right);
   else if (layout == PAD_AS_REMOTE) input_nunchuk_stick(player, state.left[0], state.left[1]);
   if (pressed & pad_shake_buttons(layout, &settings->buttons)) input_shake(player);
-  motion_poll(player, sideways);
+  int sampled = motion_poll(player, sideways);
+  pointer_poll(player, sampled ? motion_accel : 0, sampled ? motion_gyro : 0, state.right, pressed, sideways, layout);
   input_pad_sampled(player);
 }

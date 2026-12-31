@@ -281,7 +281,10 @@ static void t_motion(void) {
   size_t m = mark();
   polls(5);
   check(count(m, "motion 0") == 5 && count(m, "gyro 0") == 5, "P1 on No1: its motion read");
-  check(count(m, "motion 1") + count(m, "gyro 1") + count(m, "motion 2") == 0, "never for P2..P4");
+  // (boomblox-switch-1231) P2 reads its own controller's sensor now (was flat); nobody plays P3
+  check(count(m, "motion 1") == 5 && count(m, "gyro 1") == 5, "P2 on No2: its own motion read");
+  check(count(m, "hid hidGetSixAxisSensorStates(1010)") == 5, "from No2's own sensor");
+  check(count(m, "motion 2") + count(m, "gyro 2") == 0, "never for a player nobody is");
   plug(0, 0), plug(1, 0), polls(2);
   plug(HANDHELD, HELD);
   m = mark();
@@ -298,7 +301,8 @@ static void t_motion_p1_elsewhere(void) {
   check(count(m, "motion") + count(m, "gyro") + count(m, "hid hidGetSixAxisSensorStates") == 0,
         "P1 not on handheld / No1: no sensor read, no motion");
   plug(2, FULL), press(2, HidNpadButton_A), polls(3);
-  check(count(m, "motion") == 0, "nor for P2");
+  check(count(m, "motion 0") == 0, "still none for P1");
+  check(count(m, "motion 1") == 3, "P2 on No3: its own sensor (boomblox-switch-1231)");
 }
 
 static void t_exit_and_home(void) {
@@ -390,10 +394,109 @@ static void x_handheld_sensor_for_pro(void) {
   size_t m = mark();
   polls(3);
   check(count(m, "connect 1") == 0 && g_connected[1], "the attached Joy-Cons are P2");
-  check(count(m, "hid hidGetSixAxisSensorStates(32020)") == 0, "P1 does not read P2's (the handheld) sensor");
+  // (boomblox-switch-1231) P2 itself reads it now, once a poll: a second read a poll would be P1's
+  check(count(m, "hid hidGetSixAxisSensorStates(32020)") == 3, "P1 does not read P2's (the handheld) sensor");
+  check(count(m, "motion 1") == 3, "P2 (the handheld) its own motion");
+}
+
+// ---- the pointer (nxpointer.h, boomblox-switch-1231) ----
+static void pointer_settings(int mode) {
+  for (int i = 0; i < PLAYERS; i++) {
+    g_settings[i].pointer = mode, g_settings[i].gyro_speed = 1;
+    strcpy(g_settings[i].recenter, "right_stick");
+  }
+}
+static void turning(float turns_y) {  // still and flat, turning about the console's own up axis (libnx: turns a second)
+  nxfake_sixaxis.acceleration = (NxfakeVector){0, 0, -1};
+  nxfake_sixaxis.angular_velocity = (NxfakeVector){0, 0, turns_y};
+  nxfake_sixaxis.attributes = HidSixAxisSensorAttribute_IsConnected;
+}
+static void t_pointer_off_by_default(void) {
+  start(2);
+  turning(0.1f);
+  plug(HANDHELD, HELD), plug(0, FULL), polls(5);
+  check(count(0, "pointer") == 0 && g_pointer_sent[0] + g_pointer_sent[1] == 0, "no pointer setting: nothing sent");
+  check(count(0, "log controllers: pointer off") == 1, "and it says so");
+}
+static void t_pointer_gyro_p1(void) {
+  harness_reset();
+  pointer_settings(2);
+  for (int i = 0; i < PLAYERS; i++) g_attachment[i] = ATTACHMENT_NUNCHUK;
+  pads_start(), drain();  // NX_PLAYERS=1: the single-controller path
+  turning(0);
+  plug(HANDHELD, HELD);
+  size_t m = mark();
+  polls(5);
+  check(exact(m, "pointer 0 0 0") == 5, "still: sent every poll, in the middle");
+  turning(0.05f);  // 18 degrees a second
+  polls(20);
+  float moved = g_pointer[0][0];
+  check(moved != 0 && g_pointer[0][1] > -0.01f && g_pointer[0][1] < 0.01f, "a turn about up moves it across, not up / down");
+  turning(-0.05f), polls(40);
+  check(g_pointer[0][0] * moved < 0, "the other way back past the middle");
+  // the recentre button (the right stick's click) puts it back at once
+  press(HANDHELD, HidNpadButton_StickR), turning(0), poll();
+  check(g_pointer[0][0] == 0 && g_pointer[0][1] == 0, "recentred");
+}
+static void t_pointer_stick_fallback(void) {
+  harness_reset();
+  pointer_settings(2);  // gyro only
+  for (int i = 0; i < PLAYERS; i++) g_attachment[i] = ATTACHMENT_NONE;
+  setenv("NX_WII_MOTION", "0", 1);  // no sensor at all
+  pads_start(), drain();
+  plug(0, FULL), sticks(0, 0, 0, JOYSTICK_MAX, 0), polls(20);
+  check(g_pointer[0][0] > 0.3f, "no six-axis sample: the right stick moves it");
+  check(count(0, "hid hidGetSixAxisSensorStates") == 0, "motion off reads no sensor");
+}
+static void t_pointer_players(void) {
+  pointer_settings(2);  // before pads_start reads them
+  start(2);
+  turning(0.05f);
+  plug(0, FULL), plug(1, FULL), polls(20);
+  check(g_pointer_sent[0] == 20 && g_pointer_sent[1] == 20, "both players' pointers sent each poll");
+  check(g_pointer[1][0] != 0 && g_pointer[1][0] == g_pointer[0][0], "P2's from its own sensor (the same turn here)");
+  // P2's controller goes: no more pointer for it
+  plug(1, 0), polls(2);
+  int before = g_pointer_sent[1];
+  polls(3);
+  check(g_pointer_sent[1] == before, "a player who left gets no pointer");
+}
+static void t_pointer_route_wins(void) {
+  harness_reset();
+  pointer_settings(2);
+  setenv("NX_WII_INPUT", "0.02:pointer 0.5 0.5", 1);
+  pads_start(), drain();
+  turning(0.05f);
+  plug(HANDHELD, HELD), polls(10);
+  check(count(0, "run pointer 0.5 0.5") == 1, "the route's pointer line ran");
+  int sent = g_pointer_sent[0];
+  polls(5);
+  check(g_pointer_sent[0] == sent && sent <= 2, "after it the gyro sends nothing (the route points)");
+}
+static void t_motion_off_players(void) {  // NX_WII_MOTION=0: no player's sensor is read, everyone flat
+  harness_reset();
+  setenv("NX_PLAYERS", "2", 1);
+  setenv("NX_WII_MOTION", "0", 1);
+  pads_start(), drain();
+  tilt();
+  plug(0, FULL), plug(1, FULL), polls(5);
+  check(count(0, "hid hidStartSixAxisSensor") + count(0, "hid hidGetSixAxisSensorStates") == 0, "no sensor started or read");
+  check(count(0, "motion 1") + count(0, "gyro 1") == 0, "P2 sends no motion");
+}
+static void t_pointer_words(void) {
+  harness_reset();
+  pointer_settings(2);
+  setenv("NX_POINTER", "off", 1);
+  pads_start(), drain();
+  unsetenv("NX_POINTER");
+  turning(0.05f);
+  plug(HANDHELD, HELD), polls(5);
+  check(g_pointer_sent[0] == 0, "NX_POINTER=off: nothing sent");
 }
 
 static const struct { const char *name; void (*run)(void); } kTests[] = {
+  {"pointer_off_by_default", t_pointer_off_by_default}, {"pointer_gyro_p1", t_pointer_gyro_p1}, {"pointer_stick_fallback", t_pointer_stick_fallback},
+  {"motion_off_players", t_motion_off_players}, {"pointer_players", t_pointer_players}, {"pointer_route_wins", t_pointer_route_wins}, {"pointer_words", t_pointer_words},
   {"join_leave_2", t_join_leave_2}, {"join_leave_3", t_join_leave_3}, {"join_leave_4", t_join_leave_4}, {"isolation", t_isolation}, {"per_player_layout", t_per_player_layout}, {"shake", t_shake},
   {"single_p1", t_single_p1}, {"single_p2", t_single_p2}, {"split_through_adapter", t_split_through_adapter},
   {"p1_disconnect", t_p1_disconnect}, {"auto_split", t_auto_split}, {"applet", t_applet}, {"motion", t_motion}, {"motion_p1_elsewhere", t_motion_p1_elsewhere},
