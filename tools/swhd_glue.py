@@ -47,6 +47,11 @@ def glue(rows):
         out.append("void %s(Cpu* c) { nwii_swhd_import(c, 0x%08Xu); } /* %s.%s */" % (fn, slot, lib, name))
     out += ["", "static const uint32_t g_nwii_swhd_slots[%d] = {" % max(1, len(funcs))]
     out += ["    0x%08Xu," % r[0] for r in funcs] or ["    0u,"]
+    data = [r for r in rows if not r[4]]
+    out += ["};", "",
+            "/* data imports: (NativeU slot, the address the generated code reads) pairs */",
+            "static const uint32_t g_nwii_swhd_data[%d] = {" % max(2, 2 * len(data))]
+    out += ["    0x%08Xu, 0x%08Xu, /* %s.%s */" % (r[0], r[1], r[2], r[3]) for r in data] or ["    0u, 0u,"]
     out += ["};", "",
             "struct NwiiSwhdModule {", "    const RecompEntry* funcs;", "    unsigned func_count;",
             "    const char* variant;", "    const char* rpx_sha256;", "    unsigned import_count;",
@@ -62,6 +67,8 @@ def glue(rows):
             "    g_nwii_swhd_module.import_count = %du;" % len(funcs),
             "    g_nwii_swhd_module.import_slots = g_nwii_swhd_slots;",
             "    g_nwii_swhd_module.mem_base = &ppc_mem_base_var;",
+            "    g_nwii_swhd_module.data_imports = g_nwii_swhd_data;",
+            "    g_nwii_swhd_module.data_count = %du;" % len(data),
             "    nwii_swhd_register(&g_nwii_swhd_module);", "}", ""]
     return "\n".join(out)
 
