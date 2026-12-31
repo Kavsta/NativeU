@@ -2310,6 +2310,45 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
         if (file->second.write) file->second.stream.flush();
         return success(client);
     });
+    // asa: FSIsEof(client, block, file, mask): FS_STATUS_END (-2) at or past the end,
+    // 0 before it (Cemu FSIsEof). The size is the guest-visible one: decoded
+    // contents, the system language list, else the host stream's end.
+    bind("coreinit", "FSIsEof", [this](CPUContext& cpu) {
+        const auto client = cpu.gpr[3];
+        const auto mask = cpu.gpr[6];
+        if (const auto failure = command_failure(client, cpu.gpr[4], mask)) {
+            return *failure;
+        }
+        const auto found = files_.find(cpu.gpr[5]);
+        if (found == files_.end() || found->second.client != client) {
+            return finish(client, kErrorInvalidFile, mask);
+        }
+        auto& file = found->second;
+        uint64_t size = 0;
+        if (file.system_language) {
+            size = kLanguageCodes.size();
+        } else if (!file.decoded_contents.empty()) {
+            size = file.decoded_contents.size();
+        } else {
+            file.stream.clear();
+            const auto saved = file.stream.tellg();
+            file.stream.seekg(0, std::ios::end);
+            const auto end = file.stream.tellg();
+            file.stream.clear();
+            if (saved >= 0) file.stream.seekg(saved);
+            if (end >= 0) {
+                size = static_cast<uint64_t>(end);
+            } else {
+                std::error_code error;
+                size = std::filesystem::file_size(file.path, error);
+                if (error) size = 0;
+            }
+        }
+        if (file.position >= size) {
+            return finish(client, kErrorEndFile, mask);
+        }
+        return success(client);
+    });
     bind("coreinit", "FSGetPosFile", [this](CPUContext& cpu) {
         const auto client = cpu.gpr[3];
         const auto mask = cpu.gpr[7];
@@ -2707,6 +2746,7 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
     bind_async("FSReadDirAsync", "FSReadDir", 8);
     bind_async("FSRewindDirAsync", "FSRewindDir", 7);
     bind_async("FSFlushFileAsync", "FSFlushFile", 7);
+    bind_async("FSIsEofAsync", "FSIsEof", 7);
     // nn_save async twins: same FSAsyncData completion as the FS commands.
     bind_async("SAVEFlushQuotaAsync", "SAVEFlushQuota", 7, "nn_save");
     bind_async("SAVERollbackQuotaAsync", "SAVERollbackQuota", 7, "nn_save");

@@ -778,7 +778,9 @@ void test_path_and_dir_async_twins() {
              {"coreinit", "FSChangeDirAsync"}, {"coreinit", "FSGetPosFileAsync"},
              {"coreinit", "FSOpenDirAsync"}, {"coreinit", "FSReadDirAsync"},
              {"coreinit", "FSRewindDirAsync"}, {"coreinit", "FSFlushFileAsync"},
-             {"coreinit", "FSMakeDirAsync"}, {"coreinit", "FSFlushFile"}},
+             {"coreinit", "FSMakeDirAsync"}, {"coreinit", "FSFlushFile"},
+             {"coreinit", "FSIsEof"}, {"coreinit", "FSIsEofAsync"}, {"coreinit", "FSSetPosFile"},
+             {"coreinit", "FSReadFile"}},
             dirs.title, dirs.save);
     constexpr uint32_t client = kData + 0x10000;
     constexpr uint32_t block = kData + 0x12000;
@@ -832,6 +834,16 @@ void test_path_and_dir_async_twins() {
     const uint32_t file = rig.rd(handle_out);
     rig.call("FSGetPosFileAsync", {client, block, file, stat, mask, async_data});
     test::require(completed("FSGetPosFileAsync posts") == 0 && rig.rd(stat) == 0, "position 0");
+    rig.call("FSIsEof", {client, block, file, mask});
+    test::require(rig.r3() == 0, "not at the end at position 0");
+    rig.call("FSSetPosFile", {client, block, file, 16, mask});
+    rig.call("FSIsEof", {client, block, file, mask});
+    test::require(static_cast<int32_t>(rig.r3()) == -2, "FS_STATUS_END at the size (16 bytes)");
+    rig.call("FSIsEofAsync", {client, block, file, mask, async_data});
+    test::require(completed("FSIsEofAsync posts") == -2, "async twin reports the end too");
+    rig.call("FSSetPosFile", {client, block, file, 15, mask});
+    rig.call("FSIsEof", {client, block, file, mask});
+    test::require(rig.r3() == 0, "one byte before the end is not the end");
     rig.call("FSFlushFileAsync", {client, block, file, mask, async_data});
     test::require(completed("FSFlushFileAsync posts") == 0, "flush completes");
     rig.call("FSFlushFile", {client, block, 0x1234, 0});
