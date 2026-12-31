@@ -86,7 +86,7 @@ void test_parse() {
         [] { sb::parse_spec("actobj=1,actctrl=2,act=3,bubble=4,view=5,view1=6,view2=7,planes=8,out=9,nplanes=0"); },
         "nplanes", "no planes");
     test::require_throws(
-        [] { sb::parse_spec("actobj=1,actctrl=2,act=3,bubble=0,cam=5,cam2=6,half_x=7,half_y=8,out=9"); },
+        [] { sb::parse_spec("actobj=1,actctrl=2,act=3,bubble=0,view=5,view1=6,view2=7,planes=8,out=9"); },
         "act and bubble", "zero bubble slot");
     test::require_throws(
         [] { sb::parse_spec("actobj=1,actctrl=2,act=3,bubble=4,view=5,view1=6,view2=7,planes=8,out=9,calm=100"); },
