@@ -166,10 +166,6 @@ LatteGsKernel translate_gs_expand(std::span<const uint8_t> es_program, std::span
                                   std::span<const uint8_t> gs_program, const LatteGsShape& shape,
                                   bool with_spirv = true);
 std::string latte_gs_uniform_rename_for_test(const std::string& text);
-// macyoshi-gs4: input vertices per primitive a GS program reads from the ES->GS ring (1 points, 2 lines,
-// 3 triangles): the highest R0 vertex lane (x, y, w) its ring fetches use. 0 = unknown (no ring read, a ring
-// offset in another GPR, or a program the emitter refuses).
-uint32_t latte_gs_ring_vertices(std::span<const uint8_t> gs_program);
 // The SPIR-V of a stream-out kernel text (shaderc, as translate_streamout_compute does).
 std::vector<uint32_t> latte_streamout_spirv(const std::string& glsl);
 

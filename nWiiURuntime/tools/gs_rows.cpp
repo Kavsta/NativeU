@@ -81,6 +81,10 @@ int main(int argc, char** argv) {
     std::vector<fs::path> shader_files, model_files;
     for (const auto& root : roots) {
         std::error_code ec;
+        if (!fs::is_directory(root, ec)) {
+            std::fprintf(stderr, "content root %s is not a directory\n", root.string().c_str());
+            return 2;
+        }
         for (fs::recursive_directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
             if (it->is_directory(ec) &&
                 std::find(skip_dirs.begin(), skip_dirs.end(), it->path().filename().string()) != skip_dirs.end()) {
@@ -91,6 +95,10 @@ int main(int argc, char** argv) {
             const auto ext = it->path().extension().string();
             if (ext == ".bfsha") shader_files.push_back(it->path());
             else if (ext == ".bfres" || ext == ".gfa") model_files.push_back(it->path());
+        }
+        if (ec) {
+            std::fprintf(stderr, "walking %s: %s\n", root.string().c_str(), ec.message().c_str());
+            return 2;
         }
     }
     std::sort(shader_files.begin(), shader_files.end());
@@ -114,7 +122,7 @@ int main(int argc, char** argv) {
                 for (const size_t gi : m.groups) {
                     const auto& g = a.groups[gi];
                     std::printf("GROUP %s %s gs@%x ring_verts=%u es_semantics=", a.name.c_str(), m.name.c_str(),
-                                g.record, latte_gs_ring_vertices(g.gs_program));
+                                g.record, gsrows::gs_ring_vertices(g.gs_program));
                     const auto sem = gsrows::es_semantics(g);
                     for (size_t i = 0; i < sem.size(); ++i) std::printf("%s%u", i ? "," : "", sem[i]);
                     std::printf("\n");
@@ -128,7 +136,13 @@ int main(int argc, char** argv) {
         std::vector<uint8_t> bytes;
         if (!read_file(f, bytes)) continue;
         ++rep.files;
-        for (const auto& fres : gsrows::fres_members(bytes)) {
+        std::vector<std::vector<uint8_t>> members;
+        try {
+            members = gsrows::fres_members(bytes);
+        } catch (const std::exception& e) {
+            if (rep.errors.size() < 8) rep.errors.push_back(f.filename().string() + ": " + e.what());
+        }
+        for (const auto& fres : members) {
             ++rep.fres;
             std::string why;
             auto s = gsrows::fres_shapes(fres, &why);
@@ -172,6 +186,11 @@ int main(int argc, char** argv) {
     }
     if (!merge.empty()) {
         std::vector<gsprep::Row> keep;
+        std::error_code mec;
+        if (!fs::is_regular_file(merge, mec)) {
+            std::fprintf(stderr, "merge file %s does not exist\n", merge.string().c_str());
+            return 2;
+        }
         const auto why = gsprep::read_rows(merge, keep);
         if (!why.empty()) {
             std::fprintf(stderr, "merge file: %s\n", why.c_str());

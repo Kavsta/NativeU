@@ -19,7 +19,7 @@
 //               path draws its generated vertices with.
 // Each layout is turned into the fetch program GX2InitFetchShaderEx builds (fetch_program) and read back through
 // latte_vertex_inputs with the group's ES registers, so a row's id is exactly what gs_draw computes. The input
-// primitive comes from the GS program itself (latte_gs_ring_vertices), else from the mesh's primitive.
+// primitive comes from the GS program itself (gs_ring_vertices), else from the mesh's primitive.
 // Which shading models own GS groups comes from the archive itself (record offsets); generic code, no title data.
 #pragma once
 
@@ -93,6 +93,12 @@ std::vector<Bound> bind(const Shape& shape, const std::map<std::string, int32_t>
 std::vector<Stream> direct_layout(std::span<const Bound> bound);
 std::vector<Stream> converted_layout(std::span<const Bound> bound);
 
+// Input vertices per primitive a GS program reads from the ES->GS ring (1 points, 2 lines, 3 triangles): the
+// highest R0 vertex lane (x, y, w) its ring fetches (VFETCH resource 0x9F) use. 0 = unknown (no ring read, a ring
+// offset in another GPR, or a program that cannot be walked). Kept here, not in latte_shader.cpp, so the
+// translator stamp (a hash of that file) does not change.
+uint32_t gs_ring_vertices(std::span<const uint8_t> gs_program);
+
 // ES semantics a group consumes (its 52-word ES registers: count at 16, ids from 17).
 std::vector<uint32_t> es_semantics(const gsprep::Group& g);
 struct Derived {
@@ -118,7 +124,7 @@ struct Archive {
 };
 // All rows for the shapes whose material names a shading model that owns GS groups (optionally only models
 // starting with one of `model_prefixes`). The input primitive: the GS program's ring lanes
-// (latte_gs_ring_vertices); unknown -> the one most of the same model's groups read; none known -> the mesh's.
+// (gs_ring_vertices); unknown -> the one most of the same model's groups read; none known -> the mesh's.
 // Deduplicated, sorted (serialize_rows order).
 std::vector<gsprep::Row> derive_rows(const std::vector<Archive>& archives, const std::vector<Shape>& shapes,
                                      const std::vector<std::string>& model_prefixes, Report& rep,

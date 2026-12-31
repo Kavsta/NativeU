@@ -326,6 +326,38 @@ std::vector<Stream> converted_layout(std::span<const Bound> bound) {
     return out;
 }
 
+// ------------------------------------------------------------------ GS ring lanes
+
+uint32_t gs_ring_vertices(std::span<const uint8_t> p) {
+    const auto le = [&](size_t at) -> std::optional<uint32_t> {
+        if (at + 4 > p.size()) return std::nullopt;
+        return static_cast<uint32_t>(p[at]) | static_cast<uint32_t>(p[at + 1]) << 8 |
+               static_cast<uint32_t>(p[at + 2]) << 16 | static_cast<uint32_t>(p[at + 3]) << 24;
+    };
+    uint32_t mask = 0;
+    bool other = false, ended = false;
+    for (size_t cf = 0; cf < 1024 && !ended; ++cf) {
+        const auto w0 = le(cf * 8), w1 = le(cf * 8 + 4);
+        if (!w0 || !w1) return 0;
+        if (((*w1 >> 26) & 0xFu) >= 8u) continue;  // ALU clause (CF_ALU*: no end-of-program bit)
+        const uint32_t inst = (*w1 >> 23) & 0x7Fu;
+        ended = ((*w1 >> 21) & 1u) != 0;
+        if (inst != 1 && inst != 2 && inst != 3) continue;  // TEX / VTX / VTX_TC clauses hold the fetches
+        const uint32_t count = ((*w1 >> 10) & 7u) + (((*w1 >> 19) & 1u) << 3) + 1u;
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto f = le(size_t{*w0} * 8 + size_t{i} * 16);
+            if (!f) return 0;
+            if ((*f & 0x1Fu) != 0 || ((*f >> 8) & 0xFFu) != 0x9Fu) continue;  // not a ring VFETCH
+            if (((*f >> 16) & 0x7Fu) == 0) mask |= 1u << ((*f >> 24) & 3u);
+            else other = true;
+        }
+    }
+    if (!ended || other || (mask & 1u) == 0) return 0;
+    if ((mask & 8u) != 0) return 3;
+    if ((mask & 2u) != 0) return 2;
+    return 1;
+}
+
 // ------------------------------------------------------------------ rows
 
 std::vector<uint32_t> es_semantics(const gsprep::Group& g) {
@@ -381,7 +413,7 @@ std::vector<gsprep::Row> derive_rows(const std::vector<Archive>& archives, const
     std::map<const gsprep::Group*, uint32_t> ring_verts;
     const auto ring_of = [&](const gsprep::Group& g) {
         auto it = ring_verts.find(&g);
-        if (it == ring_verts.end()) it = ring_verts.emplace(&g, latte_gs_ring_vertices(g.gs_program)).first;
+        if (it == ring_verts.end()) it = ring_verts.emplace(&g, gs_ring_vertices(g.gs_program)).first;
         return it->second;
     };
     rep.shapes += shapes.size();
@@ -392,16 +424,17 @@ std::vector<gsprep::Row> derive_rows(const std::vector<Archive>& archives, const
     };
     for (const auto& s : shapes) {
         if (s.shading_model.empty() || !wanted(s.shading_model)) continue;
-        const auto ar = std::find_if(archives.begin(), archives.end(), [&](const Archive& a) { return a.name == s.archive; });
-        if (ar == archives.end()) continue;
+        bool named = false, known = false, counted = false;
+        for (auto ar = archives.begin(); ar != archives.end(); ++ar) {  // every archive of that name (base, update)
+        if (ar->name != s.archive) continue;
+        named = true;
         const auto mo = std::find_if(ar->models.begin(), ar->models.end(),
                                      [&](const ShadingModel& m) { return m.name == s.shading_model; });
-        if (mo == ar->models.end()) {
-            ++rep.no_model;  // a material naming a model the archive does not have
-            continue;
-        }
+        if (mo == ar->models.end()) continue;
+        known = true;
         if (mo->groups.empty()) continue;
-        ++rep.gs_shapes;
+        if (!counted) ++rep.gs_shapes;
+        counted = true;
         const auto bound = bind(s, mo->locations);
         if (bound.empty()) continue;
         std::vector<std::vector<Stream>> layouts{direct_layout(bound), converted_layout(bound)};
@@ -467,6 +500,8 @@ std::vector<gsprep::Row> derive_rows(const std::vector<Archive>& archives, const
                 rows.push_back(std::move(d.row));
             }
         }
+        }
+        if (named && !known) ++rep.no_model;  // a material naming a model its archive does not have
     }
     std::vector<gsprep::Row> parsed;  // serialize_rows order + dedupe
     (void)gsprep::parse_rows(gsprep::serialize_rows(rows), parsed);

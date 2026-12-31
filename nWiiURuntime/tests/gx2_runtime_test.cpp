@@ -1660,6 +1660,7 @@ void test_init_fetch_shader_matches_gs_rows_builder() {
         sets.push_back({all.begin() + 2, all.end()});           // 18 streams: two VTX clauses
         sets.push_back({{15, 0, 48, 0x813, 0x00010203, 3}, {5, 0, 64, 0x80D, 0x00010405, 3}});
         sets.push_back({{7, 2, 0xFFFF, 0x20B, 0x03020100, 1}});
+        sets.push_back({{3, 0, 8, 0x900 | 0x0D, 0x00010405, 3}, {4, 1, 0, 0xB00 | 0x05, 0x00040405, 2}});  // int+scaled
         sets.push_back({});
     }
     for (size_t k = 0; k < sets.size(); ++k) {

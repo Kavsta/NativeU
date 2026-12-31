@@ -384,7 +384,7 @@ void layouts() {
 }
 
 void ring_vertices() {
-    test::require(latte_gs_ring_vertices(gstest::gs_program()) == 3, "R0.x, R0.y, R0.w: triangles");
+    test::require(gr::gs_ring_vertices(gstest::gs_program()) == 3, "R0.x, R0.y, R0.w: triangles");
     // the fixture's three ring fetches sit at the program's VTX clause; rewrite their source lanes / GPRs
     const auto base = gstest::gs_program();
     size_t vtx = 0;
@@ -398,13 +398,27 @@ void ring_vertices() {
         auto p = base;
         gstest::put(p, vtx + 16, 0x9Fu << 8 | c1 << 24);
         gstest::put(p, vtx + 32, 0x9Fu << 8 | gpr2 << 16 | c2 << 24);
-        return latte_gs_ring_vertices(p);
+        return gr::gs_ring_vertices(p);
     };
     test::require(lanes(0, 0) == 1, "R0.x only: points");
     test::require(lanes(1, 0) == 2, "R0.x + R0.y: lines");
     test::require(lanes(0, 3) == 3, "R0.w: triangles");
     test::require(lanes(1, 0, 4) == 0, "a ring offset in another GPR: unknown");
-    test::require(latte_gs_ring_vertices(std::vector<uint8_t>(16, 0xFF)) == 0, "garbage: unknown");
+    {  // no R0.x read at all (only y and w): unknown
+        auto p = base;
+        gstest::put(p, vtx, 0x9Fu << 8 | 1u << 24);
+        gstest::put(p, vtx + 16, 0x9Fu << 8 | 1u << 24);
+        gstest::put(p, vtx + 32, 0x9Fu << 8 | 3u << 24);
+        test::require(gr::gs_ring_vertices(p) == 0, "no vertex-0 lane: unknown");
+    }
+    {  // a non-ring VFETCH (another resource) does not count
+        auto p = base;
+        gstest::put(p, vtx + 32, 0x80u << 8 | 3u << 24);
+        test::require(gr::gs_ring_vertices(p) == 2, "only ring fetches count");
+    }
+    test::require(gr::gs_ring_vertices(std::vector<uint8_t>(base.begin(), base.begin() + 16)) == 0,
+                  "truncated program: unknown");
+    test::require(gr::gs_ring_vertices(std::vector<uint8_t>(16, 0xFF)) == 0, "garbage: unknown");
 }
 
 void derive_one() {
@@ -498,6 +512,14 @@ void derive_all() {
     gr::Report pre;
     test::require(gr::derive_rows({a, other}, shapes, {"Plain"}, pre).empty() && pre.gs_shapes == 0,
                   "a model prefix narrows");
+    gr::Report pre2;
+    test::require(gr::derive_rows({a, other}, shapes, {"Gs"}, pre2).size() == 2 && pre2.gs_shapes == 3,
+                  "a matching prefix keeps the GS model");
+    // the same archive name twice (base + update): both are derived
+    auto a2 = archive("Arch", 0, pad8(gstest::gs_program(2)));
+    gr::Report twice;
+    test::require(gr::derive_rows({a, a2}, shapes, {}, twice).size() == 4 && twice.no_model == 1,
+                  "every archive of the material's name");
     std::vector<gp::Row> back;
     test::require(gp::parse_rows(gp::serialize_rows(rows), back).empty() && back == rows, "nwgs text round trip");
     // ring lanes unknown: the model's other groups decide, else the mesh primitive
@@ -505,7 +527,7 @@ void derive_all() {
     for (size_t at = 0; at + 16 <= gs.size(); at += 16)
         if (gs[at + 1] == 0x9F && (gs[at] & 0x1F) == 0) gs[at + 2] = 4;  // ring offsets via R4
     auto p = archive("Arch", 0, pad8(gs));
-    test::require(latte_gs_ring_vertices(p.groups.at(0).gs_program) == 0, "fixture: unknown ring lanes");
+    test::require(gr::gs_ring_vertices(p.groups.at(0).gs_program) == 0, "fixture: unknown ring lanes");
     gr::Report mesh;
     const auto mrows = gr::derive_rows({p}, shapes, {}, mesh, false);
     test::require(mesh.prim_from_mesh == 2 && !mrows.empty() && mrows[0].prim_verts == 1, "mesh points -> 1");
@@ -519,6 +541,24 @@ void derive_all() {
     const auto vrows = gr::derive_rows({q}, shapes, {}, vote, false);
     test::require(vote.prim_from_model == 2 && vote.prim_from_gs == 2 && vote.prim_from_mesh == 0, "model vote");
     for (const auto& r : vrows) test::require(r.prim_verts == 3, "voted prim 3");
+    // a 1-vs-1 tie between known lanes (3 and 1): the smaller wins
+    auto t = q;
+    auto pts = gstest::gs_program();
+    size_t vtx = 0;
+    for (size_t at = 0; at + 16 <= pts.size(); at += 16)
+        if (pts[at + 1] == 0x9F && (pts[at] & 0x1F) == 0 && vtx == 0) vtx = at;
+    gstest::put(pts, vtx + 16, 0x9Fu << 8);
+    gstest::put(pts, vtx + 32, 0x9Fu << 8);  // all lanes x: points
+    t.groups.push_back(gp::find_groups(make_bfsha(0, pad8(pts))).at(0));
+    t.groups.back().record = 0x300;
+    test::require(gr::gs_ring_vertices(t.groups.back().gs_program) == 1, "fixture: a points GS");
+    gr::assign_groups(t.models, t.groups);
+    gr::Report tie;
+    std::vector<std::string> tlog;
+    (void)gr::derive_rows({t}, shapes, {}, tie, false, &tlog);
+    bool unknown_got_1 = false;
+    for (const auto& l : tlog) unknown_got_1 = unknown_got_1 || l.find("gs@118 direct prim=1(model)") != std::string::npos;
+    test::require(tie.prim_from_model == 2 && unknown_got_1, "tie: the smaller input primitive");
 }
 
 }  // namespace
