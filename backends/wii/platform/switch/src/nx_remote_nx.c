@@ -37,6 +37,8 @@
 
 void nx_clocks_put_back(void);  // nx_clocks.c
 void nx_clocks_crash_put_back(void);  // (kirbysmooth) from a crash: the clock thread does it
+void nx_pads_stop(void);        // nx_pads.c (nxinput-1230): the Joy-Cons' assignment / hold type back
+void nx_pads_stop_quiet(void);  // the same without a log line (crash / abort / the last way out)
 
 static NxRemoteArgs args;
 static int remote, fresh_word, dry, plan = NX_EXIT_NONE, chord_on;
@@ -172,6 +174,7 @@ double nx_remote_mark_seconds(void) {
 // ---- the exit ----
 __attribute__((noreturn)) static void end_process(const char *why) {
   say("[exit] process ends (%s)", why);
+  nx_pads_stop_quiet();  // (nxinput-1230) the guard, a second stop, a hang: every way that ends here (once)
   atomic_store(&exit_done, 1);
   svcExitProcess();
   for (;;) svcSleepThread(1000000000ll);
@@ -198,6 +201,8 @@ static void do_exit(void) {
       nx_census_pictures(), (int)seconds_since(start_tick));
   record_folder("end", status, code, nx_remote_end_name(end_kind), end_detail);
   fsdevCommitDevice("sdmc");
+  if (end_kind == NX_END_CRASH || end_kind == NX_END_ABORT) nx_pads_stop_quiet();  // hid only: also after a crash
+  else nx_pads_stop();
   if (end_kind != NX_END_CRASH && end_kind != NX_END_ABORT) nx_clocks_put_back();  // A crashed thread may hold a lock it needs.
   say("[exit] way home: %s (plan %d, fresh word %d, kit %d, dry run %d)", plan_why, plan, fresh_word, args.kit, dry);
   fsdevCommitDevice("sdmc");
@@ -584,6 +589,7 @@ void __wrap___libnx_exit(int rc) {
     // An exit while another is under way (the console's own exit after the window closed): wait for it.
     for (;;) svcSleepThread(1000000000ll);
   }
+  nx_pads_stop();
   nx_clocks_put_back();  // exit_done not set yet: the guard still ends a remote run stuck here.
   fsdevCommitDevice("sdmc");
   end_process("the program ended: no return to the loader");
@@ -597,6 +603,7 @@ void __wrap_abort(void) {
   say("[crash] %s, picture %u", detail, nx_census_pictures());
   nx_clocks_crash_put_back();
   if (remote) nx_remote_leave(NX_END_ABORT, 134, detail);
+  nx_pads_stop_quiet();  // (nxinput-1230)
   __real_abort();
 }
 
@@ -619,6 +626,7 @@ void __libnx_exception_handler(ThreadExceptionDump *context) {
   }
   say("[crash] %s, picture %u", detail, nx_census_pictures());
   nx_clocks_crash_put_back();
+  nx_pads_stop_quiet();  // (nxinput-1230) not a remote run: nobody else puts the Joy-Cons back (no log: stdio's lock)
   if (remote) nx_remote_leave(NX_END_CRASH, 139, detail);
 }
 
@@ -630,5 +638,6 @@ void __wrap_diagAbortWithResult(Result rc) {
   say("[crash] %s, picture %u", detail, nx_census_pictures());
   nx_clocks_crash_put_back();
   if (remote) nx_remote_leave(NX_END_ABORT, 134, detail);
+  nx_pads_stop_quiet();  // (nxinput-1230)
   __real_diagAbortWithResult(rc);
 }
