@@ -347,6 +347,14 @@ base = "yoshi-fast"
 NWIIU_PCORE = "1"
 NWIIU_UNIFORM_DIRECT = "1"
 NWIIU_MTL_DRAW_DIRECT = "1"
+# macyoshi-speedimpl (12-31): long-session cache sizes (USER 12-30 90-min TV log). The display-list xfer memo (2 MB
+# default) was full from swap 7500 and refused 200-380 lists/f (fast 99 -> 55-65 %); 32 MB keeps the exact path
+# (up to +30 MB RAM). The shader translation memo (512 default) let the draw-packet shader slot fall from 97 % hits
+# to 0-50 % at swap 28800; 65536 + content-first (as WWHD ships) keeps it. box8 1-5 run: pictures identical,
+# live 0, no change in a 30 s run (the gain needs a long session).
+NWIIU_NX_DL_XFER_KB = "32768"
+NWIIU_TRANSLATION_CAP = "65536"
+NWIIU_SHADER_CONTENT_FIRST = "1"
 
 # macyoshi-1230 (NWIIU_PROFILE=yoshi-4k, macOS Metal; opt-in, default off): yoshi-direct + MetalFX spatial upscale of
 # the presented 1280x720 TV frame to 3x = 3840x2160 (a 4K TV gets 1:1 pixels; smaller drawables are scaled down by the
