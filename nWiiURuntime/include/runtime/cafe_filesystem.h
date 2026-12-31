@@ -241,8 +241,6 @@ private:
     std::map<uint32_t, std::string> current_directories_;
     std::set<uint32_t> commands_;
     std::map<uint32_t, uint32_t> command_priorities_;
-    // pushmo 12-31: FSSetUserData / FSGetUserData word per command block.
-    std::map<uint32_t, uint32_t> command_user_data_;
     std::map<uint32_t, int32_t> last_errors_;
     std::map<uint32_t, std::array<uint32_t, 3>> notifications_;
     std::map<uint32_t, File> files_;

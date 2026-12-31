@@ -702,15 +702,17 @@ void CafeCoreinit::register_extra_handlers(CafeRuntime& runtime) {
             return HleAction::return_to_lr;
         });
     // pushmo 12-31: FSTimeToCalendarTime(FSTime in r3:r4, OSCalendarTime* r5).
-    // FSTime counts microseconds since 2000-01-01 (Cemu: time / 1e6 seconds,
-    // remainder kept as usec), the same calendar as OSTicksToCalendarTime.
+    // FSTime counts microseconds since 1980-01-01 (Cemu coreinit_Time.cpp,
+    // FS_DAY_EPOCH_OFFSET; remainder kept as msec/usec), the same calendar
+    // as OSTicksToCalendarTime once moved to its 2000-01-01 epoch.
     runtime.register_handler(
         "coreinit", "FSTimeToCalendarTime",
         [calendar](CPUContext& cpu, GuestMemory&) {
             const int64_t us = static_cast<int64_t>((uint64_t{cpu.gpr[3]} << 32) | cpu.gpr[4]);
+            constexpr int64_t kDays1980To2000 = 7305;
             const int64_t seconds = floor_div(us, 1000000);
             const int64_t rem_us = us - seconds * 1000000;
-            calendar(cpu, seconds, static_cast<int32_t>(rem_us / 1000),
+            calendar(cpu, seconds - kDays1980To2000 * 86400, static_cast<int32_t>(rem_us / 1000),
                      static_cast<int32_t>(rem_us % 1000), cpu.gpr[5]);
             return HleAction::return_to_lr;
         });

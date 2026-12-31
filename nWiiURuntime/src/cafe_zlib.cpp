@@ -82,6 +82,10 @@ void CafeZlib::register_handlers(CafeRuntime& runtime) {
                 cpu.gpr[3] = static_cast<uint32_t>(Z_STREAM_ERROR);
                 return HleAction::return_to_lr;
             }
+            // Both ranges must be guest memory before any host buffer is sized
+            // from them (a garbage length faults here, not as a 4 GB allocation).
+            if (source_len != 0) memory_.validate_range(source, source_len, cpu.pc, MemoryAccess::read);
+            if (capacity != 0) memory_.validate_range(dest, capacity, cpu.pc, MemoryAccess::write);
             std::vector<uint8_t> in(source_len);
             if (source_len != 0) memory_.read_bytes(source, in, cpu.pc);
             std::vector<uint8_t> out(std::max<uint32_t>(capacity, 1));

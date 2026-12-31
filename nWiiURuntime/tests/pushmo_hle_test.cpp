@@ -180,7 +180,7 @@ void test_padscore_wpad() {
 
 void test_small_answers() {
     Rig rig({{"proc_ui", "ProcUIInForeground"}, {"gx2", "GX2GetSystemDRCMode"},
-             {"gx2", "GX2GetRetiredTimeStamp"}, {"gx2", "GX2PerfGetNumPasses"},
+             {"gx2", "GX2GetRetiredTimeStamp"}, {"gx2", "GX2Flush"}, {"gx2", "GX2PerfGetNumPasses"},
              {"gx2", "GX2PerfGetResultByFrame"}, {"coreinit", "UCWriteSysConfig"},
              {"coreinit", "UCDeleteSysConfig"}});
     rig.call("ProcUIInForeground");
@@ -188,9 +188,14 @@ void test_small_answers() {
     rig.call("GX2GetSystemDRCMode");
     test::require(rig.r3() == 1, "GX2GetSystemDRCMode: GX2_DRC_SINGLE");
     rig.call("GX2GetRetiredTimeStamp", {0xAAAAAAAA, 0xBBBBBBBB});
-    test::require(rig.r3() == 0 && rig.r4() == 0, "GX2GetRetiredTimeStamp: 0 before any retire (r3:r4)");
+    test::require(rig.r3() == 0 && rig.r4() == 0, "GX2GetRetiredTimeStamp: 0 before any submission (r3:r4)");
+    rig.call("GX2Flush");
+    rig.call("GX2Flush");
+    rig.call("GX2GetRetiredTimeStamp");
+    test::require(rig.r3() == 0 && rig.r4() == 2,
+                  "GX2GetRetiredTimeStamp: outstanding work retires (2 flushes -> 2 in the low word r4)");
     rig.call("GX2PerfGetNumPasses", {0x1234});
-    test::require(rig.r3() == 0, "GX2Perf: no passes");
+    test::require(rig.r3() == 1, "GX2Perf: one pass (a per-pass draw loop still draws)");
     rig.wr(kData + 0x400, 0xCAFEBABE);
     rig.call("GX2PerfGetResultByFrame", {0x1234, 0, kData + 0x400});
     test::require(rig.r3() == 0 && rig.rd(kData + 0x400) == 0xCAFEBABE, "GX2Perf: no result, nothing written");
@@ -225,6 +230,25 @@ void test_ghs_ftrylock() {
     test::require(stop.category == StopCategory::guest_fault, "an out-of-range file index faults");
 }
 
+void test_ghs_ftrylock_contended() {
+    constexpr uint32_t sem = kData + 0x100;
+    Rig rig({{"coreinit", "OSInitSemaphore"}, {"coreinit", "OSWaitSemaphore"},
+             {"coreinit", "__ghs_ftrylock_file"}});
+    rig.call("OSInitSemaphore", {sem, 0});
+    const uint32_t holder = rig.peer("__ghs_ftrylock_file", {0});
+    rig.arm_main("OSWaitSemaphore", {sem});
+    rig.machine->run(1, 1);  // main parks on the empty semaphore
+    rig.machine->wake_thread(holder);
+    for (int i = 0; i < 4; ++i) rig.machine->run(1, 1);
+    test::require(rig.machine->context(holder).gpr[3] == 0, "another thread takes the free lock (0)");
+    const uint32_t other = rig.peer("__ghs_ftrylock_file", {3});
+    rig.machine->wake_thread(other);
+    for (int i = 0; i < 4; ++i) rig.machine->run(1, 1);
+    test::require(rig.machine->context(other).gpr[3] != 0,
+                  "ftrylock while another thread holds it: non-zero, no wait");
+    test::require(rig.state_of(other) != abi::kThreadWaiting, "the contender did not block");
+}
+
 void test_fs_user_data_free_space_calendar() {
     Dirs dirs;
     Rig rig({{"coreinit", "FSInit"}, {"coreinit", "FSAddClient"}, {"coreinit", "FSInitCmdBlock"},
@@ -242,6 +266,8 @@ void test_fs_user_data_free_space_calendar() {
     rig.call("FSSetUserData", {other, 0x0BADF00D});
     rig.call("FSGetUserData", {block});
     test::require(rig.r3() == 0x12345678, "FSGetUserData returns what FSSetUserData stored");
+    test::require(rig.rd(block + 0xA7C) == 0x12345678,
+                  "the word lives in the guest command block (guest memory: savestates keep it)");
     rig.call("FSGetUserData", {other});
     test::require(rig.r3() == 0x0BADF00D, "user data is per command block");
     rig.call("FSInitCmdBlock", {block});
@@ -258,8 +284,8 @@ void test_fs_user_data_free_space_calendar() {
     rig.call("FSGetFreeSpaceSize", {client, block, path, 0, 0});
     test::require(static_cast<int32_t>(rig.r3()) < 0, "FSGetFreeSpaceSize without an output fails");
 
-    // 2024-02-29 12:34:56.500250 in microseconds since 2000-01-01.
-    const uint64_t us = (8825ull * 86400 + 12 * 3600 + 34 * 60 + 56) * 1000000ull + 500250;
+    // 2024-02-29 12:34:56.500250 in microseconds since 1980-01-01 (7305 days to 2000).
+    const uint64_t us = ((7305ull + 8825ull) * 86400 + 12 * 3600 + 34 * 60 + 56) * 1000000ull + 500250;
     rig.call("FSTimeToCalendarTime", {static_cast<uint32_t>(us >> 32), static_cast<uint32_t>(us), out});
     test::require(rig.rd(out + 0x00) == 56 && rig.rd(out + 0x04) == 34 && rig.rd(out + 0x08) == 12 &&
                       rig.rd(out + 0x0C) == 29 && rig.rd(out + 0x10) == 1 && rig.rd(out + 0x14) == 2024 &&
@@ -267,8 +293,9 @@ void test_fs_user_data_free_space_calendar() {
                       rig.rd(out + 0x24) == 250,
                   "FSTimeToCalendarTime: microseconds since 2000 -> calendar incl. msec/usec");
     rig.call("FSTimeToCalendarTime", {0, 0, out});
-    test::require(rig.rd(out + 0x14) == 2000 && rig.rd(out + 0x0C) == 1 && rig.rd(out + 0x18) == 6,
-                  "FSTime 0 is Saturday 2000-01-01");
+    test::require(rig.rd(out + 0x14) == 1980 && rig.rd(out + 0x10) == 0 && rig.rd(out + 0x0C) == 1 &&
+                      rig.rd(out + 0x18) == 2 && rig.rd(out + 0x1C) == 0,
+                  "FSTime 0 is Tuesday 1980-01-01");
 }
 
 void test_zlib_one_shot() {
@@ -305,6 +332,7 @@ int main() {
     test_small_answers();
     test_default_heap_allocator();
     test_ghs_ftrylock();
+    test_ghs_ftrylock_contended();
     test_fs_user_data_free_space_calendar();
     test_zlib_one_shot();
     std::puts("pushmo_hle_test ok");

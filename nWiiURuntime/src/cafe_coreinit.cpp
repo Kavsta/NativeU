@@ -5290,6 +5290,14 @@ runtime.register_handler(
             const uint32_t heap = memory.read32(cpu.gpr[3] + 4, cpu.pc);
             const int32_t align = static_cast<int32_t>(
                 memory.read32(cpu.gpr[3] + 8, cpu.pc));
+            // pushmo 12-31: the default-heap allocator goes through the
+            // (possibly title-replaced) default heap, like MEMAllocFromDefaultHeapEx.
+            if (heap == image_.mem2_heap_base && default_heap_hook(default_alloc_slot_) != 0) {
+                return allocate_default_heap(cpu, cpu.gpr[4], align,
+                                             [](CPUContext& caller, uint32_t address) {
+                                                 caller.gpr[3] = address;
+                                             });
+            }
             cpu.gpr[3] = allocate_expanded(heap, cpu.gpr[4], align, cpu.pc);
             return HleAction::return_to_lr;
         });
@@ -5298,6 +5306,13 @@ runtime.register_handler(
         [this](CPUContext& cpu, GuestMemory& memory) {
             const uint32_t heap = memory.read32(cpu.gpr[3] + 4, cpu.pc);
             if (cpu.gpr[4] != 0) {
+                const uint32_t free_hook = default_heap_hook(default_free_slot_);
+                if (heap == image_.mem2_heap_base && free_hook != 0 && machine_ != nullptr) {
+                    cpu.pc = cpu.lr;
+                    machine_->call_module_entry(cpu, free_hook, cpu.gpr[4], 0,
+                                                [](CPUContext&, uint32_t) {});
+                    return machine_->resume_or_reschedule();
+                }
                 free_expanded(heap, cpu.gpr[4], cpu.pc);
             }
             return HleAction::return_to_lr;

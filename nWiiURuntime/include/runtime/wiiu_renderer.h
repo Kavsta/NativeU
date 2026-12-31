@@ -826,7 +826,10 @@ public:
                 }
             }
             input_controls_.handle(event, menu_controls_);
-            if (!gamepad_display_.handle(event)) {
+            // NWIIU_DRC_TV_TOUCH turns the TV picture into the touch area; a click on
+            // the Mute button stays the Mute button (it sits on top of the picture).
+            const bool audio_first = gamepad_display_.tv_touch() && over_audio_button(event);
+            if (audio_first || !gamepad_display_.handle(event)) {
                 handle_audio_button(event);
             }
         }
@@ -862,6 +865,20 @@ private:
                          unsigned(muted), SDL_GetAudioStreamGain(audio_));
         }
         return true;
+    }
+
+    bool over_audio_button(const SDL_Event& event) {
+#ifdef NWIIU_PLATFORM_SWITCH
+        (void)event;
+        return false;
+#endif
+        if (menu_controls_.attached()) return false;
+        if ((event.type != SDL_EVENT_MOUSE_BUTTON_DOWN && event.type != SDL_EVENT_MOUSE_BUTTON_UP) ||
+            event.button.button != SDL_BUTTON_LEFT ||
+            event.button.windowID != SDL_GetWindowID(window_)) return false;
+        const SDL_FRect rect = audio_button_rect();
+        const SDL_FPoint point{event.button.x, event.button.y};
+        return SDL_PointInRectFloat(&point, &rect);
     }
 
     void handle_audio_button(const SDL_Event& event) {

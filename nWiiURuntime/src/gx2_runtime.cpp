@@ -5378,9 +5378,16 @@ runtime.register_handler(
             cpu.gpr[4] = static_cast<uint32_t>(state_.submitted_timestamp);
             return HleAction::return_to_lr;
         });
-    // pushmo 12-31: GX2GetRetiredTimeStamp() -> u64 in r3:r4, as the submitted one.
+    // pushmo 12-31: GX2GetRetiredTimeStamp() -> u64 in r3:r4. A guest polling it
+    // (retired >= t before reusing a buffer) must see progress: when work is
+    // outstanding, wait for it like GX2WaitTimeStamp and retire everything
+    // submitted (one fence per new submission, later polls are free).
     runtime.register_handler(
         "gx2", "GX2GetRetiredTimeStamp", [this](CPUContext& cpu, GuestMemory&) {
+            if (state_.retired_timestamp < state_.submitted_timestamp) {
+                live_frame_fence(rthread::kFenceDrawDone, false);
+                state_.retired_timestamp = state_.submitted_timestamp;
+            }
             cpu.gpr[3] = static_cast<uint32_t>(state_.retired_timestamp >> 32);
             cpu.gpr[4] = static_cast<uint32_t>(state_.retired_timestamp);
             return HleAction::return_to_lr;
@@ -8503,12 +8510,18 @@ runtime.register_handler(
             });
     }
     // pushmo 12-31: the GX2Perf performance-counter API (debug/profiling only). No counters
-    // exist here: every call returns 0 (FALSE / no passes / no result) and writes nothing.
+    // exist here: one pass (a title drawing inside a per-pass loop still draws once);
+    // every other call returns 0 (FALSE / no result) and writes nothing.
+    runtime.register_handler(
+        "gx2", "GX2PerfGetNumPasses", [](CPUContext& cpu, GuestMemory&) {
+            cpu.gpr[3] = 1;
+            return HleAction::return_to_lr;
+        });
     for (const char* symbol :
          {"GX2PerfInit", "GX2PerfFree", "GX2PerfFrameStart", "GX2PerfFrameEnd",
           "GX2PerfPassStart", "GX2PerfPassEnd", "GX2PerfTagStart", "GX2PerfTagEnd",
           "GX2PerfTagEnable", "GX2PerfMetricEnable", "GX2PerfMetricsClear",
-          "GX2PerfSetCollectionMethod", "GX2PerfGetNumPasses",
+          "GX2PerfSetCollectionMethod",
           "GX2PerfGetResultByFrame", "GX2PerfGetResultByTagId"}) {
         runtime.register_handler(
             "gx2", symbol,

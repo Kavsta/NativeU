@@ -79,6 +79,10 @@ void movie_patch(F& file, GuestMemory& memory, uint64_t position, uint32_t dest,
                           file.movie_tail.data() + (lo - file.movie_tail_off), static_cast<size_t>(hi - lo), pc,
                           fsbulk::on());
 }
+// FSCmdBlock is 0xA80 opaque bytes (the SDK zeroes it in FSInitCmdBlock; titles
+// only reach it through the FS API). The runtime keeps FSSetUserData's word in
+// its last word.
+constexpr uint32_t kCmdBlockUserData = 0xA7C;
 constexpr int32_t kStatusOk = 0;
 constexpr int32_t kStatusEnd = -2;
 constexpr int32_t kStatusAlreadyOpen = -4;
@@ -1678,21 +1682,27 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
             commands_.insert(cpu.gpr[3]);
             command_priorities_[cpu.gpr[3]] = 16;
         }
-        command_user_data_.erase(cpu.gpr[3]);
+        if (cpu.gpr[3] != 0) {
+            abi::write_u32(memory_, cpu.gpr[3], kCmdBlockUserData, 0, cpu.pc);
+        }
         return kStatusOk;
     });
     // pushmo 12-31: FSSetUserData(block, data) / FSGetUserData(block): one
-    // guest word kept per command block (0 until set). Not FS commands: no
-    // client, no status; FSInitCmdBlock clears it.
+    // word stored inside the guest command block (so it lives in guest memory
+    // and savestates), 0 after FSInitCmdBlock. Not FS commands: no client, no
+    // status.
     runtime.register_handler(
         "coreinit", "FSSetUserData", [this](CPUContext& cpu, GuestMemory&) {
-            if (cpu.gpr[3] != 0) command_user_data_[cpu.gpr[3]] = cpu.gpr[4];
+            if (cpu.gpr[3] != 0) {
+                abi::write_u32(memory_, cpu.gpr[3], kCmdBlockUserData, cpu.gpr[4], cpu.pc);
+            }
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
         "coreinit", "FSGetUserData", [this](CPUContext& cpu, GuestMemory&) {
-            const auto found = command_user_data_.find(cpu.gpr[3]);
-            cpu.gpr[3] = found == command_user_data_.end() ? 0 : found->second;
+            cpu.gpr[3] = cpu.gpr[3] == 0
+                             ? 0
+                             : abi::read_u32(memory_, cpu.gpr[3], kCmdBlockUserData, cpu.pc);
             return HleAction::return_to_lr;
         });
     // pushmo 12-31: FSGetFreeSpaceSize(client, block, path, u64* out, mask):
