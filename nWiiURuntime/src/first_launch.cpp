@@ -2,6 +2,8 @@
 #include "runtime/fs_replace.h"
 
 #include "runtime/compile_progress.h"
+#include "runtime/gs_prep.h"
+#include "runtime/gx2_gs_emu.h"
 #include "runtime/wua_vfs.h"
 
 #include <algorithm>
@@ -55,6 +57,13 @@ std::string marker(std::string_view stamp, const std::filesystem::path& list,
             std::snprintf(buf, sizeof buf, " tr=%016llx", static_cast<unsigned long long>(file_fnv(tr)));
             out.insert(out.size() - 1, buf);  // before the closing newline
         }
+    }
+    // macyoshi-gs2 NWIIU_GS_EMU: the scan also prepares the GS emulation's stages and kernels (gs_prep.h), from the
+    // list's GS rows: turning the word on, or new rows, rescans once. Word off: the marker is unchanged.
+    if (gsemu::enabled()) {
+        std::snprintf(buf, sizeof buf, " gs=%016llx",
+                      static_cast<unsigned long long>(file_fnv(gsprep::rows_path(list)) ^ 0x6753325052455031ull));
+        out.insert(out.size() - 1, buf);
     }
     return out;
 }
@@ -122,6 +131,24 @@ Outcome run(const Request& req) {
     if (o.report.interrupted) {
         o.why = "interrupted";
         return o;
+    }
+    if (gsemu::enabled()) {  // macyoshi-gs2: GS pass-through stages, their PS, the rows' kernels (gs_prep.h)
+        const uint64_t g0 = progress::now_ms();
+        gsprep::Input gin;
+        gin.groups = gsprep::collect_groups(opt, o.gs);
+        const size_t files = o.gs.files, skipped = o.gs.groups_skipped;
+        gin.rows = gsprep::launch_rows(req.list, req.cache_dir);
+        shcache::ShaderDiskCache disk(req.cache_dir);
+        gin.disk = &disk;
+        gin.stamp = req.stamp.empty() ? shcache::build_stamp() : req.stamp;
+        gin.stages = req.stages;
+        gin.catalog = o.catalog.get();
+        o.gs = gsprep::prepare(gin);
+        o.gs.files = files;
+        o.gs.groups_skipped = skipped;
+        o.gs_ran = true;
+        std::fprintf(stderr, "%s ms=%llu\n", o.gs.line().c_str(),
+                     static_cast<unsigned long long>(progress::now_ms() - g0));
     }
     if (req.defer_marker) {
         o.marker_pending = want;

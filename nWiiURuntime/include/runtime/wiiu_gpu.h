@@ -2540,6 +2540,20 @@ public:
         return it->second;
     }
 
+    // macyoshi-gs2 (gs_prep.h): a GS expand kernel's compute pipeline made behind the start card, on the device
+    // its draws run on (own_queue = NWIIU_GS_EMU=1's own queue), so the first GS draw finds it in the cache.
+    bool prewarm_so_pipeline(uint64_t key, const std::vector<uint32_t>& spirv, bool own_queue) {
+        try {
+            if (so_main_.device == nullptr) so_main_.device = device_;
+            SoRes& r = own_queue ? so_own_res() : so_main_;
+            return so_pipeline_on(r.device, r.pipelines, key, spirv) != nullptr;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "GS-PREP compute pipeline %016llx failed: %s\n", static_cast<unsigned long long>(key),
+                         e.what());
+            return false;
+        }
+    }
+
     // yoshidraw NWIIU_SO_BATCH (so_batch.h): the queued stream-out jobs in ONE
     // command buffer with ONE fence wait. Each job's inputs go to its own
     // pooled storage buffer (SDL storage bindings have no offset); all jobs

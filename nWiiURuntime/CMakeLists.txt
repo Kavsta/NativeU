@@ -35,7 +35,7 @@ add_library(nwiiu_runtime STATIC ${lzma920_sources} src/cafe_lzma.cpp src/memory
                                   src/shader_cache.cpp src/zcache.cpp src/nxpak.cpp src/content_pack.cpp src/pipeline_list.cpp src/lz.cpp
                                   src/shader_optimizer.cpp
                                   src/pm4_shader.cpp src/nw4f_bfsha.cpp src/gfac.cpp src/gfd.cpp src/sharc.cpp
-                                  src/shader_scan.cpp src/msl_convert.cpp src/msl_shgen.cpp src/title_config.cpp src/first_launch.cpp src/pretranslate.cpp
+                                  src/shader_scan.cpp src/msl_convert.cpp src/msl_shgen.cpp src/title_config.cpp src/first_launch.cpp src/gs_prep.cpp src/pretranslate.cpp
                                   src/cemu_entries.cpp
                                   src/metalfx_upscale.cpp src/card_text.cpp
                                   src/gpu_time_metal.cpp src/mtl_draw_direct_metal.cpp src/so_cpu.cpp src/latte_so_gather.cpp src/draw_cull.cpp
@@ -1748,6 +1748,11 @@ add_executable(gx2_gs_emu_test tests/gx2_gs_emu_test.cpp)
 target_link_libraries(gx2_gs_emu_test PRIVATE nwiiu_runtime)
 target_include_directories(gx2_gs_emu_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME gx2_gs_emu_test COMMAND gx2_gs_emu_test)
+# macyoshi-gs2: GS emulation shaders prepared behind the start card (runtime/gs_prep.h)
+add_executable(gs_prep_test tests/gs_prep_test.cpp)
+target_link_libraries(gs_prep_test PRIVATE nwiiu_runtime)
+target_include_directories(gs_prep_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME gs_prep_test COMMAND gs_prep_test)
 add_executable(so_gpu_test tests/so_gpu_test.cpp)
 target_link_libraries(so_gpu_test PRIVATE nwiiu_runtime)
 target_include_directories(so_gpu_test PRIVATE ../nWiiUAnalyzer/tests)
