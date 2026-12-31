@@ -204,7 +204,8 @@ std::atomic<uint64_t> g_loop_deadline{0};
 std::once_flag g_ticker_once;
 // Held by the ticker across its load of g_running and the store to that Cpu, and by every free of a fiber (whose
 // Cpu g_running may have pointed at): no store into a freed ThreadFiber.
-std::mutex g_tick_mutex;
+// Never destroyed: the detached ticker may still take it during static destruction.
+std::mutex& g_tick_mutex = *new std::mutex;
 void start_ticker() {
     std::call_once(g_ticker_once, [] {
         const double us = word_num("NWIIU_SWHD_TICK_US", 200);
