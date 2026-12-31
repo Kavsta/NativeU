@@ -40,6 +40,7 @@
 #include "runtime/gx2_prep_draw.h"
 #include "runtime/gx2_prep_index_hash.h"
 #include "runtime/gx2_depth_array.h"
+#include "runtime/gx2_null_color.h"
 #include "runtime/gx2_poly_offset.h"
 #include "runtime/gx2_format.h"
 #include "runtime/gx2_rgba32f.h"
@@ -1167,8 +1168,30 @@ private:
             const auto slice = dw(0x78);
             if (slice < layers && (dim == 2u || gx2_cube_faces(layers))) value.color_slice = slice + 1;
         }
+        // asa-mac-popup2 (gx2_null_color.h): a colour buffer with no memory is no target; one fixed key for all
+        if (nullcb::is_null(value.image, value.width, value.height, value.format)) [[unlikely]]
+            return null_color_surface(descriptor, value);
         return value;
     }
+    // The surface of a null colour buffer (gx2_null_color.h) + the NULL-CB line (new words: up to 32 lines; and
+    // every 4096th read). Any thread; the counters only steer the log.
+    Surface null_color_surface(uint32_t descriptor, const Surface& seen) const {
+        const uint64_t nth = null_color_reads_.fetch_add(1, std::memory_order_relaxed) + 1;
+        const uint64_t sig = nullcb::signature(descriptor, seen.image, seen.width, seen.height, seen.format);
+        const bool fresh = null_color_last_.exchange(sig, std::memory_order_relaxed) != sig;
+        if (nullcb::log_this(nth, fresh,
+                             fresh ? null_color_lines_.fetch_add(1, std::memory_order_relaxed) : 0)) {
+            std::fprintf(stderr,
+                         "NULL-CB n=%llu desc=%08X image=%08X %ux%u fmt=%X swap=%llu: no colour target (depth only)\n",
+                         static_cast<unsigned long long>(nth), descriptor, seen.image, seen.width, seen.height,
+                         seen.format, static_cast<unsigned long long>(swap_count_));
+        }
+        Surface value;
+        value.width = nullcb::kWidth, value.height = nullcb::kHeight, value.format = nullcb::kFormat;
+        return value;
+    }
+    static bool is_null_surface(const Surface& value) { return value.image == 0; }
+    mutable std::atomic<uint64_t> null_color_reads_{0}, null_color_last_{0}, null_color_lines_{0};
     using TargetKey = Gx2RtKey;
     using TextureKey = std::pair<TargetKey, uint32_t>;
 
@@ -8386,6 +8409,8 @@ private:
         };
         const TargetKey output_key =
             target_key(color_surface(state.color_buffers[0].args[0]));
+        // asa-mac-popup2 (gx2_null_color.h): colour buffer 0 has no memory -> no colour slot 0 (depth only)
+        const bool cb0_null = std::get<0>(output_key) == 0;
         // pmfix: this draw's depth attachment and active colour set, decided
         // BEFORE the samplers resolve (F1 sample_outputs_, F2 cur_depth_image_).
         cur_depth_image_ = 0;
@@ -8411,7 +8436,8 @@ private:
             for (size_t i = 0; i < state.color_buffers.size() && i < kMrtMaxTargets;
                  ++i) {
                 if (state.color_buffers[i].valid &&
-                    state.color_buffers[i].args[0] != 0) {
+                    state.color_buffers[i].args[0] != 0 &&
+                    !(i == 0 ? cb0_null : is_null_surface(color_surface(state.color_buffers[i].args[0])))) {
                     bound |= static_cast<uint8_t>(1u << i);
                 }
             }
@@ -8850,7 +8876,7 @@ private:
         if (!pending_clears_.contains(software_target)) resolve_rgba8_view(output_key);
         auto& output =
             gpu_target(state.color_buffers[0].args[0], software_target);
-        if (color_writes && (!mrt_active_on_ || (mrt_plan.active & 1u) != 0)) {
+        if (color_writes && !cb0_null && (!mrt_active_on_ || (mrt_plan.active & 1u) != 0)) {
             mark_color_write(output_key, state.color_buffers[0].args[0]);
             note_gpu_write(color_surface(state.color_buffers[0].args[0]).image, state);
         }
@@ -8887,7 +8913,7 @@ private:
         } else if (rt_formats_on_ && color_writes) {
             for (size_t i = 1; i < state.color_buffers.size(); ++i) {
                 const auto& buffer = state.color_buffers[i];
-                if (!buffer.valid || buffer.args[0] == 0) {
+                if (!buffer.valid || buffer.args[0] == 0 || is_null_surface(color_surface(buffer.args[0]))) {
                     continue;
                 }
                 mrt_targets.push_back(gpu_target_unseeded(buffer.args[0]));
@@ -8898,10 +8924,11 @@ private:
         // the depth buffer's size (colour placeholder, MRT slots dropped);
         // `pass_output` replaces `output` as the pass target from here on.
         WiiUGpu::Texture pass_output = output;
-        if (mrt_active_on_ && raster_on_ && gpu_->depth_supported() &&
-            state.depth_buffer_address != 0 && depth_only_pass_enabled()) {
+        // asa-mac-popup2: a null colour buffer 0 (gx2_null_color.h) takes this path with or without the word
+        if (raster_on_ && gpu_->depth_supported() && state.depth_buffer_address != 0 &&
+            (cb0_null || (mrt_active_on_ && depth_only_pass_enabled()))) {
             const auto ds = depth_view_surface(state.depth_buffer_address);
-            if (depth_only_pass_resize(true, mrt_plan.active, ds.image != 0, output.width,
+            if (depth_only_pass_resize(true, mrt_active_on_ ? mrt_plan.active : uint8_t{0}, ds.image != 0, output.width,
                                        output.height, ds.width, ds.height)) {
                 pass_output = depth_only_placeholder(ds.width, ds.height, output.format);
                 mrt_targets.clear();

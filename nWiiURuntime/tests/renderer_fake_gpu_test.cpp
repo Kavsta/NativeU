@@ -101,14 +101,14 @@ namespace {
 constexpr uint32_t kReturn = 0x02000000, kData = 0x10000000, kList = 0x30000000, kStack = 0x40000000;
 enum : uint32_t {
     Begin, End, Call, DrawIndexed, VShader, PShader, FShader, Attrib, PTexture, Sampler, ColorBuffer, Masks,
-    Swap, DrawDone, Invalidate, VBlock, CopyScan, SetTv, VRegs, PRegs, kCount
+    Swap, DrawDone, Invalidate, VBlock, CopyScan, SetTv, VRegs, PRegs, DepthBuf, kCount
 };
 constexpr std::array<const char*, kCount> kNames{
     "GX2BeginDisplayListEx", "GX2EndDisplayList", "GX2CallDisplayList", "GX2DrawIndexedEx",
     "GX2SetVertexShader", "GX2SetPixelShader", "GX2SetFetchShader", "GX2SetAttribBuffer", "GX2SetPixelTexture",
     "GX2SetPixelSampler", "GX2SetColorBuffer", "GX2SetTargetChannelMasks", "GX2SwapScanBuffers", "GX2DrawDone",
     "GX2Invalidate", "GX2SetVertexUniformBlock", "GX2CopyColorBufferToScanBuffer", "GX2SetTVBuffer",
-    "GX2SetVertexUniformReg", "GX2SetPixelUniformReg"};
+    "GX2SetVertexUniformReg", "GX2SetPixelUniformReg", "GX2SetDepthBuffer"};
 
 // ---- synthetic Latte programs (little-endian words, as latte_shader_test builds them) ----
 void put_word(std::vector<uint8_t>& b, size_t o, uint32_t v) {
@@ -201,6 +201,9 @@ constexpr uint32_t kColor = kData + 0x1000, kTexA = kData + 0x1200, kTexB = kDat
 constexpr uint32_t kSamp = kData + 0x1600;
 // asa-popup-1231 NWIIU_RFG_BADCB=1: colour buffers no SDL texture can have (0x64, 20000x16), each drawn once
 constexpr uint32_t kBadEmpty = kData + 0x1800, kBadHuge = kData + 0x1900;
+// asa-mac-popup2-1231 (gx2_null_color.h), same word: ASA's null colour buffer (no image; 64x64 and fmt 1.0f, then
+// 0x0 and fmt 0.36f the next frame) drawn next to a 48x48 depth buffer
+constexpr uint32_t kBadNull = kData + 0x1A00, kDepth = kData + 0x1B00;
 bool rfg_badcb() { return std::getenv("NWIIU_RFG_BADCB") != nullptr; }
 constexpr uint32_t kVb0 = kData + 0x10000, kVb1 = kData + 0x11000;  // own pages (generations are per 4 KiB)
 constexpr uint32_t kIb0 = kData + 0x12000, kIb1 = kData + 0x13000;
@@ -247,6 +250,10 @@ struct Scenario {
         if (rfg_badcb()) {
             surface(kBadEmpty, 0, 64, kImg + 0x8000, 2);
             surface(kBadHuge, 20000, 16, kImg + 0x8000, 2);
+            surface(kBadNull, 64, 64, 0, 2);
+            m.write32(kBadNull + 0x14, 0x3F800000u, 0);
+            surface(kDepth, 48, 48, kImg + 0x10000, 4);
+            m.write32(kDepth + 0x14, 0x011, 0);  // D24_S8
         }
         for (uint32_t i = 0; i < 16; ++i) m.write32(kSamp + i * 4, 0, 0);
         vertices(kVb0, 1);
@@ -390,6 +397,16 @@ struct Scenario {
             }
             if (rfg_badcb() && (f == 60 || f == 61)) {  // asa-popup-1231: one draw into an impossible target
                 issue(ColorBuffer, {f == 60 ? kBadEmpty : kBadHuge, 0});
+                issue(Call, {list_a, size_a});
+                issue(ColorBuffer, {kColor, 0});
+            }
+            if (rfg_badcb() && (f == 62 || f == 63)) {  // asa-mac-popup2: the null colour buffer + a depth buffer
+                if (f == 63) {  // the title's words move under the bound struct (ASA: 0x0, fmt 0.36f)
+                    image.memory.write32(kBadNull + 0x04, 0, 0), image.memory.write32(kBadNull + 0x08, 0, 0);
+                    image.memory.write32(kBadNull + 0x14, 0x3EB7FFA1u, 0);
+                }
+                issue(DepthBuf, {kDepth});
+                issue(ColorBuffer, {kBadNull, 0});
                 issue(Call, {list_a, size_a});
                 issue(ColorBuffer, {kColor, 0});
             }
@@ -822,12 +839,21 @@ int main(int argc, char** argv) {
             const Run bad = run_mode(argv[0], dir, nullptr, nullptr,
                                      {{"NWIIU_RENDER_THREAD", thread}, {"NWIIU_RFG_BADCB", "1"}}, t);
             test::require(ref.err.find("RENDER-SKIP") == std::string::npos, t + ": no skip without the bad buffers");
-            test::require(bad.draws == ref.draws && bad.digest == ref.digest && bad.draws > 0,
-                          t + ": the same draws as without the bad buffers (only theirs skipped)");
-            test::require(bad.err.find("RENDER-SKIP event=") != std::string::npos &&
-                              bad.err.find("SDL GX2 color target 0x64 fmt=1A") != std::string::npos &&
-                              bad.err.find("empty surface") != std::string::npos,
-                          t + ": the empty target is named");
+            // asa-mac-popup2 (gx2_null_color.h): the 0x64 buffer and the image-0 buffer are null colour buffers now:
+            // their 3 draws run (depth only, no colour target), only the 20000x16 one is skipped
+            test::require(bad.draws == ref.draws + 3 && ref.draws > 0,
+                          t + ": the null colour buffers' 3 draws run, the oversized one's is skipped");
+            test::require(bad.err.find("NULL-CB n=1 desc=10001800 image=10028000 0x64 fmt=1A") != std::string::npos &&
+                              bad.err.find("desc=10001A00 image=00000000 64x64 fmt=3F800000") != std::string::npos &&
+                              bad.err.find("desc=10001A00 image=00000000 0x0 fmt=3EB7FFA1") != std::string::npos,
+                          t + ": every null colour buffer is named once it is first read");
+            test::require(bad.err.find("SDL GX2 color target 0x") == std::string::npos &&
+                              bad.err.find("color target 64x64") == std::string::npos &&
+                              bad.err.find("RT-FORMAT unknown") == std::string::npos,
+                          t + ": no target is built from a null colour buffer's words");
+            test::require((" " + bad.widths + " ").find(" 48 ") != std::string::npos &&
+                              (" " + ref.widths + " ").find(" 48 ") == std::string::npos,
+                          t + ": the null buffer's draws run at the depth buffer's size (48)");
             test::require(bad.err.find("SDL GX2 color target 20000x16 fmt=1A") != std::string::npos &&
                               bad.err.find("larger than the renderer's textures") != std::string::npos,
                           t + ": the oversized target is named");

@@ -1040,6 +1040,10 @@ add_executable(render_guard_test tests/render_guard_test.cpp)  # asa-popup-1231
 target_link_libraries(render_guard_test PRIVATE nwiiu_runtime)
 target_include_directories(render_guard_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME render_guard_test COMMAND render_guard_test)
+add_executable(gx2_null_color_test tests/gx2_null_color_test.cpp)  # asa-mac-popup2-1231
+target_link_libraries(gx2_null_color_test PRIVATE nwiiu_runtime)
+target_include_directories(gx2_null_color_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME gx2_null_color_test COMMAND gx2_null_color_test)
 add_executable(gx2_mrt_test tests/gx2_mrt_test.cpp)
 target_link_libraries(gx2_mrt_test PRIVATE nwiiu_runtime)
 target_include_directories(gx2_mrt_test PRIVATE ../nWiiUAnalyzer/tests)
