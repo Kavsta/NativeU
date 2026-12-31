@@ -1533,6 +1533,14 @@ static void fifo_reset(void) {
   burst_used = 0;
   stream_used = 0;
   if (threaded > 0) {
+    // A cut the commands thread hasn't reached yet must not move: the command cut short
+    // there would run on into the fresh commands. It is microseconds behind at most; a
+    // thread held up longer (a picture held for its field) gets some 20 ms, then the new cut.
+    uint64_t earlier = atomic_load_explicit(&ring_cut, memory_order_relaxed), waited = 0;
+    while (atomic_load_explicit(&ring_parsed, memory_order_acquire) < earlier && waited++ < 400) {
+      wake_idle();
+      wait_briefly();
+    }
     atomic_store_explicit(&ring_cut, atomic_load_explicit(&ring_written, memory_order_relaxed), memory_order_release);
     wake_idle();
   }

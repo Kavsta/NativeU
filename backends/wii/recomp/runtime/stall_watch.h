@@ -1,9 +1,10 @@
-// Notices pictures stopping: a game that has shown pictures and then shows none for a
+// Notices pictures stopping (from the game's thread: a game thread stuck itself waiting on
+// the commands thread never reaches the check, so that freeze goes unreported): a game that has shown pictures and then shows none for a
 // while. The once-a-second check then lists what each thread waits on (debug.c), so a
 // player's log of a frozen picture says where it froze. Plain C, no state of its own.
 #pragma once
 
-enum { STALL_SECONDS = 10, STALL_REPORTS_AT_MOST = 2 };
+enum { STALL_SECONDS = 10, STALL_REPORTS_AT_MOST = 4 };
 
 typedef struct {
   unsigned last_count;  // The picture count at the last check.

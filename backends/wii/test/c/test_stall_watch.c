@@ -20,8 +20,14 @@ int main(void) {
   for (int i = 1; i < STALL_SECONDS; i++) CHECK_EQ(stall_watch(&w, 31), 0);
   CHECK_EQ(stall_watch(&w, 31), 1);
   // At most STALL_REPORTS_AT_MOST reports in a run.
-  CHECK_EQ(stall_watch(&w, 40), 0);
-  for (int i = 0; i < 3 * STALL_SECONDS; i++) CHECK_EQ(stall_watch(&w, 40 + (i == 0)), 0);
+  unsigned count = 31;
+  while (w.reports < STALL_REPORTS_AT_MOST) {
+    CHECK_EQ(stall_watch(&w, ++count), 0);  // Pictures come back, then stop again.
+    for (int i = 1; i < STALL_SECONDS; i++) CHECK_EQ(stall_watch(&w, count), 0);
+    CHECK_EQ(stall_watch(&w, count), 1);
+  }
+  CHECK_EQ(stall_watch(&w, ++count), 0);
+  for (int i = 0; i < 3 * STALL_SECONDS; i++) CHECK_EQ(stall_watch(&w, count), 0);
   CHECK_EQ(w.reports, STALL_REPORTS_AT_MOST);
   // A count reset to 0 while quiet stays quiet (0 new).
   StallWatch v = {0};
