@@ -102,6 +102,14 @@ NWIIU_AUDIO_DIRECT = "1"
 # One AUDIO-OUT line per second in latest.log (underruns, starved ms, queue, AX production gaps): logging only, so a
 # USER report of audio trouble comes with numbers. Remove for a release build if the line is unwanted.
 NWIIU_AUDIO_STATS = "1"
+# asa-trap-1231: GameManager.CollectResourceUsageData (Assembly-CSharp) returns at once. It is a developer log run
+# after level loads and scene changes (five callers): it counts all loaded resources by name in Dictionaries and
+# Debug.Logs the totals. Twice in 8 box8 intro runs (swap ~5120) that Dictionary's chain index was out of range; the
+# IndexOutOfRangeException cannot be caught there and ends the game ("guest tw trap" at 02D16B04). The underlying
+# memory fault is NOT fixed by this row (see work log asa-mac-trap-1231). First word: mflr r0 -> blr; the second is a
+# guard (stwu r1,-192(r1), unchanged) so another build of the game installs nothing.
+NWIIU_CODE_PATCH_ASARESLOG = "040DEBF0:7C0802A6>4E800020;040DEBF8:9421FF40>9421FF40"
+NWIIU_ASARESLOG = "1"
 # Shipped list + startup prewarm behind the compile card (needs NWIIU_TITLE_CONFIG; the app sets it).
 NWIIU_SHADER_LIST = "1"
 NWIIU_SHADER_OPT_CACHE = "1"

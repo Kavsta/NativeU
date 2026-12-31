@@ -400,6 +400,7 @@ add_test(NAME cheats_test COMMAND cheats_test)
 add_executable(code_patch_test tests/code_patch_test.cpp)
 target_link_libraries(code_patch_test PRIVATE nwiiu_runtime)
 target_include_directories(code_patch_test PRIVATE ../nWiiUAnalyzer/tests)
+target_compile_definitions(code_patch_test PRIVATE NWIIU_REPO_CONFIGS="${CMAKE_CURRENT_SOURCE_DIR}/../configs")
 add_test(NAME code_patch_test COMMAND code_patch_test)
 
 add_executable(patch_guard_test tests/patch_guard_test.cpp)
