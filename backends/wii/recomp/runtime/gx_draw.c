@@ -407,6 +407,16 @@ static int tint_capture_on(void) {
   return tint_capture;
 }
 
+// A vertex's place after its position matrix (view space): x, y.
+static void view_place(const Vertex *v, float out[2]) {
+  uint32_t row = v->matrix[0];
+  for (int axis = 0; axis < 2; axis++) {
+    float m[4];
+    memcpy(m, &gx.xf[(row + axis) * 4], sizeof m);
+    out[axis] = m[0] * v->position[0] + m[1] * v->position[1] + m[2] * v->position[2] + m[3];
+  }
+}
+
 static int tint_draw_hidden(unsigned maps, int primitive, int count) {
   uint64_t keys[MAX_TEXTURE_MAPS] = {0};
   int hidden = 0;
@@ -432,9 +442,23 @@ static int tint_draw_hidden(unsigned maps, int primitive, int count) {
   int listed = 0;
   for (int map = 0; map < MAX_TEXTURE_MAPS && !listed; map++)
     for (int w = 0; w < watching && !listed; w++) listed = keys[map] && keys[map] == watch[w];
-  if (tint_capture_on() == 3 && listed && gx_trace_now) {  // each watched draw as it comes, for a while
+  static float body_sum[2], body_n;
+  static unsigned body_frame;
+  if (tint_capture_on() == 3 && gx_tint_on() && count) {  // the shadow's own draws: where its body is this frame
+    if (body_frame != frames) body_frame = frames, body_sum[0] = body_sum[1] = 0, body_n = 0;
+    float at[2];
+    view_place(&gx_reserved[0], at);
+    body_sum[0] += at[0], body_sum[1] += at[1], body_n++;
+  }
+  if (tint_capture_on() == 3 && listed) {  // each watched draw as it comes, for a while
     static int told;
-    if (told++ < 300) {
+    float at[2] = {0, 0};
+    if (count) view_place(&gx_reserved[0], at);
+    if (told++ < 3000) {
+      fprintf(stderr, "tint place: frame %u tex %016llx at %.2f %.2f shadow body %.2f %.2f (%d)\n", frames, (unsigned long long)keys[0], at[0], at[1],
+              body_n ? body_sum[0] / body_n : 0, body_n ? body_sum[1] / body_n : 0, (int)body_n);
+    }
+    if (gx_trace_now && told < 300) {
       GxTraceNote n = gx_trace_notes[gx_trace_now & (GX_TRACE_RING - 1)];
       fprintf(stderr, "tint order: frame %u tex %016llx verts %d mark %06x%s entry %u object %08x table %08x pass %u%s%s\n", frames,
               (unsigned long long)keys[0], count, gx_trace_now & 0x7fffff, gx_trace_now & 0x800000 ? " (after)" : "", n.entry, n.object, n.table, n.pass,
