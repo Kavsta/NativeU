@@ -12,11 +12,32 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdint>
+#include <string_view>
 #include <vector>
 
 namespace nwii::runtime {
 
-enum class GamePadLayout { corner, popup, hidden };
+// The values are the macOS GamePad menu tags (mac_menu_controls.cpp): new layouts go last.
+// stacked / side (asa 2026-12-31): TV and GamePad share the window at one scale.
+enum class GamePadLayout { corner, popup, hidden, stacked, side };
+
+// The start layout. NWIIU_DRC_PRESENT unset (or "0") = hidden; set = shown, in
+// the NWIIU_DRC_LAYOUT word's layout ("stacked", "side", "window"; a title
+// profile row, since the app launcher always sets DRC_PRESENT=1) or, without
+// it, the corner inset. DRC_PRESENT may name the layout itself too.
+inline GamePadLayout gamepad_layout_from_env(const char* present, const char* layout) {
+    if (present == nullptr || std::string_view(present) == "0") return GamePadLayout::hidden;
+    const auto named = [](std::string_view word, GamePadLayout fallback) {
+        if (word == "stacked") return GamePadLayout::stacked;
+        if (word == "side") return GamePadLayout::side;
+        if (word == "window" || word == "popup") return GamePadLayout::popup;
+        if (word == "corner") return GamePadLayout::corner;
+        return fallback;
+    };
+    const auto chosen = named(present, GamePadLayout::corner);
+    if (chosen != GamePadLayout::corner || layout == nullptr) return chosen;
+    return named(layout, GamePadLayout::corner);
+}
 
 // Touch is tied to the displayed scan rectangle, independent of GPU work.
 class SdlGamePadDisplay {
@@ -37,7 +58,9 @@ public:
 
     void cycle_layout() {
         switch (layout_) {
-        case GamePadLayout::corner: set_layout(GamePadLayout::popup); break;
+        case GamePadLayout::corner: set_layout(GamePadLayout::stacked); break;
+        case GamePadLayout::stacked: set_layout(GamePadLayout::side); break;
+        case GamePadLayout::side: set_layout(GamePadLayout::popup); break;
         case GamePadLayout::popup: set_layout(GamePadLayout::hidden); break;
         case GamePadLayout::hidden: set_layout(GamePadLayout::corner); break;
         }
@@ -55,6 +78,22 @@ public:
     }
 
     bool visible() const { return layout_ != GamePadLayout::hidden; }
+
+    // The GamePad is drawn inside the TV window (corner, stacked, side).
+    bool in_window() const {
+        return layout_ == GamePadLayout::corner || layout_ == GamePadLayout::stacked ||
+               layout_ == GamePadLayout::side;
+    }
+
+    // Where the TV picture goes in the TV window: the whole 16:9 fit, or the
+    // TV half of a stacked / side split (sized for the last GamePad scan).
+    SDL_FRect tv_rect(int output_width, int output_height) const {
+        if (layout_ == GamePadLayout::stacked || layout_ == GamePadLayout::side) {
+            return present_geometry::split(layout_ == GamePadLayout::stacked, output_width,
+                                           output_height, pad_width_, pad_height_).tv;
+        }
+        return present_geometry::tv(output_width, output_height);
+    }
 
     void clear_touch_area() {
         if (visible_window_) {
@@ -103,8 +142,15 @@ public:
 
     bool draw_corner(SDL_Texture* scan, uint32_t width, uint32_t height,
                      const SDL_FRect& tv_rect, int output_width, int output_height) {
-        if (layout_ != GamePadLayout::corner || !scan) return true;
-        const SDL_FRect rect = present_geometry::gamepad_inset(tv_rect, width, height);
+        if (!in_window() || !scan) return true;
+        if (width != 0 && height != 0) {
+            pad_width_ = width;
+            pad_height_ = height;
+        }
+        const SDL_FRect rect = layout_ == GamePadLayout::corner
+            ? present_geometry::gamepad_inset(tv_rect, width, height)
+            : present_geometry::split(layout_ == GamePadLayout::stacked, output_width,
+                                      output_height, width, height).pad;
         if (rect.w <= 0 || rect.h <= 0) return true;
         if (!SDL_RenderTexture(tv_renderer_, scan, nullptr, &rect)) {
             return false;
@@ -189,6 +235,8 @@ private:
         case GamePadLayout::corner: return "corner";
         case GamePadLayout::popup: return "popup";
         case GamePadLayout::hidden: return "hidden";
+        case GamePadLayout::stacked: return "stacked";
+        case GamePadLayout::side: return "side";
         }
         return "hidden";
     }
@@ -303,6 +351,7 @@ private:
     uint64_t uploaded_revision_{};
     bool popup_dirty_{};
     GamePadLayout layout_{GamePadLayout::hidden};
+    uint32_t pad_width_{}, pad_height_{};  // last GamePad scan drawn in the window
     SDL_Window* visible_window_{};
     SDL_FRect visible_rect_{};
     SDL_WindowID drag_window_{};

@@ -502,7 +502,8 @@ void MacMenuControls::attach(void* context, Action action, int layout, int scale
         controls.inputAction = input_action;
         controls.keyboardRow = -1;
         controls.gamepadRow = -1;
-        controls.gamepad = make_menu(@"GamePad", @[@"Corner Inset", @"Separate Window", @"Hidden"],
+        controls.gamepad = make_menu(@"GamePad", @[@"Corner Inset", @"Separate Window", @"Hidden",
+                                       @"TV Above GamePad", @"Side by Side"],
                                      0, controls, @selector(chooseGamePad:), true);
         controls.upscale = make_menu(@"Upscaler", @[@"Native (1×)", @"MetalFX (2×)",
                                                     @"MetalFX (3× / 4K for 720p)"],

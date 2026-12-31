@@ -170,6 +170,37 @@ void touch_case(int win_w, int win_h) {
     test::require(pad.draw_corner(scan, 854, 480, tv, out_w, out_h), "corner again");
     test::require(pad.handle(button(window, true, at(0.5f, 0.5f).x, at(0.5f, 0.5f).y)), "touch again");
     pad.handle(button(window, false, at(0.5f, 0.5f).x, at(0.5f, 0.5f).y));
+
+    // asa: stacked layout. The TV shrinks to the upper part, the GamePad fills the lower part and
+    // takes touch there; the TV part is not touch.
+    pad.select_layout(GamePadLayout::stacked);
+    test::require(pad.in_window() && pad.visible(), "stacked is an in-window layout");
+    const SDL_FRect tv_st = pad.tv_rect(out_w, out_h);
+    test::require(pad.draw_corner(scan, 854, 480, tv_st, out_w, out_h), "stacked GamePad drawn");
+    const auto st = present_geometry::split(true, out_w, out_h, 854, 480);
+    test::require(near(tv_st.y, st.tv.y) && near(tv_st.h, st.tv.h), "tv_rect is the split's TV half");
+    const auto at_st = [&](float fx, float fy) {
+        return SDL_FPoint{(st.pad.x + fx * st.pad.w) / out_w * pt_w, (st.pad.y + fy * st.pad.h) / out_h * pt_h};
+    };
+    p = at_st(0.25f, 0.5f);
+    test::require(pad.handle(button(window, true, p.x, p.y)), "press in the stacked GamePad is touch");
+    s = guest.read();
+    test::require(s.down && near(s.x, raw_x(0.25f)) && near(s.y, raw_y(0.5f)), "stacked touch maps to raw");
+    pad.handle(button(window, false, p.x, p.y));
+    const float tv_mid_y = (st.tv.y + st.tv.h / 2) / out_h * pt_h;
+    test::require(!pad.handle(button(window, true, at_st(0.5f, 0).x, tv_mid_y)), "the TV half is not touch");
+    pad.select_layout(GamePadLayout::side);
+    test::require(pad.draw_corner(scan, 854, 480, pad.tv_rect(out_w, out_h), out_w, out_h), "side drawn");
+    test::require(gamepad_layout_from_env(nullptr, "stacked") == GamePadLayout::hidden &&
+                      gamepad_layout_from_env("0", nullptr) == GamePadLayout::hidden &&
+                      gamepad_layout_from_env("1", nullptr) == GamePadLayout::corner &&
+                      gamepad_layout_from_env("1", "stacked") == GamePadLayout::stacked &&
+                      gamepad_layout_from_env("1", "side") == GamePadLayout::side &&
+                      gamepad_layout_from_env("1", "window") == GamePadLayout::popup &&
+                      gamepad_layout_from_env("side", nullptr) == GamePadLayout::side &&
+                      gamepad_layout_from_env("stacked", "side") == GamePadLayout::stacked &&
+                      gamepad_layout_from_env("1", "bogus") == GamePadLayout::corner,
+                  "NWIIU_DRC_PRESENT / NWIIU_DRC_LAYOUT start layouts");
     pad.shutdown();
     SDL_DestroyTexture(scan);
     SDL_DestroyRenderer(renderer);

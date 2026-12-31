@@ -339,8 +339,8 @@ public:
             }
         }
         if (!gpu_) gpu_ = std::make_unique<WiiUGpu>();
-        const auto initial_layout = NWII_CACHED_GETENV("NWIIU_DRC_PRESENT")
-            ? GamePadLayout::corner : GamePadLayout::hidden;
+        const auto initial_layout = gamepad_layout_from_env(
+            NWII_CACHED_GETENV("NWIIU_DRC_PRESENT"), NWII_CACHED_GETENV("NWIIU_DRC_LAYOUT"));
 #if defined(__APPLE__)
         if (!desktop) {
             menu_controls_.attach(this, request_menu_control, static_cast<int>(initial_layout),
@@ -12832,7 +12832,7 @@ private:
                                      &output_height)) {
             fail("SDL_GetRenderOutputSize");
         }
-        const SDL_FRect destination = present_geometry::tv(output_width, output_height);
+        const SDL_FRect destination = gamepad_display_.tv_rect(output_width, output_height);
         if (!begin_window_frame(output_width, output_height) ||
             !SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 255) ||
             !SDL_RenderClear(renderer_) ||
@@ -13156,7 +13156,7 @@ private:
         // drawable. Keep guest rendering, audio, and a visible GamePad running.
         if (dump_dir == nullptr &&
             !present_geometry::window_presentable(SDL_GetWindowFlags(window_))) {
-            if (gamepad_display_.layout() == GamePadLayout::corner) {
+            if (gamepad_display_.in_window()) {
                 gamepad_display_.clear_touch_area();
             }
             gamepad_display_.present_popup(drc.texture, drc.width, drc.height,
@@ -13169,7 +13169,7 @@ private:
                                      &output_height)) {
             fail("SDL_GetRenderOutputSize");
         }
-        const SDL_FRect destination = present_geometry::tv(output_width, output_height);
+        const SDL_FRect destination = gamepad_display_.tv_rect(output_width, output_height);
         // pmload: while the frame is not a valid game picture the loading card
         // replaces it (cross-fades back over load_view.alpha).
         if (!begin_window_frame(output_width, output_height) ||

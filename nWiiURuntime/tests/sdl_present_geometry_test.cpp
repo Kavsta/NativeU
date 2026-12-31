@@ -115,7 +115,31 @@ static void test_gpu_resize() {
 }
 #endif
 
+// asa: TV + GamePad split layouts share one scale and stay inside the window.
+static void test_split_layouts() {
+    // 1280x1440 window: the stacked pair (16:9 over 854x480) fills the width exactly.
+    const auto st = split(true, 1280, 1440, 854, 480);
+    require_rect(st.tv, {0, (1440 - 720 - 1280 * 480.0f / 854) / 2, 1280, 720}, "stacked TV fills the width");
+    test::require(near(st.pad.y, st.tv.y + st.tv.h) && near(st.pad.w, 1280) &&
+                      near(st.pad.h, 1280 * 480.0f / 854), "stacked GamePad sits under the TV at the same width");
+    // A wide 3840x1080 window: side by side, height-bound.
+    const auto sd = split(false, 3840, 1080, 854, 480);
+    test::require(near(sd.tv.h, 1080) && near(sd.pad.h, 1080) && near(sd.tv.w, 1920) &&
+                      near(sd.pad.x, sd.tv.x + sd.tv.w) && sd.pad.x + sd.pad.w <= 3840.01f &&
+                      sd.tv.x >= 0, "side by side: one height, GamePad right of the TV, centred");
+    // A wide window for stacked: height-bound, horizontally centred.
+    const auto sw = split(true, 3000, 1000, 854, 480);
+    test::require(near(sw.tv.h + sw.pad.h, 1000) && near(sw.tv.x, (3000 - sw.tv.w) / 2) && sw.tv.y >= -0.01f,
+                  "stacked in a wide window is height-bound and centred");
+    // Unknown GamePad size: the DRC's 854x480.
+    const auto unknown = split(true, 1280, 1440, 0, 0);
+    require_rect(unknown.pad, st.pad, "missing GamePad size uses 854x480");
+    const auto none = split(true, 0, 100, 854, 480);
+    test::require(none.tv.w == 0 && none.pad.w == 0, "no output: empty rectangles");
+}
+
 int main() {
+    test_split_layouts();
     GpuWindowSize initial{640, 360};
     test::require(!initial.changed(640, 360) && !initial.changed(0, 0) &&
                   initial.changed(960, 360) && initial.changed(640, 240),

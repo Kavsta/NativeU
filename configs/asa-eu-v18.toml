@@ -41,3 +41,6 @@ lean_guard       = true
 # one comment per row saying what it fixed and in which run it was measured.
 [env_profile.asa]
 base = "bringup-fast"
+# The GamePad is the ship's control console (engines, thrust, antigravity, mass generator, scanner,
+# landing gear, noise/heat/electricity meters): show it full size under the TV picture.
+NWIIU_DRC_LAYOUT = "stacked"
