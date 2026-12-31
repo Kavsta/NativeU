@@ -96,6 +96,24 @@ int main(void) {
   graphics_update();
   CHECK_EQ(seen_count, SIGNALS);
 
+  // A full queue of tokens, then a draw done: the draw done isn't lost (GXDrawDone would wait
+  // forever); it takes the newest token's place.
+  seen_count = 0;
+  signals_merged = 0;
+  for (uint32_t i = 1; i <= SIGNALS; i++) token(i);
+  draw_done();
+  CHECK_EQ(signals_merged, 1);
+  CHECK_EQ(atomic_load(&tokens_waiting), SIGNALS - 1);
+  CHECK_EQ(atomic_load(&finishes_waiting), 1);
+  now_ticks += SIGNAL_DELAY_TICKS;
+  for (int i = 0; i < SIGNALS; i++) {
+    graphics_update();
+    handle();
+  }
+  CHECK_EQ(seen_count, SIGNALS);
+  CHECK_EQ(last_kind, 'F');
+  CHECK_EQ(atomic_load(&tokens_waiting) + atomic_load(&finishes_waiting), 0);
+
   // The commands thread adding while the game's takes: every token once, in order.
   signals_merged = 0;
   seen_count = 0;
