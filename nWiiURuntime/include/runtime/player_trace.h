@@ -88,6 +88,8 @@ inline std::string read_path(const GuestMemory& memory, uint32_t body, const Pat
         }
     } catch (const GuestFault&) {
         return "?";
+    } catch (...) {  // a diagnostic must never throw into the game thread (callback-backed memory)
+        return "?";
     }
     return buf;
 }

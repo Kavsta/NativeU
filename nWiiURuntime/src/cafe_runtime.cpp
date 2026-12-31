@@ -430,7 +430,9 @@ bool shadow_frame(CPUContext& cpu, GuestMemory& memory, Machine& machine, CafePa
         static const std::vector<ptrace::Path> paths = [] {
             try {
                 const char* w = NWII_CACHED_GETENV("NWIIU_SHADOW_PLAYER_TRACE_WORDS");
-                return ptrace::parse_paths(w != nullptr ? w : "");
+                auto v = ptrace::parse_paths(w != nullptr ? w : "");
+                if (v.empty()) std::fprintf(stderr, "PTRACE off: no paths\n");
+                return v;
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "PTRACE off: %s\n", e.what());
                 return std::vector<ptrace::Path>{};
