@@ -524,6 +524,38 @@ static void test_evict_while_waiting() {
     fs::remove_all(root);
 }
 
+// cpak-drain: a reader that was woken gives its slot back. If the waiter count stayed up, make_room() could never
+// evict and the cache would grow past its cap: here chunk 0 must be gone after 9 newer chunks went through 3 slots.
+static void test_evict_after_wait() {
+    using namespace std::chrono;
+    const auto root = fs::temp_directory_path() /
+                      ("nwiiu-cpak6-" + std::to_string(steady_clock::now().time_since_epoch().count()));
+    const auto content = root / "title" / "content";
+    const std::string text = texty(10 * 4096, 61);
+    write(content / "t.gfa", text);
+    const auto index = root / "title" / "content.cpak";
+    cpak_test::pack_v2(content, index, 4096);
+    unsetenv("NWIIU_FS_CPAK_STEAL_MS");
+    setenv("NWIIU_FS_CPAK_THREAD", "1", 1);
+    setenv("NWIIU_FS_CPAK_AHEAD_KB", "0", 1);
+    setenv("NWIIU_FS_CPAK_CACHE_KB", "0", 1);  // slots_cap = 3
+    std::string error;
+    auto pk = cpak::Pack::open(index, &error);
+    unsetenv("NWIIU_FS_CPAK_THREAD");
+    unsetenv("NWIIU_FS_CPAK_AHEAD_KB");
+    unsetenv("NWIIU_FS_CPAK_CACHE_KB");
+    require(pk != nullptr && pk->worker_thread(), "release: open: " + error);
+    std::string b(100, '\0');
+    for (uint32_t c : {0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 0u})
+        require(pk->read(0, c * 4096 + 7, b.data(), 100) == 100 && b == text.substr(c * 4096 + 7, 100), "release: read");
+    const auto st = pk->stats();
+    require(st.cache_hits == 0 && st.worker_decodes == 11,
+            "release: chunk 0 still cached, slots are not released after a wait (hits " + std::to_string(st.cache_hits) +
+                ", decodes " + std::to_string(st.worker_decodes) + ")");
+    pk.reset();
+    fs::remove_all(root);
+}
+
 // relsize: content_pack_test --same <index A> <index B>: every file of pack B read through the runtime reader must
 // equal the same file of pack A (whole, in 8 MiB pieces, plus random ranges). Checks a re-packed (chunked) pack
 // against the pack it was made from without the loose files. --bench <index> [MiB] prints the cpakbench line.
@@ -727,6 +759,7 @@ int main(int argc, char** argv) {
     test_chunked_words();
     test_drain_stale_job();
     test_evict_while_waiting();
+    test_evict_after_wait();
     std::puts("content_pack_test OK");
     return 0;
 }
