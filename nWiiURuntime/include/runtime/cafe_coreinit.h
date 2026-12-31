@@ -41,6 +41,11 @@ RplProviderMap system_data_providers(const ExecutionImage& image);
 // is taken from the title folder (the parent of content/).
 std::filesystem::path resolve_cafe_libs(const std::filesystem::path& value,
                                         const std::filesystem::path& content_root);
+// Links every *.rpl of `directory` (sorted by name, fixed layout from 0x04000000) against the
+// program image, without touching guest memory: what mount_cafe_libs maps, and what the companion
+// generator (nWiiUCompanion) predicts at build time. Deterministic for the same files and RPX.
+std::vector<RplLinkedModule> link_cafe_libs(const std::filesystem::path& directory,
+                                            const ExecutionImage& image);
 
 class CafeCoreinit {
 public:

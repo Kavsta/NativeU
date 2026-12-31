@@ -1,0 +1,59 @@
+#pragma once
+// asa-unityperf NWIIU_COMPANION_NATIVE: recompiled blocks for the hot code of companion modules.
+//
+// A title can run most of its game code from RPL modules mounted through NWIIU_CAFE_LIBS (a Unity
+// title: the Mono AOT assemblies). The recompiler only sees the RPX, so that code ran on the
+// interpreter. The modules are linked before the guest starts, in a fixed order and layout, so a
+// build can predict the linked text: nwiiu-companion (nWiiUCompanion/) links the same modules the
+// same way, takes a block list (module digest + text offsets + instruction counts, no code), and
+// generates one translation unit of blocks at their linked addresses. That unit registers a catalog
+// here; the machine installs it after the modules are mounted.
+//
+// Safety: a block is installed only when the guest memory at its address holds exactly the bytes
+// it was generated from (another module version, load order or layout = different bytes = the
+// interpreter keeps that code), the range is executable and not writable, and it holds no import,
+// loader-routed branch slot the block does not know, or host patch. Default off:
+// NWIIU_COMPANION_NATIVE=1 installs. NWIIU_COMPANION_VERIFY=1 (diagnostic) re-compares the bytes
+// on every block entry and aborts on a difference.
+
+#include "runtime/executor.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <span>
+
+namespace nwii::runtime {
+
+struct CompanionBlock {
+    uint32_t address;        // linked guest address of the first instruction
+    uint32_t count;          // instructions
+    const uint8_t* bytes;    // count * 4 big-endian code bytes the block was generated from
+    NativeThunk thunk;       // the block (it accounts pc / instruction count itself)
+    NativeThunk verify;      // the same block behind verify_companion_block
+};
+
+inline constexpr uint32_t kCompanionMaxInstructions = 64;
+
+// The generated translation unit sets this from a static initializer; empty without one.
+std::span<const CompanionBlock>& companion_catalog();
+
+// NWIIU_COMPANION_NATIVE=1 / NWIIU_COMPANION_VERIFY=1 (read once).
+bool companion_enabled();
+bool companion_verify();
+
+struct CompanionInstall {
+    size_t offered{};
+    size_t installed{};
+    size_t changed{};   // guest bytes differ from the block's (other module version / layout)
+    size_t blocked{};   // malformed, unmapped, writable, import, routed branch or patch in range
+};
+
+// Registers every block that passes the checks above. `verify` picks the checked entry.
+CompanionInstall install_companion_blocks(Executor& executor, ExecutionImage& image,
+                                          std::span<const CompanionBlock> blocks, bool verify);
+
+// NWIIU_COMPANION_VERIFY: aborts (message + std::abort) when the live bytes changed.
+void verify_companion_block(const CPUContext& cpu, GuestMemory& memory, const uint8_t* bytes,
+                            uint32_t count);
+
+} // namespace nwii::runtime

@@ -38,6 +38,7 @@ else()
     add_subdirectory(nWiiUAnalyzer)
     add_subdirectory(nWiiURuntime)
     add_subdirectory(nWiiURecomp)
+    add_subdirectory(nWiiUCompanion)
 endif()
 
 # Run-log analysers in tools/ (run_pace.py, run_summary.py), checked on a synthetic log.
@@ -161,6 +162,21 @@ if(DEFINED NWIIU_GENERATED_PROGRAM
         message(FATAL_ERROR
             "generated program.cmake must define target "
             "${NWIIU_GENERATED_PREFIX}-native")
+    endif()
+    # asa-unityperf: recompiled blocks of companion modules (`nwiiu-companion generate`, runtime/companion_blocks.h):
+    # NWIIU_COMPANION_SOURCE, or the file <generated program>.companion.cpp beside the export. A local build
+    # product; without it nothing changes. Installed at run time only with NWIIU_COMPANION_NATIVE=1.
+    if(NOT NWIIU_COMPANION_SOURCE AND EXISTS "${NWIIU_GENERATED_PROGRAM}.companion.cpp")
+        set(NWIIU_COMPANION_SOURCE "${NWIIU_GENERATED_PROGRAM}.companion.cpp")
+    endif()
+    if(NWIIU_COMPANION_SOURCE)
+        if(NOT EXISTS "${NWIIU_COMPANION_SOURCE}")
+            message(FATAL_ERROR "NWIIU_COMPANION_SOURCE does not exist: ${NWIIU_COMPANION_SOURCE}")
+        endif()
+        target_sources(${NWIIU_GENERATED_PREFIX}-native PRIVATE "${NWIIU_COMPANION_SOURCE}")
+        set_source_files_properties("${NWIIU_COMPANION_SOURCE}" PROPERTIES COMPILE_OPTIONS
+            "$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-ffp-contract=off>")
+        message(STATUS "companion blocks: ${NWIIU_COMPANION_SOURCE}")
     endif()
     if(NWIIU_EDGE_TOKEN)
         string(LENGTH "${NWIIU_EDGE_TOKEN}" token_length)

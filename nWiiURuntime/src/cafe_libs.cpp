@@ -48,11 +48,8 @@ std::filesystem::path resolve_cafe_libs(const std::filesystem::path& value,
     return content_root.parent_path() / value;
 }
 
-std::map<uint32_t, uint32_t> CafeCoreinit::mount_cafe_libs(
-    const std::filesystem::path& directory) {
-    std::map<uint32_t, uint32_t> guest_imports;
-    // Mount before the guest starts so import and branch tables stay
-    // immutable during dispatch.
+std::vector<RplLinkedModule> link_cafe_libs(const std::filesystem::path& directory,
+                                            const ExecutionImage& image) {
     std::vector<std::string> names;
     for (const auto& file : std::filesystem::directory_iterator(directory)) {
         if (file.is_regular_file() && file.path().extension() == ".rpl") {
@@ -68,12 +65,28 @@ std::map<uint32_t, uint32_t> CafeCoreinit::mount_cafe_libs(
     };
     // asa: system data variables an RPL imports (coreinit _iob, MEMAllocFromDefaultHeapEx, ...) are the
     // RPX's own data-import slots, so a guest allocator installed through one module is seen by all.
-    RplProviderMap providers = system_data_providers(image_);
+    RplProviderMap providers = system_data_providers(image);
     // A module that is really here exports its own data; only system modules use the RPX slots.
     for (const auto& name : names) providers.erase(name);
+    std::vector<RplLinkedModule> modules;
+    modules.reserve(names.size());
     for (const auto& name : names) {
         auto module = load_rpl_module({directory, name, layout}, providers);
-        layout = std::move(module.next_layout);
+        layout = module.next_layout;
+        providers.emplace(name, module.exports);
+        modules.push_back(std::move(module));
+    }
+    return modules;
+}
+
+std::map<uint32_t, uint32_t> CafeCoreinit::mount_cafe_libs(
+    const std::filesystem::path& directory) {
+    std::map<uint32_t, uint32_t> guest_imports;
+    // Mount before the guest starts so import and branch tables stay
+    // immutable during dispatch. The link itself is link_cafe_libs: the same
+    // call the companion generator makes, so both see one layout.
+    for (auto& module : link_cafe_libs(directory, image_)) {
+        const std::string& name = module.name;
         for (const auto& segment : module.segments) {
             memory_.map(segment.address, segment.size, segment.permissions,
                         segment.initial_data);
@@ -94,7 +107,6 @@ std::map<uint32_t, uint32_t> CafeCoreinit::mount_cafe_libs(
             }
         }
         const uint32_t handle = kHandleBase + static_cast<uint32_t>(cafe_libraries_.size());
-        providers.emplace(name, module.exports);
         cafe_libraries_.emplace(handle,
             CafeLibrary{name, module.entry_point, std::move(module.exports)});
         std::fprintf(stderr, "CAFE_LIBS_MAPPED %s entry=%08X\n",

@@ -3,6 +3,7 @@
 #include "runtime/code_patch.h"
 #include "runtime/frame_timeline.h"
 #include "runtime/machine.h"
+#include "runtime/companion_blocks.h"
 #include "runtime/audio_pace.h"  // nxaudiodirect: adapt_stats (skipped_cb)
 #include "runtime/slice_inline.h"
 #include "runtime/slice_probe.h"
@@ -179,6 +180,16 @@ Machine::Machine(ExecutionImage& image, std::filesystem::path title_root,
         executor_.register_hle(row.trampoline, [this, row](CPUContext& cpu, GuestMemory&) {
             return row.signal ? coreinit_.task_signal(cpu, row) : coreinit_.task_wait_park(cpu, row);
         });
+    }
+
+    // asa-unityperf NWIIU_COMPANION_NATIVE: recompiled blocks of the modules mounted above
+    // (runtime/companion_blocks.h). After every import, hook and code patch is in place.
+    if (companion_enabled() && !companion_catalog().empty()) {
+        const auto installed = install_companion_blocks(executor_, image_, companion_catalog(),
+                                                        companion_verify());
+        std::fprintf(stderr, "COMPANION-NATIVE offered=%zu installed=%zu changed=%zu blocked=%zu verify=%d\n",
+                     installed.offered, installed.installed, installed.changed, installed.blocked,
+                     companion_verify() ? 1 : 0);
     }
 
     CPUContext main;
