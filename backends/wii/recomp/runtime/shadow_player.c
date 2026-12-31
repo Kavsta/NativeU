@@ -179,7 +179,8 @@ static void log_line(void) {
   int kind_at = 0;
   for (size_t i = 0; i < sizeof kinds / sizeof kinds[0] && kinds[i].draws && kind_at < (int)sizeof kind_text - 40; i++)
     kind_at += snprintf(kind_text + kind_at, sizeof kind_text - (size_t)kind_at, " %08x:%llu", kinds[i].table, kinds[i].draws);
-  if (kind_at) fprintf(stderr, "shadow: tinted by table:%s; binds %llu, copies %llu\n", kind_text, gx_tint_stats.binds, gx_tint_stats.copies);
+  if (kind_at) fprintf(stderr, "shadow: tinted by table:%s; binds %llu, copies %llu, vertex draws %llu\n", kind_text, gx_tint_stats.binds, gx_tint_stats.copies,
+                       gx_tint_stats.vertices);
   if (spec.show_count) {
     char shown[500];
     int at = 0;
@@ -203,15 +204,37 @@ static void log_line(void) {
   fprintf(stderr, "shadow: waiting:%s\n", line);
 }
 
+// A test word (SHADOW_PLAYER_TRACE=1): who makes drawables, as the guest's return addresses, for a while from just
+// before the shadow is made. Tells which of the game's entries build the body's parts.
+static int trace_on, trace_left;
+
+static void trace_new(Cpu *c) {
+  if (!trace_on || trace_left <= 0 || !(state.body || state.owning)) return;
+  trace_left--;
+  char text[200];
+  int at = 0;
+  uint32_t frame = c->r[1];
+  for (int depth = 0; depth < 10; depth++) {
+    uint32_t next = 0, back = 0;
+    if (!machine_read(0, frame, 4, &next) || !machine_read(0, next + 4, 4, &back)) break;
+    at += snprintf(text + at, sizeof text - (size_t)at, " %08x", back);
+    frame = next;
+  }
+  fprintf(stderr, "shadow: new drawable %08x %s lr %08x from%s\n", c->r[3], state.owning ? "(the shadow's)" : "(not taken)", c->lr, text);
+}
+
 static void watch_hook(Cpu *c, uint32_t address) {
   if (before_watch) before_watch(c, address);
   if (running) {  // One of this module's own calls reached an entry: only the drawables are followed.
-    if (address == spec.obj_new && state.owning) sp_own_add(&state, c->r[3]);
-    else if (address == spec.obj_del) sp_own_remove(&state, c->r[3]);
+    if (address == spec.obj_new) {
+      trace_new(c);
+      if (state.owning) sp_own_add(&state, c->r[3]);
+    } else if (address == spec.obj_del) sp_own_remove(&state, c->r[3]);
     return;
   }
   machine.context = c;
   if (address == spec.obj_new) {
+    trace_new(c);
     if (state.owning) sp_own_add(&state, c->r[3]);
   } else if (address == spec.obj_del) {
     sp_own_remove(&state, c->r[3]);
@@ -305,6 +328,7 @@ int shadow_player_start(void) {
   sp_state_init(&state);
   machine = (SpMachine){0, machine_reg, machine_read, machine_write, machine_call, machine_say, machine_span};
   log_on = word("SHADOW_PLAYER_LOG") != 0;
+  trace_on = word("SHADOW_PLAYER_TRACE") != 0, trace_left = 400;
   tint_all = spec.has_tint && word("SHADOW_PLAYER_TINT_ALL") ? atoi(word("SHADOW_PLAYER_TINT_ALL")) : 0;
   before_watch = *watch_at, before_skip = *skip_at;
   *watch_at = watch_hook, *skip_at = skip_hook;

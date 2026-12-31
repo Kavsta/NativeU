@@ -32,10 +32,12 @@ int gx_tint_on(void);                // The tint the next draw has, or 0.
 uint64_t gx_tint_identity(void);     // 0 with no tint on: what tells a tinted texture from the plain one.
 void gx_tint_pixels(uint8_t *rgba, size_t pixels);  // Recolours with the tint that is on.
 void gx_tint_colors(float (*colors)[4], int count);  // The same for colours as floats (0..1 is the full range).
+// The same for a draw's vertices: `each` colours of four floats at `first`, then every `stride` bytes on, `count` times.
+void gx_tint_vertex_colors(float *first, size_t stride, int count, int each);
 
 // Counts for a log: textures decoded with a tint on, colour sets read with one on, marks that changed the tint,
-// textures bound with one on, and those of them that were picture copies (never tinted).
-typedef struct { unsigned long long textures, colors, changes, binds, copies; } GxTintStats;
+// textures bound with one on, those of them that were picture copies (never tinted), and draws whose vertex colours were.
+typedef struct { unsigned long long textures, colors, changes, binds, copies, vertices; } GxTintStats;
 extern GxTintStats gx_tint_stats;
 
 // The colour itself, for tests: one pixel through a tint.

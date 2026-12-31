@@ -472,6 +472,7 @@ static uint32_t parse_command(const uint8_t *p, uint32_t left) {
         Vertex *room = gx_draw_reserve(count);
         int zone = gx_zone_enter(ZONE_GX_DRAW), part = gx_zone_enter_fine(ZONE_GX_VERTEX);
         int kept = gx_called_list.start ? gx_read_list_vertices(p + 3, format, count, room) : gx_read_vertices(p + 3, format, count, room);
+        if (gx_tint_on()) gx_tint_vertex_colors(room[0].color[0], sizeof(Vertex), kept, 2);  // (gx_tint.h) kept lists stay untinted
         gx_zone_leave(part);
         gx_draw(primitive, kept);
         gx_zone_leave(zone);

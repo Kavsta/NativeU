@@ -829,6 +829,44 @@ static void test_tint(void) {
     CHECK(!memcmp(u, under_zero[0], sizeof u) && !memcmp(o, over_one[0], sizeof o));
   }
   gx_tint_marked(1);
+  // A draw's vertices: each has two colours somewhere inside it, a stride apart. Both are tinted as a lone colour
+  // is, a run of one colour and a change of colour alike; alpha, the rest of the vertex and colours outside 0..1
+  // are untouched; a count of 0 reads nothing.
+  typedef struct { float before[3], color[2][4], after[2]; } Corner;
+  const float shades[5][3] = {{0.2f, 0.45f, 0.95f}, {0.2f, 0.45f, 0.95f}, {1, 1, 1}, {0.1f, 0.3f, 0.9f}, {0.2f, 1.5f, 0.95f}};
+  Corner corners[5], untouched[5];
+  for (int i = 0; i < 5; i++) {
+    corners[i] = (Corner){{7, 8, 9}, {{shades[i][0], shades[i][1], shades[i][2], 0.25f}, {shades[4 - i][0], shades[4 - i][1], shades[4 - i][2], 0.75f}}, {5, 6}};
+  }
+  memcpy(untouched, corners, sizeof untouched);
+  unsigned long long vertex_draws = gx_tint_stats.vertices;
+  gx_tint_vertex_colors(corners[0].color[0], sizeof(Corner), 0, 2);
+  CHECK(!memcmp(untouched, corners, sizeof corners) && gx_tint_stats.vertices == vertex_draws + 1);
+  gx_tint_vertex_colors(corners[0].color[0], sizeof(Corner), 5, 2);
+  CHECK(gx_tint_stats.vertices == vertex_draws + 2);
+  for (int i = 0; i < 5; i++) {
+    for (int k = 0; k < 2; k++) {
+      const float *shade = shades[k ? 4 - i : i];
+      float want[3] = {shade[0], shade[1], shade[2]};
+      if (shade[1] <= 1) reference(&green, shade, want);
+      CHECK(fabsf(corners[i].color[k][0] - want[0]) < 0.002f && fabsf(corners[i].color[k][1] - want[1]) < 0.002f && fabsf(corners[i].color[k][2] - want[2]) < 0.002f);
+      CHECK(corners[i].color[k][3] == (k ? 0.75f : 0.25f));
+    }
+    CHECK(!memcmp(corners[i].before, untouched[i].before, sizeof corners[i].before) && !memcmp(corners[i].after, untouched[i].after, sizeof corners[i].after));
+  }
+  CHECK(corners[0].color[0][1] > corners[0].color[0][2] && corners[3].color[0][1] > corners[3].color[0][2] && corners[2].color[0][2] == 1);
+  CHECK(corners[4].color[0][1] == 1.5f && corners[4].color[0][2] == 0.95f);
+  // Only the first colour of each when asked for one.
+  Corner one[2] = {untouched[0], untouched[3]};
+  gx_tint_vertex_colors(one[0].color[0], sizeof(Corner), 2, 1);
+  CHECK(one[0].color[0][1] > one[0].color[0][2] && one[1].color[0][1] > one[1].color[0][2]);
+  CHECK(!memcmp(one[0].color[1], untouched[0].color[1], sizeof one[0].color[1]) && !memcmp(one[1].color[1], untouched[3].color[1], sizeof one[1].color[1]));
+  // No tint on: nothing is touched or counted.
+  gx_tint_marked(0);
+  Corner off = untouched[0];
+  gx_tint_vertex_colors(off.color[0], sizeof(Corner), 1, 2);
+  CHECK(!memcmp(&off, &untouched[0], sizeof off) && gx_tint_stats.vertices == vertex_draws + 3);
+  gx_tint_marked(1);
   // A brighter tint never wraps a byte round.
   const GxTint bright = {170, 280, 135, 4.0f, 1.0f};
   CHECK(gx_tint_define(2, &bright));

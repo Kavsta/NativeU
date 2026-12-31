@@ -512,6 +512,7 @@ static void report_unsupported_expansion(int lines, uint32_t sizes) {
 int gx_draw_expanded(int primitive, int format, const uint8_t *data, int count) {
   if (primitive != PRIM_LINES && primitive != PRIM_LINE_STRIP && primitive != PRIM_POINTS) return 0;
   int lines = primitive != PRIM_POINTS, kept = gx_read_vertices(data, format, count, expand_from);
+  if (gx_tint_on()) gx_tint_vertex_colors(expand_from[0].color[0], sizeof(Vertex), kept, 2);  // (gx_tint.h)
   int shapes = primitive == PRIM_LINES ? kept / 2 : primitive == PRIM_LINE_STRIP ? kept - 1 : kept;
   if (shapes <= 0) return 1;
   if (!started) start();

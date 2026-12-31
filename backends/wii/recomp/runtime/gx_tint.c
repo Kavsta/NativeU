@@ -113,3 +113,22 @@ void gx_tint_colors(float (*colors)[4], int count) {
     gx_tint_apply(&tints[now], colors[i]);
   }
 }
+
+void gx_tint_vertex_colors(float *first, size_t stride, int count, int each) {
+  if (!now) return;
+  gx_tint_stats.vertices++;
+  const GxTint *t = &tints[now];
+  // A strip of yarn is one colour from end to end: the last one worked out answers most vertices.
+  float last_in[3] = {0, 0, 0}, last_out[3] = {0, 0, 0};
+  for (int i = 0; i < count; i++, first = (float *)((char *)first + stride)) {
+    for (int k = 0; k < each; k++) {
+      float *c = first + 4 * k;
+      if (c[0] < 0 || c[1] < 0 || c[2] < 0 || c[0] > 1 || c[1] > 1 || c[2] > 1) continue;
+      if (c[0] != last_in[0] || c[1] != last_in[1] || c[2] != last_in[2]) {
+        last_in[0] = last_out[0] = c[0], last_in[1] = last_out[1] = c[1], last_in[2] = last_out[2] = c[2];
+        gx_tint_apply(t, last_out);
+      }
+      c[0] = last_out[0], c[1] = last_out[1], c[2] = last_out[2];
+    }
+  }
+}
