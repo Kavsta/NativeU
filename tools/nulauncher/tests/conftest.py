@@ -54,7 +54,7 @@ launch.chmod(0o755)
 config = argv[argv.index("--config") + 1] if "--config" in argv else None
 (app / "Contents/built.json").write_text(json.dumps({
     "argv": argv[:1], "config": config and Path(config).read_text(),
-    "env": sorted(k for k in os.environ if k.startswith(("NWIIU_", "YEXP_", "WII_RECOMP_")))}))
+    "env": sorted(k for k in os.environ if k.startswith(("NWIIU_", "YEXP_", "WII_RECOMP_", "WII_SWHD_", "NATIVEU_")))}))
 '''
 
 GOOD = b"\x7fELF synthetic known executable"

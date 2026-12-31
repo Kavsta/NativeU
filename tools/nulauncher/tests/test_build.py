@@ -35,6 +35,8 @@ def test_caller_words_do_not_reach_the_builder(world, monkeypatch):
     monkeypatch.setenv("NWIIU_NATIVE_REGIONS", "1")
     monkeypatch.setenv("YEXP_TITLE", "x")
     monkeypatch.setenv("WII_RECOMP_CACHE", "x")
+    monkeypatch.setenv("NATIVEU_WII_ENGINE_NATIVELIB_BATCH", "gx1")  # = WII_RECOMP_NATIVELIB_BATCH (2cc311e5)
+    monkeypatch.setenv("WII_SWHD_WB_CLEAN", "1")
     assert world.build("alpha", world.rpx()) == 0
     assert json.loads((world.app("alpha") / "Contents/built.json").read_text())["env"] == []
 
