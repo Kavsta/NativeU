@@ -17,7 +17,13 @@ python3 -I "$HERE/swhd_glue.py" "$GEN" "$OBJ/swhd_glue.c"
 CC="${CC:-clang}"
 FLAGS=(-O3 -ffp-contract=off -fno-strict-aliasing -fwrapv -w -fPIC -DNWIIU_SWHD=1 -I"$SWHD" -I"$GEN")
 export CC SWHD GEN; export FLAGS_STR="${FLAGS[*]}"
-srcs=("$GEN"/code_*.c "$GEN/table.c" "$OBJ/swhd_glue.c" "$SWHD/swhd_rt.c")
+# data import page constants -> NativeU slots (swhd_glue.py --rewrite): those files compile from rewritten copies
+python3 -I "$HERE/swhd_glue.py" --rewrite "$GEN" "$OBJ/rw" > "$OBJ/rw.tsv"
+srcs=()
+for s in "$GEN"/code_*.c; do
+  r=$(awk -F'\t' -v s="$s" '$1==s{print $2}' "$OBJ/rw.tsv"); srcs+=("${r:-$s}")
+done
+srcs+=("$GEN/table.c" "$OBJ/swhd_glue.c" "$SWHD/swhd_rt.c")
 t0=$(date +%s)
 export OBJ
 # one source per call: the file comes as $1 (macOS xargs -I caps the command at 255 bytes)

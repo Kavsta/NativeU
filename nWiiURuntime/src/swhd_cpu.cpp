@@ -452,35 +452,6 @@ void from_cpu(const Cpu* t, CPUContext& f) {
 }
 
 namespace {
-// NativeU binds a data import to its own slot (the slot holds its address, which is the HLE function for a
-// function-pointer variable; values for environ / __gh_FOPEN_MAX / _iob are written there). The generated code
-// reads the module's own address: give it a page with the slot's bytes (64: _iob's three 16-byte entries).
-// A copy, not an alias: a guest write through one tier is not seen by the other (block-path frames after a state
-// load); these are init-time variables.
-void map_data_imports(GuestMemory& memory) {
-    const NwiiSwhdModule* m = st().module;
-    if (m == nullptr || m->data_imports == nullptr) return;
-    unsigned mapped = 0;
-    for (unsigned i = 0; i < m->data_count; ++i) {
-        const uint32_t slot = m->data_imports[2 * i], addr = m->data_imports[2 * i + 1];
-        std::vector<uint8_t> page(0x1000, 0);
-        for (uint32_t k = 0; k < 64; ++k) {
-            try {
-                page[k] = memory.read8(slot + k, 0);
-            } catch (const GuestFault&) {
-                break;
-            }
-        }
-        try {
-            memory.map(addr & ~0xFFFu, 0x1000, MemoryPermissions{true, true, false}, page);
-            ++mapped;
-        } catch (const std::exception& e) {
-            std::fprintf(stderr, "SWHD-CPU data import %08X -> %08X not mapped: %s\n", slot, addr, e.what());
-        }
-    }
-    std::fprintf(stderr, "SWHD-CPU data imports: %u of %u pages mapped\n", mapped, m->data_count);
-}
-
 void load_words() {
     State& s = st();
     s.ipns = word_num("NWIIU_SWHD_IPNS", 1.0);
@@ -559,7 +530,6 @@ bool on(Executor& executor, GuestMemory& memory) {
                          missing, s.module->import_count, first);
     }
     *s.module->mem_base = base - 0x02000000u;
-    map_data_imports(memory);
     s.executor = &executor;
     load_words();
     g_decided = 1;
