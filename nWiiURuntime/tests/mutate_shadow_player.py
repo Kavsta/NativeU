@@ -70,7 +70,10 @@ def main():
     if not m:
         print("no shadow_player_test link rule in build.ninja")
         return 2
-    libs = [x if x.startswith(("/", "-")) else str(build / x) for x in m.group(1).split()]
+    libs = []
+    for x in m.group(1).split():
+        framework = bool(libs) and libs[-1] in ("-framework", "-weak_framework")
+        libs.append(x if framework or x.startswith(("/", "-")) else str(build / x))
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="shadow_mut_"))
     inc = tmp / "include"
     shutil.copytree(RT / "include", inc)
