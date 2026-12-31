@@ -423,6 +423,48 @@ static void test_prepare(void) {
   CHECK(gx_shader_recipe(used, &state, &recipe));  // Outside preparing: the key in use again.
 }
 
+// A backend that shows progress gets the recipes 32 at a time, told before each batch and at the end.
+static unsigned told[8][2], told_count;
+static void prepare_progress(unsigned done, unsigned total) {
+  if (told_count < 8) told[told_count][0] = done, told[told_count][1] = total;
+  told_count++;
+}
+
+static void test_prepare_progress(void) {
+  static GxRecipe recipes[70];
+  TevKey here;
+  VertexKey vertex;
+  pair(&here, &vertex, 1);
+  have[have_count++] = text_of(&here);
+  have[have_count++] = vertex_text_of(&vertex);
+  for (int i = 0; i < 70; i++) recipes[i].tev = here, recipes[i].vertex = vertex;
+  pack_backend.prepare_progress = prepare_progress;
+  gx_shader_prepare(recipes, 70);
+  pack_backend.prepare_progress = 0;
+  static const unsigned expected[4] = {0, 32, 64, 70};
+  CHECK(told_count == 4);
+  for (int i = 0; i < 4; i++) CHECK(told[i][0] == expected[i] && told[i][1] == 70);
+  // A program that widens the bounding box says so in its recipe, and is built as one from it.
+  GxRenderState state;
+  memset(&state, 0, sizeof state);
+  state.depth_write = 1;
+  gx_bounding_box_on = 1;
+  gx_shader_use(&here, &vertex);
+  GxRecipe boxed;
+  CHECK(gx_shader_recipe(used, &state, &boxed) && boxed.state.depth_write == (1 | GX_RECIPE_BOUNDING_BOX));
+  gx_bounding_box_on = 0;
+  unsigned program = used;
+  gx_shader_use(&here, &vertex);
+  CHECK(used != program);
+  CHECK(gx_shader_recipe(used, &state, &boxed) && boxed.state.depth_write == 1);
+  boxed.state.depth_write |= GX_RECIPE_BOUNDING_BOX;
+  gx_shader_prepare(&boxed, 1);
+  gx_bounding_box_on = 1;
+  int built = link_count;
+  gx_shader_use(&here, &vertex);
+  CHECK(used == program && link_count == built);
+}
+
 // WII_RECOMP_SHADER_WITHHOLD=1 (and _VERTEX=1, `vertex`): every key's own text counts as missing, the
 // ubershader's never; so every key goes through the ubershader, as the rig and Mac picture tests use it.
 static void test_withhold(int vertex_too) {
@@ -459,6 +501,7 @@ int main(int argc, char **argv) {
   else if (argc > 1 && !strcmp(argv[1], "off")) test_off();
   else if (argc > 1 && !strcmp(argv[1], "no_uber")) test_no_uber();
   else if (argc > 1 && !strcmp(argv[1], "prepare")) test_prepare();
+  else if (argc > 1 && !strcmp(argv[1], "progress")) test_prepare_progress();
   else if (argc > 2 && !strcmp(argv[1], "withhold")) test_withhold(atoi(argv[2]));
   else if (argc > 2 && !strcmp(argv[1], "dump")) dump(argv[2]);
   else return 2;

@@ -96,6 +96,7 @@ UNIT_RUNS = [  # (arguments, words)
     (["off"], {"WII_RECOMP_UBERSHADER": "0"}),
     (["no_uber"], {"WII_RECOMP_UBERSHADER": "1", "WII_RECOMP_SHADER_FALLBACK": "1"}),
     (["prepare"], {"WII_RECOMP_UBERSHADER": "1"}),
+    (["progress"], {"WII_RECOMP_UBERSHADER": "1"}),
     (["withhold", "0"], {"WII_RECOMP_UBERSHADER": "1", "WII_RECOMP_SHADER_WITHHOLD": "1"}),
     (["withhold", "1"], {"WII_RECOMP_UBERSHADER": "1", "WII_RECOMP_SHADER_WITHHOLD": "1", "WII_RECOMP_SHADER_WITHHOLD_VERTEX": "1"}),
 ]

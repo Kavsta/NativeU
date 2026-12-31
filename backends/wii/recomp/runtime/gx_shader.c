@@ -22,7 +22,7 @@ typedef struct {
 
 typedef struct {
   TevKey tev;
-  uint8_t bounding_box;  // Written to widen the bounding box: not part of a recipe, as it's rarely on.
+  uint8_t bounding_box;  // Written to widen the bounding box (GX_RECIPE_BOUNDING_BOX in a recipe).
 } FragmentKey;
 
 typedef struct {
@@ -319,11 +319,11 @@ int gx_shader_recipe(GxShader program, const GxRenderState *state, GxRecipe *rec
   }
   for (unsigned i = built_count; i-- > 0;) {
     if (built[i].program != program) continue;
-    if (built[i].key.fragment.bounding_box) return 0;
     memset(recipe, 0, sizeof *recipe);
     recipe->tev = built[i].key.fragment.tev;
     recipe->vertex = built[i].key.vertex;
     recipe->state = *state;
+    if (built[i].key.fragment.bounding_box) recipe->state.depth_write |= GX_RECIPE_BOUNDING_BOX;
     return 1;
   }
   return 0;  // One of the backend's own, such as for clearing.
@@ -331,19 +331,20 @@ int gx_shader_recipe(GxShader program, const GxRenderState *state, GxRecipe *rec
 
 // Every stage's text first, so a backend can compile them side by side, then each
 // program and what's built around it, all found again in the caches when drawing.
-void gx_shader_prepare(const GxRecipe *recipes, unsigned count) {
+static void prepare_batch(const GxRecipe *recipes, unsigned count) {
   if (gx_backend->stages_prepare) {
     int *kinds = malloc(2 * count * sizeof *kinds);
     char **texts = malloc(2 * count * sizeof *texts);
     unsigned texts_count = 0;
     for (unsigned i = 0; i < count; i++) {
-      ProgramKey whole = {{recipes[i].tev, 0}, recipes[i].vertex}, *key = &whole;
+      uint8_t widens = (recipes[i].state.depth_write & GX_RECIPE_BOUNDING_BOX) != 0;
+      ProgramKey whole = {{recipes[i].tev, widens}, recipes[i].vertex}, *key = &whole;
       if (find(&programs, key)) continue;
       for (int kind = 0; kind < 2; kind++) {
         if (kind == GX_STAGE_VERTEX ? find(&vertex_shaders, &key->vertex) != 0 : find(&fragment_shaders, &key->fragment) != 0) continue;
         ShaderText text = {malloc(SHADER_TEXT_BYTES), 0, SHADER_TEXT_BYTES};
         if (kind == GX_STAGE_VERTEX) gx_transform_write_shader(&key->vertex, &text);
-        else gx_tev_write_shader(&key->fragment.tev, 0, &text);
+        else gx_tev_write_shader(&key->fragment.tev, key->fragment.bounding_box, &text);
         kinds[texts_count] = kind;
         texts[texts_count++] = text.characters;
       }
@@ -361,14 +362,31 @@ void gx_shader_prepare(const GxRecipe *recipes, unsigned count) {
     memset(&key, 0, sizeof key);
     key.fragment.tev = recipes[i].tev;
     key.vertex = recipes[i].vertex;
+    key.fragment.bounding_box = (recipes[i].state.depth_write & GX_RECIPE_BOUNDING_BOX) != 0;
     programs_made[i] = program_for(&key);
     states[i] = recipes[i].state;
+    states[i].depth_write &= (uint8_t)~GX_RECIPE_BOUNDING_BOX;
     if (gx_backend->pipeline_prepare && !gx_backend->pipelines_prepare) gx_backend->pipeline_prepare(programs_made[i], &states[i]);
   }
   if (gx_backend->pipelines_prepare) gx_backend->pipelines_prepare((int)count, programs_made, states);
   preparing = 0;
   free(programs_made);
   free(states);
+}
+
+// A backend that shows progress gets the recipes a batch at a time, so it can draw between
+// them: a batch is large enough to keep every core busy.
+void gx_shader_prepare(const GxRecipe *recipes, unsigned count) {
+  enum { BATCH = 32 };
+  if (!gx_backend->prepare_progress) {
+    prepare_batch(recipes, count);
+    return;
+  }
+  for (unsigned done = 0; done < count; done += BATCH) {
+    gx_backend->prepare_progress(done, count);
+    prepare_batch(recipes + done, count - done < BATCH ? count - done : BATCH);
+  }
+  gx_backend->prepare_progress(count, count);
 }
 
 void gx_shader_use(const TevKey *tev, const VertexKey *vertex) {

@@ -157,6 +157,8 @@ class Recipes(Folder):
             torn.write(b"half a record")
         run("torn", 4, 4)  # Written again without it.
         run("other-title", 4, 4)  # Recipes for another title are left out.
+        run("seed", 5, 5)  # A packaged list adds what's new in it, and the file keeps it.
+        run("again", 5, 5)
 
 
 class SwapNative(Folder):

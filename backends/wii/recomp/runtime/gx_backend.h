@@ -96,6 +96,9 @@ typedef struct {
   void (*pipeline_prepare)(GxShader shader, const GxRenderState *state);
   // Many at once, side by side, where the backend can. Optional; pipeline_prepare otherwise.
   void (*pipelines_prepare)(int count, const GxShader *shaders, const GxRenderState *states);
+  // Optional: how far building ahead has got (gx_shader_prepare), before each batch and once
+  // at the end, so a backend can show it while the game is held.
+  void (*prepare_progress)(unsigned done, unsigned total);
   void (*shader_use)(GxShader shader);
   void (*constants_send)(int block, const void *data, size_t bytes);
 
@@ -173,6 +176,10 @@ typedef struct {
   VertexKey vertex;
   GxRenderState state;
 } GxRecipe;
+// In a recipe's state.depth_write: its fragment stage is the one that widens the bounding box, which
+// the keys don't say. A bit of a field no key is read from, so that an older build takes such a recipe
+// as one of an ordinary pipeline.
+enum { GX_RECIPE_BOUNDING_BOX = 0x80 };
 
 // gx_shader.c: names a program and state by their recipe, or returns 0 for a program
 // it didn't build; and builds each recipe's program, and its pipeline if the backend has
