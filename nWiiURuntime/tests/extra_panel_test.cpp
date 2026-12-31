@@ -91,7 +91,8 @@ struct Rig {
         mem.write32(p + 0x34, 7, 0);
         mem.write32(p + 0x70, p + 0x400, 0);
         mem.write32(p + 0x400 + 0x38, bits(123.0f), 0);
-        mem.write32(p + 0x400 + 0x3C, bits(-5.0f), 0);
+        mem.write32(p + 0x400 + 0x3C, bits(panels <= 2 ? -5.0f : 0.0f), 0);  // the game places its two; a new one is at 0
+        mem.write32(p + 0x400 + 0x40, bits(panels <= 2 ? 2.0f : 0.0f), 0);
         mem.write32(p + 0x400 + 0x58, p + 0x500, 0);
         mem.write32(p + 0x500 + 4, p + 0x540, 0);
         mem.write32(p + 0x540 + 0x7C, p + 0x600, 0);
@@ -119,6 +120,7 @@ struct Rig {
         mem.write32(label + 0x150 + 0x18, p + 0x200 + 3 * 0x90, 0);
         mem.write32(p + 0x200 + 3 * 0x90 + 0x84, 0x00010203, 0);
         mem.write32(title + 0xA4, title + 0x100, 0);
+        mem.write8(title + 0xD0, 0x1A, 0);
         const char* text = "Player 2";
         for (uint32_t i = 0; i <= 8; ++i) mem.write16(title + 0x100 + i * 2, static_cast<uint16_t>(text[i]), 0);
         return p;
@@ -269,6 +271,10 @@ void test_three_controllers() {
     test::require(s.tints() == 4, "four textures");
     test::require(r.title_char(third, 7) == '3' && r.title_char(third, 0) == 'P' && r.title_char(third, 8) == 0,
                   "Player 2 -> Player 3");
+    test::require(r.mem.read8(third + 0x1100 + 0xD0, 0) == 0x3A && r.mem.read8(r.p1() + 0x1100 + 0xD0, 0) == 0x1A,
+                  "the text box's changed bit, on the third panel only");
+    test::require(r.mem.read32(third + 0x400 + 0x3C, 0) == bits(-5.0f) && r.mem.read32(third + 0x400 + 0x40, 0) == bits(2.0f),
+                  "y and z like the first panel");
     test::require(r.sel(r.p0(), 0) == 0x00010203 && r.sel(r.p1(), 0) == 0x00010203 && r.title_char(r.p1(), 7) == '2',
                   "the game's panels keep colour and title");
     // the game's own setPosition (or an animation) moves the panels: put back every frame

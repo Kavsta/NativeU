@@ -414,6 +414,7 @@ bool shadow_frame(CPUContext& cpu, GuestMemory& memory, Machine& machine, CafePa
                      static_cast<unsigned long long>(sh.partner_sets()));
     }
     if (dump && run.frames % 600 == 0 && f.bodies.shadow != 0) {
+        shadow_dump(memory, "first", f.bodies.first);
         shadow_dump(memory, "source", f.bodies.source);
         shadow_dump(memory, "shadow", f.bodies.shadow);
     }

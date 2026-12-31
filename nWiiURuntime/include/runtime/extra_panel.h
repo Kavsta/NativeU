@@ -29,7 +29,9 @@
 //                        textures get the component map `sel` (00020103 =
 //                        green and blue swapped: a blue panel turns green)
 //     title=T_player_02  optional: text pane whose first character
-//                        `title_from` becomes `title_to` ("Player 2" -> 3)
+//                        `title_from` becomes `title_to` ("Player 2" -> 3);
+//                        the pane's byte at title_bits gets title_dirty set
+//                        (the text box's "string changed" bit)
 //     x2a= x2b=          panel x positions with two panels (decimal)
 //     x3a= x3b= x3c=     and with three; scale= percent of the panel size
 //     close_frames=0     frames the third panel plays its closing animation
@@ -43,7 +45,8 @@
 //   p_vt=20, p_dtor=C (destructor(panel, 3)); task record t_child=20,
 //   t_next=1C, t_owner=24; layout l_pos=38, l_acc=58, l_lyt=4, l_group=7C,
 //   l_root=C; pane n_kids=14, n_tr=1C, n_sc=34, n_name=80; window w_n=CD,
-//   w_frames=D0, w_mat=D4, m_tex=C, tm_tex=18, tex_sel=84; text title_buf=A4.
+//   w_frames=D0, w_mat=D4, m_tex=C, tm_tex=18, tex_sel=84; text title_buf=A4,
+//   title_bits=D0, title_dirty=20.
 //
 // Behaviour (one guest call per frame at most, from the title's pad read):
 //   - The third panel exists only while the screen is open in the co-op mode
@@ -86,7 +89,7 @@ struct Spec {
     uint32_t l_pos = 0x38, l_acc = 0x58, l_lyt = 4, l_group = 0x7C, l_root = 0xC;
     uint32_t n_kids = 0x14, n_tr = 0x1C, n_sc = 0x34, n_name = 0x80;
     uint32_t w_n = 0xCD, w_frames = 0xD0, w_mat = 0xD4, m_tex = 0xC, tm_tex = 0x18, tex_sel = 0x84, sel = 0x00020103;
-    uint32_t title_buf = 0xA4, title_from = 0x32, title_to = 0x33;
+    uint32_t title_buf = 0xA4, title_from = 0x32, title_to = 0x33, title_bits = 0xD0, title_dirty = 0x20;
     int32_t x2a = -296, x2b = 296, x3a = -416, x3b = 0, x3c = 416;
     uint32_t scale = 70, close_frames = 0;
     uint32_t expect = 0, expect_at = 0;
@@ -144,6 +147,7 @@ inline Spec parse_spec(std::string_view text) {
             {"tm_tex", &Spec::tm_tex, 0, 16},     {"tex_sel", &Spec::tex_sel, 0, 16},
             {"sel", &Spec::sel, 0, 16},           {"title_buf", &Spec::title_buf, 0, 16},
             {"title_from", &Spec::title_from, 0, 16}, {"title_to", &Spec::title_to, 0, 16},
+            {"title_bits", &Spec::title_bits, 0, 16}, {"title_dirty", &Spec::title_dirty, 0, 16},
             {"scale", &Spec::scale, 0, 10},       {"close_frames", &Spec::close_frames, 0, 10},
             {"expect", &Spec::expect, 0, 16},     {"expect_at", &Spec::expect_at, 0, 16},
         };
@@ -292,6 +296,7 @@ public:
                 return f;
             }
             place(memory, third, spec_.x3c, spec_.scale, false);
+            level(memory, third, p0);
             if (dressed_ != third && dress(memory, third)) dressed_ = third;
             const uint32_t claim = memory.read32(third + spec_.p_claim, 0);
             if (claim == 1) memory.write32(screen + spec_.hold, 0, 0);  // the game waits for player 3
@@ -456,6 +461,15 @@ private:
         if (memory.read32(root + spec_.n_sc, 0) != scale) memory.write32(root + spec_.n_sc, scale, 0);
         if (memory.read32(root + spec_.n_sc + 4, 0) != scale) memory.write32(root + spec_.n_sc + 4, scale, 0);
     }
+    // The third panel's y and z are the first panel's (the constructor leaves 0).
+    void level(GuestMemory& memory, uint32_t panel, uint32_t like) {
+        const uint32_t to = memory.read32(panel + spec_.p_layout, 0), from = memory.read32(like + spec_.p_layout, 0);
+        if (to == 0 || from == 0) return;
+        for (uint32_t o = 4; o <= 8; o += 4) {
+            const uint32_t w = memory.read32(from + spec_.l_pos + o, 0);
+            if (memory.read32(to + spec_.l_pos + o, 0) != w) memory.write32(to + spec_.l_pos + o, w, 0);
+        }
+    }
     // The panel's open / close phase: what the game's own open() and close()
     // store (previous phase, phase, step, delay and timer 0).
     void set_phase(GuestMemory& memory, uint32_t panel, uint32_t phase) {
@@ -518,6 +532,8 @@ private:
                 if (c == 0) break;
                 if (c == spec_.title_from) {
                     memory.write16(text + i * 2, static_cast<uint16_t>(spec_.title_to), 0);
+                    memory.write8(pane + spec_.title_bits,
+                                  static_cast<uint8_t>(memory.read8(pane + spec_.title_bits, 0) | spec_.title_dirty), 0);
                     break;
                 }
             }
