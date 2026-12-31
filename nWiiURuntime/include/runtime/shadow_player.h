@@ -25,6 +25,11 @@
 //                      controller screen), the shadow takes the lowest other
 //                      connected channel.
 //     delay=30         frames a missing shadow waits before it is (re)spawned
+//     start_delay=360  frames the source body must have existed first (decimal):
+//                      a level's players are spawned before its START intro
+//                      and the intro releases only the players it knows, so
+//                      a shadow spawned during the intro never gets control
+//                      (yoshi3p c7-c13)
 //     partner=9A0      optional: player + partner = the 8-byte partner handle
 //                      the game gives each of its two players (a copy of the
 //                      other's first 8 bytes); the shadow gets player 1's,
@@ -76,7 +81,7 @@ namespace nwii::runtime::shadow {
 
 struct Spec {
     uint32_t stage = 0, count = 0, objmgr = 0, list = 0, number = 0, device = 0, spawn = 0;
-    uint32_t source = 1, channel = 1, delay = 30, expect_at = 0, partner = 0;
+    uint32_t source = 1, channel = 1, delay = 30, expect_at = 0, partner = 0, start_delay = 360;
     uint32_t join = 0, slot = 0, slot_bytes = 0, activate = 0, area = 0;
     bool has_expect = false;
     uint32_t expect = 0;
@@ -113,7 +118,7 @@ inline Spec parse_spec(std::string_view text) {
             {"number", &Spec::number, 16, 16}, {"device", &Spec::device, 32, 16},
             {"spawn", &Spec::spawn, 64, 16},  {"source", &Spec::source, 0, 16},
             {"channel", &Spec::channel, 0, 16},
-            {"delay", &Spec::delay, 0, 10},   {"expect", &Spec::expect, 0, 16},
+            {"delay", &Spec::delay, 0, 10},   {"start_delay", &Spec::start_delay, 0, 10},   {"expect", &Spec::expect, 0, 16},
             {"expect_at", &Spec::expect_at, 0, 16}, {"partner", &Spec::partner, 0, 16},
             {"join", &Spec::join, 0, 16},     {"slot", &Spec::slot, 0, 16},
             {"slot_bytes", &Spec::slot_bytes, 0, 16},
@@ -229,6 +234,12 @@ public:
     Frame on_frame(GuestMemory& memory, uint32_t connected) {
         Frame f;
         f.bodies = scan(memory);
+        if (f.bodies.source != source_seen_) {
+            source_seen_ = f.bodies.source;
+            source_age_ = 0;
+        } else if (source_age_ < 0xFFFFFFFFu) {
+            ++source_age_;
+        }
         f.device = pick_device(connected, f.bodies.source_device);
         if (f.bodies.shadow != 0) {
             remembered_ = f.bodies.shadow;
@@ -253,7 +264,7 @@ public:
             return f;
         }
         remembered_ = 0;
-        if (pending_ || f.device == 0 || f.bodies.source == 0) {
+        if (pending_ || f.device == 0 || f.bodies.source == 0 || source_age_ < spec_.start_delay) {
             wait_ = 0;
             return f;
         }
@@ -396,6 +407,8 @@ private:
     uint32_t spawn_device_ = 0;
     uint32_t spawn_partner_ = 0;
     uint32_t activate_due_ = 0;
+    uint32_t source_seen_ = 0;
+    uint32_t source_age_ = 0;
     uint64_t activations_ = 0;
     uint64_t spawns_ = 0;
     uint64_t device_fixes_ = 0;

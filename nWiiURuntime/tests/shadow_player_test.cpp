@@ -12,7 +12,7 @@ using nwii::runtime::GuestMemory;
 
 constexpr const char* kSpec =
     "stage=10000000,count=F4,objmgr=10000004,list=90,number=56C,device=574,spawn=02000000,"
-    "expect=915E00F4,expect_at=80,source=1,channel=1,delay=3";
+    "expect=915E00F4,expect_at=80,source=1,channel=1,delay=3,start_delay=0";
 
 constexpr uint32_t kBoth = 0b11;    // KPAD 0 (player 2) + KPAD 1 (player 3) connected
 constexpr uint32_t kP2Only = 0b01;  // only player 2's controller
@@ -335,6 +335,35 @@ void test_activate_once() {
     test::require(none.on_frame(r.mem, kBoth).activate_body == 0, "no activate without the key");
 }
 
+void test_start_delay() {
+    Rig r;
+    sh::Shadow s(sh::parse_spec(std::string(kSpec) + ",start_delay=10"));
+    r.add(0, 5);
+    const uint32_t p2 = r.add(1, 1);
+    int first = -1;
+    for (int i = 0; i < 40 && first < 0; ++i)
+        if (s.on_frame(r.mem, kBoth).spawn) first = i;
+    test::require(first == 10 + 2, "the source must exist start_delay frames, then delay");
+    const uint32_t body = r.add(1, 1);
+    s.after_spawn(r.mem, 0x10001000, body);
+    r.remove(body);  // the shadow dies: only `delay` applies
+    int again = -1;
+    for (int i = 0; i < 40 && again < 0; ++i)
+        if (s.on_frame(r.mem, kBoth).spawn) again = i;
+    test::require(again == 2, "a respawn waits delay only");
+    const uint32_t body2 = r.add(1, 1);
+    s.after_spawn(r.mem, 0x10001000, body2);
+    r.remove(body2);
+    r.remove(p2);  // a new level: a new source body
+    r.add(1, 1);
+    int next = -1;
+    for (int i = 0; i < 40 && next < 0; ++i)
+        if (s.on_frame(r.mem, kBoth).spawn) next = i;
+    test::require(next == 10 + 2, "a new source restarts start_delay");
+    test::require(sh::parse_spec("stage=1,count=2,objmgr=3,list=4,number=5,device=6,spawn=7").start_delay == 360,
+                  "start_delay default");
+}
+
 void test_pick_device() {
     sh::Shadow s(sh::parse_spec(kSpec));  // channel 1 = controller id 2
     test::require(s.pick_device(0b11, 1) == 2, "the spec channel");
@@ -401,6 +430,7 @@ int main() {
     test_join_cycle();
     test_join_failed();
     test_activate_once();
+    test_start_delay();
     test_device_follows_source();
     std::puts("shadow_player_test: ok");
     return 0;
