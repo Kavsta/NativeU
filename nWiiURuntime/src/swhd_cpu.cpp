@@ -530,6 +530,26 @@ bool on(Executor& executor, GuestMemory& memory) {
                          missing, s.module->import_count, first);
     }
     *s.module->mem_base = base - 0x02000000u;
+    // Data imports: the module reads them at NativeU's slot (swhd_glue.py --rewrite). Say what each slot holds.
+    if (s.module->data_imports != nullptr) {
+        for (unsigned i = 0; i < s.module->data_count; ++i) {
+            const uint32_t slot = s.module->data_imports[2 * i];
+            const auto it = executor.image().imports.find(slot);
+            uint32_t v = 0;
+            bool ok = true;
+            try {
+                v = memory.read32(slot, 0);
+            } catch (const GuestFault&) {
+                ok = false;
+            }
+            const uint8_t* raw = *s.module->mem_base + slot;
+            const uint32_t rv = (uint32_t(raw[0]) << 24) | (uint32_t(raw[1]) << 16) | (uint32_t(raw[2]) << 8) | raw[3];
+            std::fprintf(stderr, "SWHD-CPU data import %08X %s.%s value %08X%s raw %08X\n", slot,
+                         it == executor.image().imports.end() ? "?" : it->second.module.c_str(),
+                         it == executor.image().imports.end() ? "?" : it->second.symbol.c_str(), v,
+                         ok ? "" : " (unreadable)", rv);
+        }
+    }
     s.executor = &executor;
     load_words();
     g_decided = 1;
