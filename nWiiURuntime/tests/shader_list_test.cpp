@@ -697,6 +697,13 @@ void S9_translate_only_sidecar() {
     check(marker_with != marker_without && marker_with.find(" tr=") != std::string::npos &&
               marker_with.back() == '\n',
           "S9 a sidecar is part of the scan marker (a new one rescans: the catalog resolves it)");
+    setenv("NWIIU_PREWARM_TRANSLATE_ONLY", "0", 1);
+    check(firstlaunch::marker("st", list, sigs) == marker_without, "S9 sidecar off: the marker is the old one");
+    const auto other_tr = tmp.path() / "other.nwtr";
+    check(plist::write_translate_only(other_tr, scan_a.records), "S9 override file");
+    setenv("NWIIU_PREWARM_TRANSLATE_ONLY", other_tr.c_str(), 1);
+    check(firstlaunch::marker("st", list, sigs) == marker_with, "S9 the marker follows the file the prewarm reads");
+    unsetenv("NWIIU_PREWARM_TRANSLATE_ONLY");
 
     const auto first_launch = [&](const std::filesystem::path& box, bool sidecar_on) {
         if (!sidecar_on) setenv("NWIIU_PREWARM_TRANSLATE_ONLY", "0", 1);

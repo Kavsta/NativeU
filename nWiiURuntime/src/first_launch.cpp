@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <sstream>
 #include <thread>
@@ -47,10 +48,10 @@ std::string marker(std::string_view stamp, const std::filesystem::path& list,
     std::string out = buf;
     // macyoshi-livecomp: a translate-only sidecar resolves its PS stages through the catalog, which only a
     // scanning launch has: a new sidecar rescans. Only when one exists, so markers without it stay valid.
-    if (!list.empty()) {
-        const auto tr = plist::translate_only_path(list);
+    {  // the sidecar this launch's prewarm reads (NWIIU_PREWARM_TRANSLATE_ONLY: off / another file)
+        const auto tr = plist::translate_only_file(std::getenv("NWIIU_PREWARM_TRANSLATE_ONLY"), list, nullptr);
         std::error_code ec;
-        if (std::filesystem::exists(tr, ec)) {
+        if (!tr.empty() && std::filesystem::exists(tr, ec)) {
             std::snprintf(buf, sizeof buf, " tr=%016llx", static_cast<unsigned long long>(file_fnv(tr)));
             out.insert(out.size() - 1, buf);  // before the closing newline
         }

@@ -819,6 +819,11 @@ def package_title_config(title_config, resources, *, splash_extended=False):
                 raise ValueError(f"Missing extended shader priorities: {priority}")
             if priority.is_file():
                 shutil.copy2(priority, destination.with_suffix(".nwpr"))
+        if key == "list":
+            # Translate-only records (shader pairs no pipeline record carries); optional.
+            translate_only = source.with_suffix(".nwtr")
+            if translate_only.is_file():
+                shutil.copy2(translate_only, destination.with_suffix(".nwtr"))
         if key == "signatures":
             variant_rules = source.with_suffix(".nwvr")
             if splash and not variant_rules.is_file():

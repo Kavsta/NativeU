@@ -415,6 +415,9 @@ struct PrewarmResult {
     // macyoshi-livecomp: translate-only records (<list>.nwtr) in `entries`; of them, how many have their
     // translation / stages ready afterwards (counted in `built`, no pipeline is built for them).
     uint64_t translate_only = 0, translate_only_ready = 0;
+    // Of `skipped`: translate-only records cut by the deadline / a cancel. Not in deadline_skipped / cancelled, so
+    // they do not hold back complete() (the scan marker): a cut pair only costs its live translate later.
+    uint64_t translate_only_cut = 0;
 };
 
 // Callback that builds the GPU pipeline for one record (the translation is

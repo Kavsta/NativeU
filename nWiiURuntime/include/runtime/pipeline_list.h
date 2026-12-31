@@ -155,11 +155,16 @@ std::string read_translate_only(const std::filesystem::path& file, std::vector<T
 bool write_translate_only(const std::filesystem::path& file, const std::vector<TranslateRecord>& records);
 // <list> with the extension .nwtr.
 std::filesystem::path translate_only_path(const std::filesystem::path& list);
+// The sidecar a launch reads: NWIIU_PREWARM_TRANSLATE_ONLY (`0` = none, a path = that file, unset / `1` = the
+// list's sidecar) given the list path (empty = no list). Empty path = none; `why` says which ("off", "no list").
+// Existence is not checked. The first-launch marker and the prewarm both use it.
+std::filesystem::path translate_only_file(const char* option, const std::filesystem::path& list, std::string* why);
 // The prewarm form of a record: a PipelineRecord with only key + ids set (pipeline_hash 0, no streams), which the
 // prewarm resolves but never hands to the pipeline builder.
 PipelineRecord as_prewarm_record(const TranslateRecord& t);
 // Harvest: the src/ blobs of `dirs` (ids computed from each blob) whose pair no record of `pipelines` has (by
-// vs_id + ps_full + cube) and no earlier dir already gave. Blobs whose ps_full cannot be computed (legacy blob, no
+// vs_id + ps_full + cube) and no earlier dir already gave. Pass `pipelines` filtered by the gates the player runs
+// (filter(list, gates)): a pair only a gated-off record has is translated live there, so it must stay listed. Blobs whose ps_full cannot be computed (legacy blob, no
 // cube sidecar) are counted in `no_ids`, not emitted: another machine could not resolve them exactly.
 struct TranslateOnlyScan {
     std::vector<TranslateRecord> records;
