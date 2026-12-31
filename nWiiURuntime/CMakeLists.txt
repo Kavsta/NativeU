@@ -409,6 +409,11 @@ add_executable(player_label_test tests/player_label_test.cpp)
 target_link_libraries(player_label_test PRIVATE nwiiu_runtime)
 target_include_directories(player_label_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME player_label_test COMMAND player_label_test)
+
+add_executable(player_trace_test tests/player_trace_test.cpp)
+target_link_libraries(player_trace_test PRIVATE nwiiu_runtime)
+target_include_directories(player_trace_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME player_trace_test COMMAND player_trace_test)
 # map60: runtime guest code patches (NWIIU_CODE_PATCH_<NAME>, patch guard + interpreter).
 add_executable(code_patch_test tests/code_patch_test.cpp)
 target_link_libraries(code_patch_test PRIVATE nwiiu_runtime)

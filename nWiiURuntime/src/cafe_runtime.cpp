@@ -42,6 +42,7 @@
 #include "runtime/pad_script.h"
 #include "runtime/extra_panel.h"
 #include "runtime/shadow_player.h"
+#include "runtime/player_trace.h"
 #include "runtime/player_label.h"
 
 namespace nwii::runtime {
@@ -376,7 +377,7 @@ bool panel_frame(CPUContext& cpu, GuestMemory& memory, Machine& machine, CafePad
 // up on this thread: the handler returns reschedule and the read's own result
 // (r3, the status buffer) is restored when the call returns.
 bool shadow_frame(CPUContext& cpu, GuestMemory& memory, Machine& machine, CafePadscore& padscore,
-                  const void* owner) {
+                  const void* owner, uint32_t swap_now) {
     ShadowRun& run = shadow_run(owner);
     if (run.off) return false;
     if (!run.shadow) {
@@ -422,6 +423,24 @@ bool shadow_frame(CPUContext& cpu, GuestMemory& memory, Machine& machine, CafePa
                      f.bodies.source_device, f.bodies.shadow, f.device, connected,
                      static_cast<unsigned long long>(sh.spawns()), static_cast<unsigned long long>(sh.device_fixes()),
                      static_cast<unsigned long long>(sh.partner_sets()));
+    }
+    // yoshi3p-laneA NWIIU_SHADOW_PLAYER_TRACE (runtime/player_trace.h): each player's fields every N frames
+    if (static const uint32_t every = ptrace::interval_in(NWII_CACHED_GETENV("NWIIU_SHADOW_PLAYER_TRACE"));
+        every != 0 && run.frames % every == 0) {
+        static const std::vector<ptrace::Path> paths = [] {
+            try {
+                const char* w = NWII_CACHED_GETENV("NWIIU_SHADOW_PLAYER_TRACE_WORDS");
+                return ptrace::parse_paths(w != nullptr ? w : "");
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "PTRACE off: %s\n", e.what());
+                return std::vector<ptrace::Path>{};
+            }
+        }();
+        if (!paths.empty()) {
+            const uint32_t bodies[3] = {f.bodies.first, f.bodies.source, f.bodies.shadow};
+            std::fprintf(stderr, "PTRACE frame=%llu swap=%u %s\n", static_cast<unsigned long long>(run.frames),
+                         swap_now, ptrace::format_bodies(memory, bodies, paths).c_str());
+        }
     }
     if (dump && run.frames % 600 == 0 && f.bodies.shadow != 0) {
         shadow_dump(memory, "first", f.bodies.first);
@@ -2043,7 +2062,7 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
             }
             if (channel == 0 && machine_ != nullptr && shadow::enabled_in(NWII_CACHED_GETENV("NWIIU_SHADOW_PLAYERS"))) {
                 if (panel_frame(cpu, memory, *machine_, padscore_, this)) return HleAction::reschedule;
-                if (shadow_frame(cpu, memory, *machine_, padscore_, this)) return HleAction::reschedule;
+                if (shadow_frame(cpu, memory, *machine_, padscore_, this, gx2_.state().swap_count)) return HleAction::reschedule;
                 if (label_frame(cpu, memory, *machine_, padscore_, this)) return HleAction::reschedule;
             }
             return HleAction::return_to_lr;
