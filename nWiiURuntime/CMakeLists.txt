@@ -2354,6 +2354,11 @@ add_executable(prewarm_skip_test tests/prewarm_skip_test.cpp)
 target_link_libraries(prewarm_skip_test PRIVATE nwiiu_runtime)
 add_test(NAME prewarm_skip_test COMMAND prewarm_skip_test)
 
+# macyoshi-prewarm-start: NWIIU_PREWARM_FULL decision + marker (header only).
+add_executable(prewarm_full_test tests/prewarm_full_test.cpp)
+target_include_directories(prewarm_full_test PRIVATE ${PROJECT_SOURCE_DIR}/nWiiURuntime/include)
+add_test(NAME prewarm_full_test COMMAND prewarm_full_test)
+
 # NativeU host checks shared with the Switch tools.
 add_executable(uniform_range_test tests/uniform_range_test.cpp)
 target_include_directories(uniform_range_test PRIVATE ${PROJECT_SOURCE_DIR}/nWiiURuntime/include)

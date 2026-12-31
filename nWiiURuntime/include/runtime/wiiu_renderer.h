@@ -112,6 +112,7 @@
 #include "runtime/tex_budget.h"
 #include "runtime/mem_budget.h"
 #include "runtime/first_launch.h"
+#include "runtime/prewarm_full.h"
 #include "runtime/pretranslate.h"
 #include "runtime/title_config.h"
 #include "runtime/gx2_raster_state.h"
@@ -4702,9 +4703,33 @@ private:
         const char* hold_env = NWII_CACHED_GETENV("NWIIU_SHADER_PREWARM_HOLD");
         const bool hold = hold_env == nullptr || hold_env[0] != '0';
         const char* max_env = NWII_CACHED_GETENV("NWIIU_SHADER_PREWARM_MAX_S");
-        const uint64_t max_ms =
+        uint64_t max_ms =
             (max_env != nullptr ? std::strtoull(max_env, nullptr, 10) : 180) *
             1000;
+        // macyoshi-prewarm-start NWIIU_PREWARM_FULL (default off; runtime/prewarm_full.h): a changed build / stamp /
+        // profile / config holds the start for the WHOLE list (no priority tier, no background tail), so nothing
+        // compiles in game. The fingerprint is recorded after a complete full prewarm; a match keeps the old path.
+        const auto full_mode = prewarmfull::mode_from_env(NWII_CACHED_GETENV("NWIIU_PREWARM_FULL"));
+        std::string full_fp;
+        prewarmfull::Decision full_decision;
+        if (full_mode != prewarmfull::Mode::off) {
+            prewarmfull::Inputs in;
+            in.exe = savestate::build_id();
+            in.stamp = cache->stamp();
+            const char* prof = NWII_CACHED_GETENV("NWIIU_PROFILE");
+            in.profile = prof != nullptr ? prof : "";
+            const char* cfg = NWII_CACHED_GETENV("NWIIU_TITLE_CONFIG");
+            in.config = cfg != nullptr && cfg[0] != '\0' ? prewarmfull::file_hash(cfg) : 0;
+            full_fp = prewarmfull::fingerprint(in);
+            full_decision = prewarmfull::decide(full_mode, prewarmfull::read_file(prewarmfull::marker_path(cache->disk().dir())),
+                                                full_fp);
+            if (full_decision.full) {
+                max_ms = prewarmfull::max_ms_from_env(NWII_CACHED_GETENV("NWIIU_PREWARM_FULL_MAX_S"));
+            }
+            std::fprintf(stderr, "SHADER-PREWARM-FULL mode=%s full=%d why=%s exe=%s max_s=%llu\n",
+                         prewarmfull::mode_name(full_mode), full_decision.full ? 1 : 0, full_decision.why,
+                         in.exe.c_str(), static_cast<unsigned long long>(max_ms / 1000));
+        }
         const uint64_t start = SDL_GetTicks();
         progress::Overlay overlay;
         // nxcard: the card is up from the very first frame, before the first-launch scan check, the priority
@@ -4820,7 +4845,7 @@ private:
         // takes the normal on-demand path, so a wrong or missing tag only costs the early close.
         std::string prio_tag;
         size_t prio_ids = 0;
-        if (hold && !pretr_on && !cache->read_only()) {
+        if (hold && !pretr_on && !cache->read_only() && !full_decision.full) {
             const char* spec = NWII_CACHED_GETENV("NWIIU_SHADER_PREWARM_PRIORITY");
             const char* list = NWII_CACHED_GETENV("NWIIU_PREWARM_LIST");
             const char* f = NWII_CACHED_GETENV("NWIIU_PREWARM_PRIORITY_FILE");
@@ -4943,6 +4968,13 @@ private:
             const auto r = prewarm_job_->wait();
             log_prewarm(r);
             commit_scan_marker(r);
+            if (prewarmfull::should_commit(full_decision, r.complete()) && !cache->read_only()) {
+                const bool ok = prewarmfull::write_marker(cache->disk().dir(), full_fp);
+                std::fprintf(stderr, "SHADER-PREWARM-FULL-MARKER %s built=%llu failed=%llu\n", ok ? "written" : "write failed",
+                             static_cast<unsigned long long>(r.built), static_cast<unsigned long long>(r.failed));
+            } else if (full_decision.full) {
+                std::fprintf(stderr, "SHADER-PREWARM-FULL-MARKER not written (prewarm cut short: the next start holds again)\n");
+            }
         }
         uint64_t pretr_ms = 0;
         if (pretr_pending) {

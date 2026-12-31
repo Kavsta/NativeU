@@ -950,6 +950,15 @@ void test_yoshi_fast_profile() {
         for (const auto& [kk, vv] : k4.vars) test::require(kk != k, std::string("yoshi-4k does not set ") + k);
     for (const auto* vars : {&plain.vars, &fast.vars, &direct.vars})
         for (const auto& [kk, vv] : *vars) test::require(kk != "NWIIU_UPSCALE" && kk != "NWIIU_UPSCALE_DEFER", "only yoshi-4k sets NWIIU_UPSCALE / _DEFER");
+    // macyoshi-prewarm-start: full start prewarm on a changed build, Mac profiles only (the card), not the correctness set.
+    for (const auto* vars : {&fast.vars, &direct.vars, &k4.vars})
+        test::require(has(*vars, "NWIIU_PREWARM_FULL", "stale"), "yoshi Mac profiles: NWIIU_PREWARM_FULL=stale");
+    for (const auto& [kk, vv] : plain.vars) test::require(kk != "NWIIU_PREWARM_FULL", "plain yoshi does not set NWIIU_PREWARM_FULL");
+    {
+        const auto nx = title_profile_vars("yoshi-nx", path.c_str());
+        test::require(nx.found && nx.error.empty(), "yoshi-nx parses");
+        for (const auto& [kk, vv] : nx.vars) test::require(kk != "NWIIU_PREWARM_FULL", "yoshi-nx (Switch) does not set NWIIU_PREWARM_FULL");
+    }
     // macbest: the Mac play card (shared runtime words of the Switch card) + grid recovery, in yoshi-fast only.
     const auto card = title_profile_vars("yoshi-mac-card", path.c_str());
     test::require(card.found && card.error.empty() && card.vars.size() >= 40, "yoshi-mac-card parses");
