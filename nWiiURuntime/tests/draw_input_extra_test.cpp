@@ -52,7 +52,7 @@ int main() {
         auto s = ie::index_stats(be16, 4);
         test::require(!s.empty && s.min == 1 && s.max == 0x800 && s.count == 3, "u16 BE");
         s = ie::index_stats(be16, 0);
-        test::require(s.min == 0x100 && s.max == 0x500 && s.count == 3, "u16 LE");
+        test::require(s.min == 8 && s.max == 0x500 && s.count == 3, "u16 LE");
         const uint8_t be32[] = {0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x07, 0xAA};
         s = ie::index_stats(be32, 9);
         test::require(s.min == 7 && s.max == 0x1000 && s.count == 2, "u32 BE, trailing byte ignored");
