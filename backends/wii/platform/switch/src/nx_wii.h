@@ -21,6 +21,8 @@ int nx_wii_launch_words(int count, char **words, NxWiiLaunch *launch);
 int nx_wii_run_folder(char *out, size_t size, const char *runs, const char *name, long long unix_time);
 // Where the log and frame pictures go: NX_WII_ROOT, or the nxremote run folder under the agent.
 extern char nx_wii_out_dir[256];
+int nx_wii_backup_name(const char *to, char *out, size_t size);
+int nx_wii_rename_recover(const char *path);
 int nx_wii_rename_with(const char *from, const char *to, int (*do_rename)(const char *, const char *),
                        int (*do_unlink)(const char *));
 const char *nx_wii_overlay_file(const char *overlay, char *out, size_t size);
