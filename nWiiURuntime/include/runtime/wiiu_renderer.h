@@ -4721,8 +4721,7 @@ private:
             const char* cfg = NWII_CACHED_GETENV("NWIIU_TITLE_CONFIG");
             in.config = cfg != nullptr && cfg[0] != '\0' ? prewarmfull::file_hash(cfg) : 0;
             // the shipped list + signatures (titlecfg::apply_env exported them before the renderer starts)
-            for (const char* k : {"NWIIU_PREWARM_LIST", "NWIIU_PREWARM_SIGS"}) {
-                const char* f = NWII_CACHED_GETENV(k);
+            for (const char* f : {NWII_CACHED_GETENV("NWIIU_PREWARM_LIST"), NWII_CACHED_GETENV("NWIIU_PREWARM_SIGS")}) {
                 const uint64_t h = f != nullptr && f[0] != '\0' && f[0] != '0' ? prewarmfull::file_hash(f) : 0;
                 in.list = prewarmfull::fnv1a(&h, sizeof h, in.list == 0 ? 0xcbf29ce484222325ull : in.list);
             }
