@@ -315,8 +315,8 @@ int interrupts_tick_due(long tick_us) {
   return TICK_NOTHING;
 }
 
-// From any other thread, just after it stores something for the game's next check (gx_fifo.c's token_due and
-// finish_due): that check comes at once and learns when it's due. Nothing with the word off. The fence pairs with
+// From any other thread, just after it stores something for the game's next check (gx_fifo.c's signal queue,
+// signal_add): that check comes at once and learns when it's due. Nothing with the word off. The fence pairs with
 // interrupts_tick_opened's: either that check sees what was stored, or this request outlives its clear.
 void interrupts_signal_sent(void) {
   atomic_thread_fence(memory_order_seq_cst);
