@@ -73,7 +73,10 @@ struct Fixture {
 };
 // One GS program as NW4F keeps it: ES (tag 2), GS (tag 4) + copy (tag 3) on one list, PS (tag 5), flag byte 2.
 // `flag` / `copy_dl_other` / `es_tag` build the refusal cases.
-Fixture make_file(uint8_t flag = 2, bool copy_dl_other = false, uint8_t es_tag = 2, uint32_t ring = 64) {
+// `short_regs`: the display lists' size registers name 8 bytes less than the program (as GX2 headers that
+// leave clause data past the register size): GS + ES are extended to the program extent, the copy is not.
+Fixture make_file(uint8_t flag = 2, bool copy_dl_other = false, uint8_t es_tag = 2, uint32_t ring = 64,
+                  bool short_regs = false) {
     Fixture f;
     f.es = pad8(gstest::es_program());
     f.gs = pad8(gstest::gs_program());
@@ -90,12 +93,13 @@ Fixture make_file(uint8_t flag = 2, bool copy_dl_other = false, uint8_t es_tag =
     put_bytes(b, ps_prog, f.ps);
     b.resize(0x2400, 0);
     const size_t es_dl = 0x600, gs_dl = 0x700, other_dl = 0x900, ps_dl = 0xA00;
-    put_list(b, es_dl, {{0x220, {static_cast<uint32_t>(es_prog >> 8), static_cast<uint32_t>(f.es.size() >> 3)}},
+    const uint32_t cut = short_regs ? 8u : 0u;
+    put_list(b, es_dl, {{0x220, {static_cast<uint32_t>(es_prog >> 8), static_cast<uint32_t>((f.es.size() - cut) >> 3)}},
                         {0x224, {0x11}},
                         {0xE0, {f.es_regs[17]}}});
-    put_list(b, gs_dl, {{0x21B, {static_cast<uint32_t>(gs_prog >> 8), static_cast<uint32_t>(f.gs.size() >> 3)}},
+    put_list(b, gs_dl, {{0x21B, {static_cast<uint32_t>(gs_prog >> 8), static_cast<uint32_t>((f.gs.size() - cut) >> 3)}},
                         {0x21F, {0x21}},
-                        {0x216, {static_cast<uint32_t>(copy_prog >> 8), static_cast<uint32_t>(f.copy.size() >> 3)}},
+                        {0x216, {static_cast<uint32_t>(copy_prog >> 8), static_cast<uint32_t>((f.copy.size() - cut) >> 3)}},
                         {0x21A, {0x22}},
                         {0x29B, {2}},
                         {0x290, {3}},
@@ -146,6 +150,20 @@ void groups_found() {
     const auto o = g::read_object(0x8000, [&](uint32_t a) { return mem.count(a) ? mem[a] : 0u; });
     test::require(o.regs == gr.gs.regs && o.ring_itemsize == gr.gs.ring_itemsize && o.copy_size == gr.gs.copy_size,
                   "find_groups == read_object of the runtime's synthesised object");
+    // Register sizes short of the program: GS / ES follow the program extent (as synth_inner does at draw
+    // time) and their size words say so; the copy shader keeps the register size (read from guest memory).
+    const auto fs = make_file(2, false, 2, 64, true);
+    const auto gshort = gp::find_groups(fs.file, nullptr);
+    test::require(gshort.size() == 1, "short registers: one group");
+    const auto& s = gshort[0];
+    test::require(latte_program_extent(std::vector<uint8_t>(fs.gs.begin(), fs.gs.end() - 8)) > fs.gs.size() - 8 &&
+                      latte_program_extent(std::vector<uint8_t>(fs.copy.begin(), fs.copy.end() - 8)) > fs.copy.size() - 8,
+                  "fixture: the cut tail is inside the program extent");
+    test::require(s.gs_program == fs.gs && s.gs.program_size == fs.gs.size(), "short GS register: extended, size word");
+    test::require(s.es_program == fs.es && s.es.words[s.es.size_word] == fs.es.size(),
+                  "short ES register: extended, size word");
+    test::require(s.copy_program.size() == fs.copy.size() - 8 && s.gs.copy_size == fs.copy.size() - 8,
+                  "short copy register: never extended");
 }
 
 void groups_refused() {
