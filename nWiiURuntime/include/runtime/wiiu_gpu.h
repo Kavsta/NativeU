@@ -2842,6 +2842,13 @@ public:
     static constexpr size_t kGsGpuMaxJobs = 64;  // per batch; past it the caller takes the synchronous path
     bool gs_gpu_supported() const { return gpu_batch_mode() == 2; }
     bool gs_gpu_room() const { return gsg_jobs_.size() < kGsGpuMaxJobs && !gsg_pending_.tag; }
+    // Builds (or finds) the kernel's and the gather's compute pipelines now, in the caller's try/catch: a
+    // failure there skips the draw; encode_gs_gpu (inside flush_stream) then only finds them in the caches.
+    void gs_gpu_pipelines(uint64_t key, const std::vector<uint32_t>& spirv) {
+        if (so_main_.device == nullptr) so_main_.device = device_;
+        so_pipeline_on(device_, so_main_.pipelines, key, spirv);
+        so_gather_pipeline();
+    }
     // `tag` = the index vector the draw will pass (its values are never read: the draw binds the GPU list).
     GsGpuOut gs_gpu_prepare(sobatch::Job&& job, uint32_t out_dwords, std::vector<sobatch::Gather>&& copies,
                             uint32_t plane_bytes, uint32_t index_offset, const std::vector<uint32_t>* tag) {

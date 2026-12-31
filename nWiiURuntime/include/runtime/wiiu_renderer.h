@@ -10829,7 +10829,7 @@ private:
             gs_report_swap_ = swap_count_;
             std::fprintf(stderr,
                          "GS-EMU swap=%llu draws=%llu drawn=%llu skipped=%llu prims=%llu verts=%llu tris=%llu "
-                         "kernels=%llu kernel_ms=%.3f programs=%zu batched=%llu\n",
+                         "kernels=%llu kernel_ms=%.3f programs=%zu batched=%llu batch_ms=%.3f\n",
                          static_cast<unsigned long long>(swap_count_),
                          static_cast<unsigned long long>(gs_stats_.draws),
                          static_cast<unsigned long long>(gs_stats_.drawn),
@@ -10838,7 +10838,8 @@ private:
                          static_cast<unsigned long long>(gs_stats_.verts_out),
                          static_cast<unsigned long long>(gs_stats_.tris),
                          static_cast<unsigned long long>(gs_stats_.kernels), gs_stats_.kernel_ns / 1e6,
-                         gs_programs_.size(), static_cast<unsigned long long>(gs_stats_.batched));
+                         gs_programs_.size(), static_cast<unsigned long long>(gs_stats_.batched),
+                         gs_stats_.batch_ns / 1e6);
         }
         if (!gpu_ || ra_ != nullptr) { gs_note(state, "no GPU or resolve-ahead helper"); return false; }
         if (!gx2_color_writes_enabled(state.cb_color_control) && (!raster_on_ || !gpu_->depth_supported()))
@@ -11070,9 +11071,14 @@ private:
             job.vertices = prims;
             job.vs = state.vertex_shader_address;
             // macyoshi-gsbatch NWIIU_GS_GPU_BATCH=1: kernel, split and draw in the render batch (no wait)
-            if (gsemu::gpu_batch() && gpu_->gs_gpu_supported() && gpu_->gs_gpu_room())
-                return gs_draw_batched(state, software_target, prog, pass, std::move(job), prims, record_slots,
-                                       static_cast<uint32_t>(index_base), out_dwords);
+            // (a batch at its job cap is flushed first; planes over 64 MB take the synchronous path)
+            if (gsemu::gpu_batch() && gpu_->gs_gpu_supported() &&
+                gsemu::plane_bytes(record_slots, prog.params.size()) <= (64ull << 20)) {
+                if (!gpu_->gs_gpu_room()) gpu_->flush("gsbatch");
+                if (gpu_->gs_gpu_room())
+                    return gs_draw_batched(state, software_target, prog, pass, std::move(job), prims, record_slots,
+                                           static_cast<uint32_t>(index_base), out_dwords);
+            }
             const uint64_t t0 = cpprof::now_ns();
             std::vector<uint32_t> out;
             {
@@ -11160,11 +11166,11 @@ private:
         for (const auto& c : copies)
             gathers.push_back(sobatch::Gather{c.src_dword, c.stride_dw, c.comps, c.count, c.valid, 0u, c.dst_dword,
                                               c.dst_stride_dw});
-        const uint64_t planes = gsemu::plane_bytes(record_slots, prog.params.size());
-        if (planes > (64ull << 20)) { gs_note(state, "GS planes too large"); return true; }
+        const uint64_t planes = gsemu::plane_bytes(record_slots, prog.params.size());  // <= 64 MB (caller)
         const uint32_t index_count = out_dwords - index_base;
         gs_index_tag_.resize(index_count);
         const uint64_t t0 = cpprof::now_ns();
+        gpu_->gs_gpu_pipelines(job.key, *job.spirv);  // a compile failure throws here (gs_draw skips the draw)
         const auto q = gpu_->gs_gpu_prepare(std::move(job), out_dwords, std::move(gathers),
                                             static_cast<uint32_t>(planes), index_base * 4u, &gs_index_tag_);
         std::vector<WiiUGpu::VertexStream> streams;
@@ -11208,7 +11214,7 @@ private:
         gs_gpu_draw_ = false;
         current_shader_hash_ = saved_hash;
         const bool recorded = gpu_->gs_gpu_finish();
-        gs_stats_.kernel_ns += cpprof::now_ns() - t0;  // batched: CPU cost of queue + record (no GPU wait)
+        gs_stats_.batch_ns += cpprof::now_ns() - t0;  // CPU cost of queue + record (no GPU wait)
         ++gs_stats_.kernels;
         gs_stats_.batched += recorded;
         gs_stats_.prims += prims;

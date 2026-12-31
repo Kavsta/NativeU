@@ -319,7 +319,8 @@ inline void split_streams(std::span<const uint32_t> records, uint32_t vert_dword
 // Needs NWIIU_GPU_BATCH=2 (the recorded stream); otherwise, and when the per-batch job cap is hit, the draw takes
 // the synchronous path. Lost on this path (by design): the CPU index range check (the kernel only names slots
 // < 1 + prims * MAX_VERTS, latte_shader.cpp) and the skip of a draw whose triangles are all (0, 0, 0) (a zero-area
-// triangle rasterises nothing); the GS-EMU line's tris / verts stay 0 for batched draws.
+// triangle rasterises nothing, but the draw still marks its target written); the GS-EMU line's tris / verts stay 0
+// for batched draws, their CPU cost is batch_ms (kernel_ms = synchronous round trips only).
 inline bool parse_gpu_batch(const char* v) { return v != nullptr && v[0] == '1' && v[1] == '\0'; }
 inline std::atomic<int>& gpu_batch_override() {
     static std::atomic<int> value{-1};
@@ -374,7 +375,7 @@ inline void apply_plane_copies(std::span<const uint32_t> src, std::span<const Pl
 
 // Counters (GS-EMU line).
 struct Stats {
-    uint64_t draws{}, drawn{}, skipped{}, prims{}, verts_out{}, tris{}, kernel_ns{}, kernels{}, batched{};
+    uint64_t draws{}, drawn{}, skipped{}, prims{}, verts_out{}, tris{}, kernel_ns{}, kernels{}, batched{}, batch_ns{};
 };
 
 }  // namespace nwii::runtime::gsemu
