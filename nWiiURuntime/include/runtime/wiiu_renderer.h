@@ -5676,7 +5676,7 @@ private:
         tex_json("tex_ps", translated.ps_sampler_slots, state.pixel_texture_addresses,
                  &state.pixel_sampler_addresses);
         tex_json("tex_vs", translated.vs_sampler_slots, state.vertex_texture_addresses,
-                 static_cast<const std::array<uint32_t, 18>*>(nullptr));
+                 &state.vertex_sampler_addresses);  // macyoshi-sponge: words once bound
         line += ",\"vtx\":[";
         {
             bool first = true;
@@ -5698,8 +5698,14 @@ private:
                     return v != nullptr ? static_cast<uint32_t>(std::strtoul(v, nullptr, 10)) : 0u;
                 }();
                 if (head_vertices != 0 && b.size > 512 && b.stride != 0) {
+                    // macyoshi-sponge NWIIU_DRAW_INPUT_DUMP_VTX_KB=<k>: raise the 8 KiB cap (whole buffers)
+                    static const uint32_t cap = [] {
+                        const char* v = NWII_CACHED_GETENV("NWIIU_DRAW_INPUT_DUMP_VTX_KB");
+                        const unsigned long kb = v != nullptr ? std::strtoul(v, nullptr, 10) : 0ul;
+                        return kb == 0 ? 8192u : static_cast<uint32_t>(std::min(kb, 4096ul) << 10);
+                    }();
                     const uint32_t n = std::min<uint32_t>(
-                        {b.size, head_vertices * b.stride, 8192u});
+                        {b.size, head_vertices * b.stride, cap});
                     try {
                         std::vector<uint8_t> bytes(n);
                         mem_.read_bytes(b.address, bytes, 0);
@@ -5770,12 +5776,17 @@ private:
                           state.last_draw.indices, state.last_draw.count);
             line += part + hash_guest_range(state.last_draw.indices,
                                             state.last_draw.count * isz, 65536) + "\"";
-            if (state.last_draw.count <= 96) {
+            // macyoshi-sponge NWIIU_DRAW_INPUT_DUMP_IDX=1: range + bytes of the whole index buffer (cap 1 MiB)
+            static const bool idx_full = NWII_CACHED_GETENV("NWIIU_DRAW_INPUT_DUMP_IDX") != nullptr;
+            if (state.last_draw.count <= 96 || idx_full) {
                 try {
-                    std::vector<uint8_t> bytes(state.last_draw.count * isz);
+                    std::vector<uint8_t> bytes(std::min<uint32_t>(state.last_draw.count * isz, 1u << 20));
                     mem_.read_bytes(state.last_draw.indices, bytes, 0);
                     line += ",\"hex\":\"" + hex_bytes(bytes.data(), bytes.size()) + "\",\"isz\":" +
-                            std::to_string(isz);
+                            std::to_string(isz) + ",\"itype\":" + std::to_string(state.last_draw.index_type);
+                    if (idx_full)
+                        line += inputextra::index_stats_json(
+                            inputextra::index_stats(bytes, state.last_draw.index_type));
                 } catch (const std::exception&) {
                 }
             }
@@ -8915,7 +8926,33 @@ private:
             cpprof::mark(cpprof::Samplers);
             cpprof::count(cpprof::SamplerSlots, ps_samplers.size());
         }
-        const WiiUGpu::DrawExtras extras{mrt_targets, ps_samplers, state.last_draw.base_instance};
+        // macyoshi-sponge NWIIU_VS_SAMPLER: the vertex stage's GX2SetVertexSampler words
+        std::vector<SDL_GPUSampler*> vs_samplers_local;
+        std::vector<SDL_GPUSampler*>& vs_samplers =
+            draw_scratch_on_ ? draw_scratch_.vs_samplers : vs_samplers_local;
+        vs_samplers.clear();
+        if (sampler_state_on_ && vs_sampler_enabled() && !translated.vs_sampler_slots.empty()) {
+            size_t vs_index = 0;
+            vs_samplers_for<SDL_GPUSampler>(
+                translated.vs_sampler_slots, state.vertex_sampler_addresses, vs_samplers,
+                [&](uint32_t, uint32_t at) -> SDL_GPUSampler* {
+                    const uint32_t tex_levels =
+                        vs_index < vertex_sampled.size()
+                            ? std::max<uint32_t>(1, vertex_sampled[vs_index].levels)
+                            : 1u;
+                    ++vs_index;
+                    rd32census::Scope rd32_scope(rd32census::kSampler);
+                    uint32_t w[3];  // as the pixel path: the three words from one lookup
+                    snapspan::read_words(
+                        at, 3, w, [&](uint32_t x, uint64_t n) { return mem_.struct_span(x, n); },
+                        [&](uint32_t x) { return mem_.read32(x, 0); });
+                    auto desc = decode_gx2_sampler(w[0], w[1], w[2]);
+                    clamp_lod_to_levels(desc, tex_levels);
+                    return gpu_->sampler_for(desc);
+                });
+        }
+        const WiiUGpu::DrawExtras extras{mrt_targets, ps_samplers, state.last_draw.base_instance,
+                                         vs_samplers};
         // pmvisual: NWIIU_VISUAL_TRACE=<lo>-<hi> prints one VISDRAW line per
         // draw while swap_count_ is in [lo, hi] (target / blend / alpha test /
         // every sampled texture with format, mips, tile mode, sampler words).
@@ -14825,6 +14862,11 @@ private:
                 capture_range(SnapshotTraffic::samplers, sampler, 0x0C);
             }
         }
+        for (const uint32_t sampler : state.vertex_sampler_addresses) {  // NWIIU_VS_SAMPLER
+            if (sampler != 0) {
+                capture_range(SnapshotTraffic::samplers, sampler, 0x0C);
+            }
+        }
 
     }
 
@@ -15214,6 +15256,7 @@ private:
         for (const uint32_t a : state.vertex_texture_addresses) add(0, a, 0x9C);
         for (const uint32_t a : state.pixel_texture_addresses) add(0, a, 0x9C);
         for (const uint32_t a : state.pixel_sampler_addresses) add(1, a, 0x0C);
+        for (const uint32_t a : state.vertex_sampler_addresses) add(1, a, 0x0C);  // NWIIU_VS_SAMPLER
         for (const auto& b : state.vertex_uniform_blocks)
             if (b.valid) add(2, b.address, std::min<uint32_t>(b.size, 1u << 16));
         for (const auto& b : state.pixel_uniform_blocks)
@@ -16389,6 +16432,7 @@ private:
         for (const uint32_t a : state.vertex_texture_addresses) add(0, a, 0x9C);
         for (const uint32_t a : state.pixel_texture_addresses) add(0, a, 0x9C);
         for (const uint32_t a : state.pixel_sampler_addresses) add(1, a, 0x0C);
+        for (const uint32_t a : state.vertex_sampler_addresses) add(1, a, 0x0C);  // NWIIU_VS_SAMPLER
         for (const auto& b : state.vertex_uniform_blocks)
             if (b.valid) add(2, b.address, std::min<uint32_t>(b.size, 1u << 16));
         for (const auto& b : state.pixel_uniform_blocks)
@@ -18697,7 +18741,7 @@ private:
         std::vector<uint32_t> indices;
         std::vector<SampleTag> sample_tags;
         std::vector<WiiUGpu::Texture> vertex_sampled, sampled, mrt_targets;
-        std::vector<SDL_GPUSampler*> ps_samplers;
+        std::vector<SDL_GPUSampler*> ps_samplers, vs_samplers;
     } draw_scratch_;
     std::vector<uint8_t> live_use_instance_;  // nxmalloc NWIIU_NX_MALLOC=1: live_use_publish's instance flags
     bool depth_copy_on_{rt_direct_sample_enabled(

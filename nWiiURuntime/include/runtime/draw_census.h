@@ -51,7 +51,8 @@ inline uint32_t diff_groups(const Gx2State& a, const Gx2State& b) {
     }
     if (a.vertex_texture_addresses != b.vertex_texture_addresses ||
         a.pixel_texture_addresses != b.pixel_texture_addresses ||
-        a.pixel_sampler_addresses != b.pixel_sampler_addresses) {
+        a.pixel_sampler_addresses != b.pixel_sampler_addresses ||
+        a.vertex_sampler_addresses != b.vertex_sampler_addresses) {
         m |= kTex;
     }
     if (a.attribute_buffers != b.attribute_buffers) m |= kAttr;

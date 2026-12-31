@@ -68,6 +68,7 @@ void regions() {
     test::require(listed.size() == n, "no member is in two regions");
     std::set<std::string> walked(walk.names.begin(), walk.names.end());
     walked.insert("special_flags");  // not in state_io (derived from the special state calls)
+    walked.insert("vertex_sampler_addresses");  // not in state_io (NWIIU_VS_SAMPLER: rebound by the game)
     test::require(walked == listed, "every Gx2State member is in W, P or V");
 
     std::vector<uint8_t> scratch;

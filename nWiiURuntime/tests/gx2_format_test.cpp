@@ -1,7 +1,12 @@
 #include "runtime/gx2_format.h"
 #include "runtime/gx2_rgba32f.h"
 #include "runtime/gx2_sampler.h"
+#include "runtime/gx2_vs_sampler.h"
 #include "test_support.h"
+
+#include <array>
+#include <cmath>
+#include <vector>
 
 namespace {
 using namespace nwii::runtime;
@@ -135,6 +140,48 @@ void test_sampler_decode() {
                       sampler_address(SamplerClamp::clamp_border) ==
                           SamplerAddress::clamp_to_edge,
                   "address modes");
+}
+
+// macyoshi-sponge NWIIU_VS_SAMPLER: the Yoshi 1-3 sponge reads an 8x8 cell
+// mask in the vertex shader at quarter-texel UVs (u8 8/255, 24/255 ...). A
+// POINT sampler returns the cell itself; the default LINEAR + REPEAT sampler
+// mixes in the neighbour (and wraps cell 0 into cell 7), which collapses
+// vertices of live cells: the trapezoid holes.
+void test_vs_sampler_point_mask() {
+    // the guest words: clamp-last on x/y, point min/mag, no mips
+    const uint32_t w0 = 2u | 2u << 3 | 2u << 6;
+    const auto d = decode_gx2_sampler(w0, 0, 0);
+    test::require(!d.min_linear && !d.mag_linear, "vs mask sampler is point");
+    test::require(sampler_address(d.clamp_x) == SamplerAddress::clamp_to_edge &&
+                      sampler_address(d.clamp_y) == SamplerAddress::clamp_to_edge,
+                  "vs mask sampler clamps");
+    // 1D model of the read at u = 8/255 over 8 texels: point = texel 0;
+    // linear + repeat blends texel 7 in by ~25 %.
+    const float mask[8] = {1, 1, 1, 1, 1, 1, 1, 0};
+    const float t = 8.0f / 255.0f * 8.0f - 0.5f;  // -0.249
+    const int i0 = static_cast<int>(std::floor(t));
+    const float f = t - static_cast<float>(i0);
+    const float linear_repeat = mask[(i0 + 8) % 8] * (1 - f) + mask[(i0 + 9) % 8] * f;
+    const float point = mask[static_cast<int>(8.0f / 255.0f * 8.0f)];
+    test::require(point == 1.0f && linear_repeat < 0.8f, "linear+repeat leaks the wrapped cell, point does not");
+
+    // binding order: one entry per shader slot, nullptr where no sampler is bound
+    const std::vector<uint32_t> slots{0, 3, 20};
+    std::array<uint32_t, 18> addresses{};
+    addresses[0] = 0x1000;
+    int a = 1, picks = 0;
+    std::vector<int*> out;
+    nwii::runtime::vs_samplers_for<int>(slots, addresses, out, [&](uint32_t slot, uint32_t at) {
+        ++picks;
+        return slot == 0 && at == 0x1000 ? &a : nullptr;
+    });
+    test::require(out.size() == 3 && out[0] == &a && out[1] == nullptr && out[2] == nullptr && picks == 1,
+                  "vs samplers: bound slot picked, unbound and out-of-range slots default");
+    nwii::runtime::vs_sampler_set_for_test(1);
+    test::require(nwii::runtime::vs_sampler_enabled(), "gate override on");
+    nwii::runtime::vs_sampler_set_for_test(0);
+    test::require(!nwii::runtime::vs_sampler_enabled(), "gate override off");
+    nwii::runtime::vs_sampler_set_for_test(-1);
 }
 
 void test_lod_clamp_and_key() {
@@ -273,6 +320,7 @@ int main() {
     test_texel_conversion();
     test_sampler_decode();
     test_lod_clamp_and_key();
+    test_vs_sampler_point_mask();
     test_mip_layout();
     test_r4g4_r5g6b5_texels();
     return 0;

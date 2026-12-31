@@ -26,7 +26,7 @@
 #define NWII_DD_VTEX(X) X(vertex_texture_addresses)
 #define NWII_DD_PTEX(X) X(pixel_texture_addresses)
 #define NWII_DD_TEXCOPY(X) X(vertex_bindings) X(pixel_bindings)
-#define NWII_DD_SAMPLERS(X) X(pixel_sampler_addresses)
+#define NWII_DD_SAMPLERS(X) X(pixel_sampler_addresses) X(vertex_sampler_addresses)
 #define NWII_DD_VBLOCKS(X) X(vertex_uniform_blocks)
 #define NWII_DD_PBLOCKS(X) X(pixel_uniform_blocks)
 #define NWII_DD_ATTRIBS(X) X(attribute_buffers)
