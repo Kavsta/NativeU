@@ -129,18 +129,13 @@ if(NX_WII_DEKO_DEBUG)
 else()
     target_link_libraries(wii_runtime_nx PUBLIC deko3d)
 endif()
-# Disc packs with zstd-compressed files (recomp/tools/pack_disc.py --zstd) need libzstd from the portlibs;
-# without it the console still reads uncompressed packs and folders.
-find_library(NX_WII_ZSTD NAMES libzstd.a zstd)
-find_path(NX_WII_ZSTD_INCLUDE zstd.h)
-if(NX_WII_ZSTD AND NX_WII_ZSTD_INCLUDE)
-    target_compile_definitions(wii_runtime_nx PRIVATE WII_DISC_PACK_ZSTD)
-    target_include_directories(wii_runtime_nx PRIVATE ${NX_WII_ZSTD_INCLUDE})
-    target_link_libraries(wii_runtime_nx PUBLIC ${NX_WII_ZSTD})
-    message(STATUS "switch: disc packs with zstd (${NX_WII_ZSTD})")
-else()
-    message(STATUS "switch: disc packs without zstd (no libzstd in the portlibs)")
-endif()
+# Disc packs with compressed chunks (recomp/tools/pack_disc.py --zstd / --lz4): the vendored decoders
+# (third_party/README.md; BSD, unchanged), built into the runtime. The devkitPro portlibs are not needed.
+set(TP ${CMAKE_CURRENT_SOURCE_DIR}/../../third_party)
+target_sources(wii_runtime_nx PRIVATE ${TP}/zstd/zstddeclib.c ${TP}/lz4/lz4.c)
+target_include_directories(wii_runtime_nx PRIVATE ${TP}/zstd ${TP}/lz4)
+target_compile_definitions(wii_runtime_nx PRIVATE WII_DISC_PACK_ZSTD WII_DISC_PACK_LZ4)
+message(STATUS "switch: disc packs with zstd 1.5.7 and LZ4 1.10.0 chunks (vendored)")
 string(REPLACE "-D" "" _ti "${TITLE_INTERFACE}")
 target_compile_definitions(wii_runtime_nx PRIVATE ${_ti})
 

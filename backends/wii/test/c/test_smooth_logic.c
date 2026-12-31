@@ -13,34 +13,59 @@
 // and at the top a wait only when no retrace went by since the last top.
 typedef struct {
   double t, work, top;
-  unsigned steps, draws, most_in_row, in_row;
-  double gap_most, gap_least, last_draw;
+  unsigned steps, draws, most_in_row, in_row, drawn_in_row, most_drawn_in_row, gaps, short_gaps;
+  double gap_most, gap_least, last_draw, gap_sum, gap_squares;
 } Loop;
+// Cost spread (lastround K3): each step's logic and draw cost times 1 + jitter * u, u in [-1, 1) from a fixed LCG, so
+// runs are repeatable. 0 (the default): the costs as given.
+static double jitter;
+static unsigned jitter_seed = 12345;
+static double jittered(double cost) {
+  if (!jitter) return cost;
+  jitter_seed = jitter_seed * 1103515245u + 12345u;
+  double u = ((jitter_seed >> 8) & 0xffff) / 32768.0 - 1.0;
+  return cost * (1.0 + jitter * u);
+}
 static double next_retrace(double t) { return (floor(t / P + 1e-9) + 1) * P; }
 static void run(Loop *l, Smooth *s, double logic, double draw, int steps, int with_work) {
   for (int i = 0; i < steps; i++) {
     if (floor(l->t / P + 1e-9) == floor(l->top / P + 1e-9) && l->steps) l->t = next_retrace(l->t);
     l->top = l->t;
-    l->t += logic, l->work += logic;
+    double lg = jittered(logic), dr = jittered(draw);
+    l->t += lg, l->work += lg;
     l->steps++;
     if (smooth_step(s, l->t, with_work ? l->work : -1.0)) {
       if (++l->in_row > l->most_in_row) l->most_in_row = l->in_row;
+      l->drawn_in_row = 0;
       continue;
     }
     l->in_row = 0;
+    if (++l->drawn_in_row > l->most_drawn_in_row) l->most_drawn_in_row = l->drawn_in_row;
     if (l->draws) {
       double gap = l->t - l->last_draw;
+      l->gap_sum += gap, l->gap_squares += gap * gap, l->gaps++;
+      if (gap < 1.25 * P) l->short_gaps++;  // a one-step gap
       if (gap > l->gap_most) l->gap_most = gap;
       if (!l->gap_least || gap < l->gap_least) l->gap_least = gap;
     }
     l->last_draw = l->t;
     l->draws++;
-    l->t += draw, l->work += draw;
+    l->t += dr, l->work += dr;
     if (floor(l->t / P + 1e-9) == floor(l->top / P + 1e-9)) l->t = next_retrace(l->t);
   }
 }
 static Loop fresh(void) { Loop l; memset(&l, 0, sizeof l); return l; }
 static double speed(const Loop *l) { return l->steps * P / l->t; }
+static double gap_sd(const Loop *l) {
+  double mean = l->gap_sum / l->gaps, v = l->gap_squares / l->gaps - mean * mean;
+  return sqrt(v > 0 ? v : 0);
+}
+// A loop that goes on from where `from` ended (its clock and thread time), its own counts from 0.
+static Loop after(const Loop *from) {
+  Loop l = fresh();
+  l.t = l.top = from->t, l.work = from->work, l.steps = 1;
+  return l;
+}
 
 static int test_init(void) {
   Smooth s;
@@ -465,9 +490,236 @@ static int test_boost(void) {
   return 0;
 }
 
+
+static int test_hold(void) {
+  Smooth s;
+  // The word: mode 1 only, 0 or 1 only; off is always taken.
+  smooth_init(&s, 0, 1, P);
+  CHECK(!smooth_hold(&s, 1) && !s.cfg.hold && smooth_hold(&s, 0));
+  smooth_init(&s, 2, 1, P);
+  CHECK(!smooth_hold(&s, 1) && !s.cfg.hold);
+  smooth_init(&s, 1, 1, P);
+  CHECK(!smooth_hold(&s, 2) && !smooth_hold(&s, -1) && !s.cfg.hold);
+  CHECK(smooth_hold(&s, 1) && s.cfg.hold == 1 && !s.held);
+  s.held = 1;
+  CHECK(smooth_hold(&s, 0) && !s.cfg.hold && !s.held);
+  // HW costs of job 540 (boss 307, defaults: drawn step 24.0 ms, skipped 10.4) with a +-35 % spread a step: mode 1
+  // mixes one- and two-step gaps; the hold keeps every other one, at no less game speed.
+  double mode1_sd = 1, mode1_speed = 1;
+  for (int arm = 0; arm < 2; arm++) {
+    jitter = 0.35, jitter_seed = 777;
+    smooth_init(&s, 1, 1, P);
+    if (arm) CHECK(smooth_hold(&s, 1));
+    Loop warm = fresh();
+    run(&warm, &s, 0.0104, 0.0136, 240, 1);
+    Loop l = after(&warm);
+    run(&l, &s, 0.0104, 0.0136, 3600, 1);
+    double sp = (l.steps - 1) * P / (l.t - warm.t);
+    if (!arm) {
+      CHECK(!s.held && s.holds == 0);
+      CHECK(l.most_drawn_in_row >= 2 && l.short_gaps > 5);  // the mix the hold is for
+      mode1_sd = gap_sd(&l);
+      mode1_speed = sp;
+    } else {
+      CHECK(s.held && s.holds == 1);
+      CHECK(l.most_drawn_in_row == 1 && l.most_in_row == 1);  // every other, exactly
+      CHECK(sp >= mode1_speed - 0.002);                           // no slower than mode 1
+      CHECK(l.short_gaps == 0 && gap_sd(&l) < mode1_sd);    // never a one-step gap, evener
+    }
+  }
+  // Job 541's level 137 (drawn 22.2, skipped 10.8: two steps and a draw fit in two steps): an even 30 at full speed.
+  jitter = 0;
+  smooth_init(&s, 1, 1, P);
+  smooth_hold(&s, 1);
+  Loop l = fresh();
+  run(&l, &s, 0.0108, 0.0114, 240, 1);
+  CHECK(s.held && s.holds == 1);
+  Loop even = after(&l);
+  run(&even, &s, 0.0108, 0.0114, 600, 1);
+  CHECK(even.draws == 300 && even.most_in_row == 1 && even.most_drawn_in_row == 1);
+  CHECK(fabs(even.gap_most - 2 * P) < 1e-6 && fabs(even.gap_least - 2 * P) < 1e-6);
+  CHECK((even.steps - 1) * P / (even.t - l.t) > 0.995);
+  // A little over budget (19 ms: mode 1 draws ~44 a second): over budget, but the rate mark keeps the hold off.
+  for (int j = 0; j < 2; j++) {
+    jitter = j ? 0.2 : 0, jitter_seed = 99;
+    smooth_init(&s, 1, 1, P);
+    smooth_hold(&s, 1);
+    l = fresh();
+    run(&l, &s, 0.0106, 0.0084, 1800, 1);
+    CHECK(s.holds == 0 && !s.held && s.over_run >= SMOOTH_LOCK_AFTER);
+    CHECK(smooth_free_rate(&s) >= SMOOTH_HOLD_RATE && speed(&l) > 0.98);
+  }
+  jitter = 0;
+  // Leaving: under a step for HOLD_LEAVE_AFTER steps in a row (2 s), then every picture again; 0.9 of a step is under.
+  smooth_init(&s, 1, 1, P);
+  smooth_hold(&s, 1);
+  l = fresh();
+  run(&l, &s, 0.0108, 0.0114, 240, 1);
+  CHECK(s.held);
+  Loop light = after(&l);
+  run(&light, &s, 0.007, 0.008, 100, 1);  // 15 ms drawn steps
+  CHECK(s.held);
+  run(&light, &s, 0.007, 0.008, 100, 1);
+  CHECK(!s.held && s.holds == 1 && s.over_run == 0);
+  uint64_t skips = s.skips;
+  run(&light, &s, 0.007, 0.008, 600, 1);
+  CHECK(s.skips == skips && !s.held && s.holds == 1);  // no flapping back: under budget nothing is held or left out
+  // The free rate: mode 1's balance of the running costs (step 1 s).
+  smooth_init(&s, 1, 1, 1.0);
+  CHECK(smooth_free_rate(&s) == -1);
+  s.draw_cost = 2.0;
+  CHECK(smooth_free_rate(&s) == -1);  // nothing left out yet
+  s.step_cost = 0.5;
+  CHECK(smooth_free_rate(&s) == 0.5);  // 1/3 of steps by the balance, under max_skip 1's floor of every other
+  s.draw_cost = 1.0;
+  CHECK(smooth_free_rate(&s) == 1.0);  // exactly a step: every picture
+  s.draw_cost = 1.5, s.step_cost = 1.0;
+  CHECK(smooth_free_rate(&s) == 0.5);  // left-out steps over budget too: every other at most (max_skip 1)
+  s.draw_cost = 10.0, s.step_cost = 0.9;
+  CHECK(fabs(smooth_free_rate(&s) - 0.5) < 1e-12);  // under the max_skip floor: the floor
+  smooth_init(&s, 1, 3, 1.0);
+  s.draw_cost = 10.0, s.step_cost = 0.9;
+  CHECK(fabs(smooth_free_rate(&s) - 0.25) < 1e-12);
+  s.draw_cost = 2.0, s.step_cost = 0.6;
+  CHECK(fabs(smooth_free_rate(&s) - 0.4 / 1.4) < 1e-12);
+  // HW costs: 540 (307) 24.0 / 10.4 -> under 30; 541 (137) 22.2 / 10.8 -> ~31; a 19 ms level (8.4 + 10.6) -> ~43.
+  smooth_init(&s, 1, 1, P);
+  s.draw_cost = 0.0240, s.step_cost = 0.0104;
+  CHECK(fabs(smooth_free_rate(&s) - 30.0) < 1e-9);
+  s.draw_cost = 0.0222, s.step_cost = 0.0108;
+  CHECK(smooth_free_rate(&s) > 30 && smooth_free_rate(&s) < 32);
+  s.draw_cost = 0.0190, s.step_cost = 0.0106;
+  CHECK(smooth_free_rate(&s) > 43 && smooth_free_rate(&s) < 44);
+  // The marks exactly (costs fed by hand). Leaving: under budget the free rate is 1 / step, at the mark; the hold
+  // ends at a leave count of HOLD_LEAVE_AFTER.
+  smooth_init(&s, 1, 1, P);
+  smooth_hold(&s, 1);
+  s.started = 1, s.held = 1, s.draw_cost = 0.5 * P, s.step_cost = 0.5 * P, s.last_work = 0, s.last_wall = 0;
+  int i = 1;
+  for (; i < SMOOTH_HOLD_LEAVE_AFTER; i++) smooth_step(&s, i * P, i * 0.5 * P);
+  CHECK(s.held && s.hold_leave_run == SMOOTH_HOLD_LEAVE_AFTER - 1);
+  smooth_step(&s, i * P, i * 0.5 * P);
+  CHECK(!s.held && s.over_run == 0 && s.hold_want_run == 0 && s.holds == 0);
+  // A drawn step of exactly a step is at budget: free rate 1 / step, counts.
+  smooth_init(&s, 1, 1, P);
+  smooth_hold(&s, 1);
+  s.started = 1, s.held = 1, s.draw_cost = P, s.step_cost = 0.5 * P, s.last_skipped = 1, s.last_wall = 0, s.last_work = 0;
+  smooth_step(&s, 0.5 * P, 0.5 * P);
+  CHECK(s.draw_cost == P && s.hold_leave_run == 1 && s.held);
+  // The count leaks: one step under the leave mark takes one off (not back to 0), and it never goes below 0.
+  s.hold_leave_run = 5, s.draw_cost = 2 * P, s.step_cost = 0.9 * P, s.last_skipped = 1, s.last_wall = 0, s.last_work = 0;
+  smooth_step(&s, 0.9 * P, 0.9 * P);  // free rate 30
+  CHECK(s.hold_leave_run == 4 && s.held);
+  s.hold_leave_run = 0, s.last_skipped = 1, s.last_wall = 0, s.last_work = 0;
+  smooth_step(&s, 0.9 * P, 0.9 * P);
+  CHECK(s.hold_leave_run == 0);
+  // A free rate exactly at LEAVE_RATE counts, a little under it doesn't.
+  smooth_init(&s, 1, 1, P);
+  smooth_hold(&s, 1);
+  {
+    // free = (P - left) / (drawn - left) / P = LEAVE_RATE -> drawn = left + (P - left) / (LEAVE_RATE * P)
+    double left = 0.010, drawn = left + (P - left) / (SMOOTH_HOLD_LEAVE_RATE * P);
+    s.started = 1, s.held = 1, s.draw_cost = drawn, s.step_cost = left, s.last_skipped = 1, s.last_wall = 0, s.last_work = 0;
+    smooth_step(&s, left, left);  // a left-out step that cost exactly the running cost: costs unchanged
+    CHECK(fabs(smooth_free_rate(&s) - SMOOTH_HOLD_LEAVE_RATE) < 1e-6);
+    CHECK(s.hold_leave_run == 1 || smooth_free_rate(&s) < SMOOTH_HOLD_LEAVE_RATE);  // (float: the exact case below)
+    s.draw_cost = drawn * 1.01, s.hold_leave_run = 0, s.last_skipped = 1, s.last_wall = 0, s.last_work = 0;
+    smooth_step(&s, left, left);
+    CHECK(s.hold_leave_run == 0 && s.held);
+  }
+  // Entering: both runs. Over budget with a free rate under the mark, from exactly ENTER_AFTER steps on.
+  smooth_init(&s, 1, 1, 1.0);
+  smooth_hold(&s, 1);
+  s.started = 1, s.over_run = SMOOTH_LOCK_AFTER, s.draw_cost = 2.0, s.step_cost = 0.9, s.hold_want_run = SMOOTH_HOLD_ENTER_AFTER - 2;
+  s.last_skipped = 1, s.last_wall = 0, s.last_work = 0;
+  smooth_step(&s, 0.9, 0.9);  // free 0.5 / step = 0.5: under 38
+  CHECK(!s.held && s.hold_want_run == SMOOTH_HOLD_ENTER_AFTER - 1);
+  s.last_skipped = 1;
+  smooth_step(&s, 1.8, 1.8);
+  CHECK(s.held && s.holds == 1 && s.hold_want_run == SMOOTH_HOLD_ENTER_AFTER && s.hold_leave_run == 0);
+  // The want run alone is not enough (over_run under LOCK_AFTER), nor the over run alone.
+  smooth_init(&s, 1, 1, 1.0);
+  smooth_hold(&s, 1);
+  s.started = 1, s.over_run = SMOOTH_LOCK_AFTER - 2, s.draw_cost = 2.0, s.step_cost = 0.9, s.hold_want_run = 1000;
+  s.last_skipped = 1, s.last_wall = 0, s.last_work = 0;
+  smooth_step(&s, 0.9, 0.9);
+  CHECK(!s.held);
+  smooth_init(&s, 1, 1, P);
+  smooth_hold(&s, 1);
+  s.started = 1, s.over_run = 1000, s.draw_cost = 0.0190, s.step_cost = 0.0106, s.hold_want_run = 1000;
+  s.last_skipped = 1, s.last_wall = 0, s.last_work = 0;
+  smooth_step(&s, 0.0106, 0.0106);  // free ~43: the want run ends
+  CHECK(!s.held && s.hold_want_run == 0);
+  // The same scene without the word: never held (mode 1 as before).
+  smooth_init(&s, 1, 1, 1.0);
+  s.started = 1, s.over_run = 1000, s.draw_cost = 2.0, s.step_cost = 0.9, s.hold_want_run = 1000, s.last_wall = 0, s.last_work = 0;
+  smooth_step(&s, 2, 2);
+  CHECK(!s.held && s.holds == 0 && s.hold_want_run == 1000);
+  // While held: never two drawn in a row whatever the debt; with max_skip 2 the debt may still add a second skip.
+  smooth_init(&s, 1, 2, 1.0);
+  smooth_hold(&s, 1);
+  s.started = 1, s.held = 1, s.draw_cost = 2.0, s.step_cost = 2.0, s.last_work = 0, s.last_wall = 0, s.last_skipped = 0;
+  CHECK(smooth_step(&s, 0.1, 0.1));             // after a draw: left out (no debt at all)
+  CHECK(!smooth_step(&s, 0.2, 0.2));            // no debt: drawn
+  CHECK(smooth_step(&s, 3.2, 3.2));             // debt 2: left out
+  CHECK(smooth_step(&s, 3.3, 3.3) && s.skips_in_row == 2);  // still late, max_skip 2: a second one
+  CHECK(!smooth_step(&s, 6.3, 6.3));            // max_skip reached: drawn
+  CHECK(s.held);
+  // The late mark while held (max_skip 2): exactly at it is late, a little under it is not.
+  smooth_init(&s, 1, 2, 1.0);
+  smooth_hold(&s, 1);
+  s.started = 1, s.held = 1, s.draw_cost = 2.0, s.step_cost = 2.0, s.last_wall = 0, s.last_work = 0;
+  s.last_skipped = 1, s.skips_in_row = 1, s.debt = SMOOTH_LATE;
+  CHECK(smooth_step(&s, 1.0, 1.0) && s.debt == SMOOTH_LATE);
+  smooth_init(&s, 1, 2, 1.0);
+  smooth_hold(&s, 1);
+  s.started = 1, s.held = 1, s.draw_cost = 2.0, s.step_cost = 2.0, s.last_wall = 0, s.last_work = 0;
+  s.last_skipped = 1, s.skips_in_row = 1, s.debt = 0.9;
+  CHECK(smooth_step(&s, 1.0, 1.0));  // 0.9 of a step behind: late (the mark is 0.75, not a whole step)
+  s.last_skipped = 1, s.skips_in_row = 1, s.debt = SMOOTH_LATE - 0.01, s.last_wall = 0, s.last_work = 0;
+  CHECK(!smooth_step(&s, 1.0, 1.0));
+  // A drawn cost of 0 is no sample, like a left-out one of 0.
+  smooth_init(&s, 1, 1, 1.0);
+  s.draw_cost = 0, s.step_cost = 0.5;
+  CHECK(smooth_free_rate(&s) == -1);
+  // The rate marks exactly: with left-out steps over budget the free rate is the floor, 0.5 / step.
+  smooth_init(&s, 1, 1, 0.5 / SMOOTH_HOLD_RATE);
+  smooth_hold(&s, 1);
+  s.draw_cost = 4 * s.cfg.step, s.step_cost = 2 * s.cfg.step;
+  CHECK(smooth_free_rate(&s) == SMOOTH_HOLD_RATE);
+  s.started = 1, s.over_run = 0, s.last_skipped = 1, s.last_wall = 0, s.last_work = 0;
+  smooth_step(&s, s.step_cost, s.step_cost);
+  CHECK(s.hold_want_run == 0);  // exactly at the mark is not under it
+  smooth_init(&s, 1, 1, 0.5 / SMOOTH_HOLD_LEAVE_RATE);
+  smooth_hold(&s, 1);
+  s.draw_cost = 4 * s.cfg.step, s.step_cost = 2 * s.cfg.step;
+  CHECK(smooth_free_rate(&s) == SMOOTH_HOLD_LEAVE_RATE);
+  s.started = 1, s.held = 1, s.last_skipped = 1, s.last_wall = 0, s.last_work = 0;
+  smooth_step(&s, s.step_cost, s.step_cost);
+  CHECK(s.hold_leave_run == 1);  // exactly at the leave mark counts
+  // (review) Heavy, held, then a 19 ms scene (free rate ~43) with the +-35 % spread: the hold lets go within 10 s
+  // and doesn't come back (cost noise must not keep resetting the leave count).
+  jitter = 0.35, jitter_seed = 4242;
+  smooth_init(&s, 1, 1, P);
+  smooth_hold(&s, 1);
+  l = fresh();
+  run(&l, &s, 0.0104, 0.0136, 600, 1);
+  CHECK(s.held && s.holds == 1);
+  Loop lv = after(&l);
+  int let_go = 0;
+  for (i = 0; i < 600 && s.held; i++) run(&lv, &s, 0.0106, 0.0084, 1, 1);
+  let_go = !s.held;
+  CHECK(let_go);
+  Loop rest = after(&lv);
+  run(&rest, &s, 0.0106, 0.0084, 3600, 1);
+  CHECK(s.holds == 1 && !s.held && (rest.steps - 1) * P / (rest.t - lv.t) > 0.98 && rest.draws > 2400);
+  jitter = 0;
+  return 0;
+}
+
 int main(void) {
   if (test_init() || test_under_budget_never_skips() || test_mode0_only_measures() || test_catch_up_a_little_over() ||
-      test_catch_up_far_over() || test_late_mark() || test_costs() || test_lock() || test_profile() || test_boost())
+      test_catch_up_far_over() || test_late_mark() || test_costs() || test_lock() || test_profile() || test_boost() || test_hold())
     return 1;
   puts("smooth logic ok");
   return 0;

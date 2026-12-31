@@ -68,8 +68,11 @@ static int file_log;
 
 static double seconds_since(uint64_t tick) { return (double)(armGetSystemTick() - tick) / (double)armGetSystemTickFreq(); }
 
-// A line into the log without stdio's lock (the crashed thread may hold it): what stdio still
-// keeps is pushed out first only if its lock is free.
+static long fd_write(int fd, const void *data, size_t n) { return (long)write(fd, data, n); }
+static void sleep_ms(unsigned ms) { svcSleepThread((int64_t)ms * 1000000ll); }
+
+// A line into the log, straight to the file: under stdio's lock, waited for up to 250 ms (the log writer's push takes
+// it), else without it (a crashed thread may hold it). nx_wii_log_direct (kirbyhitch-1231: never beside the push).
 static void say(const char *format, ...) {
   char line[400];
   va_list list;
@@ -79,15 +82,9 @@ static void say(const char *format, ...) {
   if (n < 0) return;
   if (n > (int)sizeof line - 2) n = sizeof line - 2;
   line[n++] = '\n';
-  if (!ftrylockfile(stderr)) {
-    fflush(stderr);
-    funlockfile(stderr);
-  }
-  int fd = fileno(stderr);
-  if (fd >= 0) {
-    (void)!write(fd, line, (size_t)n);
-    fsync(fd);
-  }
+  static int fd = -2;  // fileno waits for stdio's lock: taken at the first line (the start record), never on an exit.
+  if (fd == -2) fd = fileno(stderr);
+  if (nx_wii_log_direct(stderr, fd, line, (size_t)n, 250, fd_write, sleep_ms) >= 0) fsync(fd);
 }
 
 static int write_file(const char *path, const char *text, int append) {
@@ -190,6 +187,14 @@ static void restart_program(const char *status) {
       R_SUCCEEDED(rc) ? ": am starts the agent in a new process" : ": FAILED, the process ends (home menu)");
 }
 
+void (*nx_remote_before_end)(void);
+
+// After the end record (a slow card can't cost the record under the exit guard), not where a stuck thread may hold its locks.
+static void before_end(NxEnd end) {
+  if (nx_remote_before_end && end != NX_END_CRASH && end != NX_END_ABORT && end != NX_END_GPU_HANG && end != NX_END_WATCHDOG)
+    nx_remote_before_end();
+}
+
 static void do_exit(void) {
   const char *status = nx_remote_status(end_kind, end_code);
   int code = nx_remote_exit_code(end_kind, end_code);
@@ -197,6 +202,7 @@ static void do_exit(void) {
   say("[exit] leaving: %s (%s), status %s exit %d, picture %u, %d s", nx_remote_end_name(end_kind), end_detail, status, code,
       nx_census_pictures(), (int)seconds_since(start_tick));
   record_folder("end", status, code, nx_remote_end_name(end_kind), end_detail);
+  before_end(end_kind);
   fsdevCommitDevice("sdmc");
   if (end_kind != NX_END_CRASH && end_kind != NX_END_ABORT) nx_clocks_put_back();  // A crashed thread may hold a lock it needs.
   say("[exit] way home: %s (plan %d, fresh word %d, kit %d, dry run %d)", plan_why, plan, fresh_word, args.kit, dry);
@@ -254,6 +260,7 @@ void nx_remote_leave(NxEnd end, int code, const char *detail) {
   if (remote) {
     record_end();
     record_folder("end", status, nx_remote_exit_code(end, code), nx_remote_end_name(end), end_detail);
+    before_end(end);
     fsdevCommitDevice("sdmc");
   }
   switch (end) {

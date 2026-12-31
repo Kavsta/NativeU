@@ -419,7 +419,7 @@ static void prof_log(void) {
     next = strchr(line, '\n');
     if (!next) break;
     *next++ = 0;
-    nx_wii_log("%s", line);
+    nx_wii_log_soon("%s", line);
   }
   prof_gpu = (NxProfGpu){0};
   prof_pictures = 0;
@@ -1225,11 +1225,12 @@ static void shot_if_wanted(const GxRectangle *from) {
   if (rgba) gx_shot_write(rgba, width, height);
 }
 
+// The 5 s statistics: into the log buffer only (nx_wii_log_soon), as this is the graphics thread at a present.
 static void log_now(void) {
   uint64_t now = armGetSystemTick();
   if (counts.presents != 1 && now - counts.last_tick < armNsToTicks(5000000000ull)) return;
   counts.last_tick = now;
-  nx_wii_log("present %llu: %llu draws (%llu skipped), %u stages (%llu missing), %u programs, %llu uploads (%llu MiB), "
+  nx_wii_log_soon("present %llu: %llu draws (%llu skipped), %u stages (%llu missing), %u programs, %llu uploads (%llu MiB), "
              "%llu copies, %llu reads (%llu waits, %llu back already, %llu let go for room), %llu flushes, %d image chunks, %d retired, %llu out of memory "
              "(image %llu+%llu, descriptors %llu, upload %llu, vertices %llu, read-back %llu)",
              (unsigned long long)counts.presents, (unsigned long long)counts.draws, (unsigned long long)counts.skipped, stage_count,
@@ -1242,7 +1243,7 @@ static void log_now(void) {
   // gx_shader.c: NX_WII_SHADER_FALLBACK=1 and NX_WII_UBERSHADER=1.
   extern unsigned gx_shader_fallbacks, gx_shader_fallbacks_none, gx_shader_vertex_fallbacks, gx_shader_vertex_fallbacks_none, gx_shader_uber_keys;
   if (gx_shader_fallbacks || gx_shader_fallbacks_none || gx_shader_vertex_fallbacks || gx_shader_vertex_fallbacks_none || gx_shader_uber_keys) {
-    nx_wii_log("shaders: %u fragment keys drawn with a fallback, %u left out (no stand-in), %u vertex keys with one, %u left out, "
+    nx_wii_log_soon("shaders: %u fragment keys drawn with a fallback, %u left out (no stand-in), %u vertex keys with one, %u left out, "
                "%u keys drawn with the ubershader",
                gx_shader_fallbacks, gx_shader_fallbacks_none, gx_shader_vertex_fallbacks, gx_shader_vertex_fallbacks_none, gx_shader_uber_keys);
   }

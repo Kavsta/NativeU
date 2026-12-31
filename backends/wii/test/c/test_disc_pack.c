@@ -9,10 +9,14 @@
 //   drive <sys folder> <index> <disc bytes>  the drive reads the same disc from both, everywhere
 //   dread <index> <disc offset> <bytes>      the drive's bytes, from the pack
 //   stream <sys folder> <index> <disc bytes> as drive, by hashes of 4 MiB windows (a whole real disc)
+//   reads <index> <name> <at:bytes>...       several reads of one file on one open pack, their bytes in turn
+//   stats <index> <name> <at:bytes>...       the same reads, then the pack's counters (disc_pack_stats)
+//   bench <index>                            pack_bench_one's line
 #include <string.h>
 #include "harness.h"
 #include "disc_pack.h"
 #include "drive.h"
+#include "pack_bench.h"
 
 static DiscPack *open_or_say(const char *index) {
   char error[1400];
@@ -60,6 +64,39 @@ int main(int count, char **arguments) {
     size_t got = disc_pack_read(pack, file, strtoull(arguments[4], 0, 0), data, bytes);
     fwrite(data, 1, got, stdout);
     free(data);
+    disc_pack_close(pack);
+    return 0;
+  }
+  if (!strcmp(command, "bench")) {
+    char line[900];
+    pack_bench_one(arguments[2], line, sizeof line);
+    printf("%s\n", line);
+    return 0;
+  }
+  if ((!strcmp(command, "reads") || !strcmp(command, "stats")) && count >= 5) {
+    DiscPack *pack = open_or_say(arguments[2]);
+    if (!pack) return 1;
+    int file = disc_pack_find(pack, arguments[3]), quiet = !strcmp(command, "stats");
+    for (int i = 4; i < count; i++) {
+      char *colon = strchr(arguments[i], ':');
+      if (!colon) return 2;
+      uint64_t at = strtoull(arguments[i], 0, 0);
+      size_t bytes = (size_t)strtoull(colon + 1, 0, 0);
+      uint8_t *data = malloc(bytes ? bytes : 1);
+      size_t got = disc_pack_read(pack, file, at, data, bytes);
+      if (!quiet) fwrite(data, 1, got, stdout);
+      free(data);
+    }
+    if (quiet) {
+      DiscPackStats st;
+      disc_pack_stats(pack, &st);
+      uint64_t histogram = 0;
+      for (int i = 0; i < DISC_PACK_HISTOGRAM; i++) histogram += st.histogram[i];
+      printf("chunks %llu raw %llu direct %llu hits %llu stored %llu out %llu methods %u histogram %llu p50 %llu\n",
+             (unsigned long long)st.chunks, (unsigned long long)st.raw_chunks, (unsigned long long)st.direct,
+             (unsigned long long)st.hits, (unsigned long long)st.stored_bytes, (unsigned long long)st.out_bytes, st.methods,
+             (unsigned long long)histogram, (unsigned long long)disc_pack_stats_percentile_us(&st, 50));
+    }
     disc_pack_close(pack);
     return 0;
   }

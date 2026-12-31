@@ -203,7 +203,7 @@ static void run_script_command(const char *command, void *user) {
   int known = !strncmp(command, "pad ", 4) ? pad_script_command(command) : input_run_command(command);
   if (known && (!strncmp(command, "accel", 5) || !strncmp(command, "roll", 4) || !strncmp(command, "gyro", 4) || !strncmp(command, "motion", 6)))
     motion_scripted = 1;
-  nx_wii_log("input: %s%s", command, known ? "" : " (not known)");
+  nx_wii_log_soon("input: %s%s", command, known ? "" : " (not known)");  // The game's pad read: no SD write here.
 }
 
 // NX_WII_INPUT and the route file NX_WII_INPUT_FILE (a plain name: the arm's folder; one entry a line,

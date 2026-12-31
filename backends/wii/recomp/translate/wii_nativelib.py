@@ -313,7 +313,7 @@ ROWS += [
     Row("yarn_subdiv", 155, 0xD36E4BBB, batch="yarn2", calls={110: "bspline2_eval"},
         params={"k_zero": ("sda", 68, 96), "k_half": ("sda", 72), "stage": ("abs", 40, 42), "table": ("abs", 59, 62),
                 "self": ("self",), "ev_a": ("callee", 104), "ev_s": ("callee", 110), "ev_b": ("callee", 116),
-                "again": ("callee", 128, 137), "bs_on": ("enabled", "bspline2_eval"),
+                "again": ("self_call", 128, 137), "bs_on": ("enabled", "bspline2_eval"),
                 **{"bs_" + k: ("in", 110, _BS[k]) for k in _BS_KEYS}},
         body="""\
     static const int32_t bs[13] = {%(bs_z0)s, %(bs_o0)s, %(bs_z1)s, %(bs_o1)s, %(bs_z2)s, %(bs_o2)s, %(bs_z3)s, %(bs_o3)s,
@@ -521,11 +521,14 @@ def _param(row, p, words, addr, words_at):
     if p[0] == "in":
         sub, at, w = _callee(row, words, addr, words_at, p[1])
         return _param(sub, p[2], w, at, words_at)
-    if p[0] == "callee":
+    if p[0] in ("callee", "self_call"):
         for i in p[1:]:
             if words[i] >> 26 != BRANCH or words[i] & 3 != 1:
                 raise NoParam("callee: word %d is no bl" % i)
-        return "f_%08X" % _one([_branch_target(addr + 4 * i, words[i]) for i in p[1:]], "callee")
+        target = _one([_branch_target(addr + 4 * i, words[i]) for i in p[1:]], "callee")
+        if p[0] == "self_call" and target != addr:
+            raise NoParam("self_call: the calls go to %08X, not the function itself" % target)
+        return "f_%08X" % target
     if p[0] == "enabled":
         return "1" if ENABLED and p[1] in ENABLED else "0"
     raise ValueError("%s: unknown param kind %r" % (row.name, p[0]))
@@ -597,7 +600,7 @@ def whole_words(row, words_at, addr):
 
 def callee_words(row):
     """the words of the row's `callee` params: calls the body makes as the game's code does"""
-    return {i for p in row.params.values() if p[0] == "callee" for i in p[1:]}
+    return {i for p in row.params.values() if p[0] in ("callee", "self_call") for i in p[1:]}
 
 
 def unnamed_calls(row, words):

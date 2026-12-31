@@ -53,5 +53,19 @@ int main(void) {{
             self.assertEqual(ran.returncode, 0, ran.stdout)
 
 
+
+class CodeRegionError(unittest.TestCase):
+    def test_failed_permission_moves_the_pages_back_before_free(self):
+        # (review 12-31) a code-region map whose permission step fails must not free heap the window still maps
+        text = SOURCE.read_text()
+        part = text[text.index("static int map_part("):text.index("void guest_memory_reserve(void)")]
+        perm = part.index("svcSetProcessMemoryPermission(")
+        back = part.index("svcUnmapProcessCodeMemory(self, (u64)(guest_window + at), (u64)source, rounded)")
+        kept = part.index("their heap is kept", back)
+        self.assertLess(perm, back)
+        self.assertLess(back, part.index("free(source);"))
+        self.assertIn("return -1;", part[back:kept + 120])  # unmap failed: return before the free
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -12,6 +12,7 @@ from pathlib import Path
 
 HERE = Path(__file__).parent
 RUNTIME = HERE.parent / "recomp/runtime"
+THIRD_PARTY = HERE.parent / "third_party"
 sys.path.insert(0, str(HERE.parent / "recomp/tools"))
 
 import pack_disc  # noqa: E402  (puts the repository's tools/ on the path, for nx_cpak)
@@ -25,6 +26,17 @@ def zstd_prefix():
     for prefix in (os.environ.get("ZSTD_PREFIX"), "/opt/homebrew", "/usr/local", "/usr"):
         if prefix and (Path(prefix) / "include/zstd.h").exists() and list((Path(prefix) / "lib").glob("libzstd.*")):
             return Path(prefix)
+    return None
+
+
+def library(name, variable):
+    """Where the packer's libzstd / liblz4 is (it loads them with ctypes), or None."""
+    for found in (os.environ.get(variable), ctypes.util.find_library(name)):
+        if found:
+            return found
+    for prefix in ("/opt/homebrew", "/usr/local"):
+        for path in sorted((Path(prefix) / "lib").glob(f"lib{name}.*dylib")):
+            return str(path)
     return None
 
 
@@ -110,12 +122,14 @@ def sample_files(latin1=True):
     return files
 
 
-def build(program, zstd=None):
+def build(program, decoders=False):
+    """decoders: with the vendored zstd and LZ4 decoders, as the Switch and Mac consoles are built."""
     sources = [HERE / "c/test_disc_pack.c", RUNTIME / "disc_pack.c", RUNTIME / "drive.c", RUNTIME / "memory_watch.c",
-               RUNTIME / "title.c"]
-    flags = ["-w", "-O1", "-g", f"-I{RUNTIME}", f"-I{HERE}"]
-    if zstd:
-        flags += ["-DWII_DISC_PACK_ZSTD", f"-I{zstd}/include", f"-L{zstd}/lib", "-lzstd"]
+               RUNTIME / "title.c", RUNTIME / "pack_bench.c", RUNTIME / "worker.c"]
+    flags = ["-w", "-O1", "-g", f"-I{RUNTIME}", f"-I{HERE}", "-lpthread"]
+    if decoders:
+        sources += [THIRD_PARTY / "zstd/zstddeclib.c", THIRD_PARTY / "lz4/lz4.c"]
+        flags += ["-DWII_DISC_PACK_ZSTD", "-DWII_DISC_PACK_LZ4", f"-I{THIRD_PARTY}/zstd", f"-I{THIRD_PARTY}/lz4"]
     sanitize = ["-fsanitize=address,undefined", "-fno-sanitize-recover=undefined"] if os.environ.get("DISC_PACK_ASAN") else []
     subprocess.run(["clang", *map(str, sources), *flags, *sanitize, "-o", str(program)], check=True, capture_output=True, text=True)
     return program
@@ -127,9 +141,13 @@ class DiscPack(unittest.TestCase):
     def setUpClass(cls):
         cls.temporary = tempfile.TemporaryDirectory()
         cls.folder = Path(cls.temporary.name)
-        cls.zstd = zstd_prefix()
+        cls.zstd, cls.lz4 = library("zstd", "NX_CPAK_ZSTD"), library("lz4", "NX_CPAK_LZ4")
+        if cls.zstd:
+            os.environ.setdefault("NX_CPAK_ZSTD", cls.zstd)
+        if cls.lz4:
+            os.environ.setdefault("NX_CPAK_LZ4", cls.lz4)
         cls.program = build(cls.folder / "test_disc_pack")
-        cls.program_zstd = build(cls.folder / "test_disc_pack_zstd", cls.zstd) if cls.zstd else None
+        cls.program_zstd = build(cls.folder / "test_disc_pack_decoders", decoders=True)
 
     @classmethod
     def tearDownClass(cls):
@@ -142,7 +160,8 @@ class DiscPack(unittest.TestCase):
     def use(self, files, extras=False):
         """extras: disc/, ticket.bin and tmd.bin too (the card's folder has none of them)."""
         self.files = files
-        self.extracted = self.work / f"extracted{len(files)}{'x' if extras else ''}"
+        self.uses = getattr(self, "uses", 0) + 1
+        self.extracted = self.work / f"extracted{self.uses}{'x' if extras else ''}"  # A new folder for each disc a test makes.
         self.disc_bytes = write_disc(self.extracted, self.files, extras=extras)
         self.placed = write_disc.placed
 
@@ -356,9 +375,8 @@ class DiscPack(unittest.TestCase):
     # ---- compressed ----
     def test_compressed(self):
         self.use(sample_files(latin1=False))
-        if not self.zstd or not ctypes.util.find_library("zstd") and not os.environ.get("NX_CPAK_ZSTD"):
-            self.skipTest("needs libzstd")
-        os.environ.setdefault("NX_CPAK_ZSTD", str(next((self.zstd / "lib").glob("libzstd.*dylib"), "")) or "zstd")
+        if not self.zstd:
+            self.skipTest("the packer needs libzstd")
         index = self.pack(zstd=True, chunk_kb=64, level=3)
         info = nx_cpak.read_index(str(index))
         self.assertEqual(info["version"], 2)
@@ -402,8 +420,7 @@ class DiscPack(unittest.TestCase):
 
     def test_compressed_damaged_chunk_fails_the_read(self):
         if not self.zstd:
-            self.skipTest("needs libzstd")
-        os.environ.setdefault("NX_CPAK_ZSTD", str(next((self.zstd / "lib").glob("libzstd.*dylib"), "")) or "zstd")
+            self.skipTest("the packer needs libzstd")
         index = self.pack(zstd=True, chunk_kb=64, level=3)
         info = nx_cpak.read_index(str(index))
         entry = next(f for f in info["files"] if f[0] == "files/Common/text.msbt")
@@ -413,6 +430,150 @@ class DiscPack(unittest.TestCase):
         part.write_bytes(data)
         got = self.run_c("cat", index, "files/Common/text.msbt", 0, entry[3], program=self.program_zstd, binary=True)
         self.assertLess(len(got), entry[3])
+
+    def codec(self, kind):
+        if kind == "zstd" and not self.zstd or kind == "lz4" and not self.lz4:
+            self.skipTest(f"the packer needs lib{kind}")
+        return {"zstd": True} if kind == "zstd" else {"lz4": True}
+
+    def mixed_files(self):
+        """text.msbt compressible; mixed.bin: 64 KiB chunks alternately noise (stored raw) and text."""
+        rng = random.Random(5)
+        noise = lambda n: bytes(rng.getrandbits(8) for _ in range(n))
+        mixed = b"".join(noise(65536) if i % 2 else (b"button " * 9400)[:65536] for i in range(6)) + b"tail" * 3000
+        files = dict(sample_files(latin1=False))
+        files["Common/mixed.bin"] = mixed
+        return files
+
+    def test_lz4_round_trip(self):
+        self.use(self.mixed_files())
+        index = self.pack(chunk_kb=64, level=9, **self.codec("lz4"))
+        info = nx_cpak.read_index(str(index))
+        methods = {f[0]: f[7] for f in info["files"]}
+        self.assertEqual(methods["files/Common/text.msbt"], nx_cpak.METHOD_LZ4)
+        self.assertEqual(methods["files/Common/Big.arc"], nx_cpak.METHOD_RAW)
+        self.assertIn("LZ4", self.run_c("open", index))  # A build without the decoder says why it can't.
+        for name, data in self.files.items():
+            self.assertEqual(self.run_c("cat", index, f"files/{name}", 0, len(data), program=self.program_zstd, binary=True), data, name)
+        self.assertEqual(self.run_c("bounce", index, program=self.program_zstd).strip(), "ok")
+        self.assertEqual(self.run_c("drive", self.extracted / "sys", index, hex(self.disc_bytes), program=self.program_zstd).strip(), "ok")
+        again = pack_disc.pack(self.extracted, self.work / "again", lz4=True, chunk_kb=64, level=9, threads=3)
+        self.assertEqual(index.read_bytes(), again.read_bytes())
+
+    def check_chunk_edges(self, kind):
+        self.use(self.mixed_files())
+        index = self.pack(chunk_kb=64, level=3, **self.codec(kind))
+        c = 65536
+        for name in ("Common/text.msbt", "Common/mixed.bin"):
+            data = self.files[name]
+            ranges = [(0, len(data)), (c - 1, 2), (c, c), (100, 3 * c), (c - 5, c + 10), (2 * c + 7, 1),
+                      (len(data) - 3, 10), (len(data) // c * c, c), (len(data) + 5, 4), (3 * c, 2 * c), (3 * c + 1, 2 * c - 2)]
+            got = self.run_c("reads", index, f"files/{name}", *[f"{a}:{b}" for a, b in ranges], program=self.program_zstd, binary=True)
+            self.assertEqual(got, b"".join(data[a:a + b] for a, b in ranges), f"{kind} {name}")
+            rng = random.Random(len(data))
+            ranges = [(rng.randrange(len(data)), rng.randrange(1, 3 * c)) for _ in range(60)]
+            got = self.run_c("reads", index, f"files/{name}", *[f"{a}:{b}" for a, b in ranges], program=self.program_zstd, binary=True)
+            self.assertEqual(got, b"".join(data[a:a + b] for a, b in ranges), f"{kind} {name} random")
+        return index
+
+    def test_chunk_edges_zstd(self):
+        self.check_chunk_edges("zstd")
+
+    def test_chunk_edges_lz4(self):
+        self.check_chunk_edges("lz4")
+
+    def test_counters(self):
+        for kind, bit in (("zstd", 2), ("lz4", 4)):
+            index = self.check_chunk_edges(kind)
+            data = self.files["Common/mixed.bin"]
+            full = len(data) // 65536  # 6 whole chunks and the tail's: all decoded straight into the reader's memory.
+            line = self.run_c("stats", index, "files/Common/mixed.bin", f"0:{len(data)}", program=self.program_zstd).split()
+            st = dict(zip(line[::2], map(int, line[1::2])))
+            self.assertEqual(st["out"], len(data), kind)
+            self.assertEqual(st["direct"], full + 1, kind)
+            self.assertEqual(st["raw"], 3, kind)  # The noise chunks are copied, not decoded.
+            self.assertEqual(st["chunks"] + st["raw"], full + 1, kind)
+            self.assertEqual(st["histogram"], st["chunks"], kind)
+            self.assertLess(st["stored"], st["out"], kind)
+            self.assertEqual(st["methods"] & bit, bit, kind)
+            # A piece of a chunk goes through the cache: the second read of the same chunk is a hit.
+            line = self.run_c("stats", index, "files/Common/mixed.bin", "10:100", "200:100", program=self.program_zstd).split()
+            st = dict(zip(line[::2], map(int, line[1::2])))
+            self.assertEqual((st["chunks"], st["hits"], st["direct"], st["out"]), (1, 1, 0, 200), kind)
+            # A whole chunk the cache already holds is copied from it, not decoded again.
+            line = self.run_c("stats", index, "files/Common/mixed.bin", "10:100", "0:65536", program=self.program_zstd).split()
+            st = dict(zip(line[::2], map(int, line[1::2])))
+            self.assertEqual((st["chunks"], st["hits"], st["direct"]), (1, 1, 0), kind)
+            # A raw (version 1) pack counts its bytes too, with no chunks.
+            plain = self.pack("plain")
+            line = self.run_c("stats", plain, "files/Common/mixed.bin", f"0:{len(data)}", program=self.program_zstd).split()
+            st = dict(zip(line[::2], map(int, line[1::2])))
+            self.assertEqual((st["chunks"], st["stored"], st["out"], st["methods"]), (0, len(data), len(data), 1), kind)
+
+    def hostile(self, index, change):
+        """The index changed by change(bytearray, file entry offset of text.msbt), with a matching checksum: whether
+        it opens, and what a whole read of text.msbt then gives."""
+        data = index.read_bytes()
+        info = nx_cpak.read_index(str(index))
+        parts = struct.unpack_from("<I", data, 20)[0]
+        at = 64 + parts * 16 + 72 * [f[0] for f in info["files"]].index("files/Common/text.msbt")
+        changed = bytearray(data)
+        change(changed, at)
+        struct.pack_into("<Q", changed, 40, nx_cpak.fnv1a64(bytes(changed[64:])))
+        index.write_bytes(changed)
+        try:
+            opened = self.run_c("open", index, program=self.program_zstd).startswith("ok")
+            got = self.run_c("cat", index, "files/Common/text.msbt", 0, 1 << 20, program=self.program_zstd, binary=True) if opened else None
+        finally:
+            index.write_bytes(data)
+        return opened, got
+
+    def test_hostile_methods_and_sizes(self):
+        for kind in ("zstd", "lz4"):
+            self.use(self.mixed_files())
+            index = self.pack(f"h{kind}", chunk_kb=64, level=3, **self.codec(kind))
+            text = self.files["Common/text.msbt"]
+            self.assertEqual(self.hostile(index, lambda d, at: None), (True, text), kind)
+            # A method this build doesn't know: refused when the pack opens, not at the first read.
+            self.assertEqual(self.hostile(index, lambda d, at: struct.pack_into("<I", d, at + 68, 3))[0], False, kind)
+            # The size grown inside the last chunk (same chunk count and stored sums): the chunk decodes to fewer bytes
+            # than the index wants, so the read stops short there instead of giving bytes that aren't the file's.
+            opened, got = self.hostile(index, lambda d, at: struct.pack_into("<Q", d, at + 16, len(text) + 10))
+            self.assertTrue(opened, kind)
+            self.assertEqual(got, text[:len(text) // 65536 * 65536], kind)
+        # A dictionary beside LZ4 files is refused (LZ4 blocks take none).
+        def with_dictionary(d, at):
+            struct.pack_into("<I", d, 56, 4)
+            d.extend(b"dict")
+        self.assertEqual(self.hostile(index, with_dictionary)[0], False)
+
+    def test_bench_line(self):
+        self.use(self.mixed_files())
+        for kind in ("zstd", "lz4"):
+            index = self.pack(f"b{kind}", chunk_kb=64, level=3, **self.codec(kind))
+            line = self.run_c("bench", index, program=self.program_zstd).strip()
+            self.assertTrue(line.startswith(f"cpakbench: {index} {kind}: out "), line)
+            out_mb = float(line.split(": out ")[1].split()[0])
+            self.assertAlmostEqual(out_mb, sum(map(len, self.files.values())) / 1e6, places=1)
+            self.assertNotIn("FAILED", line)
+            self.assertRegex(line, r" [1-9]\d* chunks decoded")
+        line = self.run_c("bench", self.pack("braw"), program=self.program_zstd).strip()
+        self.assertIn(" raw: out ", line)
+        self.assertIn(" 0 chunks decoded", line)
+
+    def test_lz4_damaged_block_fails_the_read(self):
+        self.use(self.mixed_files())
+        index = self.pack(chunk_kb=64, level=9, **self.codec("lz4"))
+        info = nx_cpak.read_index(str(index))
+        entry = next(f for f in info["files"] if f[0] == "files/Common/text.msbt")
+        part = Path(str(index) + f".{entry[1]:03d}")
+        data = bytearray(part.read_bytes())
+        data[entry[2]] ^= 0xF0  # The first block's first token: its literal count no longer fits.
+        part.write_bytes(data)
+        got = self.run_c("cat", index, "files/Common/text.msbt", 0, entry[3], program=self.program_zstd, binary=True)
+        self.assertLess(len(got), 65536)
+        got = self.run_c("cat", index, "files/Common/text.msbt", 65536, 65536, program=self.program_zstd, binary=True)
+        self.assertEqual(got, self.files["Common/text.msbt"][65536:131072])  # The other chunks still read.
 
 
 @unittest.skipUnless(os.environ.get("WII_DISC_PACK_REAL"), "WII_DISC_PACK_REAL=<extracted disc folder>: the owner's own disc, local only")

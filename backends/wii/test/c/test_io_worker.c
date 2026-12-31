@@ -31,6 +31,7 @@ int ios_device_request(int device, uint32_t command, uint32_t request) { return 
 void (*interrupts_io_poll)(void);
 int (*interrupts_io_busy)(void);
 void (*dvd_settle)(void);
+void (*gx_second_hook)(void);  // gx_draw.c's: the once-a-second line's hook (the disc pack's counters).
 void ios_device_closed(int device) { io_worker_settle(); }
 int files_open(const char *path, uint32_t mode) { return FS_ENOENT; }
 void files_close(int id) {}
@@ -198,8 +199,22 @@ static void answer_one(const char *what, uint32_t bytes) {
 
 static void *stop_too(void *unused) { io_worker_stop(); return 0; }
 
+static _Atomic int stats_done;
+static void *read_counters(void *unused) {  // As the log line does from the commands thread, while discs come and go.
+  while (!atomic_load(&stats_done)) {
+    if (gx_second_hook) gx_second_hook();
+    DiscPackStats s;
+    drive_pack_stats(&s);
+    nanosleep(&(struct timespec){0, 200000}, 0);
+  }
+  return 0;
+}
+
 int main(int count, char **arguments) {
   memory_start();
+  pthread_t counters;
+  int counting = getenv("TEST_COUNTERS_THREAD") != 0;
+  if (counting) pthread_create(&counters, 0, read_counters, 0);
   game = pthread_self();
   seed = (uint32_t)atoi(arguments[1]);
   uint64_t disc_bytes = strtoull(arguments[4], 0, 0);
@@ -311,6 +326,7 @@ int main(int count, char **arguments) {
   CHECK_EQ(atomic_load(&reads_by_worker), before);
 
   CHECK_EQ(crossings, 0);
+  if (counting) atomic_store(&stats_done, 1), pthread_join(counters, 0);
   printf("interrupts %u\n", interrupts);
   return finish();
 }

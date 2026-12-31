@@ -2,7 +2,7 @@
 """Pack an extracted Wii or GameCube disc folder into a disc pack: one small index and one
 or two big part files, for a memory card (copying thousands of small files is slow).
 
-  pack_disc.py pack   <extracted folder> <out folder> [--name disc] [--zstd [--level 19] [--chunk-kb 256]]
+  pack_disc.py pack   <extracted folder> <out folder> [--name disc] [--zstd | --lz4] [--level N] [--chunk-kb 256]
                       [--part-cap BYTES] [--no-verify]
                       writes <out>/<name>.cpak (the index) and <out>/<name>.cpak.000 (+ .001 past the part cap)
   pack_disc.py verify <out>/<name>.cpak [--src <extracted folder>]   every file's sha-256 against the index (and the folder)
@@ -20,9 +20,11 @@ The format is the Wii U ports' content pack (NXCPAK01, the repository's tools/nx
 read by recomp/runtime/disc_pack.c): each file at a 4 KiB boundary in a part, never split
 across parts, every part under 4 GiB (FAT32); the index holds every file's sha-256 and a
 checksum of itself. Without --zstd the output is the same bytes for the same folder.
---zstd stores files that shrink as 256 KiB zstd chunks (a console built with libzstd
-reads them; the Mac build reads uncompressed packs). The parts are written first and the
-index last, so an interrupted pack leaves no index for the console to trust.
+--zstd stores files that shrink as 256 KiB zstd chunks (level 19 by default), --lz4 as LZ4-HC
+blocks (level 12): larger than zstd, decoded several times faster. Chunks and files that
+shrink too little stay raw. The Switch and Mac consoles carry both decoders (third_party/).
+The parts are written first and the index last, so an interrupted pack leaves no index for
+the console to trust.
 
 Run the console with the index in place of the folder: wii-recomp <out>/<name>.cpak, or on
 the Switch NX_WII_DISC_PACK=sdmc:/.../<name>.cpak. Nothing in the pack is encrypted and it
@@ -118,8 +120,8 @@ def disc_files(folder, extras=False):
     return keep, dirs
 
 
-def pack(folder, out, name="disc", zstd=False, level=19, chunk_kb=256, part_cap=nx_cpak.DEFAULT_CAP, verify=True,
-         threads=None, extras=False):
+def pack(folder, out, name="disc", zstd=False, level=None, chunk_kb=256, part_cap=nx_cpak.DEFAULT_CAP, verify=True,
+         threads=None, extras=False, lz4=False):
     """Writes <out>/<name>.cpak and its parts; returns the index's path."""
     folder, out = Path(folder).resolve(), Path(out).resolve()
     if part_cap > FAT32_MOST:
@@ -142,7 +144,7 @@ def pack(folder, out, name="disc", zstd=False, level=19, chunk_kb=256, part_cap=
     nx_cpak.walk = lambda source: (list(files), list(dirs)) if Path(source).resolve() == folder else original_walk(source)
     try:
         arguments = argparse.Namespace(src=str(folder), out=str(staging), part_cap=part_cap, align=4096, no_verify=not verify,
-                                       progress=False, zstd=zstd, level=level, chunk_kb=chunk_kb,
+                                       progress=False, zstd=zstd, lz4=lz4, level=level, chunk_kb=chunk_kb,
                                        threads=threads or max(1, (os.cpu_count() or 4) - 2), dict=None,
                                        min_file_gain=nx_cpak.MIN_FILE_GAIN_PCT, only=[], dry_run=False)
         nx_cpak.do_pack(arguments)
@@ -187,7 +189,8 @@ def main():
     p.add_argument("out")
     p.add_argument("--name", default="disc")
     p.add_argument("--zstd", action="store_true")
-    p.add_argument("--level", type=int, default=19)
+    p.add_argument("--lz4", action="store_true")
+    p.add_argument("--level", type=int)
     p.add_argument("--chunk-kb", type=int, default=256)
     p.add_argument("--part-cap", type=int, default=nx_cpak.DEFAULT_CAP)
     p.add_argument("--threads", type=int)
@@ -200,7 +203,9 @@ def main():
     i.add_argument("index")
     a = parser.parse_args()
     if a.command == "pack":
-        pack(a.folder, a.out, a.name, a.zstd, a.level, a.chunk_kb, a.part_cap, not a.no_verify, a.threads, a.extras)
+        if a.zstd and a.lz4:
+            raise SystemExit("--zstd or --lz4, not both")
+        pack(a.folder, a.out, a.name, a.zstd, a.level, a.chunk_kb, a.part_cap, not a.no_verify, a.threads, a.extras, a.lz4)
     elif a.command == "verify":
         check(a.index, a.src)
     else:

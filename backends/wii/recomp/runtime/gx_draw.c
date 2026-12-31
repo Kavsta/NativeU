@@ -575,6 +575,9 @@ void gx_clear(void) {
   gx_efb_changed();
 }
 
+// Called after each once-a-second line (io_worker.c sets it: the disc pack's counters line).
+void (*gx_second_hook)(void);
+
 // The frames shown in each second of real time: the title bar's, and with WII_RECOMP_FPS_LOG set the log's.
 static void log_frame_rate(void) {
   static int wanted = -1;
@@ -592,6 +595,7 @@ static void log_frame_rate(void) {
     fprintf(stderr, "fps %.1f\n", shown / seconds);
     cpu_log_second(shown);
     gx_zones_second(shown);
+    if (gx_second_hook) gx_second_hook();
   }
   shown = 0;
   second_began = now;

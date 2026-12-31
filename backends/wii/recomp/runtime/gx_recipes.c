@@ -8,10 +8,14 @@
 // The file is a header, then one GxRecipe after another. It only ever grows by whole
 // records written at the end, so a run killed part way leaves at most one torn record,
 // which loading stops at. Recipes of another size, version or title are left alone.
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 #include "drive.h"
 #include "gx_backend.h"
@@ -133,6 +137,7 @@ void gx_recipes_start(void) {
   free(seed);
   if (seed_path && *seed_path && from_seed < 0) fprintf(stderr, "shader recipes: %s is missing, torn or for another title\n", seed_path);
   file = own >= 0 && from_disc <= 0 && from_seed <= 0 ? fopen(path, "ab") : write_fresh(path);
+  if (file) atexit(gx_recipes_write_last);
   if (!recipe_count) return;
   double start = seconds_now();
   gx_shader_prepare(recipes, recipe_count);
@@ -142,13 +147,78 @@ void gx_recipes_start(void) {
 
 void (*gx_recipe_harvest_hook)(const void *header, size_t header_bytes, const void *record, size_t record_bytes);
 
+// WII_RECOMP_RECIPES_LATER=1 (exactly "1"; default off), where the platform has a thread that calls
+// gx_recipes_write_waiting and says so (gx_recipes_later_pump = 1; the Switch's log writer, once a
+// second): a new recipe is kept in memory at once (it is built and drawn as before), and that thread
+// writes it to the file and the harvest hook. Off, or without the pump, the drawing thread writes it at
+// the draw that met it, which on the Switch's SD card (append + flush, the run folder's harvest file
+// opened and closed) held a picture up 50-70 ms a recipe: ~270 ms at a boss's first attack, four new
+// recipes in one picture (kirbyhitch-1231). WAITING_MOST wait at most; one more is written at once.
+enum { WAITING_MOST = 64 };
+int gx_recipes_later_pump;
+static int later = -1;
+static GxRecipe waiting[WAITING_MOST], writing[WAITING_MOST];
+static unsigned waiting_count;
+static int closed;  // gx_recipes_write_last ran: the program is ending, nothing more is written (no torn record).
+static pthread_mutex_t waiting_lock = PTHREAD_MUTEX_INITIALIZER, write_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// Under write_lock: the records at the file's end, one push, then each to the harvest hook.
+static void write_records(const GxRecipe *list, unsigned count) {
+  if (!count || closed) return;
+  fwrite(list, sizeof *list, count, file);
+  fflush(file);
+  if (!gx_recipe_harvest_hook) return;
+  RecipeHeader header = own_header();
+  for (unsigned i = 0; i < count; i++) gx_recipe_harvest_hook(&header, sizeof header, &list[i], sizeof list[i]);
+}
+
+int gx_recipes_later_on(void) {
+  if (later < 0) {
+    const char *word = getenv("WII_RECOMP_RECIPES_LATER");
+    later = word && !strcmp(word, "1") && gx_recipes_later_pump;
+  }
+  return later;
+}
+
 void gx_recipe_note(GxShader shader, const GxRenderState *state) {
   GxRecipe recipe;
   if (!file || !gx_shader_recipe(shader, state, &recipe) || !keep(&recipe)) return;
-  fwrite(&recipe, sizeof recipe, 1, file);
-  fflush(file);
-  if (gx_recipe_harvest_hook) {
-    RecipeHeader header = own_header();
-    gx_recipe_harvest_hook(&header, sizeof header, &recipe, sizeof recipe);
+  if (gx_recipes_later_on()) {
+    pthread_mutex_lock(&waiting_lock);
+    int kept = waiting_count < WAITING_MOST;
+    if (kept) waiting[waiting_count++] = recipe;
+    pthread_mutex_unlock(&waiting_lock);
+    if (kept) return;
   }
+  pthread_mutex_lock(&write_lock);
+  write_records(&recipe, 1);
+  pthread_mutex_unlock(&write_lock);
+}
+
+unsigned gx_recipes_write_waiting(void) {
+  pthread_mutex_lock(&write_lock);
+  pthread_mutex_lock(&waiting_lock);
+  unsigned count = waiting_count;
+  memcpy(writing, waiting, count * sizeof *waiting);
+  waiting_count = 0;
+  pthread_mutex_unlock(&waiting_lock);
+  if (file) write_records(writing, count);
+  pthread_mutex_unlock(&write_lock);
+  return count;
+}
+
+// At the program's end (atexit, console_power_off, the Switch's exits): what waits, then nothing more. The drawing
+// thread still runs while the process ends; a record it (or a later push) began then was cut part way (rig 12-31).
+void gx_recipes_write_last(void) {
+  unsigned count = gx_recipes_write_waiting();
+  pthread_mutex_lock(&write_lock);
+  if (!closed && file) {
+    fflush(file);
+#ifndef _WIN32
+    fsync(fileno(file));  // Committed before the process ends (the Switch rig kept part of a record without it).
+#endif
+    if (count) fprintf(stderr, "shader recipes: %u written at the end\n", count);
+  }
+  closed = 1;
+  pthread_mutex_unlock(&write_lock);
 }

@@ -71,6 +71,8 @@ static int bounce_chosen;
 // With an I/O worker (io_worker.c) two threads read: the open file, the pack's buffer and its
 // chunks are one thread's at a time. Without one the lock is never taken.
 static pthread_mutex_t source_lock = PTHREAD_MUTEX_INITIALIZER;
+// Held (always) while `pack` is set or closed, and by drive_pack_stats, which another thread calls.
+static pthread_mutex_t pack_lock = PTHREAD_MUTEX_INITIALIZER;
 static int shared;
 void (*drive_eject_hook)(void);
 
@@ -107,8 +109,10 @@ void drive_eject(void) {
   open_file = 0;
   open_source = -1;
   for (int i = 0; i < source_count; i++) free(sources[i]);
+  pthread_mutex_lock(&pack_lock);
   disc_pack_close(pack);
   pack = 0;
+  pthread_mutex_unlock(&pack_lock);
   pack_ticket = pack_tmd = -1;
   piece_count = source_count = has_disc = is_image = is_gamecube = 0;
   ticket = tmd = native = shaders = (Part){0, 0};
@@ -332,7 +336,10 @@ static int walk_packed(const uint8_t *table, size_t table_bytes, const char *nam
 // tmd.bin where the extraction kept them, read as insert_folder reads the folder.
 static int insert_pack(const char *path) {
   char error[1300];
-  pack = disc_pack_open(path, error, sizeof error);
+  DiscPack *opened = disc_pack_open(path, error, sizeof error);
+  pthread_mutex_lock(&pack_lock);
+  pack = opened;
+  pthread_mutex_unlock(&pack_lock);
   if (!pack) { fprintf(stderr, "drive: %s\n", error); return 0; }
   size_t boot_bytes = 0, table_bytes = 0;
   uint8_t *boot = load_packed("sys/boot.bin", &boot_bytes), *table = load_packed("sys/fst.bin", &table_bytes);
@@ -373,6 +380,13 @@ static int is_pack_file(const char *path) {
 }
 
 int drive_is_pack(void) { return has_disc && pack != 0; }
+int drive_pack_stats(DiscPackStats *stats) {
+  pthread_mutex_lock(&pack_lock);
+  int have = pack != 0;
+  if (have) disc_pack_stats(pack, stats);
+  pthread_mutex_unlock(&pack_lock);
+  return have;
+}
 
 int drive_insert(const char *path) {
   drive_eject();
