@@ -68,6 +68,10 @@ NWIIU_SYSTEM_QUEUE = "1"
 # validated live-render-thread combination): box8 A-B-A level 1 swaps 6300-7100: 22.31 -> 26.38 -> 22.17 fps
 # (frame 44.8 -> 36.7 ms), 0 live shader stalls, same picture. `NWIIU_GUEST_CORES=1` = the cooperative scheduler.
 NWIIU_GUEST_CORES = "3"
+# Unity's deferred lights read a 1024x1 R16 attenuation ramp (CPU data, little-endian texels like every GPU
+# texture). The base row's "1" reads R16 big-endian: its low byte made a sawtooth = concentric rings round the
+# ship's lamp and light far past its range (level 1 too bright). "2" = little-endian (asa-light-1231, laptop l1d).
+NWIIU_TEX_R16 = "2"
 # Shipped list + startup prewarm behind the compile card (needs NWIIU_TITLE_CONFIG; the app sets it).
 NWIIU_SHADER_LIST = "1"
 NWIIU_SHADER_OPT_CACHE = "1"

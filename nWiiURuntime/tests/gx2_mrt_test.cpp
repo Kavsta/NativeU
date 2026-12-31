@@ -233,6 +233,31 @@ void test_r16() {
                   "unorm16 -> 8");
     test::require(!tex_r16_enabled(nullptr) && !tex_r16_enabled("0") && tex_r16_enabled("1"),
                   "tex_r16 gate");
+    // asa-light: =2 reads the texel little-endian (GPU order); "1" and others stay big-endian
+    test::require(tex_r16_enabled("2") && tex_r16_little("2") && !tex_r16_little("1") &&
+                      !tex_r16_little(nullptr) && !tex_r16_little("") && !tex_r16_little("0") &&
+                      !tex_r16_little("22") && !tex_r16_little("2 "),
+                  "tex_r16 little gate");
+    // bytes 0x34 0x12 at the texel: value 0x1234 little-endian (-> 18), 0x3412 big-endian (-> 52)
+    test::require(r16_texel_to_8(0x34, 0x12, true) == unorm16_to_8(0x12, 0x34) &&
+                      r16_texel_to_8(0x34, 0x12, true) == 18 &&
+                      r16_texel_to_8(0x34, 0x12, false) == 52 &&
+                      r16_texel_to_8(0x00, 0xFF, true) == 254 && r16_texel_to_8(0xFF, 0x00, true) == 1 &&
+                      r16_texel_to_8(0xFF, 0x00, false) == 254 && r16_texel_to_8(0xFF, 0xFF, true) == 255,
+                  "r16 texel byte order");
+    // a smooth little-endian ramp stays monotonic when read little-endian (the ASA rings: big-endian sawtooth)
+    {
+        int previous = 256, rises_le = 0, rises_be = 0, prev_be = 256;
+        for (uint32_t v = 65535; v >= 300; v -= 300) {
+            const uint8_t b0 = static_cast<uint8_t>(v & 0xFF), b1 = static_cast<uint8_t>(v >> 8);
+            const int le = r16_texel_to_8(b0, b1, true), be = r16_texel_to_8(b0, b1, false);
+            rises_le += le > previous;
+            rises_be += be > prev_be;
+            previous = le;
+            prev_be = be;
+        }
+        test::require(rises_le == 0 && rises_be > 20, "r16 ramp monotonic only little-endian");
+    }
 }
 }  // namespace
 

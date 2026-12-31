@@ -1624,9 +1624,9 @@ private:
                 }
                 const size_t destination =
                     (static_cast<size_t>(y) * surface.width + x) * 4;
-                pixels[destination + 0] = unorm16_to_8(
+                pixels[destination + 0] = r16_texel_to_8(
                     mem_.read8(surface.image + source, 0),
-                    mem_.read8(surface.image + source + 1, 0));
+                    mem_.read8(surface.image + source + 1, 0), tex_r16_little_);
                 pixels[destination + 1] = 0;
                 pixels[destination + 2] = 0;
                 pixels[destination + 3] = 255;
@@ -18266,6 +18266,7 @@ private:
                          mrt_active_enabled(NWII_CACHED_GETENV("NWIIU_RT_COLOR_ARRAY"))};
     bool rt_mip_on_{rt_mip_enabled(NWII_CACHED_GETENV("NWIIU_RT_MIP"))};
     bool tex_r16_on_{tex_r16_enabled(NWII_CACHED_GETENV("NWIIU_TEX_R16"))};
+    bool tex_r16_little_{tex_r16_little(NWII_CACHED_GETENV("NWIIU_TEX_R16"))};  // asa-light: =2
     // zgfx2: R4_G4 in the sampled (red = low nibble) order, gx2_format.h;
     // default on, NWIIU_TEX_R4G4_SWAP=0 restores the upload order.
     bool tex_r4g4_swap_{tex_r4g4_swap_enabled(NWII_CACHED_GETENV("NWIIU_TEX_R4G4_SWAP"))};
