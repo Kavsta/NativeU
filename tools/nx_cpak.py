@@ -15,7 +15,10 @@ relsize (2026-12-26): chunked zstd packs (index version 2; needs a runtime with 
   nx_cpak.py pack <content dir> <out dir> --zstd [--level 19] [--chunk-kb 256] [--threads N] [--dict FILE] [--dry-run]
   nx_cpak.py compress <in>/content.cpak <out dir> [same options]   re-pack an existing pack (version 1 or 2) without the
                     loose files
-Every file is cut into chunk-kb chunks, each one zstd frame (with frame checksum); a chunk that does not shrink by 3 %
+  ... --lz4 [--level 12]   the same chunks as LZ4 blocks (LZ4-HC; method 2, liblz4 through ctypes, NX_CPAK_LZ4=<lib>):
+                    a larger pack that decodes several times faster (for a console core with little room)
+Every file is cut into chunk-kb chunks, each one zstd frame (with frame checksum) or one LZ4 block (method 2, no checksum:
+a damaged block fails only if it no longer decodes to the chunk's size); a chunk that does not shrink by 3 %
 is stored raw, a file that does not shrink by --min-file-gain (default 8) % in total is stored exactly as in version 1
 (streamed audio, packed data: no decode on their reads).
 --dry-run compresses and prints the sizes without writing anything. libzstd is loaded with ctypes (NX_CPAK_ZSTD=<lib>).
@@ -36,6 +39,7 @@ from concurrent.futures import ThreadPoolExecutor
 MAGIC = b"NXCPAK01"
 VERSION = 1
 VERSION_CHUNKED = 2
+METHOD_RAW, METHOD_ZSTD, METHOD_LZ4 = 0, 1, 2
 RAW_BIT = 0x80000000
 MIN_GAIN_PCT = 3                     # chunks that shrink less stay raw
 MIN_FILE_GAIN_PCT = 8                # default --min-file-gain: files that shrink less in total stay raw (version-1 read path)
@@ -119,6 +123,57 @@ class Zstd:
         return out.raw[:raw_len]
 
 
+class Lz4:
+    """liblz4 through ctypes: LZ4-HC blocks (method 2). Thread-safe (no shared state)."""
+    method = METHOD_LZ4
+
+    def __init__(self, level=12):
+        lib = None
+        for cand in (os.environ.get("NX_CPAK_LZ4"), ctypes.util.find_library("lz4"), "/opt/homebrew/lib/liblz4.dylib",
+                     "/usr/local/lib/liblz4.dylib", "liblz4.so.1"):
+            if not cand:
+                continue
+            try:
+                lib = ctypes.CDLL(cand)
+                break
+            except OSError:
+                continue
+        if lib is None:
+            raise SystemExit("liblz4 not found (set NX_CPAK_LZ4=<path to liblz4>)")
+        ci, cp = ctypes.c_int, ctypes.c_char_p
+        lib.LZ4_compress_HC.argtypes = [cp, cp, ci, ci, ci]
+        lib.LZ4_compress_HC.restype = ci
+        lib.LZ4_decompress_safe.argtypes = [cp, cp, ci, ci]
+        lib.LZ4_decompress_safe.restype = ci
+        lib.LZ4_compressBound.argtypes = [ci]
+        lib.LZ4_compressBound.restype = ci
+        self.lib, self.level = lib, max(1, min(level, 12))
+
+    def compress(self, raw):
+        raw = bytes(raw)
+        out = ctypes.create_string_buffer(self.lib.LZ4_compressBound(len(raw)) + 16)
+        n = self.lib.LZ4_compress_HC(raw, out, len(raw), len(out), self.level)
+        if n <= 0:
+            raise SystemExit("lz4 compress failed")
+        return out.raw[:n]
+
+    def decompress(self, stored, raw_len):
+        out = ctypes.create_string_buffer(max(raw_len, 1))
+        n = self.lib.LZ4_decompress_safe(bytes(stored), out, len(stored), raw_len)
+        return out.raw[:raw_len] if n == raw_len else None
+
+
+def decoders(info):
+    """method -> decoder for the methods a pack's files use (libraries loaded only when needed)."""
+    used = {f[7] for f in info["files"]}
+    out = {}
+    if METHOD_ZSTD in used:
+        out[METHOD_ZSTD] = Zstd(3, info["dict"])
+    if METHOD_LZ4 in used:
+        out[METHOD_LZ4] = Lz4()
+    return out
+
+
 class DirSource:
     """Loose content/ tree."""
 
@@ -151,21 +206,22 @@ class PackSource:
         self.files = [f[0] for f in self.info["files"]]
         self.dirs = self.info["dir_names"]
         self.handles = {}
-        self.zstd = Zstd(3, self.info["dict"]) if self.info["version"] == VERSION_CHUNKED else None
+        self.codecs = decoders(self.info)
 
     def size(self, name):
         return self.by_name[name][3]
 
     def segments(self, name, seg):
-        return file_segments(self.info, self.index, self.by_name[name], self.handles, self.zstd, seg)
+        return file_segments(self.info, self.index, self.by_name[name], self.handles, self.codecs, seg)
 
     def close(self):
         for f in self.handles.values():
             f.close()
 
 
-def file_segments(info, base, entry, handles, zstd, seg=SEGMENT):
-    """Raw bytes of one pack file in pieces of about `seg`; raises ValueError on a damaged chunk / short part."""
+def file_segments(info, base, entry, handles, codecs, seg=SEGMENT):
+    """Raw bytes of one pack file in pieces of about `seg`; raises ValueError on a damaged chunk / short part.
+    codecs: method -> decoder (decoders(info))."""
     name, part, off, size, sha = entry[:5]
     f = handles.get(part) or handles.setdefault(part, open(part_name(base, part), "rb", buffering=0))
     if len(entry) < 8 or entry[7] == 0:
@@ -190,7 +246,9 @@ def file_segments(info, base, entry, handles, zstd, seg=SEGMENT):
         if len(b) != stored:
             raise ValueError(f"{name}: short part")
         if not word & RAW_BIT:
-            b = zstd.decompress(b, raw_len)
+            if entry[7] not in codecs:
+                raise ValueError(f"{name}: unknown method {entry[7]}")
+            b = codecs[entry[7]].decompress(b, raw_len)
             if b is None:
                 raise ValueError(f"{name}: damaged chunk {c}")
         out.append(b)
@@ -335,14 +393,19 @@ def do_pack_v2(a, source, out):
     if chunk < 4096 or chunk > (4 << 20) or chunk & (chunk - 1):
         raise SystemExit("--chunk-kb must be a power of two from 4 to 4096")
     dict_bytes = open(a.dict, "rb").read() if a.dict else b""
-    zstd = Zstd(a.level, dict_bytes)
+    lz4 = getattr(a, "lz4", False)
+    if lz4 and dict_bytes:
+        raise SystemExit("--dict is for zstd only")
+    level = a.level if a.level is not None else (12 if lz4 else 19)
+    codec = Lz4(level) if lz4 else Zstd(level, dict_bytes)
+    method = codec.method if lz4 else METHOD_ZSTD
     pool = ThreadPoolExecutor(max_workers=max(1, a.threads))
     files, dirs = source.files, source.dirs
     if a.only:   # a sub-tree pack (tests, measurements): only files below these prefixes
         files = [n for n in files if any(n.startswith(p) for p in a.only)]
         dirs = [d for d in dirs if any((d + "/").startswith(p) or p.startswith(d + "/") for p in a.only)]
     total = sum(source.size(n) for n in files)
-    print(f"nx_cpak: {len(files)} files, {len(dirs)} dirs, {fmt_gb(total)} -> chunked zstd level {a.level}, "
+    print(f"nx_cpak: {len(files)} files, {len(dirs)} dirs, {fmt_gb(total)} -> chunked {'lz4hc' if lz4 else 'zstd'} level {level}, "
           f"chunk {a.chunk_kb} KiB, min file gain {a.min_file_gain} %, {a.threads} thread(s){', DRY RUN' if a.dry_run else ''}", flush=True)
     index = os.path.join(out, "content.cpak")
     if not a.dry_run:
@@ -359,7 +422,7 @@ def do_pack_v2(a, source, out):
                     pass
 
     def squeeze(piece):
-        z = zstd.compress(piece)
+        z = codec.compress(piece)
         return (z, len(z)) if len(z) * 100 <= len(piece) * (100 - MIN_GAIN_PCT) else (piece, len(piece) | RAW_BIT)
 
     def chunks_of(seg):
@@ -447,7 +510,7 @@ def do_pack_v2(a, source, out):
             stat["raw_chunks"] += sum(n & ~RAW_BIT for n in lens if n & RAW_BIT)
         else:
             stat["raw_files"] += size
-        entries.append((name, state["part"], at, size, stored, first if chunked else 0, 1 if chunked else 0))
+        entries.append((name, state["part"], at, size, stored, first if chunked else 0, method if chunked else METHOD_RAW))
         hashes.append(h.digest())
         done += size
         if a.progress and n_done % 200 == 0:
@@ -495,7 +558,7 @@ def do_compress(a):
 
 
 def do_pack(a):
-    if a.zstd:
+    if a.zstd or getattr(a, "lz4", False):
         if a.part_cap > FAT32_MAX:
             raise SystemExit("part cap above the FAT32 file limit")
         return do_pack_v2(a, DirSource(os.path.abspath(a.src)), os.path.abspath(a.out))
@@ -580,13 +643,13 @@ def verify(index, src, progress=False):
             raise SystemExit(f"part {i}: size {os.path.getsize(part_name(base, i))} != index {size}")
     t0, bad, done = time.time(), 0, 0
     handles = {}
-    zstd = Zstd(3, info["dict"]) if info["version"] == VERSION_CHUNKED else None
+    codecs = decoders(info)
     for entry in info["files"]:
         name, size, sha = entry[0], entry[3], entry[4]
         h = hashlib.sha256()
         got = 0
         try:
-            for seg in file_segments(info, base, entry, handles, zstd, CHUNK):
+            for seg in file_segments(info, base, entry, handles, codecs, CHUNK):
                 h.update(seg)
                 got += len(seg)
         except ValueError as e:
@@ -636,7 +699,8 @@ def main():
     c.add_argument("--no-verify", action="store_true")
     c.add_argument("--progress", action="store_true")
     for q in (p, c):
-        q.add_argument("--level", type=int, default=19)
+        q.add_argument("--level", type=int, default=None, help="zstd 1-22 (default 19), lz4hc 1-12 (default 12)")
+        q.add_argument("--lz4", action="store_true", help="LZ4-HC block chunks (method 2) instead of zstd frames")
         q.add_argument("--chunk-kb", type=int, default=256)
         q.add_argument("--threads", type=int, default=max(1, (os.cpu_count() or 4) - 2))
         q.add_argument("--dict")
@@ -662,7 +726,8 @@ def main():
               f"{fmt_gb(info['total'])}, align {info['align']}")
         if info["version"] == VERSION_CHUNKED:
             n = sum(1 for f in info["files"] if f[7])
-            print(f"version 2: chunk {info['chunk'] // 1024} KiB, {len(info['chunks'])} chunks, {n} chunked files, "
+            n_lz4 = sum(1 for f in info["files"] if f[7] == METHOD_LZ4)
+            print(f"version 2: chunk {info['chunk'] // 1024} KiB, {len(info['chunks'])} chunks, {n} chunked files ({n_lz4} lz4), "
                   f"stored {fmt_gb(info['stored'])} ({info['total'] / max(info['stored'], 1):.3f}x), dict {len(info['dict'])} B")
 
 

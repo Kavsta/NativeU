@@ -13,3 +13,6 @@ int io_worker_busy(void);
 void io_worker_stop(void);
 // On the game's thread: every request answered before returning (dvd_request's device closing).
 void io_worker_settle(void);
+// Once a second with WII_RECOMP_FPS_LOG (gx_second_hook: whichever thread presents): a "disc pack:"
+// counters line. Only reads counters, from any one thread.
+void io_worker_log_second(void);

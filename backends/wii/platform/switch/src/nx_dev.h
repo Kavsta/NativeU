@@ -27,7 +27,8 @@
   X("NX_WII_GOTO_STAGE")       /* nx_goto_nx.c: the first level started is this one (stage102, stage102/2, SN12) */ \
   X("NX_WII_GOTO_LIST")        /* nx_goto_nx.c: stage,stage,...: each run takes the next (counter NX_WII_GOTO_NEXT) */ \
   X("NX_WII_GOTO_SECONDS")     /* nx_goto_nx.c: leave the run this many s after the stage's first disc read */ \
-  X("NX_WII_GOTO_NEXT")        /* nx_goto_nx.c: the list counter file (default NX_WII_ROOT/goto-next.txt) */
+  X("NX_WII_GOTO_NEXT")        /* nx_goto_nx.c: the list counter file (default NX_WII_ROOT/goto-next.txt) */ \
+  X("NX_WII_DISC_PACK_BENCH")  /* nx_wii_main.c: index,index,...: "cpakbench:" read + decode cost of each pack at boot */
 
 // getenv(name) in a dev build, else 0. (nx_portable.c, tested on the host.)
 const char *nx_wii_dev_word(const char *name);
