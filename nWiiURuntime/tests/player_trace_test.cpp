@@ -49,6 +49,8 @@ void test_parse() {
 void test_read_and_format() {
     GuestMemory mem;
     mem.map(0x10000000, 0x10000, {true, true, false});
+    mem.map(0x00000000, 0x1000, {true, true, false});  // a null pointer must not be followed even when page 0 reads
+    mem.write32(0x70, 0x12345678, 0);
     const uint32_t p1 = 0x10001000, p3 = 0x10003000, obj = 0x10005000;
     mem.write32(p1 + 0xA0, fbits(1.5f), 0);
     mem.write32(p1 + 0x184, obj, 0);

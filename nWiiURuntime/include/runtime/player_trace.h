@@ -59,7 +59,6 @@ inline std::vector<Path> parse_paths(std::string_view text) {
                 throw std::runtime_error("player trace: bad path element '" + tmp + "'");
             p.offsets.push_back(static_cast<uint32_t>(v));
         }
-        if (p.offsets.empty()) throw std::runtime_error("player trace: empty path");
         out.push_back(std::move(p));
     }
     return out;
