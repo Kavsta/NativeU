@@ -2276,7 +2276,6 @@ void CafeRuntime::register_offline_social_extras() {
           "__ct__Q3_2nn3olv31UploadCommentDataByPostAppParamFv",
           "__ct__Q3_2nn3olv19UploadPostDataParamFv",
           "__ct__Q3_2nn3olv22UploadCommentDataParamFv",
-          "__ct__Q3_2nn3olv16UploadedPostDataFv",
           "__ct__Q3_2nn3olv19UploadedCommentDataFv"}) {
         register_handler("nn_olv", symbol, keep_this);
     }
