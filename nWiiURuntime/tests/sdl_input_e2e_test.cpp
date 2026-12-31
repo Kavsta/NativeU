@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <tuple>
 #include <utility>
 
 using namespace nwii::runtime;
@@ -227,6 +228,26 @@ void touch_case(int win_w, int win_h) {
     pad.toggle_popped();
     pad.select_layout(GamePadLayout::stacked);
     test::require(!pad.popped() && pad.layout() == GamePadLayout::stacked, "choosing the shown layout ends it too");
+    // asa-mac-popup2: ASA's own layout (stacked) popped up; a left click on the tutorial card's "ok" (panel
+    // 0.705,0.623; ok spans u 0.65-0.76, v 0.57-0.68) and on the scanner system (0.205,0.865) reaches the guest
+    // with those panel places, a click beside the panel does not
+    pad.toggle_popped();
+    test::require(pad.popped() && pad.layout() == GamePadLayout::stacked, "stacked popped up");
+    test::require(pad.draw_corner(scan, 854, 480, pad.tv_rect(out_w, out_h), out_w, out_h), "popped from stacked drawn");
+    for (const auto& [fx, fy, what] : {std::tuple{0.705f, 0.623f, "ok"}, std::tuple{0.205f, 0.865f, "scanner"}}) {
+        p = at_pop(fx, fy);
+        test::require(pad.handle(button(window, true, p.x, p.y)), std::string("click on ") + what + ": touch");
+        s = guest.read();
+        test::require(s.down && near(s.x, raw_x(fx)) && near(s.y, raw_y(fy)),
+                      std::string("click on ") + what + ": the guest's raw touch is that panel place");
+        pad.handle(button(window, false, p.x, p.y));
+        s = guest.read();
+        test::require(!s.down, std::string("click on ") + what + ": let go");
+    }
+    test::require(!pad.handle(button(window, true, at_pop(1.05f, 0.5f).x, at_pop(1.05f, 0.5f).y)),
+                  "stacked popped: right of the panel is not touch");
+    pad.toggle_popped();
+    test::require(!pad.popped() && pad.layout() == GamePadLayout::stacked, "stacked again");
     pad.select_layout(GamePadLayout::hidden);
     pad.toggle_popped();
     pad.toggle_popped();
