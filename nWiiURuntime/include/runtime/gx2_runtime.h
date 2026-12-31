@@ -843,6 +843,10 @@ private:
     uint32_t live_frames_{};
     uint64_t live_frame_ticket_{};   // commands submitted at the last frame fence
     bool live_frame_fenced_{};       // a frame fence ran since the last swap
+    // asa: GX2GetRetiredTimeStamp is a non-blocking query on hardware; it fences only when
+    // the guest spins on an unchanged answer (kRetiredSpinPolls in a row).
+    uint64_t retired_poll_value_{~uint64_t{0}};
+    uint32_t retired_poll_repeats_{};
     // Frame fence: GX2DrawDone, and GX2SwapScanBuffers when the frame had no
     // DrawDone. frames 0: everything queued. frames 1: the previous frame.
     void live_frame_fence(int kind, bool is_swap) {

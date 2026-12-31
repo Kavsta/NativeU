@@ -5376,8 +5376,14 @@ void test_init_regs_and_queries() {
     invoke(kFlushImport);
     invoke(kFlushImport);
     invoke(retired);
+    test::require(cpu.gpr[3] == 0 && cpu.gpr[4] == 0, "GX2GetRetiredTimeStamp does not fence a single poll");
+    invoke(retired);
+    test::require(cpu.gpr[4] == 0, "nor a second one");
+    invoke(retired);
     test::require(cpu.gpr[3] == 0 && cpu.gpr[4] == 2 && runtime.gx2().state().retired_timestamp == 2,
-                  "GX2GetRetiredTimeStamp retires everything submitted");
+                  "a spinning guest (3 unchanged polls) retires everything submitted");
+    invoke(retired);
+    test::require(cpu.gpr[4] == 2, "already retired: the same answer, no further fence");
     image.memory.write32(surface + 0x3C, 256, 0);
     cpu.gpr[3] = surface;
     cpu.gpr[4] = 0;

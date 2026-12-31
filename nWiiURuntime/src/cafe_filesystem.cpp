@@ -2329,6 +2329,12 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
             size = kLanguageCodes.size();
         } else if (!file.decoded_contents.empty()) {
             size = file.decoded_contents.size();
+        } else if (!file.write && !file.wua_buf) {
+            // Read-only host file: its size, without moving the stream (a seek drops the
+            // read buffer; a while(!FSIsEof) read loop would refill it on every call).
+            std::error_code error;
+            size = std::filesystem::file_size(file.path, error);
+            if (error) size = 0;
         } else {
             file.stream.clear();
             const auto saved = file.stream.tellg();

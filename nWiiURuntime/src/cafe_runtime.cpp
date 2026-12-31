@@ -835,7 +835,16 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
     register_handler(
         "snd_core", "AXIsVoiceRunning",
         [this](CPUContext& cpu, GuestMemory&) {
-            cpu.gpr[3] = ax_voice(cpu.gpr[3]).playing ? 1 : 0;
+            // A freed (unacquired) voice in the pool is simply not running (Cemu reads its state).
+            const uint32_t address = cpu.gpr[3];
+            const bool in_pool = address >= kAxVoiceBase &&
+                                 address < kAxVoiceBase + ax_voices_.size() * kAxVoiceSize &&
+                                 (address - kAxVoiceBase) % kAxVoiceSize == 0;
+            if (in_pool && !ax_voices_[(address - kAxVoiceBase) / kAxVoiceSize].acquired) {
+                cpu.gpr[3] = 0;
+                return HleAction::return_to_lr;
+            }
+            cpu.gpr[3] = ax_voice(address).playing ? 1 : 0;
             return HleAction::return_to_lr;
         });
     register_handler(

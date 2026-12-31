@@ -2353,6 +2353,21 @@ void test_startup_control_and_faults() {
         test::require(c.gpr[6] == (kOv | kSo | kCa | 0x12), "mfxer reads XER");
         c = run(x_form(31, 4, 1, 0, 467), 0x2000FF05u, 0, kOv | kSo);
         test::require(c.xer == (kCa | 0x05), "mtxer writes the defined XER bits");
+        // addo. r4,r4,r5 (rt == ra): CR0 = LT|SO from the new SO.
+        {
+            auto image = make_image({x_form(31, 4, 4, 5, 512 + 266, true)});
+            CPUContext cpu{};
+            cpu.pc = kCode;
+            cpu.gpr[4] = 0x7FFFFFFF;
+            cpu.gpr[5] = 1;
+            Executor(image).step(cpu);
+            test::require(cpu.gpr[4] == 0x80000000u && (cpu.xer & kOv) && cpu.cr[0] == 0x9,
+                          "addo. aliasing rt == ra: OV from the old operands, CR0 LT|SO");
+        }
+        c = run(x_form(31, 3, 4, 5, 512 + 40), 0x80000000u, 0, 0);
+        test::require(c.gpr[3] == 0x80000000u && (c.xer & kOv), "subfo: 0 - INT_MIN overflows (needs the +1)");
+        c = run(x_form(31, 3, 4, 0, 512 + 104), 0x80000001u, 0, 0);
+        test::require(c.gpr[3] == 0x7FFFFFFFu && !(c.xer & kOv), "nego of INT_MIN+1 is in range");
         c = run(x_form(31, 3, 4, 5, 512 + 459, true), 7, 2, 0);
         test::require(c.gpr[3] == 3 && !(c.xer & kOv) && c.cr[0] == 0x4, "divwuo. in range: CR0 GT");
     }

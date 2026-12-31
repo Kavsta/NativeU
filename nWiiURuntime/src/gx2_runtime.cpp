@@ -8043,10 +8043,19 @@ runtime.register_handler(
         });
     runtime.register_handler(
         "gx2", "GX2GetRetiredTimeStamp", [this](CPUContext& cpu, GuestMemory&) {
-            // Same conservative retirement as GX2WaitTimeStamp: a poll sees all submitted work done.
+            // Non-blocking like the hardware query: report what is retired. A guest that polls
+            // the same answer 3 times in a row is spinning; then retire everything submitted
+            // through the same fence as GX2WaitTimeStamp (a per-frame throttle poll never fences).
+            constexpr uint32_t kRetiredSpinPolls = 3;
             if (state_.retired_timestamp < state_.submitted_timestamp) {
-                live_frame_fence(rthread::kFenceDrawDone, false);
-                state_.retired_timestamp = state_.submitted_timestamp;
+                retired_poll_repeats_ = retired_poll_value_ == state_.retired_timestamp
+                                            ? retired_poll_repeats_ + 1 : 1;
+                retired_poll_value_ = state_.retired_timestamp;
+                if (retired_poll_repeats_ >= kRetiredSpinPolls) {
+                    live_frame_fence(rthread::kFenceDrawDone, false);
+                    state_.retired_timestamp = state_.submitted_timestamp;
+                    retired_poll_repeats_ = 0;
+                }
             }
             cpu.gpr[3] = static_cast<uint32_t>(state_.retired_timestamp >> 32);
             cpu.gpr[4] = static_cast<uint32_t>(state_.retired_timestamp);
