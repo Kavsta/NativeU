@@ -217,6 +217,23 @@ class ExtraProfiles(unittest.TestCase):
                 entryhooks.apply(g, g / "goto.txt", [g / "players.txt", g / "more.txt"])
 
 
+@unittest.skipUnless(shutil.which("clang") and sys.platform == "darwin", "needs clang and the guest memory window")
+class ShadowPlayerGlue(unittest.TestCase):
+    def test_behaviour(self):
+        """shadow_player.c run: the pointers it takes, its guest calls, the wrapped update and draws."""
+        with tempfile.TemporaryDirectory() as folder:
+            program = Path(folder) / "program"
+            sources = [HERE / "c/test_shadow_player_glue.c"] + [RUNTIME / n for n in ("shadow_player.c", "shadow_player_logic.c", "gx_tint.c")]
+            # no address sanitizer: its shadow memory sits where the guest's window is reserved
+            subprocess.run(["clang", "-Wall", "-Wextra", "-Werror", "-O1", "-fsanitize=undefined", "-fno-sanitize-recover=all",
+                            f"-I{RUNTIME}", *map(str, sources), "-lm", "-o", str(program)], check=True, capture_output=True, text=True)
+            for case in ("off", "no_profile", "console_word", "life", "refused_calls", "bad_stack", "no_owner"):
+                with self.subTest(case):
+                    result = subprocess.run([str(program), case], capture_output=True, text=True, timeout=60)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertIn("ok " + case, result.stdout)
+
+
 @unittest.skipUnless(shutil.which("clang"), "needs clang")
 class ThreeControllers(unittest.TestCase):
     def test_three_controllers_three_players(self):
