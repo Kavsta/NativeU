@@ -492,6 +492,12 @@ target_link_libraries(executor_test PRIVATE nwiiu_runtime)
 target_include_directories(executor_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME executor_test COMMAND executor_test)
 
+# asa-unityperf: NWIIU_INTERP_CHAIN rules (runtime/interp_chain.h)
+add_executable(interp_chain_test tests/interp_chain_test.cpp)
+target_link_libraries(interp_chain_test PRIVATE nwiiu_runtime)
+target_include_directories(interp_chain_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME interp_chain_test COMMAND interp_chain_test)
+
 # buildsplit: runtime/shard_abi.h (what generated shards register through) behaves like the Executor members
 add_executable(shard_abi_test tests/shard_abi_test.cpp)
 target_link_libraries(shard_abi_test PRIVATE nwiiu_runtime)

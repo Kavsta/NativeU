@@ -32,6 +32,7 @@
 #include "runtime/direct_import.h"
 
 #include "nwiiu/analyzer/ppc_instruction.h"
+#include "runtime/interp_chain.h"
 #include "runtime/ppc_semantics.h"
 #include "runtime/pinned_args.h"
 
@@ -2124,11 +2125,9 @@ ExecutionSlice Executor::run_slice(
                       !profile_opening && exec_profile == nullptr;
     // Keep the existing interpreter and guest accounting. Skip the outer
     // diagnostics/import dispatch only while each next PC is provably ordinary.
-    static const bool chain_fallback = [] {
-        const char* value = std::getenv("NWIIU_INTERP_CHAIN");
-        return value && std::string_view(value) == "1";
-    }();
-    const bool chain_steps = chain_fallback && lean && !trace_enabled_ &&
+    // asa-unityperf: 1 = below the first import, 2 = every import-free span (interp_chain.h).
+    const int chain_mode = interpchain::mode();
+    const bool chain_steps = chain_mode != 0 && lean && !trace_enabled_ &&
                              lean_import_diag_clear() && !pclog::config().enabled();
     while (true) {
         // Enablement is process-cached; avoid the helper call and argument
@@ -2692,17 +2691,29 @@ ExecutionSlice Executor::run_slice(
                 // An import may change the table, so recompute its lower bound
                 // after each trip through the full dispatcher. Never fold a
                 // native boundary, even when its instruction budget is short.
-                const uint32_t first_import = image_.imports.empty()
-                    ? UINT32_MAX : image_.imports.begin()->first;
+                interpchain::Span span = chain_mode >= 2
+                    ? interpchain::import_free_span(image_.imports, cpu.pc)
+                    : interpchain::below_first_import(image_.imports);
+                uint64_t chained = 0;
                 while (cpu.running && cpu.instruction_count < absolute_instruction_endpoint &&
-                       cpu.pc < first_import && !(cpu.pc & 3u) &&
-                       t_import_tls.bypass.cpu == nullptr && !aligned_native(native_pages_, cpu.pc)) {
+                       !(cpu.pc & 3u) && t_import_tls.bypass.cpu == nullptr) {
+                    if (!span.contains(cpu.pc)) {
+                        // Rule 2 follows a branch into another import-free span (a call into
+                        // another module); an import address itself has an empty span.
+                        if (chain_mode < 2) break;
+                        span = interpchain::import_free_span(image_.imports, cpu.pc);
+                        if (!span.contains(cpu.pc)) break;
+                    }
+                    if (aligned_native(native_pages_, cpu.pc)) break;
                     ++counts.interp_steps;
                     ++execcount::local().exits[execcount::kOther];
                     if (fallback_log::on()) fallback_log::step(cpu.pc, false);
                     if (interpreted) [[unlikely]] interpreted->hit(cpu.pc);
+                    ++chained;
                     step(cpu);
                 }
+                if (chained != 0)
+                    interpchain::chained_steps().fetch_add(chained, std::memory_order_relaxed);
             }
         } catch (const GuestFault& fault) {
             return terminal(with_faulting_word(
