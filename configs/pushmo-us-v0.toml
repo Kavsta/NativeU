@@ -53,3 +53,8 @@ NWIIU_SHADER_ASYNC_DISK_HIT = "4096"
 # GamePad mirrors the TV in play (dump compare 12-31): with the GamePad window hidden a click
 # on the TV picture is GamePad touch (menus, Pushmo Studio).
 NWIIU_DRC_TV_TOUCH = "1"
+# Audio follows wall time, not the swap count (as Yoshi): levels run below 60 fps on an 8 GB M2 and
+# swap-clocked audio starved the device all the time (box8 ~30 underruns per report; with these 0
+# in play, only the multi-second load stalls remain).
+NWIIU_AUDIO_WALL_CLOCK = "1"
+NWIIU_AUDIO_CUSHION_MS = "60"

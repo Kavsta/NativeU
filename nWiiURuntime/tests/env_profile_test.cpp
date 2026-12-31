@@ -1268,6 +1268,8 @@ void test_pushmo_shader_list() {
                       has(p.vars, "NWIIU_SHADER_ASYNC_DISK_HIT", "4096") &&
                       has(p.vars, "NWIIU_RASTER_STATE", "1") && has(p.vars, "NWIIU_RT_FORMATS", "1"),
                   "pushmo: list + prewarm rows, with the list's gates on");
+    test::require(has(p.vars, "NWIIU_AUDIO_WALL_CLOCK", "1") && has(p.vars, "NWIIU_AUDIO_CUSHION_MS", "60"),
+                  "pushmo: wall-clock audio with a host cushion");
     test::require(has(p.vars, "NWIIU_DRC_TV_TOUCH", "1"), "pushmo: TV click is GamePad touch (mirror title)");
     const auto scan = nwii::runtime::scan::load_profile(path);
     test::require(scan.profile && nwii::runtime::scan::validate_profile(*scan.profile).empty() &&
