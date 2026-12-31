@@ -1,0 +1,24 @@
+# A title whose pop-up is on the right stick click (StickR:2000) and whose panel needs a traced line (a long drag):
+# the stick click cannot also be the cursor's stick... it can: the click is a button, the stick's push is not.
+# The trace: A held while the stick draws right, then down; every poll in between is a touch-move for the guest.
+words popup=StickR:2000 pointer=nogyro,stick=10
+screen touch=1 docked=1
+at 0 buttons=StickR
+at 2100 buttons=none
+expect popped=1 toggles=1 cursor=1
+at 2200 buttons=A
+expect touch=1 u=0.5 v=0.5 touches=1
+at 2300 stick=1,0
+at 2600 stick=0,-1
+expect touch=1 u=0.8 v=0.5 tol=0.03
+at 2800 stick=0,0
+expect touch=1 u=0.8 v=0.856 tol=0.04 touches=1
+at 2900 buttons=none
+expect touch=0
+# a short stick click still reaches the game (as the pop-up's late pulse), with the panel up
+at 3000 buttons=StickR
+at 3100 buttons=none
+run 3150
+expect buttons=StickR popped=1
+run 3300
+expect buttons=none

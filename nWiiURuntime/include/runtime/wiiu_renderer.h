@@ -841,6 +841,14 @@ public:
             if ((toggles - pad_popup_seen_) & 1) gamepad_display_.toggle_popped();
             pad_popup_seen_ = toggles;
         }
+        // input-lib2 NWIIU_PAD_POINTER: the guest's pointer needs the panel's state, the window's, and the gyro
+        if (cafe_.pad_pointer_enabled()) {
+            cafe_.set_pad_panel_state(gamepad_display_.popped(),
+                                      (SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN) != 0);
+            float yaw = 0.0f, pitch = 0.0f;
+            const bool live = input_controls_.pointer_gyro(gamepad_display_.popped(), yaw, pitch);
+            cafe_.set_pointer_gyro(yaw, pitch, live);
+        }
         if (NWII_CACHED_GETENV("NWIIU_FRAME_TIMES") != nullptr ||
             NWII_CACHED_GETENV("NWIIU_CAPTURE_EXPERIMENT_FILE") != nullptr ||
             NWII_CACHED_GETENV("NWIIU_AUDIO_EXPERIMENT_FILE") != nullptr) {
@@ -852,6 +860,9 @@ public:
             }
         }
         cafe_.set_vpad_input(input_controls_.read(menu_controls_));
+        if (input_controls_.players_active()) {  // macyoshi2p NWIIU_PLAYERS
+            cafe_.set_player_inputs(input_controls_.read_players(SDL_GetTicks()));
+        }
         return true;
     }
 

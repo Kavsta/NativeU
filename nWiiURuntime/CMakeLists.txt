@@ -1198,6 +1198,11 @@ add_executable(kpad_pro_test tests/kpad_pro_test.cpp)
 target_link_libraries(kpad_pro_test PRIVATE nwiiu_runtime)
 target_include_directories(kpad_pro_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME kpad_pro_test COMMAND kpad_pro_test)
+# macyoshi2p NWIIU_PLAYERS: Mac 2-4 players (slot rules, fake SDL glue, guest KPAD channels)
+add_executable(mac_players_test tests/mac_players_test.cpp)
+target_link_libraries(mac_players_test PRIVATE nwiiu_runtime)
+target_include_directories(mac_players_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME mac_players_test COMMAND mac_players_test)
 
 # tphdgfx NWIIU_CONTEXT_REGS: GX2 context-state register shadowing (gate via the test override)
 add_executable(gx2_context_regs_test tests/gx2_context_regs_test.cpp)
@@ -1394,6 +1399,9 @@ if(TARGET SDL3::SDL3)
     target_include_directories(sdl_input_e2e_test PRIVATE ../nWiiUAnalyzer/tests)
     add_test(NAME sdl_input_e2e_test COMMAND sdl_input_e2e_test)
     set_tests_properties(sdl_input_e2e_test PROPERTIES SKIP_RETURN_CODE 77)
+    # input-lib2: the same cases with NWIIU_PAD_POINTER=on (the pointer's VPADRead path) + the pointer case
+    add_test(NAME sdl_input_e2e_pointer COMMAND sdl_input_e2e_test)
+    set_tests_properties(sdl_input_e2e_pointer PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "NWIIU_E2E_POINTER=1")
 
     # nu-pad: stick emulation bits through VPADRead, SDL virtual pad -> pad thread -> guest
     add_executable(pad_stick_e2e_test tests/pad_stick_e2e_test.cpp)
@@ -1563,6 +1571,13 @@ add_test(NAME mem_budget_test COMMAND mem_budget_test)
 add_executable(pad_popup_test tests/pad_popup_test.cpp)
 target_include_directories(pad_popup_test PRIVATE include)
 add_test(NAME pad_popup_test COMMAND pad_popup_test)
+# input-lib: padkit, the shared input library (include/runtime/padkit; the same files as the SWHD fork's
+# runtime/src/platform/padkit): unit + property / fuzz tests and the golden input replays both platforms share.
+# include/runtime/padkit/tests/run.sh --mutate is the mutation check (not a ctest: minutes).
+add_executable(padkit_test include/runtime/padkit/tests/padkit_test.cpp)
+add_test(NAME padkit_test COMMAND padkit_test)
+add_executable(padkit_replay_test include/runtime/padkit/tests/padkit_replay_test.cpp)
+add_test(NAME padkit_replay_test COMMAND padkit_replay_test ${CMAKE_CURRENT_SOURCE_DIR}/include/runtime/padkit/tests/replays)
 add_executable(stick_dpad_test tests/stick_dpad_test.cpp)
 target_include_directories(stick_dpad_test PRIVATE include ../nWiiUAnalyzer/tests)
 target_link_libraries(stick_dpad_test PRIVATE ZLIB::ZLIB)

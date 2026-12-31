@@ -4,12 +4,17 @@
 #include "runtime/env_cache.h"
 #include "runtime/input_bindings.h"
 #include "runtime/mac_menu_controls.h"
+#include "runtime/mac_players.h"
 #include "runtime/pad_poller.h"
+#include "runtime/padkit/pointer.h"
 #include "runtime/sdl_controller.h"
 
+#include <array>
 #include <atomic>
+#include <memory>
 #include <mutex>
 #include <optional>
+#include <vector>
 
 namespace nwii::runtime {
 
@@ -32,11 +37,97 @@ inline InputBindings input_bindings_for_profile(const char* profile,
     return InputBindings(std::filesystem::absolute(file), preset);
 }
 
+// macyoshi2p: the SDL side of mac_players::Players (players 2-4 read through
+// the same bindings as player 1).
+class SdlPlayersBackend {
+public:
+    explicit SdlPlayersBackend(const InputBindings& bindings) : bindings_(bindings) {}
+    std::vector<uint32_t> list() const {
+        std::vector<uint32_t> out;
+        int count = 0;
+        SDL_JoystickID* ids = SDL_GetGamepads(&count);
+        for (int i = 0; i < count; ++i) out.push_back(ids[i]);
+        SDL_free(ids);
+        return out;
+    }
+    mac_players::DeviceInfo info(uint32_t id) const {
+        mac_players::DeviceInfo d;
+        d.id = id;
+        const char* name = SDL_GetGamepadNameForID(id);
+        d.name = name ? name : "SDL Gamepad";
+        switch (SDL_GetGamepadTypeForID(id)) {
+            case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT: d.kind = mac_players::Kind::joycon_left; break;
+            case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT: d.kind = mac_players::Kind::joycon_right; break;
+            case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR: d.kind = mac_players::Kind::joycon_pair; break;
+            default: d.kind = mac_players::Kind::full; break;
+        }
+        char guid[33]{};
+        const SDL_GUID g = SDL_GetGamepadGUIDForID(id);
+        SDL_GUIDToString(g, guid, sizeof(guid));
+        d.vidpid = (uint32_t(SDL_GetGamepadVendorForID(id)) << 16) | SDL_GetGamepadProductForID(id);
+        d.backend = static_cast<char>(g.data[14]);  // SDL driver signature ('h' HIDAPI, 'm' MFi ...)
+        // identity across reconnects: the serial (Bluetooth address) when SDL
+        // has one, else the GUID (macOS device paths change per connection;
+        // two identical pads then share a key and return to the lowest slot)
+        std::string serial;
+        if (SDL_Gamepad* pad = SDL_OpenGamepad(id)) {
+            if (const char* s = SDL_GetGamepadSerial(pad); s && *s) serial = s;
+            SDL_CloseGamepad(pad);  // reference counted: an open handle stays open
+        }
+        // vendor:product rather than the GUID: the GUID also carries the bus and
+        // the driver, which change when a pad re-enumerates (playtest 12-30)
+        char vp[16];
+        std::snprintf(vp, sizeof vp, "%04x:%04x", d.vidpid >> 16, d.vidpid & 0xFFFF);
+        const std::string base = d.vidpid != 0 ? std::string(vp) : std::string(guid);
+        d.key = serial.empty() ? base : base + ":" + serial;
+        return d;
+    }
+    bool present(uint32_t id) const {
+        int count = 0;
+        SDL_JoystickID* ids = SDL_GetGamepads(&count);
+        bool found = false;
+        for (int i = 0; i < count; ++i) found = found || ids[i] == id;
+        SDL_free(ids);
+        return found;
+    }
+    void* open(uint32_t id) const { return SDL_OpenGamepad(id); }
+    void close(void* handle) const { SDL_CloseGamepad(static_cast<SDL_Gamepad*>(handle)); }
+    VpadInput read(void* handle) const { return bindings_.gamepad_input(static_cast<SDL_Gamepad*>(handle)); }
+    void set_player(void* handle, int slot) const {
+        SDL_SetGamepadPlayerIndex(static_cast<SDL_Gamepad*>(handle), slot);
+    }
+    void log(const char* line) const { std::fprintf(stderr, "%s\n", line); }
+    // Every SDL add / remove with what identifies it (the next playtest log
+    // shows duplicates and flapping as they happen).
+    void log_event(bool added, uint32_t id) const {
+        if (!added) {
+            std::fprintf(stderr, "[players] SDL remove id=%u t=%llu ms\n", id,
+                         static_cast<unsigned long long>(SDL_GetTicks()));
+            return;
+        }
+        const mac_players::DeviceInfo d = info(id);
+        char guid[33]{};
+        SDL_GUIDToString(SDL_GetGamepadGUIDForID(id), guid, sizeof(guid));
+        const char* path = SDL_GetGamepadPathForID(id);
+        std::fprintf(stderr, "[players] SDL add id=%u t=%llu ms name=\"%s\" vid:pid=%04x:%04x driver=%c type=%d guid=%s path=%s key=%s virtual=%d\n",
+                     id, static_cast<unsigned long long>(SDL_GetTicks()), d.name.c_str(), d.vidpid >> 16,
+                     d.vidpid & 0xFFFF, d.backend >= 32 && d.backend < 127 ? d.backend : '?',
+                     int(SDL_GetGamepadTypeForID(id)), guid, path ? path : "-", d.key.c_str(),
+                     SDL_IsJoystickVirtual(id) ? 1 : 0);
+    }
+
+private:
+    const InputBindings& bindings_;
+};
+
 // SDL and DSU input for the Wii U GamePad channel shared by native runners.
 class SdlInputControls {
 public:
     void initialize() {
-        controller_.initialize(NWII_CACHED_GETENV("NWIIU_CONTROLLER_MAPPINGS"));
+        const char* split = NWII_CACHED_GETENV("NWIIU_JOYCON_SPLIT");
+        controller_.initialize(NWII_CACHED_GETENV("NWIIU_CONTROLLER_MAPPINGS"),
+                               split != nullptr && split[0] == '1');
+        start_players(SDL_GetTicks());
         std::error_code bindings_ec;
         if (std::filesystem::exists(bindings_.path(), bindings_ec)) {
             std::string error;
@@ -50,6 +141,7 @@ public:
     void shutdown() {
         poller_.stop();  // before the controller closes under it
         std::lock_guard lock(mu_);
+        players_.reset();  // its gamepads close before the subsystem quits
         controller_.shutdown();
     }
 
@@ -94,6 +186,13 @@ public:
         {
             std::lock_guard lock(mu_);
             controller_.handle(event);
+            if (players_) {
+                if (event.type == SDL_EVENT_GAMEPAD_ADDED || event.type == SDL_EVENT_GAMEPAD_REMOVED)
+                    players_backend_->log_event(event.type == SDL_EVENT_GAMEPAD_ADDED, event.gdevice.which);
+                if (event.type == SDL_EVENT_GAMEPAD_ADDED) players_->on_added(event.gdevice.which, SDL_GetTicks());
+                if (event.type == SDL_EVENT_GAMEPAD_REMOVED) players_->on_removed(event.gdevice.which, SDL_GetTicks());
+                controller_.follow(players_->p1_device());
+            }
         }
         if (event.type == SDL_EVENT_GAMEPAD_ADDED ||
             event.type == SDL_EVENT_GAMEPAD_REMAPPED ||
@@ -127,6 +226,26 @@ public:
         std::lock_guard lock(mu_);
         if (bindings_.source == InputSource::gamepad || bindings_.source == InputSource::dsu) return {};
         return bindings_.name(InputBindings::gamepad_panel, true);
+    }
+
+    // input-lib2: the controller's gyro for the pop-up's pointer (padkit::pointer::sdl_turn: turns/s, right / down).
+    // The sensor is switched on the first time it is wanted (the panel popped up with the pointer word) and only on
+    // a pad that has one. false = no live gyro (none, not wanted, or no sample).
+    bool pointer_gyro(bool want, float& yaw, float& pitch) {
+#ifdef NWIIU_PLATFORM_SWITCH
+        (void)want, (void)yaw, (void)pitch;
+        return false;  // (the NX SDL layer has no gamepad sensors; the Switch glue reads libnx itself)
+#else
+        std::lock_guard lock(mu_);
+        SDL_Gamepad* pad = controller_.gamepad();
+        if (!want || pad == nullptr || !SDL_GamepadHasSensor(pad, SDL_SENSOR_GYRO)) return false;
+        if (!SDL_GamepadSensorEnabled(pad, SDL_SENSOR_GYRO) && !SDL_SetGamepadSensorEnabled(pad, SDL_SENSOR_GYRO, true))
+            return false;
+        float rate[3] = {};
+        if (!SDL_GetGamepadSensorData(pad, SDL_SENSOR_GYRO, rate, 3)) return false;
+        padkit::pointer::sdl_turn(rate[0], rate[1], rate[2], yaw, pitch);
+        return true;
+#endif
     }
 
     VpadInput read(const MacMenuControls& menu) {
@@ -261,6 +380,54 @@ public:
         }
     }
 
+    // macyoshi2p NWIIU_PLAYERS > 1: players 2-4 for the guest (index 0..2),
+    // once per host frame; inactive = NWIIU_PLAYERS <= 1.
+    bool players_active() const { return players_ != nullptr; }
+    std::array<std::optional<VpadInput>, 3> read_players(uint64_t now_ms) {
+        std::lock_guard lock(mu_);
+        std::array<std::optional<VpadInput>, 3> out{};
+        if (!players_) return out;
+        players_->tick(now_ms);
+        const bool editing = editing_.load(std::memory_order_relaxed);
+        for (int p = 1; p < mac_players::kMaxPlayers; ++p) {
+            VpadInput in;
+            if (players_->read(p, in)) out[p - 1] = editing ? VpadInput{} : in;
+        }
+        return out;
+    }
+    const mac_players::Players<SdlPlayersBackend>* players() const { return players_.get(); }
+
+    // NWIIU_PLAYERS (1..4); the scripted players 2.. (NWIIU_P2_SYNTH=1..3) plug in
+    // NWIIU_P2_SYNTH_START_S (default 20) seconds after the start.
+    void start_players(uint64_t now_ms) {
+        const int count = mac_players::players_from(NWII_CACHED_GETENV("NWIIU_PLAYERS"));
+        if (count <= 1) return;
+        std::lock_guard lock(mu_);
+        players_backend_ = std::make_unique<SdlPlayersBackend>(bindings_);
+        const char* pin = NWII_CACHED_GETENV("NWIIU_P1_PAD");
+        players_ = std::make_unique<mac_players::Players<SdlPlayersBackend>>(*players_backend_, count,
+                                                                             pin && *pin ? pin : nullptr);
+        for (uint32_t id : players_backend_->list()) players_backend_->log_event(true, id);
+        if (pin && *pin) std::fprintf(stderr, "[players] NWIIU_P1_PAD=%s: only a pad whose name contains it is player 1\n", pin);
+        int64_t synth_at = -1;
+        int synth_count = 0;  // input-lib2: NWIIU_P2_SYNTH=1..3 scripted players (P2..)
+        if (const char* synth = NWII_CACHED_GETENV("NWIIU_P2_SYNTH");
+            synth && synth[0] >= '1' && synth[0] <= '3' && synth[1] == '\0') {
+            synth_count = synth[0] - '0';
+            const char* start_s = NWII_CACHED_GETENV("NWIIU_P2_SYNTH_START_S");
+            const long seconds = start_s && *start_s ? std::strtol(start_s, nullptr, 10) : 20;
+            synth_at = static_cast<int64_t>(now_ms) + (seconds < 0 ? 0 : seconds) * 1000;
+        }
+        std::fprintf(stderr, "[players] NWIIU_PLAYERS=%d: controllers join in connection order (P1 = GamePad + keyboard, P2-4 = Pro Controllers)%s\n",
+                     count, synth_at >= 0 ? ", scripted players from P2 (NWIIU_P2_SYNTH)" : "");
+        players_->start(now_ms, synth_at, synth_count);
+        controller_.follow(players_->p1_device());
+        if (!bindings_.device.empty()) {
+            std::fprintf(stderr, "[players] the controller chosen in the Input menu is not used with NWIIU_PLAYERS > 1: "
+                                 "player 1 = the first controller connected\n");
+        }
+    }
+
     // The pad thread's sample: pump the gamepad driver, then read the pad through
     // the current bindings. false = no pad (or the pad source is disabled).
     void set_editing_for_test(bool editing) { editing_.store(editing, std::memory_order_relaxed); }
@@ -285,6 +452,8 @@ private:
     InputBindings bindings_{input_bindings_for_profile(std::getenv("NWIIU_PROFILE"))};
     bool capturing_gamepad_{};
     std::optional<std::string> previous_background_hint_;
+    std::unique_ptr<SdlPlayersBackend> players_backend_;  // macyoshi2p
+    std::unique_ptr<mac_players::Players<SdlPlayersBackend>> players_;
 };
 
 } // namespace nwii::runtime

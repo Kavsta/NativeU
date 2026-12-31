@@ -305,6 +305,11 @@ void CafeRuntime::set_vpad_input(VpadInput input) {
     vpad_latch_.publish(vpad_input_);
 }
 
+void CafeRuntime::set_player_inputs(const std::array<std::optional<VpadInput>, 3>& players) {
+    std::lock_guard lock(player_inputs_mutex_);
+    player_inputs_ = players;
+}
+
 void CafeRuntime::set_vpad_buttons(uint32_t buttons) {
     std::lock_guard lock(vpad_input_mutex_);
     vpad_input_.buttons = buttons;
@@ -321,53 +326,136 @@ VpadInput CafeRuntime::host_pad_sample() const {
 // title may read them instead of the analog value. Also the opt-in GamePad
 // d-pad mirror (NWIIU_STICK_DPAD=gamepad). Called once per VPADRead (guest thread).
 namespace {
+// asa-look NWIIU_PAD_POPUP + input-lib2 NWIIU_PAD_POINTER / NWIIU_PAD_HOTSPOTS / NWIIU_PAD_TOUCH_MARK, read once
+// (padkit::parse_words: each word is off when not understood; the pointer needs the pop-up word).
 struct PadPopupWord {
-    padpopup::Config config;
+    padkit::Words words;
     char name[16]{};
 };
 const PadPopupWord& pad_popup_word() {
     static const PadPopupWord word = [] {
         PadPopupWord w;
         const char* v = NWII_CACHED_GETENV("NWIIU_PAD_POPUP");
-        if (padpopup::parse(v, w.config)) {
+        const char* p = NWII_CACHED_GETENV("NWIIU_PAD_POINTER");
+        const unsigned bad = padkit::parse_words(v, p, w.words, NWII_CACHED_GETENV("NWIIU_PAD_HOTSPOTS"),
+                                                 NWII_CACHED_GETENV("NWIIU_PAD_TOUCH_MARK"));
+        if (w.words.popup.mask) {
             for (size_t n = 0; v[n] && v[n] != ':' && n + 1 < sizeof w.name; ++n) w.name[n] = v[n];
             std::fprintf(stderr, "PAD-POPUP hold %s %llu ms toggles the GamePad panel\n", w.name,
-                         static_cast<unsigned long long>(w.config.hold_ns / 1000000ull));
-        } else if (v != nullptr && *v != '\0' && !(v[0] == '0' && v[1] == '\0')) {
+                         static_cast<unsigned long long>(w.words.popup.hold_ns / 1000000ull));
+        } else if (bad & 1) {
             std::fprintf(stderr, "PAD-POPUP word \"%s\" not understood (<button>[:<300..10000 ms>]): off\n", v);
+        }
+        if (bad & ~1u) {
+            std::fprintf(stderr, "PAD-POINTER words: bad value(s), mask %u (2 pointer, 4 hotspots, 8 the pop-up's own "
+                                 "button): the pointer is off where it says so\n", bad & ~1u);
+        }
+        if (w.words.pointer.enabled) {
+            std::fprintf(stderr, "PAD-POINTER on: stick / D-pad / mouse%s, A = touch, B = back, %d hotspot(s)\n",
+                         w.words.pointer.policy == padkit::screen::Policy::off ? "" : " / gyro on a big screen",
+                         w.words.hotspot_count);
         }
         return w;
     }();
     return word;
 }
+uint64_t steady_now_ns() {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+}
 } // namespace
 
-uint64_t CafeRuntime::pad_popup_hold_ms() const { return pad_popup_word().config.hold_ns / 1000000ull; }
+uint64_t CafeRuntime::pad_popup_hold_ms() const { return pad_popup_word().words.popup.hold_ns / 1000000ull; }
 
 const char* CafeRuntime::pad_popup_button() const {
     const auto& w = pad_popup_word();
-    return w.config.mask ? w.name : nullptr;
+    return w.words.popup.mask ? w.name : nullptr;
 }
+
+bool CafeRuntime::pad_pointer_enabled() const { return pad_popup_word().words.pointer.enabled; }
 
 uint32_t CafeRuntime::apply_pad_popup(uint32_t held, uint64_t now_ns) {
     const auto& w = pad_popup_word();
-    if (!w.config.mask) return held;
+    if (!w.words.popup.mask) return held;
     std::lock_guard lock(pad_popup_mutex_);
     // 0 = now, read under the lock (several guest cores call VPADRead: a clock read before the lock could be older
     // than the hold's start; pad_popup.h also refuses that); tests pass their own times
-    if (now_ns == 0) {
-        now_ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now().time_since_epoch()).count());
-    }
+    if (now_ns == 0) now_ns = steady_now_ns();
+    if (pad_session_.words.popup.mask != w.words.popup.mask) pad_session_.words = w.words;
     bool toggled = false;
-    const uint32_t out = pad_popup_hold_.apply(w.config, held, now_ns, toggled);
+    float progress = 0;
+    // (input-lib2) padkit's hold: with a panel and no menu it is padpopup::Hold exactly (padkit_test session 2)
+    const uint32_t out = pad_session_.hold_button(now_ns, held, true, false, toggled, progress);
     if (toggled) {
         pad_popup_toggles_.fetch_add(1, std::memory_order_release);
         std::fprintf(stderr, "PAD-POPUP toggle swap=%llu\n",
                      static_cast<unsigned long long>(gx2_.state().swap_count));
     }
-    pad_popup_progress_.store(pad_popup_hold_.progress(w.config, now_ns), std::memory_order_relaxed);
+    pad_popup_progress_.store(progress, std::memory_order_relaxed);
     return out;
+}
+
+void CafeRuntime::apply_pad_pointer(PadPointerIo& io, uint64_t now_ns) {
+    const auto& w = pad_popup_word();
+    if (!w.words.pointer.enabled) {
+        io.buttons = apply_pad_popup(io.buttons, now_ns);
+        return;
+    }
+    std::lock_guard lock(pad_popup_mutex_);
+    if (now_ns == 0) now_ns = steady_now_ns();
+    if (pad_session_.words.popup.mask != w.words.popup.mask) pad_session_.words = w.words;
+    padkit::In in;
+    in.now = now_ns;
+    in.buttons = io.buttons;
+    in.sx = io.rx, in.sy = io.ry;
+    in.host.mouse = true;  // the Mac: a window, a mouse / trackpad, no touch screen
+    in.host.fullscreen = pad_fullscreen_.load(std::memory_order_relaxed);
+    in.popped = pad_popped_.load(std::memory_order_acquire);
+    in.panel = io.panel;
+    in.gyro = pointer_gyro_live_.load(std::memory_order_acquire);
+    in.yaw = pointer_gyro_yaw_.load(std::memory_order_relaxed);
+    in.pitch = pointer_gyro_pitch_.load(std::memory_order_relaxed);
+    padkit::pointer::from_vpad_raw(io.touch_x, io.touch_y, in.direct.u, in.direct.v);
+    in.direct.down = io.touch_down;
+    const padkit::Out o = pad_session_.poll(in);
+    io.buttons = o.buttons;
+    if (o.stick_taken) io.rx = io.ry = 0.0f;
+    // the touch the guest gets: the mouse's own raw values while the touch is the mouse's (no rounding); the cursor's
+    // click at the cursor; when the click lets go, up at the place the guest last saw it; a mouse press the arbiter
+    // drops (the cursor holds the panel) is no touch
+    if (o.touch.down && o.from_cursor) {
+        padkit::pointer::to_vpad_raw(o.touch.u, o.touch.v, io.touch_x, io.touch_y);
+        pad_cursor_x_ = io.touch_x, pad_cursor_y_ = io.touch_y;
+    } else if (!o.touch.down && pad_cursor_was_down_) {
+        io.touch_x = pad_cursor_x_, io.touch_y = pad_cursor_y_;
+    }
+    io.touch_down = o.touch.down;
+    pad_cursor_was_down_ = o.touch.down && o.from_cursor;
+    if (o.toggled) {
+        pad_popup_toggles_.fetch_add(1, std::memory_order_release);
+        std::fprintf(stderr, "PAD-POPUP toggle swap=%llu%s\n",
+                     static_cast<unsigned long long>(gx2_.state().swap_count), o.progress > 0 ? "" : " (pointer)");
+    }
+    pad_popup_progress_.store(o.progress, std::memory_order_relaxed);
+    pad_view_cursor_.store(o.cursor, std::memory_order_relaxed);
+    pad_view_[0].store(o.cu, std::memory_order_relaxed), pad_view_[1].store(o.cv, std::memory_order_relaxed);
+    pad_view_[2].store(o.mark_alpha, std::memory_order_relaxed);
+    pad_view_[3].store(o.mark_u, std::memory_order_relaxed), pad_view_[4].store(o.mark_v, std::memory_order_relaxed);
+    if (o.touch_edge && w.words.touch_mark) {
+        char line[160];
+        padkit::marker::touch_log(line, sizeof line, pad_session_.mark.downs, o.from_cursor ? "pointer" : "mouse", -1.0f,
+                                  -1.0f, 0, 0, o.touch.u, o.touch.v);
+        std::fprintf(stderr, "%s swap=%llu\n", line, static_cast<unsigned long long>(gx2_.state().swap_count));
+    }
+}
+
+CafeRuntime::PadPointerView CafeRuntime::pad_pointer_view() const {
+    PadPointerView v;
+    v.cursor = pad_view_cursor_.load(std::memory_order_relaxed);
+    v.u = pad_view_[0].load(std::memory_order_relaxed), v.v = pad_view_[1].load(std::memory_order_relaxed);
+    v.mark_alpha = pad_view_[2].load(std::memory_order_relaxed);
+    v.mark_u = pad_view_[3].load(std::memory_order_relaxed), v.mark_v = pad_view_[4].load(std::memory_order_relaxed);
+    return v;
 }
 
 uint32_t CafeRuntime::stick_hold_bits(float lx, float ly, float rx, float ry) {
@@ -523,7 +611,19 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                 machine_->queue_callback_args(function, channel, reason);
             }
         },
-        [this] { return machine_ != nullptr ? machine_->current_time_ticks() : uint64_t{0}; }});
+        [this] { return machine_ != nullptr ? machine_->current_time_ticks() : uint64_t{0}; },
+        // macyoshi2p NWIIU_PLAYERS: player p (1..3) from the host's per-frame sample.
+        [this](int player, kpad_pro::Input& out) {
+            std::lock_guard lock(player_inputs_mutex_);
+            if (player < 1 || player > 3 || !player_inputs_[player - 1]) return false;
+            const VpadInput& in = *player_inputs_[player - 1];
+            out.vpad_buttons = in.buttons;
+            out.lx = in.sticks[0];
+            out.ly = in.sticks[1];
+            out.rx = in.sticks[2];
+            out.ry = in.sticks[3];
+            return true;
+        }});
     act_.register_handlers(*this);
     gx2_.register_handlers(*this);
     register_offline_camera(*this);
@@ -1498,6 +1598,7 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                         // NWIIU_PAD_SCRIPT adds scripted presses by swap.
                         const uint32_t input_swap = gx2_.state().swap_count;
                         padscore_.kpad_pro_tick();  // NWIIU_KPAD_PRO reconnect on a button
+                        padscore_.players_tick();  // macyoshi2p NWIIU_PLAYERS connect callbacks
                         // tphdgfx NWIIU_KPAD_PRO=1: the host pad and the pad
                         // script drive the Pro Controller (KPAD channel 0); once
                         // the game reads it (it polls KPAD only from its
@@ -1541,8 +1642,54 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                                 pro_only ? 0u : press_stretch_.apply(host.buttons, downs, min_reads);
                         }
                         uint32_t held = host_buttons | scripted;
-                        // asa-look: the GamePad panel pop-up's held button (NWIIU_PAD_POPUP; off: unchanged)
-                        held = apply_pad_popup(held, 0);  // 0: the clock read under the pop-up's lock
+                        // asa-look: the GamePad panel pop-up's held button (NWIIU_PAD_POPUP; off: unchanged). With the
+                        // pointer word (input-lib2) the hold and the pointer run together below, once the sticks
+                        // and the touch are known.
+                        const bool pointer_word = pad_pointer_enabled();
+                        if (!pointer_word) held = apply_pad_popup(held, 0);  // 0: the clock read under the lock
+                        // (input-lib2: the touch is chosen before the sticks, so the pointer sees it; unchanged)
+                        const bool pointer_sample = !script_only && next_vpad_touch();
+                        if (pointer_sample) {
+                            if (vpad_touch_.arrival_us != 0) {
+                                const auto read_us = std::chrono::duration_cast<
+                                    std::chrono::microseconds>(
+                                    std::chrono::steady_clock::now().time_since_epoch()).count();
+                                std::fprintf(stderr, "DRC-TOUCH-READ swap=%u down=%u motion=%u "
+                                                     "raw=%u,%u arrival_us=%llu read_us=%lld\n",
+                                             input_swap, unsigned(vpad_touch_.down),
+                                             unsigned(vpad_touch_.motion), unsigned(vpad_touch_.x),
+                                             unsigned(vpad_touch_.y),
+                                             static_cast<unsigned long long>(vpad_touch_.arrival_us),
+                                             static_cast<long long>(read_us));
+                            }
+                        }
+                        // Preserve every captured mouse press, motion and release.
+                        // Use hardware touch when the pointer is idle.
+                        VpadTouch touch;
+                        if (!script_only) {
+                            if (pointer_sample || vpad_touch_.down) {
+                                touch = vpad_touch_;
+                                vpad_dsu_touch_ = {};
+                            } else if (host.touch.down) {
+                                vpad_dsu_touch_ = host.touch;
+                                touch = {host.touch.x, host.touch.y, true};
+                            } else if (vpad_dsu_touch_.down) {
+                                // Release at the last hardware position, including on disconnect.
+                                touch = {vpad_dsu_touch_.x, vpad_dsu_touch_.y, false};
+                                vpad_dsu_touch_ = {};
+                            } else {
+                                touch = vpad_touch_;
+                            }
+                        }
+                        // wwhd3: scripted GamePad touch (pad script TOUCH:x:y) wins
+                        // while held (also under NWIIU_PAD_SCRIPT_ONLY); released
+                        // (down=0) once its frames end.
+                        if (float tx = 0.f, ty = 0.f;
+                            scripted_pad().touch_point(input_swap, tx, ty)) {
+                            uint16_t rx = 0, ry = 0;
+                            PadScript::touch_raw(tx, ty, rx, ry);
+                            touch = VpadTouch{rx, ry, true, false, 0};
+                        }
                         {
                             // VPADStatus lStick +0x0C/+0x10, rStick +0x14/+0x18 (floats)
                             float lx = host.sticks[0];
@@ -1563,6 +1710,16 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                             scripted_pad().left_stick(gx2_.state().swap_count, lx, ly);
                             if (pro_only) {
                                 lx = ly = rx = ry = 0.0f;
+                            }
+                            if (pointer_word) {
+                                // input-lib2: the pop-up's hold + the pointer (cursor, A = touch, B = back) in one
+                                // poll; the touch the guest gets comes back in `touch`
+                                PadPointerIo io;
+                                io.buttons = held, io.rx = rx, io.ry = ry, io.panel = !pro_only;
+                                io.touch_x = touch.x, io.touch_y = touch.y, io.touch_down = touch.down;
+                                apply_pad_pointer(io, 0);
+                                held = io.buttons, rx = io.rx, ry = io.ry;
+                                touch.x = io.touch_x, touch.y = io.touch_y, touch.down = io.touch_down;
                             }
                             // nu-pad: stick-emulation hold bits (+ opt-in d-pad) from the
                             // final stick values (host pad, fast pad, script, keyboard).
@@ -1613,21 +1770,6 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                                        held & ~vpad_last_buttons_, cpu.pc);
                         memory.write32(cpu.gpr[4] + 8,
                                        vpad_last_buttons_ & ~held, cpu.pc);
-                        const bool pointer_sample = !script_only && next_vpad_touch();
-                        if (pointer_sample) {
-                            if (vpad_touch_.arrival_us != 0) {
-                                const auto read_us = std::chrono::duration_cast<
-                                    std::chrono::microseconds>(
-                                    std::chrono::steady_clock::now().time_since_epoch()).count();
-                                std::fprintf(stderr, "DRC-TOUCH-READ swap=%u down=%u motion=%u "
-                                                     "raw=%u,%u arrival_us=%llu read_us=%lld\n",
-                                             input_swap, unsigned(vpad_touch_.down),
-                                             unsigned(vpad_touch_.motion), unsigned(vpad_touch_.x),
-                                             unsigned(vpad_touch_.y),
-                                             static_cast<unsigned long long>(vpad_touch_.arrival_us),
-                                             static_cast<long long>(read_us));
-                            }
-                        }
                         auto direction = padscore_.vpad_direction_for_read(channel);
                         PadScript::Motion motion;
                         if (script_only && !pro_only && scripted_pad().motion(input_swap, motion)) {
@@ -1647,33 +1789,6 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                             std::memcpy(&gyro, &host.gyro[i], sizeof(gyro));
                             memory.write32(cpu.gpr[4] + 0x1C + 4 * i, acceleration, cpu.pc);
                             memory.write32(cpu.gpr[4] + 0x38 + 4 * i, gyro, cpu.pc);
-                        }
-                        // Preserve every captured mouse press, motion and release.
-                        // Use hardware touch when the pointer is idle.
-                        VpadTouch touch;
-                        if (!script_only) {
-                            if (pointer_sample || vpad_touch_.down) {
-                                touch = vpad_touch_;
-                                vpad_dsu_touch_ = {};
-                            } else if (host.touch.down) {
-                                vpad_dsu_touch_ = host.touch;
-                                touch = {host.touch.x, host.touch.y, true};
-                            } else if (vpad_dsu_touch_.down) {
-                                // Release at the last hardware position, including on disconnect.
-                                touch = {vpad_dsu_touch_.x, vpad_dsu_touch_.y, false};
-                                vpad_dsu_touch_ = {};
-                            } else {
-                                touch = vpad_touch_;
-                            }
-                        }
-                        // wwhd3: scripted GamePad touch (pad script TOUCH:x:y) wins
-                        // while held (also under NWIIU_PAD_SCRIPT_ONLY); released
-                        // (down=0) once its frames end.
-                        if (float tx = 0.f, ty = 0.f;
-                            scripted_pad().touch_point(input_swap, tx, ty)) {
-                            uint16_t rx = 0, ry = 0;
-                            PadScript::touch_raw(tx, ty, rx, ry);
-                            touch = VpadTouch{rx, ry, true, false, 0};
                         }
                         // The normal and two filtered slots share one sample.
                         for (const uint32_t offset : {0x52u, 0x5Au, 0x62u}) {
@@ -1993,13 +2108,12 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
     // Each returns the "nothing here / not available" answer and never
     // touches guest memory beyond the documented out-parameter.
     for (const char* symbol :
-         {"VPADBASEGetHeadphoneStatus", "WPADGetBatteryLevel",
+         {"VPADBASEGetHeadphoneStatus",
           "SYSLaunchAccount", "SYSLaunchSettings",
           "GetPrincipalId__Q2_2nn3actFv"}) {
         const char* module =
             std::string_view(symbol) == "VPADBASEGetHeadphoneStatus"
                 ? "vpadbase"
-            : std::string_view(symbol) == "WPADGetBatteryLevel" ? "padscore"
             : std::string_view(symbol).starts_with("SYSLaunch") ? "sysapp"
                                                                 : "nn_act";
         register_handler(module, symbol,
@@ -2008,6 +2122,13 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                              return HleAction::return_to_lr;
                          });
     }
+    // WPADGetBatteryLevel(chan): 0 (empty) as before, 4 (full) for a connected
+    // NWIIU_PLAYERS player 2-4 (macyoshi2p review).
+    register_handler("padscore", "WPADGetBatteryLevel",
+                     [this](CPUContext& cpu, GuestMemory&) {
+                         cpu.gpr[3] = padscore_.player_connected(cpu.gpr[3]) ? 4u : 0u;
+                         return HleAction::return_to_lr;
+                     });
     register_handler("padscore", "WPADControlMotor",
                      [](CPUContext&, GuestMemory&) {
                          return HleAction::return_to_lr;
@@ -2018,8 +2139,9 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
     register_handler(
         "padscore", "WPADProbe",
         [this](CPUContext& cpu, GuestMemory& memory) {
-            if (cpu.gpr[3] == 0 && kpad_pro_mode() != kpad_pro::Mode::off &&
-                !padscore_.state().kpad_pro_disconnected) {
+            if ((cpu.gpr[3] == 0 && kpad_pro_mode() != kpad_pro::Mode::off &&
+                 !padscore_.state().kpad_pro_disconnected) ||
+                padscore_.player_connected(cpu.gpr[3])) {  // macyoshi2p players 2-4
                 if (cpu.gpr[4] != 0) {
                     memory.write32(cpu.gpr[4], kpad_pro::kDeviceUrcc, cpu.pc);
                 }
@@ -2146,8 +2268,9 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
         "padscore", "WPADGetInfoAsync",
         [this](CPUContext& cpu, GuestMemory& memory) {
             const uint32_t channel = cpu.gpr[3];
-            if (channel != 0 || kpad_pro_mode() == kpad_pro::Mode::off ||
-                padscore_.state().kpad_pro_disconnected) {
+            const bool player = padscore_.player_connected(channel);  // macyoshi2p players 2-4
+            if (!player && (channel != 0 || kpad_pro_mode() == kpad_pro::Mode::off ||
+                            padscore_.state().kpad_pro_disconnected)) {
                 cpu.gpr[3] = 0xFFFFFFFFu;  // WPAD_ERR_NO_CONTROLLER
                 return HleAction::return_to_lr;
             }
@@ -2156,7 +2279,8 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                 for (uint32_t offset = 0; offset < 0x18; offset += 4) {
                     memory.write32(cpu.gpr[4] + offset, 0, cpu.pc);
                 }
-                memory.write8(cpu.gpr[4] + 0x0D, 4, cpu.pc);  // batteryLevel FULL
+                // WPADInfo: 5 BOOLs (0x00-0x13), batteryLevel at 0x14 (review 12-30: was 0x0D = lowBattery)
+                memory.write8(cpu.gpr[4] + 0x14, 4, cpu.pc);  // batteryLevel FULL
             }
             if (cpu.gpr[5] != 0 && machine_ != nullptr) {
                 machine_->queue_callback_args(cpu.gpr[5], channel, 0);

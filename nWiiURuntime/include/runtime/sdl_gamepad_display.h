@@ -184,8 +184,45 @@ public:
         if (!SDL_RenderTexture(tv_renderer_, scan, nullptr, &rect)) {
             return false;
         }
+        if (popped_ && !draw_pointer(rect)) return false;
         show_touch_area(tv_, rect, output_width, output_height);
         return true;
+    }
+
+    // input-lib2 (NWIIU_PAD_POINTER): over the popped panel, the dot where the guest got its last touch (yellow,
+    // fading) and the pointer's cursor (a white cross, dark edge) on top. Nothing without the word.
+    bool draw_pointer(const SDL_FRect& rect) {
+        if (!cafe_.pad_pointer_enabled()) return true;
+        const CafeRuntime::PadPointerView v = cafe_.pad_pointer_view();
+        if (!(v.mark_alpha > 0.0f) && !v.cursor) return true;
+        SDL_BlendMode previous = SDL_BLENDMODE_NONE;
+        SDL_GetRenderDrawBlendMode(tv_renderer_, &previous);
+        Uint8 r = 0, g = 0, b = 0, a = 0;
+        SDL_GetRenderDrawColor(tv_renderer_, &r, &g, &b, &a);
+        bool ok = SDL_SetRenderDrawBlendMode(tv_renderer_, SDL_BLENDMODE_BLEND);
+        const float s = std::max(6.0f, rect.h / 36.0f);  // arm length
+        const auto at = [&](float u, float w) { return SDL_FPoint{rect.x + std::clamp(u, 0.0f, 1.0f) * rect.w,
+                                                                  rect.y + std::clamp(w, 0.0f, 1.0f) * rect.h}; };
+        if (v.mark_alpha > 0.0f) {
+            const SDL_FPoint c = at(v.mark_u, v.mark_v);
+            const SDL_FRect dot{c.x - s * 0.5f, c.y - s * 0.5f, s, s};
+            ok = ok && SDL_SetRenderDrawColor(tv_renderer_, 255, 216, 26,
+                                              Uint8(std::lround(std::clamp(v.mark_alpha, 0.0f, 1.0f) * 255.0f))) &&
+                 SDL_RenderFillRect(tv_renderer_, &dot);
+        }
+        if (v.cursor) {
+            const SDL_FPoint c = at(v.u, v.v);
+            const float t = std::max(2.0f, s / 4.0f);  // arm thickness
+            const SDL_FRect edge[2] = {{c.x - s - 1, c.y - t / 2 - 1, 2 * s + 2, t + 2},
+                                       {c.x - t / 2 - 1, c.y - s - 1, t + 2, 2 * s + 2}};
+            const SDL_FRect arm[2] = {{c.x - s, c.y - t / 2, 2 * s, t}, {c.x - t / 2, c.y - s, t, 2 * s}};
+            ok = ok && SDL_SetRenderDrawColor(tv_renderer_, 0, 0, 0, 200) && SDL_RenderFillRect(tv_renderer_, &edge[0]) &&
+                 SDL_RenderFillRect(tv_renderer_, &edge[1]) && SDL_SetRenderDrawColor(tv_renderer_, 255, 255, 255, 255) &&
+                 SDL_RenderFillRect(tv_renderer_, &arm[0]) && SDL_RenderFillRect(tv_renderer_, &arm[1]);
+        }
+        SDL_SetRenderDrawBlendMode(tv_renderer_, previous);
+        SDL_SetRenderDrawColor(tv_renderer_, r, g, b, a);
+        return ok;
     }
 
     void present_popup(SDL_Texture* scan, uint32_t width, uint32_t height,

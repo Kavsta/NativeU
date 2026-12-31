@@ -20,6 +20,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <utility>
 
@@ -321,16 +322,123 @@ void controller_case() {
     pump();
     controller.shutdown();
 }
+// input-lib2 (run as sdl_input_e2e_pointer: NWIIU_PAD_POINTER=on): the pointer through the real VPADRead import.
+// Panel down: every button is the game's and the mouse touch passes as it was. Panel up: the D-pad moves the cursor
+// (not the game's), A touches where it is (the guest's raw values right of the middle after a step right), a short
+// click still lasts its minimum, B puts the panel back (a toggle, not the game's B), the gyro on a fullscreen
+// window moves it, a mouse press lands with its exact raw values and the cursor follows it.
+struct PadRead { uint32_t held; uint16_t x, y; bool down; float rx; };
+PadRead pad_read(Guest& guest, uint32_t buttons, float rx = 0.0f) {
+    VpadInput in;
+    in.buttons = buttons;
+    in.sticks[2] = rx;
+    guest.cafe->set_vpad_input(in);
+    const Guest::Sample t = guest.read();
+    uint32_t rbits = guest.image.memory.read32(kData + 0x14, 0);
+    float r = 0;
+    std::memcpy(&r, &rbits, 4);
+    return {guest.image.memory.read32(kData, 0) & 0x007FFFFFu, t.x, t.y, t.down, r};  // (no repeat, no stick-emulation bits)
+}
+void pointer_case() {
+    Guest guest;
+    test::require(guest.cafe->pad_pointer_enabled(), "NWIIU_PAD_POINTER=on with the pop-up word: on");
+    using namespace vpad_button;
+    // panel down: the game's buttons and stick
+    guest.cafe->set_pad_panel_state(false, false);
+    PadRead r = pad_read(guest, a | right, 0.8f);
+    test::require(r.held == (a | right) && !r.down && r.rx > 0.7f, "panel down: A, the D-pad and the stick are the game's");
+    r = pad_read(guest, 0);
+    guest.cafe->queue_vpad_touch(1000, 3000, true, false);
+    r = pad_read(guest, 0);
+    test::require(r.down && r.x == 1000 && r.y == 3000, "panel down: a mouse touch passes with its raw values");
+    guest.cafe->queue_vpad_touch(1000, 3000, false, false);
+    r = pad_read(guest, 0);
+    test::require(!r.down, "... and lets go");
+    // panel up: the cursor (starts in the middle)
+    guest.cafe->set_pad_panel_state(true, false);
+    r = pad_read(guest, 0);
+    test::require(guest.cafe->pad_pointer_view().cursor, "panel up: the cursor is drawn");
+    r = pad_read(guest, right);
+    test::require(r.held == 0, "the D-pad is the cursor's");
+    r = pad_read(guest, 0);
+    const uint64_t t0 = guest.cafe->pad_popup_toggles();
+    r = pad_read(guest, a);
+    test::require(r.down && r.held == 0, "A = a touch, not the game's A");
+    test::require(r.x > 2048 + 200 && r.x < 2048 + 400 && std::abs(int(r.y) - 2048) < 4,
+                  "one step right of the middle (1/16 of the panel), same height");
+    const uint16_t cx = r.x, cy = r.y;
+    // a short click lasts its minimum (50 ms), then lets go where it was
+    r = pad_read(guest, 0);
+    test::require(r.down, "released at once: still down (the click's minimum)");
+    bool up = false;
+    for (int i = 0; i < 400 && !up; ++i) {
+        SDL_DelayNS(2000000);
+        r = pad_read(guest, 0);
+        up = !r.down;
+    }
+    test::require(up && r.x == cx && r.y == cy, "the click lets go at the place it was");
+    // the stick is the cursor's while it moves it
+    r = pad_read(guest, 0, 1.0f);
+    test::require(r.rx == 0.0f, "panel up: a moving right stick is the cursor's");
+    // gyro: a fullscreen window (a big screen, size unknown) takes it
+    guest.cafe->set_pad_panel_state(true, true);
+    guest.cafe->set_pointer_gyro(0.0f, 0.25f, true);  // nose down
+    for (int i = 0; i < 40; ++i) SDL_DelayNS(5000000), pad_read(guest, 0);
+    guest.cafe->set_pointer_gyro(0.0f, 0.0f, true);
+    r = pad_read(guest, a);
+    test::require(r.down && r.y < cy - 200, "the gyro turned down: the touch lands lower (the guest's y grows upwards)");
+    for (int i = 0; i < 400 && r.down; ++i) SDL_DelayNS(2000000), r = pad_read(guest, 0);
+    test::require(!r.down, "let go");
+    guest.cafe->set_pointer_gyro(0.0f, 0.0f, false);
+    // the mouse on the popped panel: its exact raw values, and the cursor goes there
+    guest.cafe->queue_vpad_touch(3000, 1000, true, false);
+    r = pad_read(guest, 0);
+    test::require(r.down && r.x == 3000 && r.y == 1000, "panel up: a mouse press lands with its raw values");
+    r = pad_read(guest, a);
+    test::require(r.down && r.x == 3000 && r.y == 1000 && r.held == 0, "A while the mouse holds: still the mouse's touch");
+    guest.cafe->queue_vpad_touch(3000, 1000, false, false);
+    r = pad_read(guest, a);
+    test::require(!r.down, "the mouse lets go: A pressed meanwhile is nobody's until let go");
+    // (the A pressed behind the mouse is a click the guest never got; it still runs out its 50 ms minimum)
+    for (int i = 0; i < 40; ++i) SDL_DelayNS(2000000), r = pad_read(guest, 0);
+    r = pad_read(guest, a);
+    test::require(r.down && std::abs(int(r.x) - 3000) <= 1 && std::abs(int(r.y) - 1000) <= 1,
+                  "A again: the cursor is where the mouse was");
+    for (int i = 0; i < 400 && r.down; ++i) SDL_DelayNS(2000000), r = pad_read(guest, 0);
+    // B puts the panel back: a toggle, not the game's B
+    r = pad_read(guest, b);
+    test::require(r.held == 0 && guest.cafe->pad_popup_toggles() == t0 + 1, "B = back (one toggle)");
+    guest.cafe->set_pad_panel_state(false, false);  // (the renderer applied it)
+    r = pad_read(guest, b);
+    test::require(r.held == 0, "B still held from the close: withheld until let go");
+    r = pad_read(guest, 0);
+    r = pad_read(guest, b | a | right);
+    test::require(r.held == (b | a | right) && !r.down, "panel down again: everything is the game's");
+    r = pad_read(guest, 0);
+    test::require(!guest.cafe->pad_pointer_view().cursor, "panel down: no cursor");
+    // the pop-up's own hold still works with the pointer on (X 2 s: toggle; a short X reaches the game)
+    const uint64_t t1 = guest.cafe->pad_popup_toggles();
+    r = pad_read(guest, x);
+    test::require(r.held == 0, "X held: withheld");
+    SDL_DelayNS(2100000000ull);
+    r = pad_read(guest, x);
+    test::require(guest.cafe->pad_popup_toggles() == t1 + 1, "X 2 s: one toggle");
+    r = pad_read(guest, 0);
+    std::printf("pointer case ok\n");
+}
 }  // namespace
 
 int main() {
     setenv("NWIIU_PAD_POPUP", "X:2000", 1);  // asa-look: before the word is first read (cached)
+    const bool pointer = std::getenv("NWIIU_E2E_POINTER") != nullptr;  // input-lib2: the second ctest entry
+    if (pointer) setenv("NWIIU_PAD_POINTER", "on", 1);
     SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "dummy");  // windows + software renderer, no display
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
         std::printf("skip: SDL dummy video / gamepad unavailable: %s\n", SDL_GetError());
         return 77;
     }
+    if (pointer) pointer_case();  // (the touch cases below then run through the pointer's path too: unchanged)
     touch_case(1280, 720);   // 16:9: the TV picture fills the window
     touch_case(1440, 900);   // 16:10: letterboxed TV picture, inset inside the picture's corner
     touch_case(2560, 1080);  // ultrawide: pillarboxed TV picture

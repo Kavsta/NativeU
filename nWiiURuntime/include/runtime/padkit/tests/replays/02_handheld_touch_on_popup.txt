@@ -1,0 +1,47 @@
+# USER 12-31 (Switch HW): "pop-up works, but not sure the touch is working on the pop-up".
+# Handheld 1280x720: the popped panel is 80 % of the window, centred, the GamePad's aspect kept:
+# 1024 x 575.55 at (128, 72.22). A finger at screen point P must reach the guest at the panel's coordinate.
+words popup=X:2000 pointer=auto
+window 1280 720
+screen touch=1 diag=6.2 full=1
+at 0 buttons=X
+at 2100 buttons=none
+expect popped=1 toggles=1 cursor=1 gyro_used=0 pointer=0
+# centre
+at 2200 screen_touch=640,360
+expect touch=1 u=0.5 v=0.5 gx=2048 gy=2048 mark=1 touches=1
+at 2300 screen_touch=up
+expect touch=0 mark=1
+run 2800
+expect mark=0
+# top left corner of the drawn panel = the GamePad's top left (raw y is 4095 at the top)
+at 2900 screen_touch=128.5,72.5
+expect touch=1 u=0.0005 v=0.0005 gx=2 gy=4093 tol=2
+at 3000 screen_touch=up
+# bottom right
+at 3100 screen_touch=1151,647
+expect touch=1 u=0.999 v=0.9987 gx=4091 gy=6 tol=3
+at 3200 screen_touch=up
+# a quarter in, three quarters down: x = 128 + 256, y = 72.22 + 431.66
+at 3300 screen_touch=384,503.9
+expect touch=1 u=0.25 v=0.75 gx=1024 gy=1025
+at 3400 screen_touch=up
+# the TV picture around the panel is not the GamePad: no touch
+at 3500 screen_touch=60,360
+expect touch=0 touches=4
+at 3600 screen_touch=up
+at 3700 screen_touch=640,40
+expect touch=0 touches=4
+at 3800 screen_touch=up
+# a drag that starts inside and leaves the panel is pinned to its edge (a slider pulled past its end)
+at 3900 screen_touch=1100,360
+expect touch=1 u=0.949 v=0.5
+at 4000 screen_touch=1270,360
+expect touch=1 u=1 v=0.5 gx=4095 touches=5
+at 4100 screen_touch=up
+expect touch=0
+# the cursor went with the finger: A now clicks where the finger last was
+at 4200 buttons=A
+expect touch=1 u=1 v=0.5 from_cursor=1 buttons=none touches=6
+at 4400 buttons=none
+expect touch=0
