@@ -180,6 +180,9 @@ public:
     static bool exit_causes_on();      // nximport: pin::import_entry's miss count
     static void note_direct_miss();
     void register_hle(uint32_t address, HleHandler handler);
+    // macyoshi-swhdcpu: the loaded image (import slots, memory) for the SWHD tier's start checks.
+    const ExecutionImage& image() const { return image_; }
+    bool has_hle(uint32_t address) const { return hle_handlers_.contains(address); }
     // pmstall NWIIU_HOT_IMPORT (hot_imports.h): a gate-free fast handler tried before the registered handler on
     // the lean import path; it completes the call (true) or declines without side effects (false).
     void register_fast_hle(uint32_t address, FastHleBinding binding);
@@ -200,6 +203,13 @@ public:
     // place; false = left to the executor (cpu.import_pending says why, 0 =
     // nothing was done).
     bool direct_import(CPUContext& cpu);
+    // macyoshi-swhdcpu (runtime/swhd_cpu.h): the import at cpu.pc as the lean loop / run_slice's import arm run it
+    // (lean path first when NWIIU_LEAN_IMPORT is on, then the gated handler). 0 = no import or no handler at cpu.pc
+    // (nothing done); 1 = returned (cpu.pc = lr, or where a `resume` handler put it); 2 = reschedule (cpu.pc as the
+    // handler left it); 3 = terminal (`stop` set: guest exit or a guest fault in the handler).
+    int swhd_call_import(CPUContext& cpu, uint32_t active_thread, std::optional<ExecutionStop>& stop);
+    // macyoshi-swhdcpu: the interpreter's single step with run_slice's fault handling (3 + stop on a fault).
+    int swhd_step(CPUContext& cpu, std::optional<ExecutionStop>& stop);
 
 private:
     bool lean_import_one(CPUContext& cpu, bool leaf_imports, bool mem_ungated, bool mutex_thin, ImportTls& tls);

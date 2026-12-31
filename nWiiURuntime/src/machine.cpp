@@ -2,6 +2,7 @@
 #include "runtime/savestate.h"
 #include "runtime/code_patch.h"
 #include "runtime/frame_timeline.h"
+#include "runtime/swhd_cpu.h"
 #include "runtime/machine.h"
 #include "runtime/os_context_publish.h"
 #include "runtime/companion_blocks.h"
@@ -424,6 +425,7 @@ void Machine::finish_thread(Thread& target) {
     target.detached_at_exit =
         (image_.memory.read8(target.address + abi::kOsThreadAttrOffset, 0) & 8u) != 0;
     target.state = ThreadState::moribund;
+    swhd::thread_finished(target.address);  // macyoshi-swhdcpu: its fiber ends with it
     target.sleeping = false;
     target.wait_object = 0;
     sched_pinned_changed(target);  // nxmpexit
