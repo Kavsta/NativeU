@@ -382,6 +382,8 @@ struct Gx2State {
     // GX2SetGeometryUniformBlock's blocks. Not in state_io (as the samplers
     // above): the game binds them again before its next GS draw.
     uint32_t geometry_shader_address{};
+    // 1 = bound from a raw PM4 shader list (pm4::synth_geometry): GS mode without GX2SetShaderModeEx (Yoshi).
+    uint32_t geometry_pm4{};
     std::array<Gx2UniformBlockState, 16> geometry_uniform_blocks{};
     Gx2InvalidateState last_invalidate;
     // Ring of the most recent GX2Invalidate calls (mode != 0), `invalidate_seq`

@@ -45,7 +45,7 @@ inline uint32_t diff_groups(const Gx2State& a, const Gx2State& b) {
         m |= kPsBlk;
     }
     if (a.vertex_shader_address != b.vertex_shader_address ||
-        a.geometry_shader_address != b.geometry_shader_address ||
+        a.geometry_shader_address != b.geometry_shader_address || a.geometry_pm4 != b.geometry_pm4 ||
         a.pixel_shader_address != b.pixel_shader_address ||
         a.fetch_shader_address != b.fetch_shader_address) {
         m |= kShader;

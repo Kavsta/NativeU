@@ -23,7 +23,7 @@
 // Every Gx2State member is in exactly one group (draw_delta_test checks the lists against gx2_state_regions.h).
 #define NWII_DD_SHADERS(X)                                                                                           \
     X(vertex_shader_address) X(pixel_shader_address) X(fetch_shader_address) X(compute_shader_address) X(shader_mode)  \
-    X(geometry_shader_address)
+    X(geometry_shader_address) X(geometry_pm4)
 #define NWII_DD_VTEX(X) X(vertex_texture_addresses)
 #define NWII_DD_PTEX(X) X(pixel_texture_addresses)
 #define NWII_DD_TEXCOPY(X) X(vertex_bindings) X(pixel_bindings)

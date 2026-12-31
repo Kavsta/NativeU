@@ -50,6 +50,8 @@ inline int mode() {
     return m;
 }
 inline bool enabled() { return mode() != 0; }
+// GX2SetGeometryShader r4 marker of a bind issued by the PM4 shader-list path (gx2_runtime.cpp).
+inline constexpr uint32_t kPm4BindMarker = 0x47534D34u;  // 'GSM4'
 // Probe counters (word on only): HLE setter calls, read by the renderer's GS-EMU probe line.
 inline std::atomic<uint64_t> g_set_shader_calls{0};
 inline std::atomic<uint64_t> g_set_block_calls{0};

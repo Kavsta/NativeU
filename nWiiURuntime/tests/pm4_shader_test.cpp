@@ -351,6 +351,41 @@ void S11_edge_cases() {
 
 }  // namespace
 
+// macyoshi-gs: GS-mode lists. The ES block becomes a GX2VertexShader, the GS block + copy shader (VS block) +
+// GS control registers a GX2GeometryShader in Cemu's regs[19] order.
+void S12_geometry_mode_words() {
+    Words dl;
+    set_regs(dl, 0x220, {0x00000900, 0x11, 0x100000, 0x100000, 0x7});         // ES: addr, size, .., RESOURCES_ES
+    set_regs(dl, 0xE0, {0x100, 0x201});                                        // 2 semantics
+    set_regs(dl, 0x21B, {0x00000A00, 0x22, 0x100000, 0x100000, 0x5});          // GS: addr, size, .., RESOURCES_GS
+    set_regs(dl, 0x216, {0x00000B00, 0x33, 0x100000, 0x100000, 0x3});          // copy shader in the VS block
+    set_regs(dl, 0x29B, {0x2});
+    set_regs(dl, 0x290, {0x3});
+    set_regs(dl, 0x232, {0x1C});
+    set_regs(dl, 0x22B, {0x8000u | 0xE0});
+    set_regs(dl, 0x207, {0x77});
+    set_regs(dl, 0x1B1, {0x6});
+    set_regs(dl, 0x185, {0xC0, 0xC1, 0xC2});
+    set_regs(dl, 0x2C8, {0x0});
+    const auto d = decode_list(dl);
+    const auto es = synth_es(d);
+    check(es.has_value() && es->words.size() == 0x134 / 4, "S12 ES object is a GX2VertexShader");
+    check(es->words[0] == 0x7 && es->words[0x40 / 4] == 2 && es->words[0x44 / 4] == 0x100 &&
+              es->words[0x48 / 4] == 0x201, "S12 ES resources + semantics");
+    check(es->program_size() == (0x11u << 3) && es->program_address() == (0x900u << 8), "S12 ES program");
+    const auto gs = synth_geometry(d);
+    check(gs.has_value() && gs->words.size() == 0xC0 / 4, "S12 GS object is 0xC0 bytes");
+    const auto& w = gs->words;
+    check(w[0] == 0x5 && w[1] == 0x2 && w[2] == 0x3 && w[3] == 0x77 && w[4] == 0x3 && w[5] == 0x1C && w[6] == 0x6,
+          "S12 GS regs 0-6");
+    check(w[7] == 3 && w[8] == 0xC0 && w[10] == 0xC2 && w[18] == 0, "S12 GS out ids + streamout enable");
+    check(gs->program_size() == (0x22u << 3) && gs->program_address() == (0xA00u << 8), "S12 GS program");
+    check(w[0x54 / 4] == (0x33u << 3) && w[0x58 / 4] == (0xB00u << 8), "S12 copy shader size + address");
+    check(w[0x88 / 4] == 0xE0, "S12 GSVS ring itemsize (15 bits)");
+    check(!synth_geometry(decode_list(vs_list())).has_value(), "S12 a plain VS list has no GS");
+    check(!synth_es(decode_list(vs_list())).has_value(), "S12 a plain VS list has no ES");
+}
+
 int main() {
     S1_vertex_words();
     S2_pixel_words();
@@ -358,6 +393,7 @@ int main() {
     S4_filler_and_type0();
     S5_truncated_packet();
     S6_run_stops_at_gap();
+    S12_geometry_mode_words();
     S7_uniform_blocks();
     S8_golden_against_the_old_logic();
     S9_blend_regs();

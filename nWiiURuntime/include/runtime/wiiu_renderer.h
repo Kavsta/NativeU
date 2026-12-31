@@ -12486,8 +12486,9 @@ private:
                          static_cast<unsigned long long>(gsemu::g_set_block_calls.load()),
                          state.geometry_shader_address, state.shader_mode.valid ? 1 : 0, state.shader_mode.args[0]);
         }
-        if (gsemu::enabled() && state.geometry_shader_address != 0 && state.shader_mode.valid &&
-            state.shader_mode.args[0] == gsemu::kShaderModeGeometry) {
+        if (gsemu::enabled() && state.geometry_shader_address != 0 &&
+            (state.geometry_pm4 != 0 ||
+             (state.shader_mode.valid && state.shader_mode.args[0] == gsemu::kShaderModeGeometry))) {
             // macyoshi-gs NWIIU_GS_EMU: a GS draw (gs_draw). Not handled = the old path (the ES as the VS).
             if (gs_draw(state, output.texture)) {
                 so_gpu_draw_ = false;

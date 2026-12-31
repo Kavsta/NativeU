@@ -110,6 +110,56 @@ std::optional<ShaderObject> synth_vertex(const DecodedList& l) {
     return o;
 }
 
+std::optional<ShaderObject> synth_es(const DecodedList& l) {
+    if (!l.has(0x220)) {
+        return std::nullopt;
+    }
+    ShaderObject o;
+    o.words.assign(0x134 / 4, 0);
+    auto& w = o.words;
+    w[0] = l.reg(0x224);  // SQ_PGM_RESOURCES_ES (GX2VertexShader regs[0])
+    const uint32_t n_sem = l.run(0xE0, 32);
+    w[0x40 / 4] = n_sem;
+    for (uint32_t i = 0; i < n_sem; ++i) {
+        w[0x44 / 4 + i] = l.reg(0xE0 + i);
+    }
+    o.size_word = 0xD0 / 4;
+    o.ptr_word = 0xD4 / 4;
+    w[o.size_word] = l.reg(0x221) << 3;
+    w[o.ptr_word] = l.reg(0x220) << 8;
+    return o;
+}
+
+std::optional<ShaderObject> synth_geometry(const DecodedList& l) {
+    if (!l.has(0x21B) || !l.has(0x216)) {
+        return std::nullopt;
+    }
+    ShaderObject o;
+    o.words.assign(0xC0 / 4, 0);  // gsemu::kGsObjectSize
+    auto& w = o.words;
+    w[0] = l.reg(0x21F);
+    w[1] = l.reg(0x29B);
+    w[2] = l.reg(0x290);
+    w[3] = l.reg(0x207);
+    w[4] = l.reg(0x21A);
+    w[5] = l.reg(0x232);
+    w[6] = l.reg(0x1B1);
+    const uint32_t n_out = l.run(0x185, 10);
+    w[7] = n_out;
+    for (uint32_t i = 0; i < n_out; ++i) {
+        w[8 + i] = l.reg(0x185 + i);
+    }
+    w[18] = l.reg(0x2C8);
+    w[0x54 / 4] = l.reg(0x217) << 3;  // copy shader size / address (left in guest memory)
+    w[0x58 / 4] = l.reg(0x216) << 8;
+    w[0x88 / 4] = l.reg(0x22B) & 0x7FFF;
+    o.size_word = 0x4C / 4;
+    o.ptr_word = 0x50 / 4;
+    w[o.size_word] = l.reg(0x21C) << 3;
+    w[o.ptr_word] = l.reg(0x21B) << 8;
+    return o;
+}
+
 std::optional<ShaderObject> synth_pixel(const DecodedList& l) {
     if (!l.has(0x210)) {
         return std::nullopt;
