@@ -42,10 +42,15 @@ static FILE *log_file;
 void nx_wii_log(const char *format, ...) {
   va_list list;
   va_start(list, format);
-  vfprintf(stderr, format, list);
+  nx_wii_log_put(stderr, 1, format, list);
   va_end(list);
-  fputc('\n', stderr);
-  fflush(stderr);
+}
+
+void nx_wii_log_soon(const char *format, ...) {
+  va_list list;
+  va_start(list, format);
+  nx_wii_log_put(stderr, 0, format, list);
+  va_end(list);
 }
 
 
@@ -70,6 +75,7 @@ static void *flush_log(void *unused) {
     }
     svcSleepThread(1000000000ll);
     uint64_t start = nx_census_start();
+    gx_recipes_write_waiting();  // WII_RECOMP_RECIPES_LATER=1: the new shader recipes, here instead of at the draw.
     fflush(stderr);
     if (log_file) fsync(fileno(log_file));
     nx_census_add(NX_CENSUS_LOG, start, 0);
@@ -113,6 +119,8 @@ static void load_next(void) {
 __attribute__((weak)) void wii_swhd_ticker_start(void);
 // CMake's env_preset.c when NX_WII_ENV_PRESET is given (nx_wii.h).
 __attribute__((weak)) const char *nx_wii_env_preset = 0;
+
+static void write_recipes_waiting(void) { gx_recipes_write_waiting(); }
 
 static void harvest_recipe(const void *header, size_t header_bytes, const void *record, size_t record_bytes) {
   static int failed;
@@ -184,6 +192,10 @@ int main(int count, char **arguments) {
   // Each new shader recipe also goes to the run folder as text the agent fetches (kirbyplay1230): a session's
   // recipes outlive the fresh home the next run clears.
   if (launch.remote_home) gx_recipe_harvest_hook = harvest_recipe;
+  // kirbyhitch-1231: the log writer below writes them each second, and the exit before its records.
+  gx_recipes_later_pump = 1;
+  nx_remote_before_end = write_recipes_waiting;
+  if (gx_recipes_later_on()) nx_wii_log("shader recipes: new ones written by the log writer, not at the draw (WII_RECOMP_RECIPES_LATER=1)");
   if (!nx_remote_fresh_home()) return 1;
   set_defaults();
   {

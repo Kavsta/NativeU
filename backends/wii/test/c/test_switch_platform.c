@@ -395,6 +395,48 @@ static void thread_lines(void) {
 
 
 // kirbyplay1230: the picture chord and the recipe harvest files.
+// kirbyhitch-1231: nx_wii_log_put leaves a line in the stream's buffer unless asked to flush (nx_wii_log_soon
+// vs nx_wii_log): the file holds nothing until the flushing line, then both, in order, each with its line end.
+static int put(FILE *stream, int flush, const char *format, ...) {
+  va_list list;
+  va_start(list, format);
+  int result = nx_wii_log_put(stream, flush, format, list);
+  va_end(list);
+  return result;
+}
+
+static long on_disk(FILE *stream) {
+  struct stat info;
+  return fstat(fileno(stream), &info) ? -1 : (long)info.st_size;
+}
+
+static void log_soon(const char *folder) {
+  char path[1024], text[64];
+  snprintf(path, sizeof path, "%s/log_soon.txt", folder);
+  FILE *stream = fopen(path, "w+");
+  CHECK(stream != 0);
+  if (!stream) return;
+  static char buffer[4096];
+  setvbuf(stream, buffer, _IOFBF, sizeof buffer);
+  CHECK(put(stream, 0, "present %d: %s", 5, "stats") == 0);
+  CHECK(on_disk(stream) == 0);  // Buffered only: no write on this thread.
+  CHECK(put(stream, 0, "[prof] %.1f", 2.5) == 0);
+  CHECK(on_disk(stream) == 0);
+  CHECK(put(stream, 1, "slow %u", 7u) == 0);
+  CHECK(on_disk(stream) == (long)strlen("present 5: stats\n[prof] 2.5\nslow 7\n"));
+  rewind(stream);
+  size_t n = fread(text, 1, sizeof text - 1, stream);
+  text[n] = 0;
+  CHECK(!strcmp(text, "present 5: stats\n[prof] 2.5\nslow 7\n"));
+  fclose(stream);
+  FILE *read_only = fopen(path, "r");  // A stream that can't be written: the error comes back.
+  CHECK(read_only != 0);
+  if (read_only) {
+    CHECK(put(read_only, 1, "x %d", 1) == -1);
+    fclose(read_only);
+  }
+}
+
 static void shot_chord_and_harvest(const char *folder) {
   enum { MINUS = 1 << 9, DOWN = 1 << 15, A = 1 };
   int held = 0;
@@ -474,6 +516,7 @@ int main(int count, char **arguments) {
   dirnames();
   window();
   shot_chord_and_harvest(count > 1 ? arguments[1] : ".");
+  log_soon(count > 1 ? arguments[1] : ".");
   if (!failures) printf("switch platform: all passed\n");
   return failures != 0;
 }

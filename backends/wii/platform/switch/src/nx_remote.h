@@ -167,6 +167,9 @@ int nx_remote_active(void);
 // Ends the run (any thread). In remote mode on the fresh way it never returns; else it returns
 // when the old way out (the caller's) should be taken.
 void nx_remote_leave(NxEnd end, int code, const char *detail);
+// Called by every exit after its records on a timed, asked or game end (not a crash, abort or hang, where a
+// stuck thread may hold its locks): what still waits to be written (main: the shader recipes kept for later).
+extern void (*nx_remote_before_end)(void);
 uint64_t nx_remote_buttons(uint64_t held);      // nx_pads.c, each poll: the exit chord; -> nx_exit_hidden
 void nx_remote_thread_named(const char *name);  // nx_census_thread: the game's thread is remembered
 double nx_remote_gpu_hang_s(void);              // gx_deko.c's fence waits (0: for ever)

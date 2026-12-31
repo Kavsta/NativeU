@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 // Switch: what the Horizon platform files share.
 #pragma once
+#include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 
 // The folder on the SD card that holds everything (env.txt, disc/, saves, logs).
 // The build may move it (CMake NX_WII_ROOT), e.g. under sdmc:/switch/nxremote/ for hardware test kits.
@@ -11,11 +13,20 @@
 #endif
 
 void nx_wii_log(const char *format, ...) __attribute__((format(printf, 1, 2)));
+// The same line, left in stdio's buffer for the log writer (nx_wii_main.c), which pushes it out within a
+// second. For lines a busy thread prints over and over (the 5 s statistics at present, route steps in
+// the pads): nx_wii_log writes to the SD card on the caller's thread, and four such writes at a present
+// cost the picture 50-60 ms on hardware (kirbyhitch-1231). With NX_WII_LOG_LINES=1 (line buffered) it is
+// written at once like nx_wii_log. The writer's own push holds stdio's lock while it writes, so a line printed
+// in that moment still waits for it.
+void nx_wii_log_soon(const char *format, ...) __attribute__((format(printf, 1, 2)));
 // The screen the backend draws into, made once (src/gx_nx.c), and whether the HOME menu asked to close.
 int nx_wii_should_close(void);
 void nx_wii_request_close(void);
 
 // nx_portable.c, tested on the host:
+// One log line into `stream`, then a line end; written out at once only with `flush`. 0, or -1 on an error.
+int nx_wii_log_put(FILE *stream, int flush, const char *format, va_list list);
 typedef struct { const char *overlay, *remote_home; } NxWiiLaunch;
 int nx_wii_launch_words(int count, char **words, NxWiiLaunch *launch);
 int nx_wii_run_folder(char *out, size_t size, const char *runs, const char *name, long long unix_time);

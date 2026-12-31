@@ -184,6 +184,11 @@ void gx_shader_prepare(const GxRecipe *recipes, unsigned count);
 // each pipeline it builds; once the backend has started, everything kept is built.
 void gx_recipe_note(GxShader shader, const GxRenderState *state);
 void gx_recipes_start(void);
+// WII_RECOMP_RECIPES_LATER=1 with a platform thread that sets gx_recipes_later_pump and calls
+// gx_recipes_write_waiting (gx_recipes.c): new recipes are written by that thread, not at the draw.
+extern int gx_recipes_later_pump;
+int gx_recipes_later_on(void);
+unsigned gx_recipes_write_waiting(void);
 // Called with each recipe new to shaders.bin, and the file's header, as it is written (null: nothing). The
 // Switch sets it in nxremote runs so the agent can fetch what a session drew (nx_wii_recipe_harvest).
 extern void (*gx_recipe_harvest_hook)(const void *header, size_t header_bytes, const void *record, size_t record_bytes);
