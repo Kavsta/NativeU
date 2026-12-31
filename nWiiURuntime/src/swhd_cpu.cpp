@@ -440,6 +440,8 @@ int g_decided = -1;
 
 bool linked() { return st().module != nullptr; }
 
+bool active() { return g_decided == 1; }
+
 bool on(Executor& executor, GuestMemory& memory) {
     State& s = st();
     if (s.forced >= 0) {
@@ -475,7 +477,11 @@ bool on(Executor& executor, GuestMemory& memory) {
     if (!linked()) why = "no SWHD module (NWIIU_SWHD_LIB / swhd-game.dylib next to the exe; tools/swhd_lib.sh)";
     else if (st().module->mem_base == nullptr) why = "module without a memory base slot";
     else if (word("NWIIU_HOST_THREADS", false)) why = "NWIIU_HOST_THREADS is on (cooperative scheduler only)";
-    else if (savestate::enabled()) why = "save states are on (NWIIU_STATE*): a fiber's host stack is not saved";
+    // A state LOADS at boot, before any guest code (savestate.cpp at_run_boundary; a later load relaunches the
+    // process), so loading is fine. A SAVE would write the contexts of preempted fibers, which are not complete
+    // (registers live in C locals): saves are refused while the tier runs (savestate::request_save checks).
+    else if (std::getenv("NWIIU_STATE_SAVE_AT") != nullptr)
+        why = "NWIIU_STATE_SAVE_AT is set (a fiber's registers are not in the saved context)";
     else if ((base = memory.checked_span(0x02000000u, 4, 0, MemoryAccess::read)) == nullptr)
         why = "no guest arena (NWIIU_GMEM_FAST)";
     if (why != nullptr) {
