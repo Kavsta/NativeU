@@ -50,3 +50,8 @@ NWIIU_CAFE_LIBS = "code"
 NWIIU_COREINIT_VMEM = "1"
 # Unity polls OSGetSystemMessageQueue at boot (i3 stopped there; i4 "invalid message queue").
 NWIIU_SYSTEM_QUEUE = "1"
+# Level 1 is guest-CPU bound on one host thread (Unity main thread ~33 ms/frame on Cafe core 1, the Unity
+# render/GX2 thread 7.5 ms on core 0, core 2 5 ms; box8 profile asa-mac2-1231). Parallel Cafe cores (the
+# validated live-render-thread combination): box8 A-B-A level 1 swaps 6300-7100: 22.31 -> 26.38 -> 22.17 fps
+# (frame 44.8 -> 36.7 ms), 0 live shader stalls, same picture. `NWIIU_GUEST_CORES=1` = the cooperative scheduler.
+NWIIU_GUEST_CORES = "3"
