@@ -413,6 +413,20 @@ struct World {
             if (++job->i < tasks_per_sync) start_task(caller, job);
         });
     }
+    // asa-gcctx (os_context_publish.h): after run() no thread runs; each live rendezvous thread's guest OSContext holds
+    // its stack pointer and non-volatile registers (r26 = its pass counter), also when it last stopped at a hand-off.
+    void check_os_context() {
+        auto& m = *machine;
+        std::vector<uint32_t> ts = {abi::kDefaultThreadCore0, abi::kDefaultThreadCore2};
+        if (shape.three) ts.push_back(m.main_thread_address());
+        for (const uint32_t t : ts) {
+            if (image.memory.read8(t + abi::kOsThreadStateOffset, 0) == abi::kThreadMoribund) continue;
+            const auto& ctx = m.context(t);
+            for (const uint32_t g : {1u, 22u, 23u, 24u, 25u, 26u, 28u})
+                test::require(image.memory.read32(t + abi::kOsContextGprOffset + g * 4, 0) == ctx.gpr[g],
+                              "OSContext of a stopped rendezvous thread = its registers (r" + std::to_string(g) + ")");
+        }
+    }
     StopCategory run(uint64_t budget, uint64_t quantum = 1000) {
         auto& c = si::counters();
         const uint64_t h0 = c.rdv_handoff.load(), rs0 = c.rdv_resume.load(), rf0 = c.rdv_refused.load(),
@@ -428,6 +442,7 @@ struct World {
         r.direct += c.direct.load() - d0;
         r.rdv_inlined += c.inlined[si::kRendezvous].load() - ri0;
         r.spin_ok += c.spin_ok.load() - so0;
+        check_os_context();
         return stop.category;
     }
 };
