@@ -11,6 +11,7 @@
 #include "runtime/gx2_runtime.h"
 #include "runtime/pad_latch.h"
 #include "runtime/pad_popup.h"
+#include "runtime/padkit/padkit.h"
 #include "runtime/stick_dpad.h"
 #include "runtime/vpad_input.h"
 #include "runtime/ax_offload.h"
@@ -182,6 +183,37 @@ public:
     float pad_popup_progress() const { return pad_popup_progress_.load(std::memory_order_relaxed); }
     // The word's button name ("X"), nullptr when off.
     const char* pad_popup_button() const;
+    // input-lib2 NWIIU_PAD_POINTER=<auto|on|nogyro|off>[,key=value]... (padkit/pointer.h; needs NWIIU_PAD_POPUP):
+    // while the panel is popped up, a cursor on it (right stick, D-pad, the controller's gyro on a big screen, the
+    // mouse); A = a touch where it is (hold = drag), B = back. NWIIU_PAD_HOTSPOTS, NWIIU_PAD_TOUCH_MARK (dot + the
+    // "PAD-TOUCH" log line). Off (unset): VPADRead is exactly the pop-up word's.
+    bool pad_pointer_enabled() const;
+    // The renderer's side (render thread, every frame): the panel is popped up now; the window fills its display.
+    void set_pad_panel_state(bool popped, bool fullscreen) {
+        pad_popped_.store(popped, std::memory_order_release);
+        pad_fullscreen_.store(fullscreen, std::memory_order_relaxed);
+    }
+    // The controller's gyro as the pointer takes it (padkit::pointer::sdl_turn: turns/s, right / down); live = the
+    // controller has a gyro and reported it this frame. Render thread.
+    void set_pointer_gyro(float yaw, float pitch, bool live) {
+        pointer_gyro_yaw_.store(yaw, std::memory_order_relaxed);
+        pointer_gyro_pitch_.store(pitch, std::memory_order_relaxed);
+        pointer_gyro_live_.store(live, std::memory_order_release);
+    }
+    // What the renderer draws over the popped panel: the cursor and the dot where the guest got its last touch.
+    struct PadPointerView { bool cursor = false; float u = 0.5f, v = 0.5f, mark_alpha = 0, mark_u = 0, mark_v = 0; };
+    PadPointerView pad_pointer_view() const;
+    // One VPADRead's pop-up + pointer (one lock: several guest cores read). In: the buttons after the host pad and the
+    // script, the right stick, the touch the glue has (raw VPAD values). Out: the buttons, the stick taken or not,
+    // the touch the guest gets. now_ns 0 = steady clock now; tests pass their own times.
+    struct PadPointerIo {
+        uint32_t buttons = 0;
+        float rx = 0, ry = 0;
+        uint16_t touch_x = 0, touch_y = 0;
+        bool touch_down = false;
+        bool panel = true;       // a GamePad picture that can pop up (false: Pro Controller only)
+    };
+    void apply_pad_pointer(PadPointerIo& io, uint64_t now_ns);
     // nu-pad: stick -> hold bits for one VPADRead (VPAD_STICK_{L,R}_EMULATION_*
     // always; the d-pad bits when NWIIU_STICK_DPAD names the GamePad).
     uint32_t stick_hold_bits(float lx, float ly, float rx, float ry);
@@ -325,7 +357,14 @@ private:
     FrameLatch frame_latch_;                   // nxlatch: NWIIU_PAD_LATCH_FRAMES (guest thread)
     PressStretch press_stretch_;               // nxinput: NWIIU_PAD_MIN_READS (guest thread)
     std::mutex pad_popup_mutex_;               // asa-look: VPADRead may run on several guest cores
-    padpopup::Hold pad_popup_hold_;
+    padkit::Session pad_session_;              // input-lib2: the pop-up's hold (+ pointer) under pad_popup_mutex_
+    std::atomic<bool> pad_popped_{false}, pad_fullscreen_{false};
+    std::atomic<float> pointer_gyro_yaw_{0.0f}, pointer_gyro_pitch_{0.0f};
+    std::atomic<bool> pointer_gyro_live_{false};
+    std::atomic<bool> pad_view_cursor_{false};
+    bool pad_cursor_was_down_{false};          // (under pad_popup_mutex_) the cursor's click was the guest's touch
+    uint16_t pad_cursor_x_{}, pad_cursor_y_{};  // ... at these raw values
+    std::atomic<float> pad_view_[5] = {0.5f, 0.5f, 0.0f, 0.0f, 0.0f};  // cursor u, v; dot alpha, u, v
     std::atomic<uint64_t> pad_popup_toggles_{0};
     std::atomic<float> pad_popup_progress_{0.0f};
     stick_dpad::Pair stick_state_;

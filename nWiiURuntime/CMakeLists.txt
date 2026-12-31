@@ -1393,6 +1393,9 @@ if(TARGET SDL3::SDL3)
     target_include_directories(sdl_input_e2e_test PRIVATE ../nWiiUAnalyzer/tests)
     add_test(NAME sdl_input_e2e_test COMMAND sdl_input_e2e_test)
     set_tests_properties(sdl_input_e2e_test PROPERTIES SKIP_RETURN_CODE 77)
+    # input-lib2: the same cases with NWIIU_PAD_POINTER=on (the pointer's VPADRead path) + the pointer case
+    add_test(NAME sdl_input_e2e_pointer COMMAND sdl_input_e2e_test)
+    set_tests_properties(sdl_input_e2e_pointer PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "NWIIU_E2E_POINTER=1")
 
     # nu-pad: stick emulation bits through VPADRead, SDL virtual pad -> pad thread -> guest
     add_executable(pad_stick_e2e_test tests/pad_stick_e2e_test.cpp)

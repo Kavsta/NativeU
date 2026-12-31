@@ -418,6 +418,27 @@ inline void to_vpad_raw(float u, float v, uint16_t& x, uint16_t& y) {
     x = uint16_t(std::lround(clamp01(u) * 4095.0f));
     y = uint16_t(std::lround((1.0f - clamp01(v)) * 4094.0f + 1.0f));
 }
+// ... and back (the glue's raw touch -> the panel's 0..1 position); exact for every value to_vpad_raw makes.
+inline void from_vpad_raw(uint16_t x, uint16_t y, float& u, float& v) {
+    u = clamp01(float(x) / 4095.0f);
+    v = clamp01(1.0f - (float(y) - 1.0f) / 4094.0f);
+}
+
+// (input-lib2) each platform's gyro sensor -> the pointer's turn rates (turns/s; yaw > 0 = nose right, pitch > 0 =
+// nose down), for a controller held level with its face up and its far end pointing at the screen. One place for the
+// signs so both glues and their tests agree; a sensor that reads the other way is a per-title "invert=" word, not a
+// glue change. (Signs from the sensors' documented frames; a USER HW try confirms them.)
+//  - libnx HidSixAxisSensorState.angular_velocity: rotations/s about x (right), y (far end), z (up); right-handed:
+//    a positive z turn swings the nose left, a positive x turn lifts the far end.
+inline void hos_turn(float x, float /*y*/, float z, float& yaw, float& pitch) {
+    yaw = sane(-z, 64.0f), pitch = sane(-x, 64.0f);
+}
+//  - SDL_SENSOR_GYRO (SDL3 gamepad): rad/s about x (right), y (up), z (toward the player); right-handed: a positive y
+//    turn swings the nose (-z) left, a positive x turn lifts it.
+inline void sdl_turn(float x, float y, float /*z*/, float& yaw, float& pitch) {
+    constexpr float kTurn = 6.28318530718f;  // rad per turn
+    yaw = sane(-y / kTurn, 64.0f), pitch = sane(-x / kTurn, 64.0f);
+}
 
 struct Touch {
     bool down = false;

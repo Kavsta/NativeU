@@ -6,6 +6,7 @@
 #include "runtime/mac_menu_controls.h"
 #include "runtime/mac_players.h"
 #include "runtime/pad_poller.h"
+#include "runtime/padkit/pointer.h"
 #include "runtime/sdl_controller.h"
 
 #include <array>
@@ -225,6 +226,26 @@ public:
         std::lock_guard lock(mu_);
         if (bindings_.source == InputSource::gamepad || bindings_.source == InputSource::dsu) return {};
         return bindings_.name(InputBindings::gamepad_panel, true);
+    }
+
+    // input-lib2: the controller's gyro for the pop-up's pointer (padkit::pointer::sdl_turn: turns/s, right / down).
+    // The sensor is switched on the first time it is wanted (the panel popped up with the pointer word) and only on
+    // a pad that has one. false = no live gyro (none, not wanted, or no sample).
+    bool pointer_gyro(bool want, float& yaw, float& pitch) {
+#ifdef NWIIU_PLATFORM_SWITCH
+        (void)want, (void)yaw, (void)pitch;
+        return false;  // (the NX SDL layer has no gamepad sensors; the Switch glue reads libnx itself)
+#else
+        std::lock_guard lock(mu_);
+        SDL_Gamepad* pad = controller_.gamepad();
+        if (!want || pad == nullptr || !SDL_GamepadHasSensor(pad, SDL_SENSOR_GYRO)) return false;
+        if (!SDL_GamepadSensorEnabled(pad, SDL_SENSOR_GYRO) && !SDL_SetGamepadSensorEnabled(pad, SDL_SENSOR_GYRO, true))
+            return false;
+        float rate[3] = {};
+        if (!SDL_GetGamepadSensorData(pad, SDL_SENSOR_GYRO, rate, 3)) return false;
+        padkit::pointer::sdl_turn(rate[0], rate[1], rate[2], yaw, pitch);
+        return true;
+#endif
     }
 
     VpadInput read(const MacMenuControls& menu) {

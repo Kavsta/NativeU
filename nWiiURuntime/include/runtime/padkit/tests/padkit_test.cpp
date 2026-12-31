@@ -1837,10 +1837,91 @@ static int fuzz_hold() {
     return 0;
 }
 
+// (input-lib2) the gyro axis signs of both platforms' sensors, the raw touch round trip, and the end to end walk the
+// glues run: a sensor turn -> the platform's mapping -> Session -> where the cursor goes and where the click lands.
+static int test_axes() {
+    float yaw = 9, pitch = 9;
+    // libnx: rotations/s about x (right), y (far end), z (up)
+    pointer::hos_turn(0, 0, 0.25f, yaw, pitch);
+    CHECK(yaw == -0.25f && pitch == 0);                  // + z = nose left
+    pointer::hos_turn(0, 0, -0.25f, yaw, pitch);
+    CHECK(yaw == 0.25f && pitch == 0);                   // - z = nose right
+    pointer::hos_turn(0.1f, 0, 0, yaw, pitch);
+    CHECK(yaw == 0 && pitch == -0.1f);                   // + x = far end up
+    pointer::hos_turn(-0.1f, 0, 0, yaw, pitch);
+    CHECK(pitch == 0.1f);                                // - x = far end down
+    pointer::hos_turn(0, 5.0f, 0, yaw, pitch);
+    CHECK(yaw == 0 && pitch == 0);                       // a roll moves nothing
+    pointer::hos_turn(NAN, 0, INFINITY, yaw, pitch);
+    CHECK(yaw == 0 && pitch == 0);
+    pointer::hos_turn(-1e9f, 0, 1e9f, yaw, pitch);
+    CHECK(yaw == -64.0f && pitch == 64.0f);
+    // SDL: rad/s about x (right), y (up), z (toward the player)
+    const float pi = 3.14159265359f;
+    pointer::sdl_turn(0, pi, 0, yaw, pitch);
+    CHECK(std::fabs(yaw + 0.5f) < 1e-6f && pitch == 0);  // + y = nose left, half a turn a second
+    pointer::sdl_turn(0, -pi, 0, yaw, pitch);
+    CHECK(std::fabs(yaw - 0.5f) < 1e-6f);                // - y = nose right
+    pointer::sdl_turn(-2 * pi, 0, 0, yaw, pitch);
+    CHECK(yaw == 0 && std::fabs(pitch - 1.0f) < 1e-6f);  // - x = nose down
+    pointer::sdl_turn(2 * pi, 0, 0, yaw, pitch);
+    CHECK(std::fabs(pitch + 1.0f) < 1e-6f);              // + x = nose up
+    pointer::sdl_turn(0, 0, 7.0f, yaw, pitch);
+    CHECK(yaw == 0 && pitch == 0);                       // a roll moves nothing
+    pointer::sdl_turn(NAN, -INFINITY, 0, yaw, pitch);
+    CHECK(yaw == 0 && pitch == 0);
+    // raw touch: every raw value the glue can write comes back unchanged
+    for (int r = 0; r <= 4095; ++r) {
+        float u = -1, v = -1;
+        uint16_t x = 0, y = 0;
+        pointer::from_vpad_raw(uint16_t(r), uint16_t(r < 1 ? 1 : r), u, v);
+        CHECKV(u >= 0 && u <= 1 && v >= 0 && v <= 1);
+        pointer::to_vpad_raw(u, v, x, y);
+        CHECKV(x == r && y == (r < 1 ? 1 : r));
+    }
+    {
+        float u = -1, v = -1;
+        pointer::from_vpad_raw(0, 0, u, v);  // (y 0 is below the bottom row: the bottom edge)
+        CHECK(u == 0 && v == 1);
+        pointer::from_vpad_raw(65535, 65535, u, v);
+        CHECK(u == 1 && v == 0);
+    }
+    // end to end, both sensors: a steady turn right-and-down for 0.4 s on a TV (gyro policy auto, docked / fullscreen)
+    // moves the cursor right and down; A then lands there and the guest gets a touch right of and below the middle.
+    for (int platform = 0; platform < 2; ++platform) {
+        for (int dir = 0; dir < 4; ++dir) {
+            const float sx = (dir & 1) ? -1.0f : 1.0f, sy = (dir & 2) ? -1.0f : 1.0f;  // + = right / down
+            Session s;
+            CHECK(parse_words("X:2000", "auto", s.words) == 0);
+            In in = base_in(1000);
+            in.popped = true, in.gyro = true;
+            if (platform == 0) in.host.docked = true;        // Switch on the TV
+            else in.host.mouse = true, in.host.fullscreen = true;  // Mac, fullscreen, size unknown
+            const float turn = 0.1f;  // turns/s
+            if (platform == 0) pointer::hos_turn(-sy * turn, 0, -sx * turn, in.yaw, in.pitch);
+            else pointer::sdl_turn(-sy * turn * 6.28318530718f, -sx * turn * 6.28318530718f, 0, in.yaw, in.pitch);
+            Out o{};
+            for (int i = 0; i < 40; ++i) in.now += 10 * kMs, o = s.poll(in);
+            CHECK(o.cursor && o.gyro_used && o.mode.controller_pointer);
+            CHECK((o.cu - 0.5f) * sx > 0.05f && (o.cv - 0.5f) * sy > 0.05f);
+            in.yaw = in.pitch = 0;
+            for (int i = 0; i < 20; ++i) in.now += 10 * kMs, in.buttons = kA, o = s.poll(in);
+            CHECK(o.touch.down && o.from_cursor && (o.touch.u - 0.5f) * sx > 0.05f && (o.touch.v - 0.5f) * sy > 0.05f);
+            uint16_t gx = 0, gy = 0;
+            pointer::to_vpad_raw(o.touch.u, o.touch.v, gx, gy);
+            CHECK((int(gx) - 2048) * sx > 0 && (int(gy) - 2048) * sy < 0);  // the guest's y grows upwards
+            CHECK(!(o.buttons & kA));
+            in.buttons = 0, in.now += 10 * kMs, o = s.poll(in);
+            CHECK(!o.touch.down);
+        }
+    }
+    return 0;
+}
+
 int main() {
     test_screen();
     test_pointer_words();
-    if (test_hotspots() || test_cursor() || test_mapping() || test_marker() || test_arbiter() || test_players() || test_session() ||
+    if (test_hotspots() || test_cursor() || test_mapping() || test_marker() || test_arbiter() || test_players() || test_session() || test_axes() ||
         fuzz_session() || fuzz_cursor() || fuzz_hold()) {
         std::printf("padkit_test: stopped after %d failures\n", fails);
         return 1;
