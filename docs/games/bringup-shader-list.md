@@ -319,6 +319,15 @@ dir empty for cold runs, Metal compiler cache missed via `NWIIU_METAL_COLD_SALT`
   rebuilds such programs from the player's bytes (base program id + truncation / byte edits, like `.nwvr`) is the open step for a
   zero-compile first launch.
 
+### Programs the engine builds at run time (local source seed)
+
+A record whose program is in no file of the dump cannot be rebuilt by the scan, so a cold cache compiles it
+live. `tools/shader_seed.sh` keeps the translator input of exactly those records as a local seed: `extract`
+takes the keys of a `NWIIU_PREWARM_SKIP_LOG=1` run and their `src/` blobs, `install` (run by the app before
+each start) adds the missing blobs to the cache, so the start-up prewarm builds them behind the card. The
+seed is game-derived: it stays on your own machines and is never committed or shipped. A list change that
+adds such a record needs a new extract.
+
 ## Optional: pre-translate every scanned program (`NWIIU_SHADER_PRETRANSLATE=1`, default off)
 
 After the first-launch scan and the list prewarm, translate each scanned PS variant under cube mask 0 and the masks the shipped list recorded, and write the vertex / fragment MSL entries under
