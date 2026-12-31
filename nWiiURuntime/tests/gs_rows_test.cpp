@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <tuple>
 #include <string>
 #include <vector>
 
@@ -149,18 +150,30 @@ std::vector<uint8_t> make_gfac(const std::vector<std::pair<std::string, std::vec
     return b;
 }
 
-// A bfsha-like blob holding attribute tables: {name -> location} each, as NW4F index groups of 4-byte entries.
-void attrib_table(std::vector<uint8_t>& b, const std::vector<std::pair<std::string, int>>& t, bool ordinal = true) {
-    std::vector<std::pair<std::string, size_t>> e;
-    for (size_t i = 0; i < t.size(); ++i) {
-        const size_t d = alloc(b, 4);
-        b[d] = static_cast<uint8_t>(ordinal ? i : i + 1);
-        b[d + 1] = 0x0A;
-        b[d + 2] = 1;
-        b[d + 3] = static_cast<uint8_t>(static_cast<int8_t>(t[i].second));
-        e.emplace_back(t[i].first, d);
+// An FSHA header whose shading-model dictionary (+0x2C) names models at the given offsets, each with an attribute
+// table (+0x40) of {name -> location}. `ordinal = false` breaks the first model's table (index != entry ordinal).
+void shading_dict(std::vector<uint8_t>& b, const std::vector<std::tuple<std::string, size_t,
+                  std::vector<std::pair<std::string, int>>>>& models, bool ordinal = true) {
+    if (b.size() < 0x40) b.resize(0x40, 0);
+    std::memcpy(b.data(), "FSHA", 4);
+    std::vector<std::pair<std::string, size_t>> dict;
+    bool first = true;
+    for (const auto& [name, at, table] : models) {
+        if (b.size() < at + 0x50) b.resize(at + 0x50, 0);
+        std::vector<std::pair<std::string, size_t>> e;
+        for (size_t i = 0; i < table.size(); ++i) {
+            const size_t d = alloc(b, 4);
+            b[d] = static_cast<uint8_t>(ordinal || !first ? i : i + 1);
+            b[d + 1] = 0x0A;
+            b[d + 2] = 1;
+            b[d + 3] = static_cast<uint8_t>(static_cast<int8_t>(table[i].second));
+            e.emplace_back(table[i].first, d);
+        }
+        rel(b, at + 0x40, group(b, e));
+        dict.emplace_back(name, at);
+        first = false;
     }
-    (void)group(b, e);
+    rel(b, 0x2C, group(b, dict));
 }
 
 // ---------------------------------------------------------------- the GS fixture (as gs_prep_test)
@@ -308,23 +321,37 @@ void models() {
     test::require(gr::fres_members(std::vector<uint8_t>(64, 0)).empty(), "neither");
 }
 
-void locations() {
-    std::vector<uint8_t> b(0x40, 0);
-    attrib_table(b, {{"_p0", 0}, {"_n0", 1}, {"_c1", 15}});
-    attrib_table(b, {{"_p0", 0}, {"_u0", 5}});
-    attrib_table(b, {{"_x0", 9}}, false);  // index != ordinal: not an attribute table
-    size_t conflicts = 0;
-    auto loc = gr::attrib_locations(b, &conflicts);
-    test::require(loc.size() == 4 && loc.at("_p0") == 0 && loc.at("_n0") == 1 && loc.at("_c1") == 15 &&
-                      loc.at("_u0") == 5 && loc.count("_x0") == 0 && conflicts == 0,
-                  "attribute tables merged; a non-ordinal table ignored");
-    attrib_table(b, {{"_n0", 2}});
-    conflicts = 0;
-    loc = gr::attrib_locations(b, &conflicts);
-    test::require(loc.count("_n0") == 0 && conflicts == 1 && loc.at("_p0") == 0, "a name with two locations dropped");
-    std::vector<uint8_t> neg(0x40, 0);
-    attrib_table(neg, {{"_p0", -1}});
-    test::require(gr::attrib_locations(neg).empty(), "a negative location is no table entry");
+void models_and_groups() {
+    std::vector<uint8_t> b;
+    shading_dict(b, {{"Late", 0x300, {{"_p0", 0}, {"_c1", 15}, {"_neg", -1}}}, {"Early", 0x100, {{"_p0", 0}, {"_n0", 1}}}});
+    std::string why;
+    auto m = gr::shading_models(b, &why);
+    test::require(why.empty() && m.size() == 2, "two shading models");
+    test::require(m[0].name == "Early" && m[0].offset == 0x100 && m[1].name == "Late" && m[1].offset == 0x300,
+                  "sorted by data offset");
+    test::require(m[0].locations == std::map<std::string, int32_t>{{"_p0", 0}, {"_n0", 1}} &&
+                      m[1].locations == std::map<std::string, int32_t>{{"_p0", 0}, {"_c1", 15}},
+                  "per-model attribute tables (a negative location skipped)");
+    // groups belong to the model whose data starts at or below their record
+    std::vector<gp::Group> groups(4);
+    groups[0].record = 0x80;    // before every model: no owner
+    groups[1].record = 0x100;
+    groups[2].record = 0x2FC;
+    groups[3].record = 0x5000;
+    gr::assign_groups(m, groups);
+    test::require(m[0].groups == std::vector<size_t>{1, 2} && m[1].groups == std::vector<size_t>{3},
+                  "groups assigned by record offset");
+    gr::assign_groups(m, {});
+    test::require(m[0].groups.empty() && m[1].groups.empty(), "reassignment clears");
+    // a broken table: that model has no locations, the other still reads
+    std::vector<uint8_t> bad;
+    shading_dict(bad, {{"A", 0x100, {{"_p0", 0}}}, {"B", 0x200, {{"_p0", 0}}}}, false);
+    why.clear();
+    m = gr::shading_models(bad, &why);
+    test::require(m.size() == 2 && m[0].locations.empty() && m[1].locations.size() == 1 && !why.empty(),
+                  "a broken attribute table spares the other models");
+    why.clear();
+    test::require(gr::shading_models(std::vector<uint8_t>(64, 0), &why).empty() && !why.empty(), "not an FSHA");
 }
 
 void layouts() {
@@ -397,8 +424,8 @@ void derive_one() {
                       d.row.id == gp::program_id(g.gs_program, g.copy_program, g.gs, g.es_program, regs, inputs, 3),
                   "row = the runtime's id for the fetch program GX2InitFetchShaderEx builds");
     test::require(!(gr::derive(g, layout, 1).row.id == d.row.id), "prim size in the id");
-    test::require(gr::derive(g, std::vector<gr::Stream>{{4, 0, 0, 0x813, 0x00010203, 3}}, 3).error.rfind("ES semantic", 0) == 0,
-                  "a layout without the ES semantic: uncovered");
+    test::require(gr::derive(g, std::vector<gr::Stream>{{4, 0, 0, 0x813, 0x00010203, 3}}, 3).error.rfind("no ES input", 0) == 0,
+                  "a layout the ES takes nothing from: no row");
     test::require(!gr::derive(g, layout, 0).error.empty() && !gr::derive(g, layout, 4).error.empty(), "bad prim");
     test::require(!gr::derive(g, std::vector<gr::Stream>{{0, 0, 0, 0x14, 0, 3}}, 3).error.empty(), "bad format");
     // the derived row is one the start-card prepare matches
@@ -417,53 +444,74 @@ void derive_one() {
     test::require(!refused.error.empty() && unchecked.error.empty(), "build check refuses what gs_draw refuses");
 }
 
-void derive_all() {
+gr::Archive archive(const std::string& name, uint32_t sem, const std::vector<uint8_t>& gs = pad8(gstest::gs_program())) {
     gr::Archive a;
-    a.name = "Arch";
-    a.groups = gp::find_groups(make_bfsha(0));
-    a.locations = kLocs;
-    gr::Archive other;
-    other.name = "Other";
-    other.groups = gp::find_groups(make_bfsha(15));
-    other.locations = kLocs;
+    a.name = name;
+    a.groups = gp::find_groups(make_bfsha(sem, gs));
+    gr::ShadingModel gsm;
+    gsm.name = "GsModel";
+    gsm.offset = 0x100;
+    gsm.locations = kLocs;
+    gr::ShadingModel plain;
+    plain.name = "Plain";
+    plain.offset = 0x10;  // data before the GS records: owns none
+    plain.locations = kLocs;
+    a.models = {plain, gsm};
+    gr::assign_groups(a.models, a.groups);
+    return a;
+}
+
+void derive_all() {
+    const auto a = archive("Arch", 0);
+    test::require(a.groups.size() == 1 && a.models[1].groups.size() == 1 && a.models[0].groups.empty(),
+                  "fixture: the GS model owns the group");
+    const auto other = archive("Other", 15);
     std::vector<gr::Shape> shapes;
-    for (const auto& f : {make_fres("Arch", "YsGsA", kYarnAssign, kYarnAttrs, 1),
-                          make_fres("Arch", "YsGsA", kYarnAssign, kYarnAttrs, 1),        // duplicate shape
-                          make_fres("Arch", "Plain", kYarnAssign, kYarnAttrs, 4),        // not a GS model
-                          make_fres("Nope", "YsGsB", kYarnAssign, kYarnAttrs, 4),        // unknown archive
-                          make_fres("Other", "YsGsC", {{"_p0", "_p0"}}, kYarnAttrs, 4)})  // ES needs 15: uncovered
+    for (const auto& f : {make_fres("Arch", "GsModel", kYarnAssign, kYarnAttrs, 1),
+                          make_fres("Arch", "GsModel", kYarnAssign, kYarnAttrs, 1),         // duplicate shape
+                          make_fres("Arch", "Plain", kYarnAssign, kYarnAttrs, 4),           // model without GS
+                          make_fres("Arch", "Missing", kYarnAssign, kYarnAttrs, 4),         // not in the archive
+                          make_fres("Nope", "GsModel", kYarnAssign, kYarnAttrs, 4),         // unknown archive
+                          make_fres("Other", "GsModel", {{"_p0", "_p0"}}, kYarnAttrs, 4)})  // ES takes 15 only
         for (auto& s : gr::fres_shapes(f)) shapes.push_back(std::move(s));
     gr::Report rep;
-    const auto rows = gr::derive_rows({a, other}, shapes, {"YsGs"}, rep);
-    test::require(rep.shapes == 5 && rep.gs_shapes == 3, "prefix + archive filter");
+    const auto rows = gr::derive_rows({a, other}, shapes, {}, rep);
+    test::require(rep.shapes == 6 && rep.gs_shapes == 3 && rep.no_model == 1, "GS-model filter from the archive");
     test::require(rows.size() == 2 && rep.rows == 2, "direct + converted rows, duplicates folded");
-    test::require(rep.uncovered == 2 && rep.refused == 0 && rep.prim_from_gs == 2 && rep.prim_from_mesh == 0,
-                  "uncovered layout counted; prim from the GS program");
+    test::require(rep.empty == 2 && rep.refused == 0 && rep.prim_from_gs == 2 && rep.prim_from_model == 0 &&
+                      rep.prim_from_mesh == 0,
+                  "layouts the ES takes nothing from counted; prim from the GS program");
     for (const auto& r : rows) test::require(r.prim_verts == 3, "GS reads 3 ring vertices");
-    // the converted row's input is float4 at 0 (semantic 0); the direct one the FVTX float3
     bool conv = false, direct = false;
     for (const auto& r : rows) {
         conv = conv || (r.es_inputs.size() == 1 && r.es_inputs[0].data_format == 35 && r.es_inputs[0].offset == 0);
         direct = direct || (r.es_inputs.size() == 1 && r.es_inputs[0].data_format == 48);
     }
     test::require(conv && direct, "both layouts");
-    // no prefix list = every shape with a model name
-    gr::Report all;
-    (void)gr::derive_rows({a, other}, shapes, {}, all);
-    test::require(all.gs_shapes == 4, "empty prefixes: every known archive's shapes");
-    // rows round-trip through the .nwgs text
+    gr::Report pre;
+    test::require(gr::derive_rows({a, other}, shapes, {"Plain"}, pre).empty() && pre.gs_shapes == 0,
+                  "a model prefix narrows");
     std::vector<gp::Row> back;
     test::require(gp::parse_rows(gp::serialize_rows(rows), back).empty() && back == rows, "nwgs text round trip");
-    // a GS program whose ring lanes are unknown takes the mesh primitive
-    gr::Archive p = a;
+    // ring lanes unknown: the model's other groups decide, else the mesh primitive
     auto gs = gstest::gs_program();
     for (size_t at = 0; at + 16 <= gs.size(); at += 16)
-        if (gs[at + 1] == 0x9F && (gs[at] & 0x1F) == 0) gs[at + 2] = 4;  // source GPR 4
-    p.groups = gp::find_groups(make_bfsha(0, pad8(gs)));
+        if (gs[at + 1] == 0x9F && (gs[at] & 0x1F) == 0) gs[at + 2] = 4;  // ring offsets via R4
+    auto p = archive("Arch", 0, pad8(gs));
     test::require(latte_gs_ring_vertices(p.groups.at(0).gs_program) == 0, "fixture: unknown ring lanes");
     gr::Report mesh;
-    const auto mrows = gr::derive_rows({p}, shapes, {"YsGsA"}, mesh, false);
+    const auto mrows = gr::derive_rows({p}, shapes, {}, mesh, false);
     test::require(mesh.prim_from_mesh == 2 && !mrows.empty() && mrows[0].prim_verts == 1, "mesh points -> 1");
+    // a second group of the same model with known lanes (3) decides for the unknown one
+    auto q = p;
+    const auto known = archive("Arch", 0);
+    q.groups.push_back(known.groups.at(0));
+    q.groups.back().record = 0x200;
+    gr::assign_groups(q.models, q.groups);
+    gr::Report vote;
+    const auto vrows = gr::derive_rows({q}, shapes, {}, vote, false);
+    test::require(vote.prim_from_model == 2 && vote.prim_from_gs == 2 && vote.prim_from_mesh == 0, "model vote");
+    for (const auto& r : vrows) test::require(r.prim_verts == 3, "voted prim 3");
 }
 
 }  // namespace
@@ -472,7 +520,7 @@ int main() {
     formats();
     fetch_round_trip();
     models();
-    locations();
+    models_and_groups();
     layouts();
     ring_vertices();
     derive_one();

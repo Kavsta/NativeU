@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 // macyoshi-gs4: nwiiu_gs_rows - GS rows (<list>.nwgs) derived offline from a title's model + shader files.
 //
-//   nwiiu_gs_rows --content DIR [--content DIR...] --model-prefix P [--model-prefix P...]
+//   nwiiu_gs_rows --content DIR [--content DIR...] [--model-prefix P...]
 //                 [--merge FILE.nwgs] [--out FILE.nwgs] [--check FILE.nwgs] [--no-build] [--list-groups]
 //
 //   --content       title content root(s): *.bfsha (shader archives, by file stem), *.bfres and *.gfa (models)
-//   --model-prefix  shading-model name prefixes that use a GS (title knowledge, e.g. the title config's list)
+//   --model-prefix  only shading models whose name starts with P (default: every model that owns GS groups)
 //   --merge         rows kept as they are (e.g. the shipped .nwgs); the output is the union
 //   --check         every row of this file must be derived (exit 3 when one is not): the proof against
 //                   rows the runtime journalled from real draws
@@ -40,7 +40,7 @@ bool read_file(const fs::path& p, std::vector<uint8_t>& out) {
 
 int usage() {
     std::fprintf(stderr,
-                 "usage: nwiiu_gs_rows --content DIR --model-prefix P [--merge F] [--out F] [--check F] "
+                 "usage: nwiiu_gs_rows --content DIR [--model-prefix P] [--merge F] [--out F] [--check F] "
                  "[--no-build] [--list-groups]\n");
     return 2;
 }
@@ -72,7 +72,7 @@ int main(int argc, char** argv) {
             return usage();
         }
     }
-    if (roots.empty() || prefixes.empty()) return usage();
+    if (roots.empty()) return usage();
 
     std::vector<fs::path> shader_files, model_files;
     for (const auto& root : roots) {
@@ -96,14 +96,20 @@ int main(int argc, char** argv) {
         gsrows::Archive a;
         a.name = f.stem().string();
         a.groups = gsprep::find_groups(bytes);
-        a.locations = gsrows::attrib_locations(bytes, &rep.loc_conflicts);
+        std::string why;
+        a.models = gsrows::shading_models(bytes, &why);
+        if (!why.empty() && rep.errors.size() < 8) rep.errors.push_back(f.filename().string() + ": " + why);
+        gsrows::assign_groups(a.models, a.groups);
         if (list) {
-            for (const auto& g : a.groups) {
-                std::printf("GROUP %s gs@%x ring_verts=%u es_semantics=", a.name.c_str(), g.record,
-                            latte_gs_ring_vertices(g.gs_program));
-                const auto sem = gsrows::es_semantics(g);
-                for (size_t i = 0; i < sem.size(); ++i) std::printf("%s%u", i ? "," : "", sem[i]);
-                std::printf("\n");
+            for (const auto& m : a.models) {
+                for (const size_t gi : m.groups) {
+                    const auto& g = a.groups[gi];
+                    std::printf("GROUP %s %s gs@%x ring_verts=%u es_semantics=", a.name.c_str(), m.name.c_str(),
+                                g.record, latte_gs_ring_vertices(g.gs_program));
+                    const auto sem = gsrows::es_semantics(g);
+                    for (size_t i = 0; i < sem.size(); ++i) std::printf("%s%u", i ? "," : "", sem[i]);
+                    std::printf("\n");
+                }
             }
         }
         if (!a.groups.empty()) archives.push_back(std::move(a));
@@ -119,8 +125,12 @@ int main(int argc, char** argv) {
             auto s = gsrows::fres_shapes(fres, &why);
             if (!why.empty() && rep.errors.size() < 8) rep.errors.push_back(f.filename().string() + ": " + why);
             for (auto& x : s) {
-                if (list && std::any_of(prefixes.begin(), prefixes.end(),
-                                        [&](const std::string& p) { return x.shading_model.rfind(p, 0) == 0; }))
+                if (list && std::any_of(archives.begin(), archives.end(), [&](const gsrows::Archive& ar) {
+                        return ar.name == x.archive &&
+                               std::any_of(ar.models.begin(), ar.models.end(), [&](const gsrows::ShadingModel& m) {
+                                   return m.name == x.shading_model && !m.groups.empty();
+                               });
+                    }))
                     std::printf("SHAPE %s %s %s %s prim=%u attribs=%zu\n", f.filename().string().c_str(),
                                 x.shape.c_str(), x.archive.c_str(), x.shading_model.c_str(), x.primitive,
                                 x.attribs.size());

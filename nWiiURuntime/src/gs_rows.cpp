@@ -244,46 +244,46 @@ std::vector<std::vector<uint8_t>> fres_members(std::span<const uint8_t> file) {
     return out;
 }
 
-// ------------------------------------------------------------------ attribute tables
+// ------------------------------------------------------------------ shading models
 
-std::map<std::string, int32_t> attrib_locations(std::span<const uint8_t> bfsha, size_t* conflicts) {
-    std::map<std::string, int32_t> out;
-    std::set<std::string> bad;
+std::vector<ShadingModel> shading_models(std::span<const uint8_t> bfsha, std::string* why) {
+    std::vector<ShadingModel> out;
     const Reader r{bfsha};
-    const size_t n = bfsha.size();
-    for (size_t at = 0; at + 24 <= n; at += 4) {
-        const uint32_t count = r.u32(at + 4);
-        if (count == 0 || count > 64 || r.u32(at) != 8u + 16u * (count + 1u) || r.u32(at + 8) != 0xFFFFFFFFu)
-            continue;
-        if (at + 8 + 16 * (size_t{count} + 1) > n) continue;
-        std::vector<std::pair<std::string, int32_t>> got;
-        try {
-            for (uint32_t i = 1; i <= count; ++i) {
-                const size_t e = at + 8 + 16 * size_t{i};
-                const size_t name = r.rel(e + 8), data = r.rel(e + 12);
-                if (name < 4 || data == 0) break;
-                const std::string s = r.str(name);
-                if (s.empty() || s.size() > 63 || r.u32(name - 4) != s.size()) break;
-                if (r.u8(data) != i - 1) break;                     // index = entry ordinal
-                const auto loc = static_cast<int8_t>(r.u8(data + 3));
-                if (loc < 0 || loc > 31) break;
-                got.emplace_back(s, loc);
+    try {
+        if (!r.magic(0, "FSHA")) throw std::runtime_error("not an FSHA");
+        for (const auto& [name, at] : r.group(r.rel(0x2C))) {
+            ShadingModel m;
+            m.name = name;
+            m.offset = static_cast<uint32_t>(at);
+            try {  // a damaged table leaves this model without locations (no rows), the others still read
+                const auto table = r.group(r.rel(at + 0x40));
+                for (size_t i = 0; i < table.size(); ++i) {
+                    const size_t d = table[i].second;
+                    if (d == 0 || r.u8(d) != i) throw std::runtime_error("attribute table of " + name);
+                    const auto loc = static_cast<int8_t>(r.u8(d + 3));
+                    if (loc >= 0 && loc <= 31) m.locations[table[i].first] = loc;
+                }
+            } catch (const std::exception& e) {
+                m.locations.clear();
+                if (why != nullptr && why->empty()) *why = e.what();
             }
-        } catch (const std::exception&) {
-            continue;
+            out.push_back(std::move(m));
         }
-        if (got.size() != count) continue;
-        for (const auto& [name, loc] : got) {
-            if (bad.count(name) != 0) continue;
-            const auto [it, fresh] = out.emplace(name, loc);
-            if (!fresh && it->second != loc) {
-                bad.insert(name);
-                out.erase(it);
-            }
-        }
+    } catch (const std::exception& e) {
+        if (why != nullptr) *why = e.what();
     }
-    if (conflicts != nullptr) *conflicts += bad.size();
+    std::sort(out.begin(), out.end(), [](const ShadingModel& x, const ShadingModel& y) { return x.offset < y.offset; });
     return out;
+}
+
+void assign_groups(std::vector<ShadingModel>& models, const std::vector<gsprep::Group>& groups) {
+    for (auto& m : models) m.groups.clear();
+    for (size_t i = 0; i < groups.size(); ++i) {
+        ShadingModel* owner = nullptr;
+        for (auto& m : models)
+            if (m.offset <= groups[i].record && (owner == nullptr || m.offset >= owner->offset)) owner = &m;
+        if (owner != nullptr) owner->groups.push_back(i);
+    }
 }
 
 // ------------------------------------------------------------------ layouts
@@ -343,10 +343,7 @@ Derived derive(const gsprep::Group& g, std::span<const Stream> layout, uint32_t 
         const auto fs = fetch_program(layout);
         const auto regs = pm4::vs_regs(g.es);
         auto inputs = latte_vertex_inputs(fs, regs);
-        for (const uint32_t sem : es_semantics(g)) {
-            if (std::none_of(inputs.begin(), inputs.end(), [&](const LatteVertexInput& i) { return i.semantic == sem; }))
-                throw std::runtime_error("ES semantic " + std::to_string(sem) + " not in the layout");
-        }
+        if (inputs.empty()) throw std::runtime_error("no ES input in the layout");
         for (const auto& in : inputs)
             if (!drawprep::supported_format(in.data_format))
                 throw std::runtime_error("unsupported vertex format " + std::to_string(in.data_format));
@@ -368,9 +365,9 @@ Derived derive(const gsprep::Group& g, std::span<const Stream> layout, uint32_t 
 std::string Report::line() const {
     std::ostringstream s;
     s << "GS-ROWS files=" << files << " fres=" << fres << " shapes=" << shapes << " gs_shapes=" << gs_shapes
-      << " layouts=" << layouts << " pairs=" << pairs << " uncovered=" << uncovered << " refused=" << refused
-      << " rows=" << rows << " prim_from_gs=" << prim_from_gs << " prim_from_mesh=" << prim_from_mesh
-      << " loc_conflicts=" << loc_conflicts;
+      << " no_model=" << no_model << " layouts=" << layouts << " pairs=" << pairs << " empty=" << empty
+      << " refused=" << refused << " rows=" << rows << " prim_from_gs=" << prim_from_gs
+      << " prim_from_model=" << prim_from_model << " prim_from_mesh=" << prim_from_mesh;
     if (!errors.empty()) s << " first_error=\"" << errors.front() << "\"";
     return s.str();
 }
@@ -378,41 +375,71 @@ std::string Report::line() const {
 std::vector<gsprep::Row> derive_rows(const std::vector<Archive>& archives, const std::vector<Shape>& shapes,
                                      const std::vector<std::string>& model_prefixes, Report& rep, bool check_build) {
     std::vector<gsprep::Row> rows;
-    std::map<std::pair<const gsprep::Group*, std::vector<uint32_t>>, bool> done;  // (group, layout+prim) seen
+    std::set<std::pair<const gsprep::Group*, std::vector<uint32_t>>> done;  // (group, prim + layout) tried
     std::map<const gsprep::Group*, uint32_t> ring_verts;
+    const auto ring_of = [&](const gsprep::Group& g) {
+        auto it = ring_verts.find(&g);
+        if (it == ring_verts.end()) it = ring_verts.emplace(&g, latte_gs_ring_vertices(g.gs_program)).first;
+        return it->second;
+    };
     rep.shapes += shapes.size();
     const auto wanted = [&](const std::string& m) {
-        if (model_prefixes.empty()) return !m.empty();
+        if (model_prefixes.empty()) return true;
         return std::any_of(model_prefixes.begin(), model_prefixes.end(),
                            [&](const std::string& p) { return m.rfind(p, 0) == 0; });
     };
     for (const auto& s : shapes) {
-        if (!wanted(s.shading_model)) continue;
+        if (s.shading_model.empty() || !wanted(s.shading_model)) continue;
         const auto ar = std::find_if(archives.begin(), archives.end(), [&](const Archive& a) { return a.name == s.archive; });
         if (ar == archives.end()) continue;
+        const auto mo = std::find_if(ar->models.begin(), ar->models.end(),
+                                     [&](const ShadingModel& m) { return m.name == s.shading_model; });
+        if (mo == ar->models.end()) {
+            ++rep.no_model;  // a material naming a model the archive does not have
+            continue;
+        }
+        if (mo->groups.empty()) continue;
         ++rep.gs_shapes;
-        const auto bound = bind(s, ar->locations);
+        const auto bound = bind(s, mo->locations);
         if (bound.empty()) continue;
         std::vector<std::vector<Stream>> layouts{direct_layout(bound), converted_layout(bound)};
         if (layouts[0] == layouts[1]) layouts.pop_back();
         rep.layouts += layouts.size();
-        for (const auto& g : ar->groups) {
-            auto rv = ring_verts.find(&g);
-            if (rv == ring_verts.end()) rv = ring_verts.emplace(&g, latte_gs_ring_vertices(g.gs_program)).first;
-            uint32_t prim = rv->second;
-            const bool from_gs = prim != 0;
-            if (prim == 0) prim = gsemu::prim_vertices(s.primitive);
+        // the model's usual input primitive (most of its groups' known ring lanes; ties -> the smaller)
+        std::map<uint32_t, size_t> votes;
+        for (const size_t gi : mo->groups)
+            if (const uint32_t v = ring_of(ar->groups[gi]); v != 0) ++votes[v];
+        uint32_t model_prim = 0;
+        size_t best = 0;
+        for (const auto& [v, n] : votes)
+            if (n > best) {
+                best = n;
+                model_prim = v;
+            }
+        for (const size_t gi : mo->groups) {
+            const auto& g = ar->groups[gi];
+            uint32_t prim = ring_of(g);
+            size_t* counter = &rep.prim_from_gs;
+            if (prim == 0 && model_prim != 0) {
+                prim = model_prim;
+                counter = &rep.prim_from_model;
+            }
+            if (prim == 0) {
+                prim = gsemu::prim_vertices(s.primitive);
+                counter = &rep.prim_from_mesh;
+            }
             if (prim == 0) continue;
             for (const auto& l : layouts) {
                 std::vector<uint32_t> key{prim};
                 for (const auto& st : l)
-                    for (const uint32_t w : {st.location, st.buffer, st.offset, st.format, st.mask, st.endian}) key.push_back(w);
-                if (!done.emplace(std::make_pair(&g, key), true).second) continue;
+                    for (const uint32_t w : {st.location, st.buffer, st.offset, st.format, st.mask, st.endian})
+                        key.push_back(w);
+                if (!done.emplace(&g, key).second) continue;
                 ++rep.pairs;
                 auto d = derive(g, l, prim, check_build);
                 if (!d.error.empty()) {
-                    if (d.error.rfind("ES semantic", 0) == 0) {
-                        ++rep.uncovered;
+                    if (d.error.rfind("no ES input", 0) == 0) {
+                        ++rep.empty;
                     } else {
                         ++rep.refused;
                         if (rep.errors.size() < kMaxErrors)
@@ -421,13 +448,12 @@ std::vector<gsprep::Row> derive_rows(const std::vector<Archive>& archives, const
                     }
                     continue;
                 }
-                ++(from_gs ? rep.prim_from_gs : rep.prim_from_mesh);
+                ++*counter;
                 rows.push_back(std::move(d.row));
             }
         }
     }
-    // serialize_rows order + dedupe
-    std::vector<gsprep::Row> parsed;
+    std::vector<gsprep::Row> parsed;  // serialize_rows order + dedupe
     (void)gsprep::parse_rows(gsprep::serialize_rows(rows), parsed);
     rep.rows = parsed.size();
     return parsed;
