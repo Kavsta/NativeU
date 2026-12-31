@@ -345,6 +345,7 @@ void test_start_delay() {
         if (s.on_frame(r.mem, kBoth).spawn) first = i;
     test::require(first == 10 + 2, "the source must exist start_delay frames, then delay");
     const uint32_t body = r.add(1, 1);
+    r.mem.write32(0x10001000 + 0xF4, 3, 0);  // the guest spawn counted it
     s.after_spawn(r.mem, 0x10001000, body);
     r.remove(body);  // the shadow dies: only `delay` applies
     int again = -1;
@@ -352,6 +353,7 @@ void test_start_delay() {
         if (s.on_frame(r.mem, kBoth).spawn) again = i;
     test::require(again == 2, "a respawn waits delay only");
     const uint32_t body2 = r.add(1, 1);
+    r.mem.write32(0x10001000 + 0xF4, 3, 0);  // the guest spawn counted it
     s.after_spawn(r.mem, 0x10001000, body2);
     r.remove(body2);
     r.remove(p2);  // a new level: a new source body
