@@ -529,6 +529,19 @@ void test_pick_device() {
     test::require(s.pick_device(0b01, 1) == 0 && s.pick_device(0, 1) == 0, "nothing free = 0");
     test::require(s.pick_device(0b1101, 1) == 3, "the lowest other connected channel");
     test::require(s.pick_device(0b10, 5) == 2, "P2 on the GamePad (5)");
+    // player 1's controller is never the shadow's
+    test::require(s.pick_device(0b11, 1, 2) == 0 && s.pick_device(0b111, 1, 2) == 3, "not player 1's");
+    test::require(s.pick_device(0b110, 3, 2) == 0, "not player 1's as the fallback either");
+    // the controller that confirmed the third panel comes first
+    s.set_preferred(3);
+    test::require(s.preferred() == 3 && s.pick_device(0b111, 1) == 3, "the chosen controller before the spec channel");
+    test::require(s.pick_device(0b011, 1) == 2, "chosen one unplugged: the spec channel");
+    test::require(s.pick_device(0b111, 3) == 2 && s.pick_device(0b111, 1, 3) == 2, "chosen one taken by P2 / P1");
+    s.set_preferred(9);
+    test::require(s.pick_device(0b1111, 1) == 2, "no such controller");
+    s.set_preferred(4);
+    s.reset();
+    test::require(s.preferred() == 4 && s.pick_device(0b1011, 1) == 4, "kept across a savestate load, highest id works");
 }
 
 void test_device_follows_source() {
@@ -589,8 +602,9 @@ void test_input_parse() {
     const sh::Spec s = sh::parse_spec(base + ",input=4E0,input_dev=394");
     test::require(s.input == 0x4E0 && s.input_dev == 0x394, "input keys");
     test::require(sh::parse_spec(base).input == 0 && sh::parse_spec(base).input_dev == 0, "input is optional");
-    test::require_throws([&] { sh::parse_spec(base + ",input_dev=394"); }, "input_dev needs input",
+    test::require_throws([&] { sh::parse_spec(base + ",input_dev=394"); }, "go together",
                          "a byte offset without the pointer");
+    test::require_throws([&] { sh::parse_spec(base + ",input=4E0"); }, "go together", "a pointer without the byte offset");
 }
 
 // Three devices -> three channels: P1 GamePad (0), P2 KPAD 0 (1), P3 KPAD 1 (2).
@@ -831,6 +845,22 @@ void test_colour_before_place() {
     g = s.on_frame(r.mem, kBoth);
     test::require(g.call_fn == 0x02000400 && g.call_a0 == body && g.call_a1 == p1 + 0xA0, "then the placement");
 }
+// Player 1 plays on a Pro Controller (input byte 2), player 2 on the first: the shadow may not share player 1's.
+void test_input_first_on_a_channel() {
+    Rig r;
+    sh::Shadow s(sh::parse_spec(std::string(kSpec) + kInputSpec));
+    const uint32_t p1 = r.add(0, 5);
+    give_input(r, p1, 2);
+    const uint32_t p2 = r.add(1, 1);
+    give_input(r, p2, 1);
+    s.on_frame(r.mem, 0b111);
+    s.on_frame(r.mem, 0b111);
+    const auto f = s.on_frame(r.mem, 0b111);
+    test::require(f.device == 3, "controller 2 is player 1's: the shadow takes 3");
+    const auto g = s.on_frame(r.mem, 0b011);
+    test::require(g.device == 0, "no free controller: none");
+}
+
 } // namespace
 
 int main() {
@@ -846,6 +876,7 @@ int main() {
     test_after_spawn_count_floor();
     test_partner();
     test_pick_device();
+    test_input_first_on_a_channel();
     test_partner_at_spawn();
     test_join_parse();
     test_join_cycle();

@@ -261,7 +261,7 @@ void test_parse() {
     test::require_throws([&] { xp::parse_spec(base + ",ctor=XYZ"); }, "bad value", "bad hex");
     test::require_throws([&] { xp::parse_spec(base + ",ctor"); }, "no '='", "no equals");
     test::require_throws([&] { xp::parse_spec(base + ",scale=5"); }, "scale", "scale range low");
-    test::require_throws([&] { xp::parse_spec(base + ",scale=101"); }, "scale", "scale range high");
+    test::require_throws([&] { xp::parse_spec(base + ",scale=100"); }, "scale", "scale range high");
     test::require_throws([&] { xp::parse_spec(base + ",hold=-4"); }, "bad value", "negative offset");
     test::require_throws([&] { xp::parse_spec(base + ",close_frames=601"); }, "close_frames", "close bound");
     test::require_throws([&] { xp::parse_spec(base + ",screen=ABCDEFGHIJKLMNOPQRST"); }, "19 characters", "long name");
@@ -815,6 +815,192 @@ void test_stops_guards() {
     }
 }
 
+// Review fixes 12-31.
+void test_joined_device() {
+    Rig r;
+    r.open_screen();
+    xp::Panel s(xp::parse_spec(kSpec));
+    const uint32_t third = create_third(r, s, 0b111);
+    r.claim(r.p0(), 0, 2);
+    r.claim(r.p1(), 1, 2);
+    r.claim(third, 3, 2);  // the third controller of three extra ones confirmed
+    s.on_frame(r.mem, 0b111);
+    test::require(s.joined_device() == 0, "nothing while the screen is open");
+    r.mem.write32(Rig::kScreen + 0x24, 3, 0);
+    s.on_frame(r.mem, 0b111);
+    test::require(s.decision() == xp::Decision::joined && s.joined_device() == 3, "the controller that confirmed");
+    // the next screen is closed without a third panel: nobody chose
+    Rig q;
+    q.open_screen();
+    xp::Panel t(xp::parse_spec(kSpec));
+    const uint32_t other = create_third(q, t);
+    q.claim(other, 2, 1);  // claimed, not confirmed
+    q.mem.write32(Rig::kScreen + 0x24, 3, 0);
+    t.on_frame(q.mem, kThree);
+    test::require(t.decision() == xp::Decision::declined && t.joined_device() == 0, "declined: no controller");
+    // joined, then a later screen with two controllers only closes: the old choice is gone
+    r.remove_task(third);
+    r.mem.write32(Rig::kScreen + 0x24, 2, 0);
+    s.on_frame(r.mem, kTwo);
+    test::require(s.joined_device() == 3, "still the choice while the next screen is open");
+    r.mem.write32(Rig::kScreen + 0x24, 3, 0);
+    s.on_frame(r.mem, kTwo);
+    test::require(s.decision() == xp::Decision::unknown && s.joined_device() == 0, "not asked: no controller");
+}
+
+// The manager took the third panel along (screen and panel records both gone, the memory still looks alive):
+// no second destroy.
+void test_orphan_already_gone() {
+    Rig r;
+    r.open_screen();
+    xp::Panel s(xp::parse_spec(kSpec));
+    const uint32_t third = create_third(r, s);
+    r.remove_task(Rig::kScreen);
+    r.remove_task(third);
+    test::require(s.on_frame(r.mem, kThree).fn == 0 && s.third() == 0 && s.destroys() == 0, "forgotten, not destroyed");
+    // a task with the panel's name owned by something else does not count
+    Rig q;
+    q.open_screen();
+    xp::Panel t(xp::parse_spec(kSpec));
+    const uint32_t gone = create_third(q, t);
+    q.remove_task(Rig::kScreen);
+    q.remove_task(gone);
+    q.add_task("Panel", 0x10090000);
+    q.add_task("Screen2", gone);
+    test::require(t.on_frame(q.mem, kThree).fn == 0 && t.third() == 0, "other tasks do not keep it alive");
+}
+
+// Four controllers: the one that claimed the third panel leaves, two others stay. The screen may not wait for it.
+void test_owner_unplugged() {
+    Rig r;
+    r.open_screen();
+    xp::Panel s(xp::parse_spec(kSpec));
+    const uint32_t third = create_third(r, s, 0b111);
+    r.claim(r.p0(), 0);
+    r.claim(r.p1(), 1);
+    r.claim(third, 3);
+    r.mem.write32(Rig::kScreen + 0x34, 9, 0);
+    test::require(s.on_frame(r.mem, 0b111).fn == 0 && r.mem.read32(Rig::kScreen + 0x34, 0) == 0, "held while its owner is there");
+    auto f = s.on_frame(r.mem, 0b011);
+    test::require(f.fn == kDtor && f.a0 == third, "owner gone: the panel is replaced");
+    r.remove_task(third);
+    s.after_call(r.mem, 0);
+    test::require(std::strcmp(s.on_frame(r.mem, 0b011).what, "ctx") == 0, "a fresh one for the controller that is left");
+    // a confirmed panel too, and an owner id that is no controller
+    Rig q;
+    q.open_screen();
+    xp::Panel t(xp::parse_spec(kSpec));
+    const uint32_t c = create_third(q, t, 0b111);
+    q.claim(c, 3, 2);
+    test::require(t.on_frame(q.mem, 0b011).fn == kDtor, "confirmed and gone");
+    q.claim(c, 7, 1);
+    test::require(t.on_frame(q.mem, 0b1111).fn == kDtor, "id 7 is no controller");
+    q.claim(c, 0, 1);
+    test::require(t.on_frame(q.mem, 0b1111).fn == kDtor, "id 0 is the main pad, never the third panel's");
+    q.claim(c, 4, 1);
+    test::require(t.on_frame(q.mem, 0b1011).fn == 0, "id 4 connected: kept");
+    q.claim(c, 3, 1);
+    q.mem.write32(Rig::kScreen + 0x24, 1, 0);  // still opening: left to the game
+    test::require(t.on_frame(q.mem, 0b011).fn == 0, "not while opening");
+}
+
+// A constructor whose panels never become tasks is not called for ever.
+void test_create_capped() {
+    Rig r;
+    r.open_screen();
+    xp::Panel s(xp::parse_spec(kSpec));
+    uint32_t creates = 0;
+    for (int i = 0; i < 80; ++i) {
+        const auto f = s.on_frame(r.mem, kThree);
+        if (f.fn == 0) continue;
+        if (std::strcmp(f.what, "ctx") == 0) {
+            s.after_call(r.mem, 0x10007000);
+        } else {
+            test::require(std::strcmp(f.what, "create") == 0, "ctx / create only");
+            ++creates;
+            s.after_call(r.mem, r.make_panel(false));
+        }
+    }
+    test::require(creates == 8, "eight tries a screen");
+    // a new screen: again
+    r.remove_task(Rig::kScreen);
+    s.on_frame(r.mem, kThree);
+    r.add_task("Screen", Rig::kScreen);
+    bool again = false;
+    for (int i = 0; i < 4; ++i) {
+        const auto f = s.on_frame(r.mem, kThree);
+        if (std::strcmp(f.what, "ctx") == 0) s.after_call(r.mem, 0x10007000);
+        if (std::strcmp(f.what, "create") == 0) again = true;
+    }
+    test::require(again, "the count is per screen");
+}
+
+// Two controllers: a root pane scale that is the game's own (an opening animation) is not "ours to restore".
+void test_two_controllers_game_scale() {
+    Rig r;
+    r.open_screen();
+    r.mem.write32(r.p0() + 0x700 + 0x34, bits(0.9f), 0);
+    r.mem.write32(r.p0() + 0x700 + 0x38, bits(0.9f), 0);
+    xp::Panel s(xp::parse_spec(kSpec));
+    for (int i = 0; i < 3; ++i) test::require(s.on_frame(r.mem, kTwo).fn == 0, "no call");
+    test::require(r.x(r.p0()) == 123.0f && r.mem.read32(r.p0() + 0x700 + 0x34, 0) == bits(0.9f) &&
+                      r.mem.read32(r.p0() + 0x700 + 0x38, 0) == bits(0.9f),
+                  "the game's scale and place stay");
+}
+
+// The mode changes or the screen drops a panel while the third panel is alive: it goes at once.
+void test_drop_on_mode_change() {
+    Rig r;
+    r.open_screen();
+    xp::Panel s(xp::parse_spec(kSpec));
+    const uint32_t third = create_third(r, s);
+    r.mem.write32(Rig::kScreen + 0x38, 0, 0);
+    auto f = s.on_frame(r.mem, kThree);
+    test::require(f.fn == kDtor && f.a0 == third, "mode changed: destroyed");
+    Rig q;
+    q.open_screen();
+    xp::Panel t(xp::parse_spec(kSpec));
+    const uint32_t other = create_third(q, t);
+    q.mem.write32(Rig::kScreen + 0x74, 0, 0);
+    f = t.on_frame(q.mem, kThree);
+    test::require(f.fn == kDtor && f.a0 == other, "a panel pointer cleared: destroyed");
+    // a context fetched before the mode changed is not used later
+    Rig u;
+    u.open_screen();
+    xp::Panel v(xp::parse_spec(kSpec));
+    v.on_frame(u.mem, kThree);
+    v.after_call(u.mem, 0x10007000);
+    u.mem.write32(Rig::kScreen + 0x38, 0, 0);
+    v.on_frame(u.mem, kThree);
+    u.mem.write32(Rig::kScreen + 0x38, 2, 0);
+    test::require(std::strcmp(v.on_frame(u.mem, kThree).what, "ctx") == 0, "the context is asked for again");
+    Rig w;
+    w.open_screen();
+    xp::Panel x(xp::parse_spec(kSpec));
+    x.on_frame(w.mem, kThree);
+    x.after_call(w.mem, 0x10007000);
+    const uint32_t keep = w.p1();
+    w.mem.write32(Rig::kScreen + 0x74, 0, 0);
+    x.on_frame(w.mem, kThree);
+    w.mem.write32(Rig::kScreen + 0x74, keep, 0);
+    test::require(std::strcmp(x.on_frame(w.mem, kThree).what, "ctx") == 0, "after a cleared panel pointer too");
+}
+
+// A panel this code did not make, met after its first look at a screen (an earlier screen's panel still
+// closing), is the game's: never destroyed, never dressed.
+void test_foreign_panel() {
+    Rig r;
+    r.open_screen();
+    xp::Panel s(xp::parse_spec(kSpec));
+    test::require(s.on_frame(r.mem, kTwo).fn == 0, "two controllers: idle");
+    const uint32_t foreign = r.make_panel();
+    for (int i = 0; i < 3; ++i) test::require(s.on_frame(r.mem, kTwo).fn == 0, "the game's panel is not destroyed");
+    for (int i = 0; i < 3; ++i) test::require(s.on_frame(r.mem, kThree).fn == 0, "and no third one beside it");
+    test::require(r.x(foreign) == 123.0f && s.third() == 0, "untouched");
+    r.remove_task(foreign);
+    test::require(std::strcmp(s.on_frame(r.mem, kThree).what, "ctx") == 0, "gone: the third panel is on offer");
+}
+
 }  // namespace
 
 int main() {
@@ -837,6 +1023,13 @@ int main() {
     test_dress_retry();
     test_stops_follow();
     test_stops_guards();
+    test_joined_device();
+    test_orphan_already_gone();
+    test_owner_unplugged();
+    test_create_capped();
+    test_two_controllers_game_scale();
+    test_drop_on_mode_change();
+    test_foreign_panel();
     std::puts("extra_panel_test: ok");
     return 0;
 }

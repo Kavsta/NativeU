@@ -291,11 +291,16 @@ bool panel_declined(const void* owner) {
     const PanelRun& run = panel_run(owner);
     return run.panel && run.panel->decision() == xpanel::Decision::declined;
 }
+uint32_t panel_joined_device(const void* owner) {
+    const PanelRun& run = panel_run(owner);
+    return run.panel ? run.panel->joined_device() : 0;
+}
 // Once per GamePad read (channel 0). true = a guest call was set up.
 bool panel_frame(CPUContext& cpu, GuestMemory& memory, Machine& machine, CafePadscore& padscore,
                  const void* owner) {
     PanelRun& run = panel_run(owner);
     if (run.off) return false;
+    if (shadow_run(owner).off) return false;  // no third body (spec, game version): no third panel on offer
     if (!run.panel) {
         const char* text = NWII_CACHED_GETENV("NWIIU_EXTRA_PANEL_SPEC");
         if (text == nullptr || *text == '\0' || !xpanel::enabled_in(NWII_CACHED_GETENV("NWIIU_EXTRA_PANEL"))) {
@@ -402,6 +407,7 @@ bool shadow_frame(CPUContext& cpu, GuestMemory& memory, Machine& machine, CafePa
         if (padscore.player_connected(c)) connected |= 1u << c;
     }
     if (panel_declined(owner)) connected = 0;  // player 3 said no on the controller screen: no body
+    sh.set_preferred(panel_joined_device(owner));  // the controller that confirmed the third panel
     const shadow::Shadow::Frame f = sh.on_frame(memory, connected);
     const bool log = NWII_CACHED_GETENV("NWIIU_SHADOW_PLAYER_LOG") != nullptr;
     const bool dump = NWII_CACHED_GETENV("NWIIU_SHADOW_PLAYER_DUMP") != nullptr;

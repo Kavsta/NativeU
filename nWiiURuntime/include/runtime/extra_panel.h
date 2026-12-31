@@ -213,7 +213,7 @@ inline Spec parse_spec(std::string_view text) {
         throw std::runtime_error("panel spec: needs root, screen, panel, ctor, ctx_fn, ctx_obj, claim_fn and press_fn");
     if (s.root == 0 || s.ctor == 0 || s.ctx_fn == 0 || s.ctx_obj == 0 || s.claim_fn == 0 || s.press_fn == 0)
         throw std::runtime_error("panel spec: root, ctor, ctx_fn, ctx_obj, claim_fn and press_fn must be addresses");
-    if (s.scale < 10 || s.scale > 100) throw std::runtime_error("panel spec: scale must be 10..100 (percent)");
+    if (s.scale < 10 || s.scale > 99) throw std::runtime_error("panel spec: scale must be 10..99 (percent)");
     if (s.close_frames > 600) throw std::runtime_error("panel spec: close_frames must be at most 600");
     if (s.items.size() == 1 || s.items.size() > 16) throw std::runtime_error("panel spec: items needs 2..16 panes");
     if (s.screen.size() > 19 || s.panel.size() > 19) throw std::runtime_error("panel spec: task names are at most 19 characters");
@@ -259,15 +259,24 @@ public:
                 closing_ = false;
                 ctx_ = 0;
                 claim_dev_ = 0;
-                if (third_ != 0) return destroy(memory, f, third_);
-                return f;
+                tries_ = 0;
+                return drop(memory, f);
             }
-            if (memory.read32(screen + spec_.mode, 0) != spec_.mode_is) return f;
+            if (memory.read32(screen + spec_.mode, 0) != spec_.mode_is) {
+                ctx_ = 0;
+                return drop(memory, f);
+            }
             const uint32_t state = memory.read32(screen + spec_.state, 0);
             const uint32_t p0 = memory.read32(screen + spec_.panels, 0);
             const uint32_t p1 = memory.read32(screen + spec_.panels + 4, 0);
-            if (p0 == 0 || p1 == 0) return f;
-            const uint32_t third = find_third(memory, p0, p1);
+            if (p0 == 0 || p1 == 0) {
+                ctx_ = 0;
+                return drop(memory, f);
+            }
+            uint32_t third = find_third(memory, p0, p1);
+            // another panel that this code did not make (a screen before this one still closing) is the game's
+            if (third != 0 && third != third_ && !fresh_) return f;
+            fresh_ = false;
             third_ = third;
             f.third = third;
             const bool three = std::popcount(connected & 0xFu) >= 2;
@@ -275,7 +284,10 @@ public:
                 ctx_ = 0;
                 claim_dev_ = 0;
                 if (third == 0) {
-                    if (!closing_) decision_ = Decision::unknown;  // the third panel was not on offer
+                    if (!closing_) {  // the third panel was not on offer
+                        decision_ = Decision::unknown;
+                        joined_dev_ = 0;
+                    }
                     closing_ = true;
                     return f;
                 }
@@ -283,6 +295,7 @@ public:
                     closing_ = true;
                     close_age_ = 0;
                     decision_ = memory.read32(third + spec_.p_claim, 0) == 2 ? Decision::joined : Decision::declined;
+                    joined_dev_ = decision_ == Decision::joined ? memory.read8(third + spec_.p_dev, 0) : 0;
                     set_phase(memory, third, spec_.p_close);
                 }
                 if (close_age_++ >= spec_.close_frames) return destroy(memory, f, third);
@@ -293,12 +306,12 @@ public:
                 ctx_ = 0;
                 claim_dev_ = 0;
                 if (third != 0) return destroy(memory, f, third);  // its controller left
-                place(memory, p0, spec_.x2a, 100, true);
-                place(memory, p1, spec_.x2b, 100, true);
+                restore(memory, p0, spec_.x2a);
+                restore(memory, p1, spec_.x2b);
                 return f;
             }
-            place(memory, p0, spec_.x3a, spec_.scale, false);
-            place(memory, p1, spec_.x3b, spec_.scale, false);
+            place(memory, p0, spec_.x3a, spec_.scale);
+            place(memory, p1, spec_.x3b, spec_.scale);
             if (third == 0) {
                 dressed_ = 0;
                 if (ctx_ == 0) {
@@ -309,6 +322,8 @@ public:
                     step_ = Step::ctx;
                     return f;
                 }
+                if (tries_ >= kMaxCreates) return f;  // the panels it made never showed up as tasks
+                ++tries_;
                 f.fn = spec_.ctor;
                 f.a0 = 0;
                 f.a1 = ctx_;
@@ -318,10 +333,14 @@ public:
                 step_ = Step::create;
                 return f;
             }
-            place(memory, third, spec_.x3c, spec_.scale, false);
+            place(memory, third, spec_.x3c, spec_.scale);
             level(memory, third, p0);
             if (dressed_ != third && dress(memory, third)) dressed_ = third;
             const uint32_t claim = memory.read32(third + spec_.p_claim, 0);
+            if (claim != 0 && state == spec_.active) {  // its controller left (others still there): a fresh panel
+                const uint32_t owner = memory.read8(third + spec_.p_dev, 0);
+                if (owner < 1 || owner > 4 || ((connected >> (owner - 1)) & 1u) == 0) return destroy(memory, f, third);
+            }
             if (claim == 1) memory.write32(screen + spec_.hold, 0, 0);  // the game waits for player 3
             if (claim != 0 || state != spec_.active) {
                 claim_dev_ = 0;
@@ -379,7 +398,7 @@ public:
                 if (result == 0) break;
                 third_ = result;
                 ++creates_;
-                place(memory, result, spec_.x3c, spec_.scale, false);
+                place(memory, result, spec_.x3c, spec_.scale);
                 set_phase(memory, result, spec_.p_open);
                 break;
             case Step::press:
@@ -419,6 +438,8 @@ public:
     }
 
     Decision decision() const { return decision_; }
+    // The controller id (1..4) that confirmed the third panel; 0 unless joined.
+    uint32_t joined_device() const { return joined_dev_; }
     uint32_t third() const { return third_; }
     uint64_t creates() const { return creates_; }
     uint64_t destroys() const { return destroys_; }
@@ -427,6 +448,7 @@ public:
     uint64_t fits() const { return fits_; }
 
     static constexpr int kMaxTasks = 512;
+    static constexpr uint32_t kMaxCreates = 8;  // per screen
     static constexpr int kMaxPanes = 2048;
     static constexpr float kCursorDrop = 12.5f;  // a cursor target is at most this far below its stop
 
@@ -472,16 +494,46 @@ private:
         if (group == 0) return 0;
         return memory.read32(group + spec_.l_root, 0);
     }
-    // A panel's x position and size. `only_scaled`: only a panel this code
-    // scaled before (its root pane is not at 100 %) is touched.
-    void place(GuestMemory& memory, uint32_t panel, int32_t x, uint32_t percent, bool only_scaled) {
+    // The remembered third panel is destroyed if it still is a task of the
+    // root (a parent that went away took it along: then it is only forgotten).
+    Frame drop(const GuestMemory& memory, Frame f) {
+        if (third_ == 0) return f;
+        if (!is_task(memory, third_)) {
+            third_ = 0;
+            dressed_ = 0;
+            return f;
+        }
+        return destroy(memory, f, third_);
+    }
+    bool is_task(const GuestMemory& memory, uint32_t object) const {
+        const uint32_t root = memory.read32(spec_.root, 0);
+        if (root == 0) return false;
+        const uint32_t record = memory.read32(root, 0);
+        if (record == 0) return false;
+        uint32_t child = memory.read32(record + spec_.t_child, 0);
+        for (int guard = 0; child != 0 && guard < kMaxTasks; ++guard) {
+            if (memory.read32(child + spec_.t_owner, 0) == object && name_is(memory, child, spec_.panel)) return true;
+            child = memory.read32(child + spec_.t_next, 0);
+        }
+        return false;
+    }
+    // Back to the game's two-panel place and full size: only a panel that is
+    // at this code's scale now (anything else is the game's own doing).
+    void restore(GuestMemory& memory, uint32_t panel, int32_t x) {
         const uint32_t layout = memory.read32(panel + spec_.p_layout, 0);
         if (layout == 0) return;
         const uint32_t root = root_pane(memory, layout);
         if (root == 0) return;
-        const uint32_t one = float_bits(1.0f);
+        if (memory.read32(root + spec_.n_sc, 0) != float_bits(static_cast<float>(spec_.scale) / 100.0f)) return;
+        place(memory, panel, x, 100);
+    }
+    // A panel's x position and size.
+    void place(GuestMemory& memory, uint32_t panel, int32_t x, uint32_t percent) {
+        const uint32_t layout = memory.read32(panel + spec_.p_layout, 0);
+        if (layout == 0) return;
+        const uint32_t root = root_pane(memory, layout);
+        if (root == 0) return;
         const uint32_t scale = float_bits(static_cast<float>(percent) / 100.0f);
-        if (only_scaled && memory.read32(root + spec_.n_sc, 0) == one) return;
         const uint32_t xw = float_bits(static_cast<float>(x));
         if (memory.read32(layout + spec_.l_pos, 0) != xw) memory.write32(layout + spec_.l_pos, xw, 0);
         if (memory.read32(root + spec_.n_sc, 0) != scale) memory.write32(root + spec_.n_sc, scale, 0);
@@ -691,7 +743,8 @@ private:
     Spec spec_;
     Step step_ = Step::none;
     uint32_t third_ = 0, ctx_ = 0, dressed_ = 0;
-    uint32_t press_dev_ = 0, claim_dev_ = 0, turn_ = 0;
+    uint32_t press_dev_ = 0, claim_dev_ = 0, turn_ = 0, tries_ = 0, joined_dev_ = 0;
+    bool fresh_ = true;  // new or just reset: a third panel found by the task walk is taken over
     uint32_t close_age_ = 0;
     bool closing_ = false;
     Decision decision_ = Decision::unknown;

@@ -184,7 +184,7 @@ inline Spec parse_spec(std::string_view text) {
     if (s.stage == 0 || s.objmgr == 0 || s.spawn == 0) throw std::runtime_error("shadow spec: stage, objmgr and spawn must be addresses");
     if (s.source == 0 || s.source >= 0xFFFF) throw std::runtime_error("shadow spec: source must be a non-zero player number");
     if (s.leash != 0 && s.place == 0) throw std::runtime_error("shadow spec: leash needs place");
-    if (s.input_dev != 0 && s.input == 0) throw std::runtime_error("shadow spec: input_dev needs input");
+    if ((s.input_dev != 0) != (s.input != 0)) throw std::runtime_error("shadow spec: input and input_dev go together");
     if (s.colour_mask != 0 && (s.colour_fn == 0 || s.colour_at == 0))
         throw std::runtime_error("shadow spec: colours need colour_fn and colour_at");
     return s;
@@ -276,14 +276,22 @@ public:
     // The shadow's controller id for this frame: the spec channel unless the
     // source player reads it, else the lowest other connected channel; 0 =
     // none connected. `connected`: bit c = KPAD channel c has a controller.
-    uint32_t pick_device(uint32_t connected, uint32_t source_device) const {
-        const uint32_t pref = spec_.channel + 1;
-        if ((connected >> spec_.channel) & 1u && pref != source_device) return pref;
-        for (uint32_t c = 0; c < 4; ++c) {
-            if (((connected >> c) & 1u) && c + 1 != source_device) return c + 1;
+    // The controller the third player chose (set_preferred, e.g. the one that
+    // claimed its panel) comes first. Never player 1's or the source's.
+    uint32_t pick_device(uint32_t connected, uint32_t source_device, uint32_t first_device = 0) const {
+        const auto free = [&](uint32_t dev) {
+            return dev >= 1 && dev <= 4 && ((connected >> (dev - 1)) & 1u) && dev != source_device && dev != first_device;
+        };
+        if (free(preferred_)) return preferred_;
+        if (free(spec_.channel + 1)) return spec_.channel + 1;
+        for (uint32_t dev = 1; dev <= 4; ++dev) {
+            if (free(dev)) return dev;
         }
         return 0;
     }
+    // Controller id 1..4 the third player asked for; 0 = none. Kept across reset().
+    void set_preferred(uint32_t device) { preferred_ = device; }
+    uint32_t preferred() const { return preferred_; }
 
     struct Frame {
         // one guest call now: fn(a0, a1) (place or activate), fn 0 = none
@@ -320,7 +328,12 @@ public:
             ++source_age_;
         }
         // while player 2 is away (respawning) keep away from its last controller
-        f.device = pick_device(connected, f.bodies.source != 0 ? f.bodies.source_device : last_source_device_);
+        uint32_t first_device = 0;
+        try {
+            if (f.bodies.first != 0) first_device = body_device(memory, f.bodies.first);
+        } catch (const GuestFault&) {
+        }
+        f.device = pick_device(connected, f.bodies.source != 0 ? f.bodies.source_device : last_source_device_, first_device);
         if (f.device != 0) last_shadow_device_ = f.device;
         if (f.bodies.shadow != 0) {
             remembered_ = f.bodies.shadow;
@@ -504,7 +517,9 @@ public:
     void reset() {
         const Spec spec = spec_;
         const uint64_t spawns = spawns_, fixes = device_fixes_, partners = partner_sets_, colours = colour_sets_;
+        const uint32_t preferred = preferred_;
         *this = Shadow(spec);
+        preferred_ = preferred;
         colour_sets_ = colours;
         spawns_ = spawns;
         device_fixes_ = fixes;
@@ -626,6 +641,7 @@ private:
     uint32_t stage_seen_ = 0;
     uint32_t last_source_device_ = 0;
     uint32_t last_shadow_device_ = 0;
+    uint32_t preferred_ = 0;
     uint32_t cooldown_ = 0;
     uint64_t teleports_ = 0;
     uint32_t source_seen_ = 0;
