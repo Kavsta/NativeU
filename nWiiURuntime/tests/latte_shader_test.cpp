@@ -2155,7 +2155,6 @@ void test_pos_invariant_gate() {
 
 int main() {
     test_fetch_rates_mark_instance_inputs();
-    test_fetch_duplicate_semantic_last_wins();
     test_fetch_clauses_gate();
     setenv("NWIIU_ALPHA_TEST", "1", 1);
     setenv("NWIIU_EXPORT_BURST", "1", 1);
@@ -2239,4 +2238,6 @@ int main() {
     test_unmapped_fetch_semantics_are_ignored();
     test_vertex_fetch_endian_modes_match_cemu();
     test_alpha_test_gate_adds_uniform_and_discard();
+    // last: it translates, and translator gates latch on first use
+    test_fetch_duplicate_semantic_last_wins();
 }
