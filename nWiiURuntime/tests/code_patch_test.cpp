@@ -188,19 +188,19 @@ void test_install_from_env() {
     cp::reset_for_tests();
 }
 
-// asa-trap-1231: the shipped ASA row. It parses, installs over the game's two words (mflr r0 and the stwu guard),
-// leaves a blr at the function entry that returns to the caller without running the body, and installs nothing
-// when the guard word differs (another build of the game).
+// asa-trap-1231: the former ASA row (a blr over GameManager.CollectResourceUsageData). asa-gcctx-1231 fixed the cause
+// (the guest OSContext is now published, so Mono's GC scans other threads' stacks) and the title config no longer
+// carries the row. The row shape is still checked: it parses, installs over the game's two words (mflr r0 and the stwu
+// guard), leaves a blr that returns to the caller without running the body, and installs nothing when the guard differs.
 void test_asa_resource_log_row() {
     constexpr uint32_t kEntry = 0x040DEBF0;
     std::ifstream file(NWIIU_REPO_CONFIGS "/asa-eu-v18.toml");
-    std::string line, spec;
-    bool gate = false;
-    while (std::getline(file, line)) {
-        if (line.starts_with("NWIIU_CODE_PATCH_ASARESLOG = ")) spec = line.substr(line.find('=') + 2);
-        if (line == "NWIIU_ASARESLOG = \"1\"") gate = true;
-    }
-    test::require(!spec.empty() && gate, "the title config carries the row and its gate word");
+    std::string line;
+    bool row = false;
+    while (std::getline(file, line))
+        if (line.starts_with("NWIIU_CODE_PATCH_ASARESLOG") || line.starts_with("NWIIU_ASARESLOG")) row = true;
+    test::require(file.eof() && !row, "the title config no longer carries the workaround row");
+    const std::string spec = "\"040DEBF0:7C0802A6>4E800020;040DEBF8:9421FF40>9421FF40\"";
     const auto patch = cp::parse("asareslog", spec);
     test::require(patch.words.size() == 2 && patch.words[0].address == kEntry, "two words from the entry");
 
