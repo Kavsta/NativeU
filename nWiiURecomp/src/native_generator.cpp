@@ -981,8 +981,8 @@ void emit_instruction(std::ostringstream& output, bool paired,
         case 918: {
             // lhbrx / sthbrx (Pushmo World's Cotton3.rpx): byte-reversed halfword
             // load / store, written out here instead of a ppc:: helper so the
-            // shard ABI headers (ppc_semantics*.h) and every title's shards stay
-            // as they are. Same text shape as the helpers (memory calls take
+            // shard ABI headers (ppc_semantics*.h) stay unchanged (no shard
+            // rebuild for titles without these words). Same text shape as the helpers (memory calls take
             // cpu.pc, then `cpu.pc += 4`), so --lean-pc treats it like them.
             const std::string ea = (instruction.ra() == 0
                                         ? std::string{}
