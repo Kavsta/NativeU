@@ -802,6 +802,13 @@ public:
                 gamepad_display_.focused()) {
                 gamepad_display_.cycle_layout();
             }
+            // asa-look: the GamePad panel pop-up key (controls row gamepad_panel, default Tab): a tap toggles. Not
+            // while the controls editor captures keys.
+            if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat && !menu_controls_.editing_input() &&
+                gamepad_display_.focused() && input_controls_.is_gamepad_panel_key(event.key.scancode)) {
+                gamepad_display_.toggle_popped();
+                ++pad_popup_key_taps_;
+            }
             // nustate (savestate.h, NWIIU_STATE=1): Shift+= (or F10) saves a state,
             // Shift+- (or F11 / Shift+F10) relaunches into the latest one. Mac F-keys
             // are often media keys, hence the Shift+= / Shift+- pair. Not passed to the pad.
@@ -892,14 +899,21 @@ private:
         const uint64_t now = SDL_GetTicksNS();
         if (pad_popup_hint_since_ == 0) pad_popup_hint_since_ = now;
         const float progress = cafe_.pad_popup_progress();
-        const bool intro = pad_popup_seen_ == 0 && now - pad_popup_hint_since_ < 12'000'000'000ull;
+        const bool intro = pad_popup_seen_ == 0 && pad_popup_key_taps_ == 0 &&
+                           now - pad_popup_hint_since_ < 12'000'000'000ull;
         if (!intro && progress <= 0.0f) return true;
-        char text[96];
+        char text[128];
         if (progress > 0.0f) {
             std::snprintf(text, sizeof text, "%s GamePad panel %3.0f%%",
                           gamepad_display_.popped() ? "Smaller" : "Bigger", double(progress) * 100.0);
         } else {
-            std::snprintf(text, sizeof text, "Hold %s 2 s: big GamePad panel (again: back)", button);
+            if (pad_popup_key_name_.empty()) pad_popup_key_name_ = input_controls_.gamepad_panel_key_name();
+            if (pad_popup_key_name_.empty()) {
+                std::snprintf(text, sizeof text, "Hold %s 2 s: big GamePad panel (again: back)", button);
+            } else {
+                std::snprintf(text, sizeof text, "Hold %s 2 s or tap %s: big GamePad panel (again: back)", button,
+                              pad_popup_key_name_.c_str());
+            }
         }
         int width = 0, height = 0, output_width = 0, output_height = 0;
         if (!SDL_GetWindowSize(window_, &width, &height) || width <= 0 || height <= 0 ||
@@ -14319,6 +14333,8 @@ private:
     int capture_focus_last_{-1};
     uint64_t pad_popup_seen_{};        // asa-look: pop-up toggles applied (cafe_.pad_popup_toggles)
     uint64_t pad_popup_hint_since_{};  // the first frame the hint could show (SDL ticks ns)
+    uint64_t pad_popup_key_taps_{};    // pop-up key taps (the hint goes once the player used either way)
+    std::string pad_popup_key_name_;   // the pop-up key's name for the hint (read once)
     uint64_t capture_experiment_swap_{~uint64_t{0}}, traffic_draws_{}, capture_mode_start_{};
     uint32_t traffic_samples_{};
     SnapshotTraffic::Totals traffic_totals_;

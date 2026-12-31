@@ -117,6 +117,17 @@ public:
         }
     }
 
+    // asa-look: the GamePad panel pop-up key (input row gamepad_panel, default Tab); the name for the hint ("" unbound).
+    bool is_gamepad_panel_key(SDL_Scancode key) const {
+        std::lock_guard lock(mu_);
+        return bindings_.source != InputSource::gamepad && bindings_.source != InputSource::dsu &&
+               bindings_.key_bound(InputBindings::gamepad_panel, key);
+    }
+    std::string gamepad_panel_key_name() const {
+        std::lock_guard lock(mu_);
+        return bindings_.name(InputBindings::gamepad_panel, true);
+    }
+
     VpadInput read(const MacMenuControls& menu) {
         std::lock_guard lock(mu_);
         const bool editing = menu.editing_input();

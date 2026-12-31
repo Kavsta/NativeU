@@ -39,6 +39,26 @@ void profile_bindings() {
     bindings.reset();
     test::require(press(bindings, SDL_SCANCODE_SPACE) == a && press(bindings, SDL_SCANCODE_RETURN) == b &&
                   bindings.name(0, false) == "east", "reset restores title defaults");
+
+    // asa-look: the GamePad panel pop-up key: Tab by default, never a GamePad button, rebindable, saved + loaded
+    const size_t panel = InputBindings::gamepad_panel;
+    test::require(panel < InputBindings::stick_start && std::string(input_actions[panel].name) == "gamepad_panel",
+                  "the pop-up row sits among the button rows");
+    test::require(bindings.key_bound(panel, SDL_SCANCODE_TAB) && !bindings.key_bound(panel, SDL_SCANCODE_T) &&
+                  !bindings.key_bound(panel, SDL_SCANCODE_UNKNOWN) && !bindings.key_bound(InputBindings::count, SDL_SCANCODE_TAB) &&
+                  bindings.name(panel, true) == "Tab" && bindings.name(panel, false).empty(), "Tab by default, no pad button");
+    test::require(press(bindings, SDL_SCANCODE_TAB) == 0, "Tab reaches no GamePad button");
+    test::require(bindings.rebind(panel, true, "G") && bindings.key_bound(panel, SDL_SCANCODE_G) &&
+                  !bindings.key_bound(panel, SDL_SCANCODE_TAB), "rebind the pop-up key");
+    test::require(bindings.save(error) && bindings.load(error) && bindings.key_bound(panel, SDL_SCANCODE_G),
+                  "the pop-up key is saved and loaded");
+    std::ofstream(path) << "keyboard.gamepad_panel =\n";
+    test::require(bindings.load(error) && !bindings.key_bound(panel, SDL_SCANCODE_TAB) && bindings.name(panel, true).empty(),
+                  "an empty binding turns the key off");
+    const auto old_file = temp.path() / "old.ini";
+    std::ofstream(old_file) << "keyboard.a = Q\n";  // a file from before the row: Tab by default
+    auto old_bindings = input_bindings_for_profile(nullptr, old_file.string().c_str());
+    test::require(old_bindings.load(error) && old_bindings.key_bound(panel, SDL_SCANCODE_TAB), "old files get Tab");
 }
 } // namespace
 
