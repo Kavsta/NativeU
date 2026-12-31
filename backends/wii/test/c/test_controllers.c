@@ -107,6 +107,8 @@ int main(int count, char **arguments) {
   CHECK(motion->meter_seconds == 0.8f && motion->meter_curve == 2 && motion->light_g == 1 && motion->medium_g == 2.5f && motion->strong_g == 4);
   CHECK(motion->swing_seconds == 0.3f && motion->direction[1] == 1 && motion->direction[2] == -1);
   CHECK(motion->push[0] == 0 && motion->push[1] == 0 && motion->push[2] == -1);
+  CHECK_EQ(line_of("[motion]\nthrow = meter\nthrow = motion\n"), 0);
+  CHECK(motion->throw_mode == THROW_MOTION);
   CHECK_EQ(line_of("[motion]\nthrow_hold = none\n"), 0);
   CHECK_EQ(motion->throw_hold, 0);
   CHECK_EQ(line_of("[board]\nsource = none\n"), 0);

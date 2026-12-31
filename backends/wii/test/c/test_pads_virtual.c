@@ -127,6 +127,9 @@ int main(void) {
   CHECK(state.accel[2] < -1);  // The push: a chop.
   CHECK(fabsf(state.accel[1]) < 0.01f);
   CHECK_EQ(input_buttons(0), BUTTON_A);
+  send("pad hold 1 r\n");  // Pressed again mid-swing: no new meter until the swing is over.
+  CHECK(!throw_meter_view().held);
+  send("pad release 1 r\n");
   run(0.4f);
   CHECK_EQ(input_buttons(0), 0);
   CHECK(!input_swinging(0));
@@ -134,6 +137,16 @@ int main(void) {
   CHECK(fabsf(state.accel[2] - 1) < 0.01f);
   run(0.6f);
   CHECK(!throw_meter_view().visible);
+  // Any button can run it, and then is nothing else: ZR isn't B meanwhile.
+  CHECK_EQ(controllers_load_text("[motion]\nthrow = meter\nthrow_button = zr\n", error, sizeof error), 0);
+  send("pad hold 1 zr\n");
+  run(0.1f);
+  CHECK_EQ(input_buttons(0), BUTTON_A);
+  CHECK(throw_meter_view().held);
+  send("pad release 1 zr\n");
+  run(0.6f);
+  CHECK_EQ(input_buttons(0), 0);
+  CHECK_EQ(controllers_load_text("[motion]\nthrow = meter\n", error, sizeof error), 0);
   // A script's swing, at a peak it names.
   send("pad swing 1 4\n");
   CHECK(input_swinging(0));

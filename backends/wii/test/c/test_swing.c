@@ -217,6 +217,10 @@ int main(void) {
   CHECK(near(other.accel[1], 0.2f, 1e-6f));
   CHECK(near(accel_now(1), 2.5f, 1e-6f));
   CHECK(near(accel_now(1), 0.2f, 1e-6f));
+  input_accel(0, (float[3]){0, 1.5f, 1});  // A bigger one after a smaller one wins.
+  input_accel(0, (float[3]){0, 2.5f, 1});
+  input_accel(0, (float[3]){0, 0.1f, 1});
+  CHECK(near(accel_now(1), 2.5f, 1e-6f));
   input_accel(0, (float[3]){0, -1.5f, 1});  // Furthest the other way counts too.
   input_accel(0, (float[3]){0, 1.0f, 1});
   CHECK(near(accel_now(1), -1.5f, 1e-6f));
@@ -252,6 +256,8 @@ int main(void) {
   // A push doesn't move the rest; a slow tilt does, over its time.
   pad_rest_update(rest, &known, (float[3]){0, 1, -0.5f}, 0.005f);
   CHECK(near(rest[2], 0, 1e-6f));
+  pad_rest_update(rest, &known, (float[3]){0.6f, 0.8f, 0}, 0.005f);  // One sample moves it a little, by its time.
+  CHECK(rest[0] > 0.005f && rest[0] < 0.02f);
   for (int i = 0; i < 400; i++) pad_rest_update(rest, &known, (float[3]){0.6f, 0.8f, 0}, 0.005f);
   CHECK(near(rest[0], 0.6f, 0.02f) && near(rest[1], 0.8f, 0.02f));
   int unknown = 0;
