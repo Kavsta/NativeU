@@ -24,10 +24,10 @@ int main() {
     check(mode_from_env("stale") == Mode::stale, "stale");
     check(mode_from_env("00") == Mode::stale, "other words are stale (never silently off)");
     // cap
-    check(max_ms_from_env(nullptr) == 900000, "cap default 900 s");
+    check(max_ms_from_env(nullptr) == 0, "cap default none (hold until the whole list is built)");
     check(max_ms_from_env("0") == 0, "cap 0 = none");
     check(max_ms_from_env("300") == 300000, "cap 300 s");
-    check(max_ms_from_env("x") == 900000, "unparsable cap = default");
+    check(max_ms_from_env("x") == 0, "unparsable cap = none");
 
     Inputs a{"uuid-AAAA", "stampA-B", "yoshi-4k", 0x1234, 0x77};
     const std::string fa = fingerprint(a);
@@ -89,6 +89,8 @@ int main() {
     check(!should_commit({true, "exe"}, true, 0, true), "empty record set does not commit");
     check(!should_commit({true, "exe"}, true, 100, false), "refused / interrupted scan does not commit");
     check(should_commit({true, "exe"}, true, 100, true), "complete + scan ok commits");
+    check(!should_commit({true, "exe"}, true, 100, true, 3), "translate-only records cut (quit) do not commit");
+    check(should_commit({true, "exe"}, true, 100, true, 0), "no translate-only cut commits");
 
     // marker round trip in a temp dir
     char tmpl[] = "/tmp/prewarm_full_test.XXXXXX";

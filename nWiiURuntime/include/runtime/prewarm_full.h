@@ -10,8 +10,9 @@
 //            title config bytes, shipped list + signature bytes) differs from the one this cache dir recorded after its last complete prewarm
 //            (<cache>/prewarm-full.nwfm), or none is recorded. A matching fingerprint keeps the old path
 //            (priority tier + background tail), so warm starts are unchanged.
-//   NWIIU_PREWARM_FULL_MAX_S=s (default 900) time cap of a full hold (replaces NWIIU_SHADER_PREWARM_MAX_S for
-//            that start; 0 = none). A capped or cancelled prewarm records nothing: the next start holds again.
+//   NWIIU_PREWARM_FULL_MAX_S=s (default 0 = no cap: the card stays up until the whole list is built, main 12-31)
+//            optional time cap of a full hold; it replaces NWIIU_SHADER_PREWARM_MAX_S for that start (which would
+//            otherwise cut the pipeline tail on a fresh cache). A capped or cancelled prewarm records nothing.
 //
 // The fingerprint is written only after a complete prewarm (no deadline skips, not cancelled), .new + rename.
 // Pure helpers here are tested in prewarm_full_test.
@@ -42,12 +43,12 @@ inline const char* mode_name(Mode m) {
     return m == Mode::off ? "off" : (m == Mode::always ? "always" : "stale");
 }
 
-// NWIIU_PREWARM_FULL_MAX_S in ms; unset or unparsable = 900 s, "0" = no cap.
+// NWIIU_PREWARM_FULL_MAX_S in ms; unset, unparsable or "0" = 0 = no cap.
 inline uint64_t max_ms_from_env(const char* v) {
-    if (v == nullptr || v[0] == '\0') return 900000ull;
+    if (v == nullptr || v[0] == '\0') return 0;
     char* end = nullptr;
     const unsigned long long s = std::strtoull(v, &end, 10);
-    if (end == v) return 900000ull;
+    if (end == v) return 0;
     return static_cast<uint64_t>(s) * 1000ull;
 }
 
@@ -65,7 +66,7 @@ struct Inputs {
     std::string stamp;    // translator stamp (ShaderCache::stamp)
     std::string profile;  // NWIIU_PROFILE
     uint64_t config = 0;  // fnv1a of the NWIIU_TITLE_CONFIG bytes (0 = none / unreadable)
-    uint64_t list = 0;    // fnv1a of the NWIIU_PREWARM_LIST bytes, then the NWIIU_PREWARM_SIGS bytes (0 = none)
+    uint64_t list = 0;    // fnv1a chain of the NWIIU_PREWARM_LIST, NWIIU_PREWARM_SIGS and translate-only sidecar bytes
 };
 
 // One line per field, fixed order; a value never holds a newline (replaced by a space).
@@ -121,10 +122,12 @@ inline Decision decide(Mode mode, const std::optional<std::string>& marker, cons
     return {true, "format"};  // same fields, other bytes (damaged / extra lines)
 }
 
-// Record the fingerprint only after a full hold that built the whole list: no deadline skip / cancel, at least one
-// record, and the first-launch scan (when one ran) not refused or interrupted (its unresolved records were skipped).
-inline bool should_commit(const Decision& d, bool prewarm_complete, uint64_t entries = 1, bool scan_ok = true) {
-    return d.full && prewarm_complete && entries != 0 && scan_ok;
+// Record the fingerprint only after a full hold that built the whole list: no deadline skip / cancel, no
+// translate-only record cut (those are outside complete()), at least one record, and the first-launch scan (when one
+// ran) not refused or interrupted (its unresolved records were skipped).
+inline bool should_commit(const Decision& d, bool prewarm_complete, uint64_t entries = 1, bool scan_ok = true,
+                          uint64_t translate_only_cut = 0) {
+    return d.full && prewarm_complete && entries != 0 && scan_ok && translate_only_cut == 0;
 }
 
 inline std::filesystem::path marker_path(const std::filesystem::path& cache_dir) {

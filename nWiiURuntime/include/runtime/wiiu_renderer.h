@@ -4721,8 +4721,15 @@ private:
             const char* cfg = NWII_CACHED_GETENV("NWIIU_TITLE_CONFIG");
             in.config = cfg != nullptr && cfg[0] != '\0' ? prewarmfull::file_hash(cfg) : 0;
             // the shipped list + signatures (titlecfg::apply_env exported them before the renderer starts)
-            for (const char* f : {NWII_CACHED_GETENV("NWIIU_PREWARM_LIST"), NWII_CACHED_GETENV("NWIIU_PREWARM_SIGS")}) {
-                const uint64_t h = f != nullptr && f[0] != '\0' && f[0] != '0' ? prewarmfull::file_hash(f) : 0;
+            const char* plist_env = NWII_CACHED_GETENV("NWIIU_PREWARM_LIST");
+            const bool have_plist = plist_env != nullptr && plist_env[0] != '\0' && plist_env[0] != '0';
+            const auto tr_file = plist::translate_only_file(NWII_CACHED_GETENV("NWIIU_PREWARM_TRANSLATE_ONLY"),
+                                                            have_plist ? std::filesystem::path(plist_env)
+                                                                       : std::filesystem::path(),
+                                                            nullptr);
+            const std::string tr_str = tr_file.string();
+            for (const char* f : {plist_env, NWII_CACHED_GETENV("NWIIU_PREWARM_SIGS"), tr_str.c_str()}) {
+                const uint64_t h = f != nullptr && f[0] != '\0' && !(f[0] == '0' && f[1] == '\0') ? prewarmfull::file_hash(f) : 0;
                 in.list = prewarmfull::fnv1a(&h, sizeof h, in.list == 0 ? 0xcbf29ce484222325ull : in.list);
             }
             full_fp = prewarmfull::fingerprint(in);
@@ -4975,13 +4982,15 @@ private:
             const auto r = prewarm_job_->wait();
             log_prewarm(r);
             commit_scan_marker(r);
-            if (prewarmfull::should_commit(full_decision, r.complete(), r.entries, scan_ok) && !cache->read_only()) {
+            if (prewarmfull::should_commit(full_decision, r.complete(), r.entries, scan_ok, r.translate_only_cut) &&
+                !cache->read_only()) {
                 const bool ok = prewarmfull::write_marker(cache->disk().dir(), full_fp);
                 std::fprintf(stderr, "SHADER-PREWARM-FULL-MARKER %s built=%llu failed=%llu\n", ok ? "written" : "write failed",
                              static_cast<unsigned long long>(r.built), static_cast<unsigned long long>(r.failed));
             } else if (full_decision.full) {
-                std::fprintf(stderr, "SHADER-PREWARM-FULL-MARKER not written (complete=%d entries=%llu scan_ok=%d: the next start holds again)\n",
-                             r.complete() ? 1 : 0, static_cast<unsigned long long>(r.entries), scan_ok ? 1 : 0);
+                std::fprintf(stderr, "SHADER-PREWARM-FULL-MARKER not written (complete=%d entries=%llu scan_ok=%d tr_cut=%llu: the next start holds again)\n",
+                             r.complete() ? 1 : 0, static_cast<unsigned long long>(r.entries), scan_ok ? 1 : 0,
+                             static_cast<unsigned long long>(r.translate_only_cut));
             }
         }
         uint64_t pretr_ms = 0;
