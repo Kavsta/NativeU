@@ -277,7 +277,15 @@ void lockstep_block(Executor& executor, CPUContext& cpu, GuestMemory& memory, co
     } else if (shadow.native_bail != 0) {
         g_lockstep.bails.fetch_add(1, std::memory_order_relaxed);
     } else {
-        g_lockstep.blocks.fetch_add(1, std::memory_order_relaxed);
+        const uint64_t compared = g_lockstep.blocks.fetch_add(1, std::memory_order_relaxed) + 1;
+        if ((compared & ((uint64_t{1} << 22) - 1)) == 0) {  // progress: a killed run has no exit line
+            std::fprintf(stderr, "COMPANION-LOCKSTEP progress blocks=%llu mismatches=%llu bails=%llu left=%llu unbounded=%llu\n",
+                         static_cast<unsigned long long>(compared),
+                         static_cast<unsigned long long>(g_lockstep.mismatches.load()),
+                         static_cast<unsigned long long>(g_lockstep.bails.load()),
+                         static_cast<unsigned long long>(g_lockstep.left.load()),
+                         static_cast<unsigned long long>(g_lockstep.unbounded.load()));
+        }
         if (lockstep_same(start, count, cpu, shadow)) {
             for (const auto& stored : stores) {
                 if (std::memcmp(stored.at, stored.after.data(), stored.bytes) != 0) {
