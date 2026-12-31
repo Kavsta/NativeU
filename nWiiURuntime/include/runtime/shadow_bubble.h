@@ -86,12 +86,13 @@ inline Spec parse_spec(std::string_view text) {
         return static_cast<uint32_t>(n);
     };
     auto acts = [&](std::string_view key, std::string_view v, std::bitset<256>& set) {
-        while (!v.empty()) {
+        for (;;) {  // every '+'-separated piece must be a number (no empty piece)
             const size_t plus = v.find('+');
             const uint32_t a = num(key, v.substr(0, plus), 16);
             if (a > 255) throw std::runtime_error("bubble spec: act id above FF in " + std::string(key));
             set.set(a);
-            v = plus == std::string_view::npos ? std::string_view{} : v.substr(plus + 1);
+            if (plus == std::string_view::npos) break;
+            v = v.substr(plus + 1);
         }
     };
     while (!text.empty()) {

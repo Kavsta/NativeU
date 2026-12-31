@@ -414,6 +414,37 @@ void test_place_then_activate_then_leash() {
     for (int i = 0; i < 61; ++i) test::require(s.on_frame(r.mem, kBoth).call_fn == 0, "no vtable, no call");
 }
 
+// lane B: while the body is in the game's bubble (set_hold_leash) the leash
+// never moves it; the hold survives reset(), and releasing it lets the leash act.
+void test_leash_hold() {
+    Rig r;
+    sh::Shadow s(sh::parse_spec(std::string(kSpec) + ",place=13C,vtable=8,pos=A0,leash=24"));
+    const uint32_t p1 = r.add(0, 5);
+    put_xy(r, p1, 40.0f, 63.0f);
+    r.add(1, 1);
+    s.on_frame(r.mem, kBoth);
+    s.on_frame(r.mem, kBoth);
+    const auto f = s.on_frame(r.mem, kBoth);
+    const uint32_t body = r.add(1, 1);
+    r.mem.write32(body + 8, 0x10030000, 0);
+    r.mem.write32(0x10030000 + 0x13C, 0x02000300, 0);
+    put_xy(r, body, 40.0f, 63.0f);
+    test::require(f.spawn && s.after_spawn(r.mem, f.stage, body), "spawn");
+    test::require(std::string(s.on_frame(r.mem, kBoth).call_what) == "place", "place");
+    test::require(s.on_frame(r.mem, kBoth).call_fn == 0, "near: nothing");
+    test::require(!s.hold_leash(), "no hold by default");
+    put_xy(r, body, 40.0f, 200.0f);  // the bubble floats high above player 1
+    s.set_hold_leash(true);
+    for (int i = 0; i < 200; ++i) test::require(s.on_frame(r.mem, kBoth).call_fn == 0, "held: the bubble floats");
+    test::require(s.teleports() == 0, "no teleport while held");
+    s.reset();
+    test::require(s.hold_leash(), "the hold survives a reset");
+    s.set_hold_leash(false);
+    bool placed = false;
+    for (int i = 0; i < 5 && !placed; ++i) placed = s.on_frame(r.mem, kBoth).call_fn == 0x02000300;
+    test::require(placed && s.teleports() == 1, "released: the leash acts again");
+}
+
 void test_review_cases() {
     // a load resets the shadow; a failed call frees the next try (with backoff)
     Rig r;
@@ -884,6 +915,7 @@ int main() {
     test_activate_once();
     test_start_delay();
     test_place_then_activate_then_leash();
+    test_leash_hold();
     test_review_cases();
     test_respawned_p2_adoption();
     test_device_follows_source();
