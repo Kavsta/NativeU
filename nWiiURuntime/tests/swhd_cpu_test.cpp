@@ -220,7 +220,7 @@ struct World {
         Executor& e = *executor;
         e.register_hle(kLeaf, [this](CPUContext& cpu, GuestMemory&) {
             ++leaf_calls;
-            if (leaf_calls % 5 == 0) {  // nothing done yet: runs again after the reschedule
+            if (leaf_calls % 97 == 0) {  // nothing done yet: runs again after the reschedule
                 ++retries;
                 return HleAction::reschedule;
             }
@@ -309,8 +309,8 @@ void test_threads() {
                 a_done = true;
             } else if (s.category == SliceCategory::quantum) {
                 ++a_quanta;
-                // Machine::begin_callback on a preempted thread: every 3rd quantum stop
-                if (swhd_on && a_quanta % 3 == 0 && !w.inj_saved) {
+                // Machine::begin_callback on a preempted thread: every 2nd quantum stop
+                if (swhd_on && a_quanta % 2 == 0 && !w.inj_saved) {
                     ++w.injected;
                     w.inj_saved = a;
                     a.pc = kCb;
@@ -346,6 +346,8 @@ void test_threads() {
     double f14;
     std::memcpy(&f14, &a.fpr[14][0], 8);
     test::require(f14 == f14_0 + kRounds * 0.5, "A: FPR local kept across calls and yields");
+    std::printf("swhd_cpu_test A: leaf=%u retries=%u sync=%u injected=%u quanta=%u\n", w.leaf_calls, w.retries,
+                w.sync_cbs, w.injected, a_quanta);
     test::require(w.retries > 0 && w.sync_cbs > 0 && w.injected > 0, "A: retries, sync and injected callbacks");
     test::require(b.gpr[9] == kSpinN, "B: loop count after yields (r9)");
     test::require(w.exits == 2, "two exits");

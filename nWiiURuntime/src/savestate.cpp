@@ -1,5 +1,6 @@
 // nustate (2026-12-21): NativeU save states, see include/runtime/savestate.h.
 
+#include "runtime/swhd_cpu.h"
 #include "runtime/savestate.h"
 #include "runtime/fs_replace.h"
 #include "runtime/code_patch.h"  // map60
@@ -1123,6 +1124,10 @@ void at_run_boundary(Machine& machine) {
         ++g_save_at_next;
     }
     if (g_save_req.exchange(false)) {
+        if (swhd::active()) {  // macyoshi-swhdcpu: fibers hold registers the saved contexts would miss
+            set_status("SAVE-REFUSED: SWHD CPU tier (NWIIU_SWHD_CPU) is on");
+            return;
+        }
         g_req_swap.store(swap);
         g_armed_at = std::chrono::steady_clock::now();
         g_armed.store(true);
