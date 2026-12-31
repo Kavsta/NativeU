@@ -200,6 +200,13 @@ class SwapNative(Folder):
         self.assertEqual(self.native(image), ("linux-aarch64", b"A" * 100))
         self.assertEqual(image.stat().st_size % 32, 0)
 
+    def test_the_compile_card_shows_how_far_the_build_has_got(self):
+        program = self.folder / "card"
+        subprocess.run(["clang", str(HERE / "c/test_card.c"), str(RUNTIME / "card.c"), "-w", "-O1", f"-I{RUNTIME}", f"-I{HERE}",
+                        "-o", str(program)], check=True, capture_output=True)
+        result = subprocess.run([str(program)], capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.stdout, "ok\n", result.stdout + result.stderr)
+
     def test_shader_recipes_ride_along_and_are_kept_when_not_replaced(self):
         library = self.folder / "game.so"
         library.write_bytes(b"A" * 100)

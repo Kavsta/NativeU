@@ -204,6 +204,9 @@ void gx_recipes_write_last(void);  // the end: what waits, then no more writes
 // Called with each recipe new to shaders.bin, and the file's header, as it is written (null: nothing). The
 // Switch sets it in nxremote runs so the agent can fetch what a session drew (nx_wii_recipe_harvest).
 extern void (*gx_recipe_harvest_hook)(const void *header, size_t header_bytes, const void *record, size_t record_bytes);
+// Set once the start has built what the recipes list (gx_draw.c): a backend that compiles
+// after that logs it as a live compile, a stall in play the warm list should have covered.
+extern int gx_shaders_live;
 
 extern const GxBackend *gx_backend;
 extern int gx_shows_held;  // Set once something calls show_held between commands, so a backend may hold pictures.

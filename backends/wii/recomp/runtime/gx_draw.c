@@ -39,6 +39,7 @@ enum {
 static unsigned frames;
 
 int gx_scale_numerator = 2, gx_scale_denominator = 1;
+int gx_shaders_live;
 static int scale_asked;  // WII_RECOMP_SCALE set it, so a title's own doesn't.
 
 // Read before anything is drawn, as every picture and copy is made at this size. From 1,
@@ -93,6 +94,7 @@ static void start(void) {
             gx_fast_key_hash() ? "8 bytes a step" : "1 byte a step");
     if (gx_fast_texture_hash() && gx_texture_hash_places() != 4096) fprintf(stderr, "graphics: hashes: %u texture places\n", gx_texture_hash_places());
   }
+  gx_shaders_live = 1;
 }
 
 // Finds a texture's slot by what identifies it, and starts using a free one if new.

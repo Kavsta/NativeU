@@ -11,6 +11,7 @@
 #include <time.h>
 
 #include "gx_vulkan.h"
+#include "card.h"
 #include "debug.h"
 #include "timeline.h"
 
@@ -1778,6 +1779,34 @@ shown:
   begin_frame(&vk.frames[(frame - vk.frames + 1) % FRAMES_IN_FLIGHT]);
 }
 
+// ---- The compile card (card.c) ----
+
+// Shown between batches while gx_shader_prepare builds everything the title is known to draw
+// with, before its first picture. The card is copied into the game's picture and shown as one
+// of its own, so it reaches the window however pictures do; the game's first frame clears it.
+static void prepare_progress(unsigned done, unsigned total) {
+  if (done == total) fprintf(stderr, "vulkan: compile card: %u of %u\n", done, total);
+  if (!vk.swapchain && !vk.show_queue) return;
+  uint32_t width = EFB_PIXEL_WIDTH, height = VISIBLE_HEIGHT * EFB_SCALE;
+  flush_run();
+  VkDeviceSize at = vk_ring_take(&vk.frame->staging, (VkDeviceSize)width * height * BYTES_PER_PIXEL, BYTES_PER_PIXEL);
+  if (at == (VkDeviceSize)-1) return;  // No room this frame: the next batch shows it.
+  card_draw(vk.frame->staging.mapped + at, (int)width, (int)height, done, total);
+  record_reads();
+  give_up_layer();
+  leave_strip();
+  end_pass();
+  VkCommandBuffer commands = vk.frame->draw;
+  barrier(commands, vk.efb_color, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+          COLOR_ATTACHMENT_STAGE, COLOR_ATTACHMENT_ACCESS, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+  VkBufferImageCopy region = {.bufferOffset = at, .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {width, height, 1}};
+  vkCmdCopyBufferToImage(commands, vk.frame->staging.buffer, vk.efb_color, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+  barrier(commands, vk.efb_color, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+          VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, COLOR_ATTACHMENT_STAGE, COLOR_ATTACHMENT_ACCESS);
+  GxRectangle whole = {0, 0, EFB_WIDTH, VISIBLE_HEIGHT};
+  present(&whole);
+}
+
 // Each translucent layer goes: copy the picture out, clear to clear, draw the layer, copy
 // it out, clear, draw the picture back, copy depth, clear depth, then lay the layer over
 // and restore depth. The game does that even when the layer is empty, sometimes four
@@ -2582,6 +2611,7 @@ const GxBackend gx_backend_vulkan = {
   .stages_prepare = vk_stages_prepare,
   .pipeline_prepare = vk_pipeline_prepare,
   .pipelines_prepare = vk_pipelines_prepare,
+  .prepare_progress = prepare_progress,
   .shader_use = shader_use,
   .constants_send = constants_send,
   .render_state = render_state,
