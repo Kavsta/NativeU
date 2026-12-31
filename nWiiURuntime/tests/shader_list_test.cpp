@@ -650,6 +650,106 @@ void S2_card_progress_monotonic() {
           "S2 then the build phase card");
 }
 
+// macyoshi-livecomp: box A translated a pair that never became a pipeline record (a stream-out / skipped draw),
+// so its list cannot carry it. The harvest emits it into the translate-only sidecar; box B's first launch scans,
+// the prewarm resolves the pair exactly through the catalog (no pipeline built) and the draw's translate then hits
+// both stages. Without the sidecar the same draw translates live.
+void S9_translate_only_sidecar() {
+    test::TempDir tmp;
+    make_title(tmp.path());
+    unsetenv("NWIIU_PREWARM_TRANSLATE_ONLY");
+    const auto fetch = fx::fetch_program({{.semantic = 0, .format = 30}});
+    const auto box_a = tmp.path() / "a";
+    const auto piped = blob(2, fetch, 1);   // drawn: has a pipeline record
+    const auto lonely = blob(1, fetch, 0);  // translated, never a pipeline record
+    shcache::ShaderDiskCache disk_a(box_a);
+    const auto key_p = shcache::content_key(piped.input(), "st");
+    const auto key_t = shcache::content_key(lonely.input(), "st");
+    check(disk_a.store_source(key_p, piped) && disk_a.store_source(key_t, lonely), "S9 box A src blobs");
+    shcache::PipelineRecord rec;
+    rec.key = key_p;
+    rec.pipeline_hash = 0xABCDull;
+    rec.blend_word = 0x80000000u;
+    rec.streams = {{0, 30, 8}};
+    check(plist::fill_ids(box_a, rec), "S9 record ids");
+    const auto scan_a = plist::translate_only_from_cache({box_a}, {rec});
+    check(scan_a.blobs == 2 && scan_a.covered == 1 && scan_a.no_ids == 0 && scan_a.records.size() == 1 &&
+              scan_a.records[0].key == key_t && scan_a.records[0].ps_cube == 0,
+          "S9 the harvest emits the pair no record builds, not the drawn one");
+    {  // a second dir holding the same pair adds nothing; a legacy blob (no cube) is counted, not emitted
+        const auto box_a2 = tmp.path() / "a2";
+        shcache::ShaderDiskCache d2(box_a2);
+        auto legacy = lonely;
+        legacy.has_cube = false;
+        d2.store_source(key_t, lonely);
+        d2.store_source(shcache::content_key(legacy.input(), "old"), legacy);
+        const auto two = plist::translate_only_from_cache({box_a, box_a2}, {rec});
+        check(two.blobs == 4 && two.records.size() == 1 && two.covered == 2 && two.no_ids == 1,
+              "S9 one record per pair across dirs; an id-less legacy blob is not emitted");
+    }
+    const auto list = tmp.path() / "t.nwpl";
+    const auto sigs = tmp.path() / "t.nwsg";
+    check(plist::write_list(list, {rec}, {}), "S9 list written");
+    check(plist::write_signatures(sigs, plist::signatures_from_cache(box_a)), "S9 signatures written");
+    const auto marker_without = firstlaunch::marker("st", list, sigs);
+    check(plist::write_translate_only(plist::translate_only_path(list), scan_a.records), "S9 sidecar written");
+    const auto marker_with = firstlaunch::marker("st", list, sigs);
+    check(marker_with != marker_without && marker_with.find(" tr=") != std::string::npos &&
+              marker_with.back() == '\n',
+          "S9 a sidecar is part of the scan marker (a new one rescans: the catalog resolves it)");
+
+    const auto first_launch = [&](const std::filesystem::path& box, bool sidecar_on) {
+        if (!sidecar_on) setenv("NWIIU_PREWARM_TRANSLATE_ONLY", "0", 1);
+        firstlaunch::Request req;
+        req.title_root = tmp.path();
+        req.cache_dir = box;
+        req.list = list;
+        req.sigs = sigs;
+        req.profile = profile();
+        req.stamp = "st";
+        req.threads = 2;
+        const auto out = firstlaunch::run(req);
+        check(out.ran && out.catalog != nullptr, "S9 first launch scanned");
+        setenv("NWIIU_PREWARM_LIST", list.c_str(), 1);
+        shcache::ShaderCache cache(box, "st");
+        cache.set_ps_catalog(out.catalog);
+        std::vector<uint64_t> built;
+        const auto res = cache.prewarm([&](const shcache::PipelineRecord& r, const LatteTranslation&) {
+            built.push_back(r.pipeline_hash);
+            return true;
+        }, 1);
+        check(built.size() == 1 && built[0] == 0xABCDull, "S9 only the list's pipeline is built");
+        unsetenv("NWIIU_PREWARM_LIST");
+        unsetenv("NWIIU_PREWARM_TRANSLATE_ONLY");
+        return res;
+    };
+    const auto box_b = tmp.path() / "b";
+    const auto res_b = first_launch(box_b, true);
+    check(res_b.translate_only == 1 && res_b.translate_only_ready == 1 && res_b.ps_exact == 2 && res_b.skipped == 0,
+          "S9 the translate-only pair is resolved exactly on a fresh cache");
+    {
+        shcache::ShaderCache cache(box_b, "st");
+        const auto before = progress::read();
+        const auto t = cache.translate(lonely.input());
+        check(progress::read().live_translate == before.live_translate,
+              "S9 the draw finds both stages (no live translate)");
+        shcache::ShaderCache direct(tmp.path() / "x", "st");
+        const auto want = direct.translate(lonely.input());
+        check(t.vertex_spirv == want.vertex_spirv && t.fragment_spirv == want.fragment_spirv,
+              "S9 the prewarmed stages equal a live translation");
+    }
+    const auto box_c = tmp.path() / "c";
+    const auto res_c = first_launch(box_c, false);
+    check(res_c.translate_only == 0, "S9 sidecar off: list only");
+    {
+        shcache::ShaderCache cache(box_c, "st");
+        const auto before = progress::read();
+        cache.translate(lonely.input());
+        check(progress::read().live_translate == before.live_translate + 1,
+              "S9 without the sidecar the same draw translates live");
+    }
+}
+
 }  // namespace
 
 // Test both EU catalogs. The priority sidecar belongs only to the extended list.
@@ -781,6 +881,7 @@ int main() {
     S5_shipped_prewarm_data_consistent();
     S7_yoshi_shipped_list_consistent();
     S8_list_beside_toml_fallback();
+    S9_translate_only_sidecar();
     std::printf("shader_list_test: %d checks passed\n", g_checks);
     return 0;
 }

@@ -4852,7 +4852,8 @@ private:
                          "SHADER-PREWARM entries=%llu built=%llu skipped=%llu "
                          "failed=%llu hold=%d ms=%llu opt_runs=%llu opt_cache=%d "
                          "unresolved_vs=%llu unresolved_ps=%llu unresolved_legacy=%llu pipelines=%zu "
-                         "deadline_skipped=%llu cancelled=%llu tier1_ms=%llu tail_threads=%llu hold_extended=%d\n",
+                         "deadline_skipped=%llu cancelled=%llu tier1_ms=%llu tail_threads=%llu hold_extended=%d "
+                         "translate_only=%llu translate_only_ready=%llu\n",
                          static_cast<unsigned long long>(done.entries),
                          static_cast<unsigned long long>(done.built),
                          static_cast<unsigned long long>(done.skipped),
@@ -4867,7 +4868,9 @@ private:
                          static_cast<unsigned long long>(done.deadline_skipped),  // nxprewarm2: why records were skipped
                          static_cast<unsigned long long>(done.cancelled),
                          static_cast<unsigned long long>(done.tier1_ms),
-                         static_cast<unsigned long long>(done.tail_threads), done.hold_extended ? 1 : 0);
+                         static_cast<unsigned long long>(done.tail_threads), done.hold_extended ? 1 : 0,
+                         static_cast<unsigned long long>(done.translate_only),
+                         static_cast<unsigned long long>(done.translate_only_ready));
         };
         const auto commit_scan_marker = [pending = scan_marker_pending,
                                          dir = cache->disk().dir()](const shcache::PrewarmResult& r) {

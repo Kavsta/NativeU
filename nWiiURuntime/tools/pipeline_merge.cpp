@@ -9,6 +9,9 @@
 //   nwiiu_pipeline_merge sigs  --out FILE.nwsg CACHE_DIR...
 //   nwiiu_pipeline_merge info  LIST
 //   nwiiu_pipeline_merge coverage LIST LOG...
+//   nwiiu_pipeline_merge translate-only --list LIST [--out FILE.nwtr] [--add FILE.nwtr]... [--index INDEX] [-v] CACHE_DIR...
+//       translations of CACHE_DIR's src/ blobs no LIST record builds a pipeline for (by vs_id + ps_full), plus the
+//       --add files' records LIST still lacks: the sidecar the prewarm translates too (ids, keys; no programs).
 //   nwiiu_pipeline_merge tiers --list LIST --out FILE.nwpr [--keep FILE.nwpr] [--hash-tags] TAG=CACHE_DIR...
 //       prewarm priority tiers (NWIIU_SHADER_PREWARM_PRIORITY): per TAG the list records that CACHE_DIR's
 //       journals used (identities only; --hash-tags stores plist::room_tag(TAG), what the `auto` spec looks up,
@@ -51,6 +54,7 @@ int usage() {
                  "       nwiiu_pipeline_merge sigs --out FILE CACHE_DIR...\n"
                  "       nwiiu_pipeline_merge tiers --list LIST --out FILE.nwpr [--keep FILE.nwpr] [--hash-tags] TAG=CACHE_DIR...\n"
                  "       nwiiu_pipeline_merge tiers-use --list LIST --out FILE.nwpr [--keep FILE.nwpr] [--max N] [--hash-tags] TAG=USE_LOG...\n"
+                 "       nwiiu_pipeline_merge translate-only --list LIST [--out FILE.nwtr] [--add FILE.nwtr]... [--index INDEX] [-v] CACHE_DIR...\n"
                  "       nwiiu_pipeline_merge info LIST\n"
                  "       nwiiu_pipeline_merge coverage LIST LOG...\n"
                  "       nwiiu_pipeline_merge vsdiag LIST INDEX_FILE SIGS_FILE SRC_CACHE_DIR\n"
@@ -334,6 +338,83 @@ int main(int argc, char** argv) {
                     with_ids, with_full, raster, fmt, out.c_str());
         return 0;
     }
+    if (cmd == "translate-only") {
+        // macyoshi-livecomp: translations the sessions made that no list record builds a pipeline for
+        // (stream-out / skipped draws): a sidecar <list>.nwtr the prewarm translates too. Ids under the profile.
+        std::filesystem::path list_file, out, index_file;
+        std::vector<std::filesystem::path> adds, dirs;
+        bool verbose = false;
+        for (int i = 2; i < argc; ++i) {
+            const std::string a = argv[i];
+            if (a == "--list" && i + 1 < argc) list_file = argv[++i];
+            else if (a == "--out" && i + 1 < argc) out = argv[++i];
+            else if (a == "--add" && i + 1 < argc) adds.push_back(argv[++i]);
+            else if (a == "--index" && i + 1 < argc) index_file = argv[++i];
+            else if (a == "-v") verbose = true;
+            else if (!a.empty() && a[0] == '-') return usage();
+            else dirs.push_back(a);
+        }
+        if (list_file.empty()) return usage();
+        std::vector<shcache::PipelineRecord> list;
+        if (const auto why = plist::read_list(list_file, list); !why.empty()) {
+            std::fprintf(stderr, "%s: %s\n", list_file.c_str(), why.c_str());
+            return 1;
+        }
+        for (const auto& d : dirs) {
+            std::error_code ec;
+            if (!std::filesystem::is_directory(d / "src", ec)) {
+                std::fprintf(stderr, "%s: no src/ dir (not a cache dir)\n", d.c_str());
+                return 1;
+            }
+        }
+        std::vector<std::vector<plist::TranslateRecord>> sources;
+        for (const auto& a : adds) {  // an unreadable --add would silently drop what it carried: refuse
+            std::vector<plist::TranslateRecord> t;
+            if (const auto why = plist::read_translate_only(a, t); !why.empty()) {
+                std::fprintf(stderr, "%s: %s\n", a.c_str(), why.c_str());
+                return 1;
+            }
+            sources.push_back(std::move(t));
+        }
+        const auto scan = plist::translate_only_from_cache(dirs, list);
+        sources.insert(sources.begin(), scan.records);  // this box's ids (recomputed) first
+        const auto all = plist::merge_translate_only(sources, list);
+        std::printf("ids under profile=%s cube=%d shader_mask=%d spi_map=%d\n",
+                    std::getenv("NWIIU_PROFILE") ? std::getenv("NWIIU_PROFILE") : "(none)",
+                    latte_cube_enabled() ? 1 : 0, latte_shader_mask_enabled() ? 1 : 0,
+                    latte_spi_map_enabled() ? 1 : 0);
+        std::printf("blobs=%zu covered_by_list=%zu no_ids=%zu new=%zu carried=%zu translate_only=%zu\n",
+                    scan.blobs, scan.covered, scan.no_ids, scan.records.size(),
+                    all.size() >= scan.records.size() ? all.size() - scan.records.size() : 0, all.size());
+        if (!index_file.empty()) {  // how many the first-launch scan's stage index can resolve
+            std::ifstream f(index_file, std::ios::binary);
+            const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+            const auto stamp = plist::StageIndex::stamp_of(text);
+            plist::StageIndex idx;
+            if (!stamp || !idx.parse(text, *stamp)) {
+                std::fprintf(stderr, "%s: not a stage index\n", index_file.c_str());
+                return 1;
+            }
+            size_t vs = 0, psf = 0;
+            for (const auto& t : all) {
+                const bool v = idx.vs(t.vs_id).has_value(), p = idx.psf(t.ps_full).has_value();
+                vs += v;
+                psf += p;
+                if (verbose) {
+                    std::printf("TR key=%s vs_indexed=%d psf_indexed=%d\n", t.key.hex().c_str(), v, p);
+                }
+            }
+            std::printf("index: vs_id indexed %zu/%zu, ps_full indexed %zu/%zu (the rest needs the PS catalog)\n",
+                        vs, all.size(), psf, all.size());
+        } else if (verbose) {
+            for (const auto& t : all) std::printf("TR key=%s\n", t.key.hex().c_str());
+        }
+        if (!out.empty()) {
+            if (!plist::write_translate_only(out, all)) { std::fprintf(stderr, "write failed\n"); return 1; }
+            std::printf("-> %s\n", out.c_str());
+        }
+        return 0;
+    }
     if (cmd == "tiers") {
         std::filesystem::path list_file, out, keep;
         bool hash_tags = false;
@@ -562,6 +643,16 @@ int main(int argc, char** argv) {
         std::vector<shcache::PipelineRecord> recs;
         const auto why = plist::read_list(argv[2], recs);
         if (!why.empty()) { std::fprintf(stderr, "%s\n", why.c_str()); return 1; }
+        // translate-only sidecar (<LIST>.nwtr) when present: its keys cover translate lines too
+        if (const auto tr_file = plist::translate_only_path(argv[2]); std::filesystem::exists(tr_file)) {
+            std::vector<plist::TranslateRecord> tr;
+            if (const auto w = plist::read_translate_only(tr_file, tr); !w.empty()) {
+                std::fprintf(stderr, "%s: %s\n", tr_file.c_str(), w.c_str());
+                return 1;
+            }
+            for (const auto& t : tr) recs.push_back(plist::as_prewarm_record(t));
+            std::printf("translate-only sidecar: %zu records\n", tr.size());
+        }
         for (int i = 3; i < argc; ++i) {
             std::ifstream in(argv[i]);
             std::stringstream ss;
