@@ -241,6 +241,7 @@ GprEffect gpr_effect(uint32_t word, uint32_t reg) {
     case 32:   // cmpl
     case 54:   // dcbst
     case 86:   // dcbf
+    case 982:  // icbi (asa: Unity/Mono icache flush)
     case 144:  // mtcrf
     case 146:  // mtmsr
     case 150:  // stwcx.

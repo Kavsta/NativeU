@@ -1399,6 +1399,9 @@ void test_startup_surface_generation() {
         Case{uint32_t{0x7FE7336E}, "::sthux(", false},
         Case{uint32_t{0x7D006028}, "::lwarx(", false},
         Case{uint32_t{0x7C00F06C}, "::dcbst(", false},
+        // asa: icbi r0,r3 / r0,r7 (Unity Mono icache flush): a pc-advancing no-op.
+        Case{uint32_t{0x7C001FAC}, "::dcbst(cpu);  // icbi", false},
+        Case{uint32_t{0x7C003FAC}, "::dcbst(cpu);  // icbi", false},
         Case{uint32_t{0x7D8A4114}, "::adde(", false},
         Case{uint32_t{0x7CE0552C}, "::stwbrx(", false},
         Case{uint32_t{0x7ED461EE}, "::stbux(", false},

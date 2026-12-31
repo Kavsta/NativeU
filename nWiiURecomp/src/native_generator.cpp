@@ -373,6 +373,7 @@ if ((xo == 72 || xo == 136 || xo == 264) && instruction.ra() == 0) {
             break;
         case 54:
         case 86:
+        case 982:  // icbi: no instruction cache to invalidate (code is translated, not fetched)
             if (!instruction.rc() && instruction.rt() == 0) {
                 return;
             }
@@ -988,6 +989,9 @@ void emit_instruction(std::ostringstream& output, bool paired,
         case 86:
             output << "    nwii::runtime::ppc::"
                    << (xo == 54 ? "dcbst" : "dcbf") << "(cpu);\n";
+            return;
+        case 982:  // icbi: a no-op that advances pc, like dcbst
+            output << "    nwii::runtime::ppc::dcbst(cpu);  // icbi\n";
             return;
         case 23:
         case 343:

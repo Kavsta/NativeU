@@ -719,6 +719,7 @@ void Executor::step(CPUContext& cpu) {
         case 20:
         case 54:
         case 86:
+        case 982:  // icbi
         case 119:
         case 247:
         case 375:
@@ -1207,6 +1208,9 @@ void Executor::step(CPUContext& cpu) {
             return;
         case 86:
             ppc::dcbf(cpu);
+            return;
+        case 982:  // icbi: no instruction cache to invalidate; advances pc like dcbst
+            ppc::dcbst(cpu);
             return;
         case 32:
             ppc::cmpl(cpu, instruction.bf(), instruction.ra(),

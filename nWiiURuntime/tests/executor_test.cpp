@@ -2302,6 +2302,19 @@ void test_startup_control_and_faults() {
         test::require(cpu.pc == kCode + 4 && cpu.gpr[3] == 123,
                       "sync, lwsync and eieio advance without modifying registers");
     }
+    // asa: icbi (Unity Mono's icache flush) is a pc-advancing no-op; the Rc form is reserved.
+    {
+        auto image = make_image({0x7C001FACu});
+        CPUContext cpu{};
+        cpu.pc = kCode;
+        cpu.gpr[3] = 0x10000000;
+        Executor(image).step(cpu);
+        test::require(cpu.pc == kCode + 4 && cpu.gpr[3] == 0x10000000, "icbi advances without side effects");
+        auto reserved = make_image({0x7C001FADu});
+        CPUContext rc_cpu{};
+        rc_cpu.pc = kCode;
+        test::require_throws([&] { Executor(reserved).step(rc_cpu); }, "", "icbi. (Rc=1) is rejected");
+    }
     {
         auto image = make_image({xl_form(0, 0, 150)});
         CPUContext cpu;
