@@ -20,7 +20,6 @@
 
 #include "runtime/cafe_abi.h"
 #include "runtime/cpu_context.h"
-#include "runtime/memory.h"
 
 #include <cstdint>
 #include <cstdlib>
@@ -50,8 +49,10 @@ inline uint32_t pack_cr(const CPUContext& cpu) {
     return value;
 }
 
-// Writes cpu into the OSContext at `thread` (an OSThread starts with its OSContext).
-inline void publish(GuestMemory& memory, uint32_t thread, const CPUContext& cpu) {
+// Writes cpu into the OSContext at `thread` (an OSThread starts with its OSContext). Memory: GuestMemory, or any type
+// with write32 / write64(address, value, pc) storing big-endian (tests use a byte map).
+template <class Memory>
+inline void publish(Memory& memory, uint32_t thread, const CPUContext& cpu) {
     for (uint32_t i = 0; i < 32; ++i)
         memory.write32(thread + abi::kOsContextGprOffset + i * 4, cpu.gpr[i], 0);
     memory.write32(thread + kCrOffset, pack_cr(cpu), 0);
