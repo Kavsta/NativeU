@@ -144,7 +144,7 @@ int run_arm(bool suspend, uint32_t cores, const char* publish, bool expect_publi
     check(ctx32(image, thread, abi::kOsContextGqrOffset + 2 * 4) == 0x40004, "gqr2 kept");
     check(ctx64(image, thread, abi::kOsContextTagOffset) == abi::kOsContextTag, "tag kept");
     if (suspend) {
-        check(image.memory.read8(thread + abi::kOsThreadStateOffset, 0) != abi::kThreadRunning, "thread stopped");
+        check(image.memory.read32(thread + abi::kOsThreadSuspendOffset, 0) == 1, "thread suspended (count 1)");
         check(ctx32(image, thread, abi::kOsContextSrr0Offset) == resume_pc, "srr0 = the resume pc");
         check(ctx32(image, thread, abi::kOsContextLrOffset) == resume_pc, "lr = the return address");
         check(ctx32(image, thread, oscontext::kCtrOffset) == kSuspend, "ctr");
