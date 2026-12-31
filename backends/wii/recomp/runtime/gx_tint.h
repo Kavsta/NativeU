@@ -27,7 +27,9 @@ int gx_tint_define(int number, const GxTint *tint);
 static inline uint32_t gx_tint_mark_word(int number) { return (uint32_t)GX_TINT_REGISTER << 24 | (uint32_t)(number & 0xff); }
 
 // The commands side.
-void gx_tint_marked(uint32_t data);  // A mark arrived.
+// A mark arrived. 1 if the tint changed: what was worked out from the registers must then be worked out again
+// (the caller's part, gx_fifo.c, so this file needs nothing of the rest).
+int gx_tint_marked(uint32_t data);
 int gx_tint_on(void);                // The tint the next draw has, or 0.
 uint64_t gx_tint_identity(void);     // 0 with no tint on: what tells a tinted texture from the plain one.
 void gx_tint_pixels(uint8_t *rgba, size_t pixels);  // Recolours with the tint that is on.

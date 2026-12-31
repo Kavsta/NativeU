@@ -171,8 +171,8 @@ static void log_line(void) {
   float fx = 0, fy = 0;
   if (state.body && spec.has_leash && sp_evaluate(&state, &spec, &machine, spec.leash_a.text, 0, &x) && machine_read(0, x + 4, 4, &y) && machine_read(0, x, 4, &x))
     memcpy(&fx, &x, 4), memcpy(&fy, &y, 4);
-  fprintf(stderr, "shadow: body %08x owner %08x at %.2f %.2f updates %llu tinted draws %llu (by entry %llu %llu %llu %llu) drawables %d spawns %llu ends %llu leashes %llu held %d; tint: %llu textures, %llu colour sets, %llu changes\n",
-          state.body, state.owner, fx, fy, shadow_updates, tinted_draws, draws_by[0], draws_by[1], draws_by[2], draws_by[3], state.owned_count,
+  fprintf(stderr, "shadow: body %08x owner %08x at %.2f %.2f updates %llu tinted draws %llu (by entry %llu %llu %llu %llu %llu) drawables %d spawns %llu ends %llu leashes %llu held %d; tint: %llu textures, %llu colour sets, %llu changes\n",
+          state.body, state.owner, fx, fy, shadow_updates, tinted_draws, draws_by[0], draws_by[1], draws_by[2], draws_by[3], draws_by[4], state.owned_count,
           (unsigned long long)state.spawns, (unsigned long long)state.ends, (unsigned long long)state.leashes, state.held, gx_tint_stats.textures,
           gx_tint_stats.colors, gx_tint_stats.changes);
   char kind_text[600];
@@ -194,7 +194,7 @@ static void log_line(void) {
   }
   if (state.body) return;
   // No shadow: what each `when` line reads now, so the log says which one it waits for.
-  char line[400];
+  char line[400] = "";
   int used = 0;
   for (int i = 0; i < spec.when_count && used < (int)sizeof line - 60; i++) {
     uint32_t a = 0, b = 0;
@@ -211,7 +211,7 @@ static int trace_on, trace_left;
 static void trace_new(Cpu *c) {
   if (!trace_on || trace_left <= 0 || !(state.body || state.owning)) return;
   trace_left--;
-  char text[200];
+  char text[200] = "";
   int at = 0;
   uint32_t frame = c->r[1];
   for (int depth = 0; depth < 10; depth++) {
@@ -255,6 +255,8 @@ static void watch_hook(Cpu *c, uint32_t address) {
   }
 }
 
+static int alias_said;
+
 static int skip_hook(Cpu *c, uint32_t address) {
   if (before_skip && before_skip(c, address)) return 1;
   if (pass_armed && address == pass_address && c->r[3] == pass_object) {
@@ -264,7 +266,10 @@ static int skip_hook(Cpu *c, uint32_t address) {
   if (address == spec.update) {
     if (!state.body || c->r[3] != state.body || in_update) return 0;
     machine.context = c;
-    sp_alias_enter(&state, &spec, &machine);
+    if (!sp_alias_enter(&state, &spec, &machine) && spec.alias_count && !alias_said) {
+      alias_said = 1;  // Once: the shadow then reads the controller its original does.
+      fprintf(stderr, "shadow: the controller ranges can't be exchanged (an address that can't be read, or two that overlap)\n");
+    }
     in_update = 1, state.owning++;
     run_wrapped(c, address);
     in_update = 0, state.owning--;
@@ -272,17 +277,19 @@ static int skip_hook(Cpu *c, uint32_t address) {
     shadow_updates++;
     return 1;
   }
-  if (in_draw || tint_all == 1 || !sp_draw_pass(&spec, c->r[4])) return 0;
+  if (in_draw || tint_all == 1) return 0;
   if (tint_all != 2 && (!state.owned_count || !sp_own_has(&state, c->r[3]))) return 0;
   for (int i = 0; i < spec.draws; i++) {
     if (address != spec.draw[i]) continue;
+    if (!spec.draw_any_pass[i] && !sp_draw_pass(&spec, c->r[4])) return 0;
+    uint32_t object = c->r[3];  // The draw leaves something else there.
     in_draw = 1;
     mark(TINT_NUMBER);
     run_wrapped(c, address);
     mark(0);
     in_draw = 0;
     tinted_draws++, draws_by[i]++;
-    if (log_on) note_kind(c->r[3]);
+    if (log_on) note_kind(object);
     return 1;
   }
   return 0;

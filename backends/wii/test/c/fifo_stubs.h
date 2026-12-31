@@ -43,6 +43,10 @@ int gx_draw_wanted(int p, int c) { return 0; }
 Vertex *gx_draw_reserve(int c) { return 0; }
 void gx_draw(int p, int c) {}
 int gx_draw_expanded(int p, int f, const uint8_t *d, int c) { return 0; }
+// (gx_tint.h) no tint in these tests: a mark changes nothing.
+int gx_tint_marked(uint32_t d) { return 0; }
+int gx_tint_on(void) { return 0; }
+void gx_tint_vertex_colors(float *f, size_t s, int c, int e) {}
 int gx_vertex_format;
 GxCalledList gx_called_list;
 int gx_read_list_vertices(const uint8_t *d, int f, int c, Vertex *o) { return c; }

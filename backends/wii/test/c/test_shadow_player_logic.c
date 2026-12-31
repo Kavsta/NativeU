@@ -163,6 +163,20 @@ static void test_parse(void) {
   CHECK(parses(edited(0, "sp spawn if p1 set w body = 1"), "if") == 0);
   CHECK(parses(edited(0, "sp draw_pass 1 2 3 4 5"), "draw_pass") == 0);
   CHECK(parses(edited("sp draw_pass 5 6\n", ""), "tint without") == 0);
+  // An entry that only draws (sp_paint) is a draw entry with no pass to look at; a tint with only such entries
+  // needs no draw_pass line, one with an sp_draw entry does.
+  static SpSpec painted;
+  CHECK(sp_spec_parse(edited(0, "skip 80000220 sp_paint0"), &painted, why, sizeof why) && painted.draws == 3);
+  CHECK(!painted.draw_any_pass[0] && !painted.draw_any_pass[1] && painted.draw_any_pass[2] && painted.draw[2] == 0x80000220u);
+  CHECK(parses(edited(0, "hook 80000220 sp_paint0"), "sp_paint0") == 0);
+  CHECK(parses(edited("sp draw_pass 5 6\n", "skip 80000220 sp_paint0\n"), "tint without") == 0);
+  CHECK(parses(edited("skip 80000218 sp_draw0\nskip 8000021C sp_draw1\n", "skip 80000218 sp_paint0\nskip 8000021C sp_paint1\n"), 0) == 1);
+  // Four passes in all, however many lines they come on (the profile has two already).
+  CHECK(parses(edited(0, "sp draw_pass 7 8"), 0) == 1 && parses(edited(0, "sp draw_pass 7 8 9"), "draw_pass") == 0);
+  CHECK(parses(edited(0, "sp draw_pass 7 8\nsp draw_pass 100000000"), "draw_pass") == 0);
+  // An alias is worked out where no hook argument is: `arg` is refused there, a name that only holds those letters isn't.
+  CHECK(parses(edited(0, "sp alias arg+0x10 0x80005300 16"), "alias") == 0 && parses(edited(0, "sp alias 0x80005300 [arg]+4 16"), "alias") == 0);
+  CHECK(parses(edited(0, "sp let target = mgr+4\nsp alias target 0x80005300 16"), 0) == 1);
   CHECK(parses(edited("hook 80000210 sp_obj_new\n", ""), "tint without") == 0);
   CHECK(parses(edited("sp tint hue 170 280 135 0.55 1.0\n", "sp tint hue 280 170 135 0.55 1.0\n"), "tint") == 0);
   CHECK(parses(edited("sp tint hue 170 280 135 0.55 1.0\n", "sp tint hue 170 280 360 0.55 1.0\n"), "tint") == 0);
@@ -318,6 +332,17 @@ static void test_failures(void) {
   CHECK(state.gave_up && state.failures == SP_GIVE_UP && state.backoff == SP_BACKOFF_MOST);
   call_count = 0;
   CHECK(ticks(&state, &spec, 3000) == SP_NOTHING && !call_count);
+  // ...nor after this owner ends, if the next one is made at the same address with the same trouble...
+  CHECK(sp_end(&state, &spec, &machine, MGR + 4) == SP_NOTHING && state.gave_up);  // somebody else's end: nothing forgotten
+  CHECK(sp_end(&state, &spec, &machine, MGR) == SP_NOTHING && !state.gave_up && !state.failures && state.backoff == 1 && !state.owner);
+  CHECK(ticks(&state, &spec, 3) == SP_FAILED && state.failures == 1 && state.backoff == 2 && call_count == 3);
+  // ...but once the trouble is gone the owner made there gets its shadow.
+  setup_fails = 0;
+  CHECK(sp_end(&state, &spec, &machine, MGR) == SP_NOTHING && ticks(&state, &spec, 3) == SP_SPAWNED && state.owner == MGR);
+  CHECK(sp_end(&state, &spec, &machine, MGR) == SP_ENDED);
+  setup_fails = 1;
+  for (int i = 0; i < 2000 && !state.gave_up; i++) ticks(&state, &spec, 1);
+  CHECK(state.gave_up);
   // ...and a new owner starts fresh.
   setup_fails = 0;
   wr(0, SDA - 0x10, 4, MGR + 0x800), wr(0, MGR + 0x800 + 0x54, 4, 2), wr(0, MGR + 0x800 + 0x78, 4, P2), wr(0, MGR + 0x800 + 0x74, 4, P1);
@@ -665,6 +690,15 @@ static void test_input_routing(void) {
   // The same when it is the first of the ranges that is outside.
   CHECK(sp_spec_parse(edited("sp alias 0x80005000 0x80005100 240\n", "sp alias 0x80005200 0x8000FFF0 240\nsp alias 0x80005000 0x80005100 240\n"), &bad, why, sizeof why));
   CHECK(sp_alias_enter(&state, &bad, &machine) == 0 && !state.swapped && !memcmp(before, memory, SIZE));
+  // Two pairs that share a range (1 with 2, then 2 with 3): each comes back as it was, undone last to first.
+  static SpSpec chain;
+  CHECK(sp_spec_parse(edited(0, "sp alias 0x80005100 0x80005200 240"), &chain, why, sizeof why) && chain.alias_count == 2);
+  for (uint32_t k = 0; k < BLOCK; k++) memory[0x80005200u + k - BASE] = (uint8_t)(0x70 + k % 11);
+  memcpy(before, memory, SIZE);
+  CHECK(sp_alias_enter(&state, &chain, &machine) == 2 && memcmp(before, memory, SIZE));
+  CHECK(!memcmp(memory + (0x80005200u - BASE), before + (0x80005000u - BASE), BLOCK));  // 1's bytes went on to 3
+  sp_alias_leave(&state, &machine);
+  CHECK(!memcmp(before, memory, SIZE) && !state.swapped);
   // No way to reach the bytes: none either.
   SpMachine blind = machine;
   blind.span = 0;

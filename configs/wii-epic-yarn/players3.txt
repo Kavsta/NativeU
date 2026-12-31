@@ -17,6 +17,7 @@ skip 8065D3A0 sp_draw0     # the scene objects' draw entries (r4 = the pass)
 skip 8076D7E0 sp_draw1
 skip 807709A0 sp_draw2
 skip 807720C0 sp_draw3
+skip 800217B8 sp_paint0    # a yarn figure's outline, drawn by the sorted scene (r3 = its scene object)
 
 sp sda 13
 sp let mgr = [sda-0x26A8]

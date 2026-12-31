@@ -13,7 +13,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 RUNTIME = HERE.parent / "recomp" / "runtime"
 SWITCH = HERE.parent / "platform" / "switch"
-SOURCES = ["gx_shader.c", "gx_tev.c", "gx_transform.c", "gx_light.c", "gx_hash.c", "gx_uber.c"]
+SOURCES = ["gx_shader.c", "gx_tev.c", "gx_transform.c", "gx_light.c", "gx_tint.c", "gx_hash.c", "gx_uber.c"]
 
 # Each must make a test fail: (file, text as written, text of the mutant).
 MUTANTS = [

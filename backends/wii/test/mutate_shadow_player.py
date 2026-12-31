@@ -60,7 +60,7 @@ def killed(job):
             shutil.copy(RUNTIME / other, Path(folder) / other)
         (Path(folder) / name).write_text(text)
         program = Path(folder) / "program"
-        built = subprocess.run(["clang", "-w", "-O1", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-DGX_TINT_ALONE", f"-I{folder}",
+        built = subprocess.run(["clang", "-w", "-O1", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", f"-I{folder}",
                                 str(TEST), *(str(Path(folder) / f) for f in FILES.values()), "-lm", "-o", str(program)],
                                capture_output=True, text=True)
         if built.returncode:

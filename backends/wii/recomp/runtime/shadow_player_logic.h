@@ -23,6 +23,7 @@
 //   hook ADDR sp_obj_new        a drawable's base constructor, r3 = the object: made while the shadow is made or
 //   hook ADDR sp_obj_del        updates = the shadow's; the destructor forgets it
 //   skip ADDR sp_drawN          a drawable's draw entry, r3 = the object, r4 = the pass: the shadow's are tinted
+//   skip ADDR sp_paintN         the same for an entry that only draws (r3 = the object, no pass to look at)
 //   sp sda REG                  the register NAME `sda` reads at a hook (13 on a Wii)
 //   sp let NAME = EXPR          a name, worked out again at every hook, in file order
 //   sp owner NAME               what the shadow's life is tied to: it is forgotten when this value changes
@@ -30,7 +31,7 @@
 //   sp keep A OP B              any that fails while the shadow lives removes it (the `end` list)
 //   sp delay FRAMES
 //   sp poke b|h|w ADDR = VALUE  written at every sp_frame
-//   sp alias A B BYTES          two ranges of guest memory exchanged while the shadow's update runs
+//   sp alias A B BYTES          two ranges of guest memory exchanged while the shadow's update runs (no `arg` in A, B)
 //   sp spawn|end|live|leash [if A OP B] STEP     the four lists: made, removed, every tick while alive, leash tripped
 //       STEP = call [NAME =] FUNCTION ARG...     r3.. = the arguments (at most 8), NAME = what r3 came back as
 //            | vcall [NAME =] OBJECT SLOT ARG... the function at [[OBJECT]+SLOT], r3 = OBJECT, then the arguments
@@ -72,6 +73,7 @@ typedef struct {
 typedef struct {
   // hooks (0 = not named)
   uint32_t frame, tick, end, update, obj_new, obj_del, draw[SP_DRAWS];
+  uint8_t draw_any_pass[SP_DRAWS];  // an sp_paint entry: it only ever draws
   int draws;
   int sda;
   char names[SP_NAMES][SP_NAME_CHARS];
@@ -139,6 +141,7 @@ int sp_aliases(SpState *state, const SpSpec *spec, const SpMachine *machine, uin
 // the same ranges back, whatever the update did to the names they were worked out from.
 int sp_alias_enter(SpState *state, const SpSpec *spec, const SpMachine *machine);
 void sp_alias_leave(SpState *state, const SpMachine *machine);
+// (Several pairs may share a range: leaving undoes them last to first.)
 // The shadow's drawables.
 void sp_own_add(SpState *state, uint32_t object);
 void sp_own_remove(SpState *state, uint32_t object);

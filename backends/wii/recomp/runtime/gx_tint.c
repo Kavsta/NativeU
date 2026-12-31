@@ -12,17 +12,6 @@ static uint8_t defined[GX_TINTS];
 static int now;  // The commands side's: the tint the draws after the last mark have.
 GxTintStats gx_tint_stats;
 
-#ifndef GX_TINT_ALONE
-#include "gx.h"
-static void settings_changed(void) {
-  // Everything worked out from the registers is worked out again: the colours and the textures differ.
-  gx_settings_written++;
-  for (int part = 0; part < XF_PARTS; part++) gx_xf_written[part]++;
-}
-#else
-static void settings_changed(void) {}
-#endif
-
 int gx_tint_define(int number, const GxTint *tint) {
   if (number < 1 || number >= GX_TINTS) return 0;
   if (!(tint->hue_low >= 0) || !(tint->hue_high <= 360) || !(tint->hue_low < tint->hue_high) || !(tint->hue_to >= 0) || !(tint->hue_to < 360) ||
@@ -33,13 +22,13 @@ int gx_tint_define(int number, const GxTint *tint) {
   return 1;
 }
 
-void gx_tint_marked(uint32_t data) {
+int gx_tint_marked(uint32_t data) {
   int number = (int)(data & 0xff);
   if (number >= GX_TINTS || !defined[number]) number = 0;  // A mark for a tint nobody defined turns it off.
-  if (number == now) return;
+  if (number == now) return 0;
   now = number;
   gx_tint_stats.changes++;
-  settings_changed();
+  return 1;
 }
 
 int gx_tint_on(void) { return now; }

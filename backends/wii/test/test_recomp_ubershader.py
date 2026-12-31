@@ -12,8 +12,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 RUNTIME = HERE.parent / "recomp" / "runtime"
-SOURCES = ["gx_shader.c", "gx_tev.c", "gx_transform.c", "gx_light.c", "gx_hash.c", "gx_uber.c"]
-METAL_SOURCES = ["gx_tev.c", "gx_transform.c", "gx_light.c", "gx_uber.c", "gx_metal_shader.c"]
+SOURCES = ["gx_shader.c", "gx_tev.c", "gx_transform.c", "gx_light.c", "gx_tint.c", "gx_hash.c", "gx_uber.c"]
+METAL_SOURCES = ["gx_tev.c", "gx_transform.c", "gx_light.c", "gx_tint.c", "gx_uber.c", "gx_metal_shader.c"]
 BREW = Path("/opt/homebrew")
 SPIRV_CROSS = [f"-lspirv-cross-{name}" for name in ["c", "msl", "glsl", "hlsl", "cpp", "reflect", "util", "core"]]
 HAS_METAL = sys.platform == "darwin" and (BREW / "lib/libshaderc_combined.a").exists() and (BREW / "lib/libspirv-cross-c.a").exists()

@@ -308,7 +308,10 @@ static void hold_for_field(uint32_t address) {
 static void write_bp(uint32_t value) {
   uint32_t reg = value >> 24, data = value & 0xffffff;
   if (reg == GX_TINT_REGISTER) {  // The runtime's own mark (gx_tint.h): no register of the chip's, nothing is stored.
-    gx_tint_marked(data);
+    if (gx_tint_marked(data)) {  // The colours and the textures differ: nothing kept from the registers holds.
+      gx_settings_written++;
+      for (int part = 0; part < XF_PARTS; part++) gx_xf_written[part]++;
+    }
     return;
   }
   gx_settings_written++;

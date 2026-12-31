@@ -1,6 +1,7 @@
 """kirby3p: a shadow player (runtime/shadow_player_logic.c, shadow_player.c), the tint of its draws (gx_tint.c), the
 extra entry profiles (translate/entryhooks.py --entry-hooks-extra) and three controllers through SDL (pads.c).
 Synthetic data only."""
+import hashlib
 import os
 import shutil
 import subprocess
@@ -50,7 +51,7 @@ class ShadowPlayerLogic(unittest.TestCase):
     def test_logic(self):
         with tempfile.TemporaryDirectory() as folder:
             program = Path(folder) / "program"
-            build([HERE / "c/test_shadow_player_logic.c", RUNTIME / "shadow_player_logic.c", RUNTIME / "gx_tint.c"], program, "-DGX_TINT_ALONE")
+            build([HERE / "c/test_shadow_player_logic.c", RUNTIME / "shadow_player_logic.c", RUNTIME / "gx_tint.c"], program)
             result = subprocess.run([str(program)], capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("shadow player logic ok", result.stdout)
@@ -62,7 +63,7 @@ class ShadowPlayerLogic(unittest.TestCase):
         skips = []
         hooks, lines = entryhooks.read_profile(text, skips)
         self.assertEqual(sorted(r for _, r in hooks), ["sp_end", "sp_frame", "sp_obj_del", "sp_obj_new", "sp_tick"])
-        self.assertEqual(sorted(r for _, r in skips), ["sp_draw0", "sp_draw1", "sp_draw2", "sp_draw3", "sp_update"])
+        self.assertEqual(sorted(r for _, r in skips), ["sp_draw0", "sp_draw1", "sp_draw2", "sp_draw3", "sp_paint0", "sp_update"])
         first_skips = []
         first_hooks, _ = entryhooks.read_profile((CONFIGS / "wii-epic-yarn/goto.txt").read_text(), first_skips)
         self.assertFalse({a for a, _ in hooks + skips} & {a for a, _ in first_hooks + first_skips})
@@ -73,7 +74,8 @@ class ShadowPlayerLogic(unittest.TestCase):
                               'int main(void) { static SpSpec s; char why[160];\n'
                               '  if (!sp_spec_parse(text, &s, why, sizeof why)) { puts(why); return 1; }\n'
                               '  return !(s.tick == 0x8001007Cu && s.end == 0x8000EAE0u && s.update == 0x8009CA74u && s.frame == 0x8063B958u &&\n'
-                              '           s.draws == 4 && s.alias_count == 1 && s.aliases[0].bytes == 240 && s.poke_count == 2 && s.when_count == 4 &&\n'
+                              '           s.draws == 5 && s.draw_any_pass[4] && s.draw[4] == 0x800217B8u && s.keep_count == 3 && s.has_leash_span &&\n'
+                              '           s.alias_count == 1 && s.aliases[0].bytes == 240 && s.poke_count == 2 && s.when_count == 4 &&\n'
                               '           s.delay == 60 && s.has_tint && s.hue_to == 135 && s.tint_value < 0.7f && s.has_leash && s.pass_count == 2); }\n'
                               % entryhooks.c_string(lines))
             program = Path(folder) / "program"
@@ -171,6 +173,11 @@ class ExtraProfiles(unittest.TestCase):
             entryhooks.apply(b, b / "goto.txt", [])
             for name in ("swhd_code_000.c", "swhd_glue_000.c"):
                 self.assertEqual((a / name).read_text(), (b / name).read_text())
+            # What entryhooks.py wrote for this tree before it knew of extra profiles (NativeU 6d7e1f33).
+            before = {"swhd_code_000.c": "51622d052b9e2e971b0f6983be7f74e6451359f1e7966e9e496a49eab0d0aa77",
+                      "swhd_glue_000.c": "1c7dcf46df30d30add27e4232ec63fd4fedd339613b15454a7cba5a3ff2690f9"}
+            for name, digest in before.items():
+                self.assertEqual(hashlib.sha256((a / name).read_bytes()).hexdigest(), digest)
             self.assertNotIn("wii_entry_extra_profile", (a / "swhd_glue_000.c").read_text())
             self.assertNotIn("0x80003000u", (a / "swhd_code_000.c").read_text().replace("PPC_ENTER(0x80003000u)", ""))
 

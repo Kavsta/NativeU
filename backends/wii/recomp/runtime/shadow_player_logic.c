@@ -216,8 +216,9 @@ static int take_hook(SpSpec *spec, const char *kind, const char *address_word, c
   else if (!strcmp(role, "sp_obj_new") && !skip) slot = &spec->obj_new;
   else if (!strcmp(role, "sp_obj_del") && !skip) slot = &spec->obj_del;
   else if (!strcmp(role, "sp_update") && skip) slot = &spec->update;
-  else if (!strncmp(role, "sp_draw", 7) && skip) {
-    if (spec->draws >= SP_DRAWS) return fail(why, size, "too many %s lines", "sp_draw");
+  else if ((!strncmp(role, "sp_draw", 7) || !strncmp(role, "sp_paint", 8)) && skip) {
+    if (spec->draws >= SP_DRAWS) return fail(why, size, "too many %s lines", "sp_draw and sp_paint");
+    spec->draw_any_pass[spec->draws] = role[3] == 'p';
     slot = &spec->draw[spec->draws++];
   } else if (!strncmp(role, "sp_", 3)) {
     return fail(why, size, "role %s: unknown, or the wrong one of hook and skip", role);
@@ -227,6 +228,17 @@ static int take_hook(SpSpec *spec, const char *kind, const char *address_word, c
   if (*slot) return fail(why, size, "role %s named twice", role);
   *slot = (uint32_t)address;
   return 1;
+}
+
+// Whether an expression's text has this name in it, as a whole word.
+static int names_word(const char *text, const char *name) {
+  size_t length = strlen(name);
+  for (const char *at = text; (at = strstr(at, name)); at += length) {
+    int starts = at == text || !(isalnum((unsigned char)at[-1]) || at[-1] == '_');
+    int ends = !(isalnum((unsigned char)at[length]) || at[length] == '_');
+    if (starts && ends) return 1;
+  }
+  return 0;
 }
 
 int sp_spec_parse(const char *text, SpSpec *spec, char *why, size_t size) {
@@ -300,6 +312,8 @@ int sp_spec_parse(const char *text, SpSpec *spec, char *why, size_t size) {
       if (left != 3 || spec->alias_count >= SP_ALIASES || !take_expression(spec, rest[0], &spec->aliases[spec->alias_count].a) ||
           !take_expression(spec, rest[1], &spec->aliases[spec->alias_count].b) || !number(rest[2], 1, 4096, &v))
         return fail(why, size, "alias: want `alias A B BYTES` (1..4096)%s", "");
+      // The exchange is worked out at the shadow's update, where there is no hook argument to speak of.
+      if (names_word(rest[0], "arg") || names_word(rest[1], "arg")) return fail(why, size, "alias: `arg` has no meaning here%s", "");
       spec->aliases[spec->alias_count++].bytes = (uint32_t)v;
     } else if (!strcmp(what, "spawn") || !strcmp(what, "end") || !strcmp(what, "live") || !strcmp(what, "leash")) {
       // `leash` is both a list and, with six plain words, the leash's own line.
@@ -321,7 +335,7 @@ int sp_spec_parse(const char *text, SpSpec *spec, char *why, size_t size) {
       if (left != 1 || spec->show_count >= SP_SHOWS || !take_expression(spec, rest[0], &spec->shows[spec->show_count])) return fail(why, size, "show: want one expression%s", "");
       spec->show_count++;
     } else if (!strcmp(what, "draw_pass")) {
-      if (left < 1 || left > SP_PASSES) return fail(why, size, "draw_pass: want 1..4 numbers%s", "");
+      if (left < 1 || left > SP_PASSES - spec->pass_count) return fail(why, size, "draw_pass: want 1..4 numbers in all%s", "");
       for (int i = 0; i < left; i++) {
         if (!number(rest[i], 0, 0x7fffffff, &v)) return fail(why, size, "draw_pass: bad number %s", rest[i]);
         spec->passes[spec->pass_count++] = (uint32_t)v;
@@ -350,8 +364,10 @@ int sp_spec_parse(const char *text, SpSpec *spec, char *why, size_t size) {
   if (!body_made) return fail(why, size, "no spawn step leaves a `%s`", body_name);
   if (!end_steps) return fail(why, size, "no end step: the shadow could never be removed%s", "");
   if (spec->alias_count && !spec->update) return fail(why, size, "alias without `skip ADDR sp_update`%s", "");
-  if (spec->has_tint && (!spec->draws || !spec->obj_new || !spec->obj_del || !spec->pass_count))
-    return fail(why, size, "tint without sp_draw, sp_obj_new, sp_obj_del and draw_pass lines%s", "");
+  int by_pass = 0;
+  for (int i = 0; i < spec->draws; i++) by_pass += !spec->draw_any_pass[i];
+  if (spec->has_tint && (!spec->draws || !spec->obj_new || !spec->obj_del || (by_pass && !spec->pass_count)))
+    return fail(why, size, "tint without sp_draw (or sp_paint), sp_obj_new, sp_obj_del and draw_pass lines%s", "");
   if (spec->has_leash_span && !spec->has_leash) return fail(why, size, "leash_span without a leash%s", "");
   if (spec->has_leash) {
     int leash_steps = 0;
@@ -547,7 +563,12 @@ SpEvent sp_tick(SpState *state, const SpSpec *spec, const SpMachine *machine, ui
 }
 
 SpEvent sp_end(SpState *state, const SpSpec *spec, const SpMachine *machine, uint32_t arg) {
-  if (!state->body || arg != state->owner) return SP_NOTHING;
+  if (arg != state->owner) return SP_NOTHING;
+  if (!state->body) {
+    // No shadow to remove, but the next owner may live at the same address: what this one's failures taught is forgotten.
+    if (arg) state->gave_up = 0, state->failures = 0, state->backoff = 1, state->owner = 0, state->held = 0;
+    return SP_NOTHING;
+  }
   work_out_lets(state, spec, machine, arg);
   state->known[spec->body] = 1, state->values[spec->body] = state->body;
   say(machine, "the owner %08x ends: the shadow %08x is removed first", arg, state->body);
@@ -570,8 +591,10 @@ int sp_aliases(SpState *state, const SpSpec *spec, const SpMachine *machine, uin
   return spec->alias_count;
 }
 
-static void exchange(const SpState *state, const SpMachine *machine) {
-  for (int i = 0; i < state->swapped; i++) {
+// Entering goes first to last and leaving last to first, so pairs that share a range come back as they were.
+static void exchange(const SpState *state, const SpMachine *machine, int leaving) {
+  for (int n = 0; n < state->swapped; n++) {
+    int i = leaving ? state->swapped - 1 - n : n;
     uint8_t *a = machine->span(machine->context, state->swapped_a[i], state->swapped_bytes[i]);
     uint8_t *b = machine->span(machine->context, state->swapped_b[i], state->swapped_bytes[i]);
     for (uint32_t k = 0; k < state->swapped_bytes[i]; k++) {
@@ -590,12 +613,12 @@ int sp_alias_enter(SpState *state, const SpSpec *spec, const SpMachine *machine)
       return 0;
   }
   state->swapped = count;
-  exchange(state, machine);
+  exchange(state, machine, 0);
   return count;
 }
 
 void sp_alias_leave(SpState *state, const SpMachine *machine) {
-  exchange(state, machine);
+  exchange(state, machine, 1);
   state->swapped = 0;
 }
 
