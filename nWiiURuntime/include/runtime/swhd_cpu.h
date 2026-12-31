@@ -36,6 +36,10 @@ struct NwiiSwhdModule {
     unsigned import_count;
     const uint32_t* import_slots;  // the guest address of every function import the glue binds
     uint8_t** mem_base;            // the module's ppc_mem_base_var (swhd/swhd_rt.c): set to the guest arena
+    // Data imports: pairs (NativeU's slot, the address the generated code reads; swhd-base puts each import's
+    // data on its own page at 0xC1000000 + 0x1000 * i). on() maps those pages with the slot's contents.
+    const uint32_t* data_imports;
+    unsigned data_count;
 };
 void nwii_swhd_register(const NwiiSwhdModule* module);
 // The generated imp_<lib>_<name>(Cpu*) of a direct import call: `slot` is the import's guest address.
