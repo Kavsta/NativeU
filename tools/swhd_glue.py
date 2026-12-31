@@ -81,12 +81,34 @@ def rewrite_data_addresses(text, rows):
     constant; NativeU binds a data import to its slot (the guest's own stores, e.g. a title's allocator hook, go
     there and the runtime reads them there). Returns (text with each page constant replaced by its slot, count)."""
     n = 0
-    for slot, addr, _lib, _name, is_func, _fn in rows:
-        if is_func or slot == addr:
-            continue
-        pat = re.compile(r"\b0x%08Xu\b" % addr)
+    data = {addr: slot for slot, addr, _lib, _name, is_func, _fn in rows if not is_func and slot != addr}
+    for addr, slot in data.items():
+        # not a high half (`rN = 0u + 0xC1000000u;` is page 0's address and the base of the others: split pass)
+        pat = re.compile(r"(?<!= 0u \+ )\b0x%08Xu\b" % addr)
         text, k = pat.subn("0x%08Xu" % slot, text)
         n += k
+    # Split form (lis + d(rN)): `rN = 0u + 0xHHHH0000u;` then `rN + 0x0000LLLLu` until rN is assigned again. The
+    # displacement becomes slot - high half (uint32 arithmetic wraps).
+    highs = sorted({a & 0xFFFF0000 for a in data})
+    for hi in highs:
+        edits = {}  # start -> (end, replacement): the sites are independent (two registers can be live at once)
+        for m in re.finditer(r"\b(r\d+) = 0u \+ 0x%08Xu;" % hi, text):
+            reg = m.group(1)
+            nxt = re.compile(r"\b%s = (?!=)" % reg).search(text, m.end())
+            # the reassignment's own right-hand side still reads the old value (`r12 = ld32(r12 + 0x1000u);`)
+            end = (text.find(";", nxt.end()) + 1 or len(text)) if nxt else len(text)
+            for mm in re.compile(r"\b%s \+ 0x([0-9A-F]{8})u" % reg).finditer(text, m.end(), end):
+                slot = data.get((hi + int(mm.group(1), 16)) & 0xFFFFFFFF)
+                if slot is not None:
+                    edits[mm.start()] = (mm.end(), "%s + 0x%08Xu" % (reg, (slot - hi) & 0xFFFFFFFF))
+        out, pos = [], 0
+        for start in sorted(edits):
+            e, rep = edits[start]
+            out += [text[pos:start], rep]
+            pos = e
+            n += 1
+        out.append(text[pos:])
+        text = "".join(out)
     return text, n
 
 

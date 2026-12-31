@@ -67,6 +67,16 @@ def main():
     out, n = swhd_glue.rewrite_data_addresses(src, rows)
     check(n == 1 and out.startswith("x = ld32(0xC0000018u);") and "0xC1001004u" in out and "0xC0000010u" in out,
           "data page rewrite: %r" % out)
+    # split form: lis + displacement, until the register is assigned again
+    src = ("r12 = 0u + 0xC1000000u; r12 = ld32(r12 + 0x00001000u); r12 = c->r[12]; x = r12 + 0x00001000u;")
+    out, n = swhd_glue.rewrite_data_addresses(src, rows)
+    want = (0xC0000018 - 0xC1000000) & 0xFFFFFFFF
+    check(n == 1 and out.startswith("r12 = 0u + 0xC1000000u;") and ("ld32(r12 + 0x%08Xu)" % want) in out and out.endswith("x = r12 + 0x00001000u;"),
+          "split data page rewrite: %r" % out)
+    # two sites live at once (a second high half inside the first one's range)
+    src = "r9 = 0u + 0xC1000000u; r7 = 0u + 0xC1000000u; st32(r9 + 0x00001000u, r0); st32(r7 + 0x00001000u, r6);"
+    out, n = swhd_glue.rewrite_data_addresses(src, rows)
+    check(n == 2 and out.count("+ 0x%08Xu" % want) == 2, "overlapping sites: %r" % out)
     # the CLI writes the file and leaves an identical one untouched
     with tempfile.TemporaryDirectory() as d:
         with open(os.path.join(d, "table.c"), "w") as f:
