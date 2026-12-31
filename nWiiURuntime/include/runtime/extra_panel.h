@@ -36,10 +36,13 @@
 //                        the order of its button list. The game keeps each
 //                        stop's absolute position (panel position + the
 //                        pane's offsets, unscaled) and puts the cursor there,
-//                        so stops and cursor are moved with the panel: stop =
-//                        panel position + scale * pane offset; the cursor's
-//                        position and target go through the same change and
-//                        its layout gets the panel's scale
+//                        so the stops are moved with the panel: stop = panel
+//                        position + scale * pane offset. A cursor whose
+//                        target sits on a stop that is moved goes with it
+//                        (the game rewrites the stops now and then without
+//                        touching the cursor: then the cursor stays), and
+//                        the cursor's ring size (current and target, x y z)
+//                        is scaled, with z as the "already scaled" mark
 //     x2a= x2b=          panel x positions with two panels (decimal)
 //     x3a= x3b= x3c=     and with three; scale= percent of the panel size
 //     close_frames=0     frames the third panel plays its closing animation
@@ -52,8 +55,8 @@
 //   p_claim=38 (0 free, 1 claimed, 2 confirmed), p_dev=50 (byte), p_layout=70,
 //   p_vt=20, p_dtor=C (destructor(panel, 3)), p_group=78 (button list:
 //   g_items=5C first / +4 end of the stop pointers, a stop's position at
-//   i_pos=38), p_cursor=7C (position at i_pos, target at c_target=F0, same
-//   layout chain as a panel layout); task record t_child=20,
+//   i_pos=38), p_cursor=7C (position at i_pos, target at c_target=F0, ring
+//   size at c_size=104 and c_size_to=110); task record t_child=20,
 //   t_next=1C, t_owner=24; layout l_pos=38, l_acc=58, l_lyt=4, l_group=7C,
 //   l_root=C; pane n_kids=14, n_tr=1C, n_sc=34, n_name=80; window w_n=CD,
 //   w_frames=D0, w_mat=D4, m_tex=C, tm_tex=18, tex_sel=84; text title_buf=A4,
@@ -96,7 +99,8 @@ struct Spec {
     uint32_t p_state = 0x24, p_open = 1, p_close = 2, p_claim = 0x38, p_dev = 0x50, p_layout = 0x70, p_vt = 0x20,
              p_dtor = 0xC;
     uint32_t press_arg = 1, press_mask = 0x20;
-    uint32_t p_group = 0x78, g_items = 0x5C, i_pos = 0x38, p_cursor = 0x7C, c_target = 0xF0;
+    uint32_t p_group = 0x78, g_items = 0x5C, i_pos = 0x38, p_cursor = 0x7C, c_target = 0xF0, c_size = 0x104,
+             c_size_to = 0x110;
     std::vector<std::string> items;
     uint32_t t_child = 0x20, t_next = 0x1C, t_owner = 0x24;
     uint32_t l_pos = 0x38, l_acc = 0x58, l_lyt = 4, l_group = 0x7C, l_root = 0xC;
@@ -151,7 +155,8 @@ inline Spec parse_spec(std::string_view text) {
             {"press_arg", &Spec::press_arg, 0, 16}, {"press_mask", &Spec::press_mask, 0, 16},
             {"p_group", &Spec::p_group, 0, 16},   {"g_items", &Spec::g_items, 0, 16},
             {"i_pos", &Spec::i_pos, 0, 16},       {"p_cursor", &Spec::p_cursor, 0, 16},
-            {"c_target", &Spec::c_target, 0, 16},
+            {"c_target", &Spec::c_target, 0, 16}, {"c_size", &Spec::c_size, 0, 16},
+            {"c_size_to", &Spec::c_size_to, 0, 16},
             {"t_child", &Spec::t_child, 0, 16},   {"t_next", &Spec::t_next, 0, 16},
             {"t_owner", &Spec::t_owner, 0, 16},   {"l_pos", &Spec::l_pos, 0, 16},
             {"l_acc", &Spec::l_acc, 0, 16},       {"l_lyt", &Spec::l_lyt, 0, 16},
@@ -423,6 +428,7 @@ public:
 
     static constexpr int kMaxTasks = 512;
     static constexpr int kMaxPanes = 2048;
+    static constexpr float kCursorDrop = 12.5f;  // a cursor target is at most this far below its stop
 
 private:
     enum class Step { none, ctx, create, press, claim, destroy };
@@ -518,30 +524,47 @@ private:
         const float oy = as_float(memory.read32(stop_a + spec_.i_pos + 4, 0)) - now * ly[a];
         const float y = as_float(memory.read32(layout + spec_.l_pos + 4, 0));
         const uint32_t cursor = memory.read32(panel + spec_.p_cursor, 0);
-        if (cursor != 0) {  // the cursor's own layout: the panel's scale
-            const uint32_t cursor_root = root_pane(memory, cursor);
-            const uint32_t bits = float_bits(scale);
-            if (cursor_root != 0) {
-                for (uint32_t o = 0; o <= 4; o += 4) {
-                    if (memory.read32(cursor_root + spec_.n_sc + o, 0) != bits) memory.write32(cursor_root + spec_.n_sc + o, bits, 0);
-                }
-            }
+        if (cursor != 0) {
+            ring(memory, cursor + spec_.c_size, scale);
+            ring(memory, cursor + spec_.c_size_to, scale);
         }
         if (near(now, scale, 0.01f) && near(ox, x, 0.25f) && near(oy, y, 0.25f)) return;
+        // the cursor goes along when its target is on (or the game's few units below) a stop as it is now
+        if (cursor != 0) {
+            const float tx = as_float(memory.read32(cursor + spec_.c_target, 0));
+            const float ty = as_float(memory.read32(cursor + spec_.c_target + 4, 0));
+            const float ratio = scale / now;
+            for (size_t i = 0; i < count; ++i) {
+                const uint32_t stop = memory.read32(first + static_cast<uint32_t>(i) * 4, 0);
+                if (stop == 0) continue;
+                const float sx = as_float(memory.read32(stop + spec_.i_pos, 0));
+                const float sy = as_float(memory.read32(stop + spec_.i_pos + 4, 0));
+                if (!near(tx, sx, 0.5f) || !(ty - sy <= 0.5f && ty - sy >= -kCursorDrop)) continue;
+                memory.write32(cursor + spec_.c_target, float_bits(x + scale * lx[i] + ratio * (tx - sx)), 0);
+                memory.write32(cursor + spec_.c_target + 4, float_bits(y + scale * ly[i] + ratio * (ty - sy)), 0);
+                const float px = as_float(memory.read32(cursor + spec_.i_pos, 0));
+                const float py = as_float(memory.read32(cursor + spec_.i_pos + 4, 0));
+                memory.write32(cursor + spec_.i_pos, float_bits(x + ratio * (px - ox)), 0);
+                memory.write32(cursor + spec_.i_pos + 4, float_bits(y + ratio * (py - oy)), 0);
+                break;
+            }
+        }
         for (size_t i = 0; i < count; ++i) {
             const uint32_t stop = memory.read32(first + static_cast<uint32_t>(i) * 4, 0);
             if (stop == 0) continue;
             memory.write32(stop + spec_.i_pos, float_bits(x + scale * lx[i]), 0);
             memory.write32(stop + spec_.i_pos + 4, float_bits(y + scale * ly[i]), 0);
         }
-        if (cursor != 0) {
-            for (const uint32_t at : {spec_.i_pos, spec_.c_target}) {
-                const float cx = as_float(memory.read32(cursor + at, 0)), cy = as_float(memory.read32(cursor + at + 4, 0));
-                memory.write32(cursor + at, float_bits(x + scale * ((cx - ox) / now)), 0);
-                memory.write32(cursor + at + 4, float_bits(y + scale * ((cy - oy) / now)), 0);
-            }
-        }
         ++fits_;
+    }
+    // A cursor ring size (x, y, z): x and y at `scale`, z = the scale they are at.
+    void ring(GuestMemory& memory, uint32_t at, float scale) {
+        const float z = as_float(memory.read32(at + 8, 0));
+        if (!(z > 0.05f && z < 20.0f) || near(z, scale, 0.0001f)) return;
+        const float k = scale / z;
+        memory.write32(at, float_bits(as_float(memory.read32(at, 0)) * k), 0);
+        memory.write32(at + 4, float_bits(as_float(memory.read32(at + 4, 0)) * k), 0);
+        memory.write32(at + 8, float_bits(scale), 0);
     }
     // The offset of every spec.items pane from the root pane: the sum of the
     // translations on its path (the root's own excluded). false = one missing.

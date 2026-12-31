@@ -110,18 +110,13 @@ struct Rig {
         pane(p + 0x1D00, "I_a", info, -196.0f, -184.0f);
         pane(p + 0x1E00, "I_b", info, 12.0f, -280.0f);
         pane(p + 0x1F00, "I_c", base, 100.0f, 50.0f);
-        // button list (three stops, not laid out yet) and the cursor with its own layout
+        // button list (three stops, not laid out yet) and the cursor with its ring size (current, target)
         mem.write32(p + 0x78, p + 0x1400, 0);
         mem.write32(p + 0x1400 + 0x5C, p + 0x1440, 0);
         mem.write32(p + 0x1400 + 0x60, p + 0x1440 + 12, 0);
         for (uint32_t i = 0; i < 3; ++i) mem.write32(p + 0x1440 + i * 4, p + 0x1500 + i * 0x100, 0);
         mem.write32(p + 0x7C, p + 0x1800, 0);
-        mem.write32(p + 0x1800 + 0x58, p + 0x1900, 0);
-        mem.write32(p + 0x1900 + 4, p + 0x1940, 0);
-        mem.write32(p + 0x1940 + 0x7C, p + 0x1A00, 0);
-        mem.write32(p + 0x1A00 + 0xC, p + 0x1B00, 0);
-        mem.write32(p + 0x1B00 + 0x34, bits(1.0f), 0);
-        mem.write32(p + 0x1B00 + 0x38, bits(1.0f), 0);
+        ring_size(p, 0.5f, 0.25f);
         const uint32_t blue = pane(p + 0xD00, "W_blue", base);
         const uint32_t label = pane(p + 0xF00, "W_label", base);
         const uint32_t title = pane(p + 0x1100, "T_title", base);
@@ -171,7 +166,25 @@ struct Rig {
     }
     // What the game does when a panel is claimed: the stops at origin + scale * offset, the cursor on stop `on`
     // (dy = the game's own offset for some stops).
+    void ring_size(uint32_t panel, float w, float h) {  // the game's setSize: both vectors, z 1
+        for (uint32_t at : {0x104u, 0x110u}) {
+            mem.write32(panel + 0x1800 + at, bits(w), 0);
+            mem.write32(panel + 0x1800 + at + 4, bits(h), 0);
+            mem.write32(panel + 0x1800 + at + 8, bits(1.0f), 0);
+        }
+    }
+    void stops_only(uint32_t panel, float ox, float oy, float scale) {
+        for (uint32_t i = 0; i < 3; ++i) {
+            mem.write32(panel + 0x1500 + i * 0x100 + 0x38, bits(ox + scale * kLx[i]), 0);
+            mem.write32(panel + 0x1500 + i * 0x100 + 0x3C, bits(oy + scale * kLy[i]), 0);
+        }
+    }
+    bool ring_is(uint32_t panel, uint32_t at, float w, float h, float z) {
+        const float a = f(panel + 0x1800 + at) - w, b = f(panel + 0x1800 + at + 4) - h, c = f(panel + 0x1800 + at + 8) - z;
+        return a < 0.0001f && a > -0.0001f && b < 0.0001f && b > -0.0001f && c < 0.0001f && c > -0.0001f;
+    }
     void lay_out(uint32_t panel, float ox, float oy, float scale, uint32_t on, float dy = 0.0f) {
+        ring_size(panel, 0.5f, 0.25f);
         for (uint32_t i = 0; i < 3; ++i) {
             mem.write32(panel + 0x1500 + i * 0x100 + 0x38, bits(ox + scale * kLx[i]), 0);
             mem.write32(panel + 0x1500 + i * 0x100 + 0x3C, bits(oy + scale * kLy[i]), 0);
@@ -195,7 +208,6 @@ struct Rig {
         const float dx = f(panel + 0x1800 + at) - x, dy = f(panel + 0x1800 + at + 4) - y;
         return dx < 0.01f && dx > -0.01f && dy < 0.01f && dy > -0.01f;
     }
-    uint32_t cursor_scale(uint32_t panel, uint32_t axis = 0) { return mem.read32(panel + 0x1B00 + 0x34 + axis * 4, 0); }
     uint32_t scale_bits(uint32_t panel, uint32_t axis = 0) { return mem.read32(panel + 0x700 + 0x34 + axis * 4, 0); }
     uint32_t sel(uint32_t panel, uint32_t i) { return mem.read32(panel + 0x200 + i * 0x90 + 0x84, 0); }
     uint16_t title_char(uint32_t panel, uint32_t i) { return mem.read16(panel + 0x1100 + 0x100 + i * 2, 0); }
@@ -667,28 +679,44 @@ void test_stops_follow() {
         test::require(r.stop_at(p0, i, -416.0f + 0.7f * kLx[i], -5.0f + 0.7f * kLy[i]), "stop = new place + 70 % of its offset");
     test::require(r.cursor_at(p0, 0x38, -416.0f, -5.0f + 0.7f * -282.0f) && r.cursor_at(p0, 0xF0, -416.0f, -5.0f + 0.7f * -282.0f),
                   "the cursor and its target went with stop 1");
-    test::require(r.cursor_scale(p0) == bits(0.7f) && r.cursor_scale(p0, 1) == bits(0.7f), "the cursor layout at 70 %");
+    test::require(r.ring_is(p0, 0x104, 0.35f, 0.175f, 0.7f) && r.ring_is(p0, 0x110, 0.35f, 0.175f, 0.7f),
+                  "the cursor ring (current and target size) at 70 %, z = the mark");
     test::require(s.fits() == 1, "one fit");
-    test::require(r.f(r.p1() + 0x1500 + 0x38) == 0.0f && r.cursor_scale(r.p1()) == bits(1.0f) &&
+    test::require(r.f(r.p1() + 0x1500 + 0x38) == 0.0f && r.ring_is(r.p1(), 0x104, 0.5f, 0.25f, 1.0f) &&
                       r.f(third + 0x1500 + 0x38) == 0.0f,
                   "stops that are not laid out yet stay 0");
     for (int i = 0; i < 5; ++i) s.on_frame(r.mem, kThree);
-    test::require(s.fits() == 1 && r.stop_at(p0, 0, -416.0f + 0.7f * kLx[0], -5.0f + 0.7f * kLy[0]), "in place: no more writes");
+    test::require(s.fits() == 1 && r.stop_at(p0, 0, -416.0f + 0.7f * kLx[0], -5.0f + 0.7f * kLy[0]) &&
+                      r.ring_is(p0, 0x104, 0.35f, 0.175f, 0.7f),
+                  "in place: no more writes, the ring is scaled once");
+    // the game rewrites the stops alone (seen in run u3: unscaled at the panel's FIRST place), the cursor stays
+    r.stops_only(p0, -296.0f, -5.0f, 1.0f);
+    s.on_frame(r.mem, kThree);
+    test::require(s.fits() == 2 && r.stop_at(p0, 1, -416.0f, -5.0f + 0.7f * -282.0f), "stops fitted again");
+    test::require(r.cursor_at(p0, 0x38, -416.0f, -5.0f + 0.7f * -282.0f) && r.cursor_at(p0, 0xF0, -416.0f, -5.0f + 0.7f * -282.0f),
+                  "a cursor that is not on one of the rewritten stops is not moved twice");
+    // the game sets a new ring size for the next stop (current animates, target new): scaled again by the mark
+    r.mem.write32(p0 + 0x1800 + 0x110, bits(0.8f), 0);
+    r.mem.write32(p0 + 0x1800 + 0x114, bits(0.4f), 0);
+    r.mem.write32(p0 + 0x1800 + 0x118, bits(1.0f), 0);
+    s.on_frame(r.mem, kThree);
+    test::require(r.ring_is(p0, 0x110, 0.56f, 0.28f, 0.7f) && r.ring_is(p0, 0x104, 0.35f, 0.175f, 0.7f), "new target size scaled, current kept");
     // the game lays the panel out again (a device change): unscaled at the panel's current origin, the cursor
     // moving to stop 0 with the game's own -10 offset
     r.lay_out(p0, -416.0f, -5.0f, 1.0f, 0, -10.0f);
     r.mem.write32(p0 + 0x1800 + 0x38, bits(-416.0f + 50.0f), 0);  // the cursor is still on its way
     r.mem.write32(p0 + 0x1800 + 0x3C, bits(-5.0f - 100.0f), 0);
     s.on_frame(r.mem, kThree);
-    test::require(s.fits() == 2 && r.stop_at(p0, 2, -416.0f + 0.7f * kLx[2], -5.0f + 0.7f * kLy[2]), "fitted again");
+    test::require(s.fits() == 3 && r.stop_at(p0, 2, -416.0f + 0.7f * kLx[2], -5.0f + 0.7f * kLy[2]), "fitted again");
     test::require(r.cursor_at(p0, 0xF0, -416.0f + 0.7f * kLx[0], -5.0f + 0.7f * (kLy[0] - 10.0f)), "target: the offset scales too");
     test::require(r.cursor_at(p0, 0x38, -416.0f + 0.7f * 50.0f, -5.0f + 0.7f * -100.0f), "a moving cursor keeps its relative place");
     // the third panel is claimed: the game lays it out at its own origin (the third panel's place)
     r.claim(r.p1(), 1);
     r.lay_out(third, 416.0f, -5.0f, 1.0f, 1);
     s.on_frame(r.mem, kThree);
-    test::require(r.stop_at(third, 1, 416.0f, -5.0f + 0.7f * -282.0f) && r.cursor_scale(third) == bits(0.7f) && s.fits() == 3,
-                  "the third panel's stops too");
+    test::require(r.stop_at(third, 1, 416.0f, -5.0f + 0.7f * -282.0f) && r.ring_is(third, 0x110, 0.35f, 0.175f, 0.7f) &&
+                      r.cursor_at(third, 0xF0, 416.0f, -5.0f + 0.7f * -282.0f) && s.fits() == 4,
+                  "the third panel's stops, cursor and ring too");
     // the controller leaves: everything back at full size and at the game's places
     auto f = s.on_frame(r.mem, kTwo);
     test::require(f.fn == kDtor, "destroy");
@@ -696,9 +724,9 @@ void test_stops_follow() {
     s.after_call(r.mem, 0);
     s.on_frame(r.mem, kTwo);
     for (uint32_t i = 0; i < 3; ++i) test::require(r.stop_at(p0, i, -296.0f + kLx[i], -5.0f + kLy[i]), "the game's own stop");
-    test::require(r.cursor_at(p0, 0xF0, -296.0f + kLx[0], -5.0f + kLy[0] - 10.0f) && r.cursor_scale(p0) == bits(1.0f) &&
-                      r.cursor_scale(p0, 1) == bits(1.0f),
-                  "the cursor too");
+    test::require(r.cursor_at(p0, 0xF0, -296.0f + kLx[0], -5.0f + kLy[0] - 10.0f) && r.ring_is(p0, 0x104, 0.5f, 0.25f, 1.0f) &&
+                      r.ring_is(p0, 0x110, 0.5f, 0.25f, 1.0f),
+                  "the cursor and its ring too");
 }
 
 // Stops that cannot be read as "origin + scale * offset" are left alone.
@@ -713,7 +741,8 @@ void test_stops_guards() {
         ready(r);
         xp::Panel s(xp::parse_spec(kSpec));  // no items in the spec
         create_third(r, s);
-        test::require(r.stop_at(r.p0(), 1, -296.0f, -287.0f) && s.fits() == 0 && r.cursor_scale(r.p0()) == bits(1.0f), "no items: untouched");
+        test::require(r.stop_at(r.p0(), 1, -296.0f, -287.0f) && s.fits() == 0 && r.ring_is(r.p0(), 0x104, 0.5f, 0.25f, 1.0f),
+                      "no items: untouched");
     }
     {
         Rig r;
@@ -760,7 +789,16 @@ void test_stops_guards() {
         r.lay_out(r.p0(), -416.0f, -5.0f, 0.7f, 1);
         xp::Panel s(xp::parse_spec(kSpecStops));
         create_third(r, s);
-        test::require(s.fits() == 0 && r.cursor_scale(r.p0()) == bits(0.7f), "already fitted");
+        test::require(s.fits() == 0 && r.ring_is(r.p0(), 0x104, 0.35f, 0.175f, 0.7f), "already fitted: the ring only");
+        // a ring size that is no size (z 0 or not a number) is left alone; a target just outside the drop is no match
+        r.mem.write32(r.p0() + 0x1800 + 0x118, 0, 0);
+        r.mem.write32(r.p0() + 0x1800 + 0x110, bits(0.5f), 0);
+        r.lay_out(r.p1(), 0.0f, -5.0f, 1.0f, 0, -13.0f);
+        r.mem.write32(r.p1() + 0x1800 + 0x10C, 0x7FC00000, 0);
+        r.claim(r.p1(), 1);
+        s.on_frame(r.mem, kThree);
+        test::require(r.f(r.p0() + 0x1800 + 0x110) == 0.5f && r.f(r.p1() + 0x1800 + 0x104) == 0.5f, "no mark: untouched");
+        test::require(s.fits() == 1 && r.cursor_at(r.p1(), 0xF0, kLx[0], -5.0f + kLy[0] - 13.0f), "13 below a stop: not that stop's cursor");
     }
     {
         // the right scale at another origin (x only differs): moved

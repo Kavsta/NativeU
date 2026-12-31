@@ -319,7 +319,10 @@ NWIIU_VSYNC_GRACE_RECOVER_US = "1000"
 # yoshi3p-ui 2026-12-31 (USER playtest: "the third Yoshi is controlled by the player two joystick"): the pad reads of a
 # body use the controller id BYTE of its input object (Player +0x4E0 -> +0x394, sampler 02946C5C), which SpawnPlayer
 # copies from the number's spawn record (stage +0xF8 + number * 0x14: +8). input= / input_dev= give the shadow its own.
-NWIIU_SHADOW_PLAYER_SPEC = "stage=102A7714,count=F4,objmgr=102B473C,list=90,number=56C,device=574,input=4E0,input_dev=394,spawn=02119998,expect=915E00F4,expect_at=80,source=1,channel=1,delay=30,partner=9A0,place=13C,vtable=8,pos=A0,activate=0280E398,area=D8,leash=24,start_delay=360"
+# colour_fn / colour_at: the body's design setter 028F2DDC(player, id) and the id at Player +0x570 (b1 runs u2/u3: the
+# game gives P1 id 1 green and P2 id 2 red; 3 = light blue, 4 = yellow). While three bodies are in the level they wear
+# their Controller Settings panel colours: P1 red (2), P2 blue (3), P3 green (1). Two players: the game's own colours.
+NWIIU_SHADOW_PLAYER_SPEC = "stage=102A7714,count=F4,objmgr=102B473C,list=90,number=56C,device=574,input=4E0,input_dev=394,spawn=02119998,expect=915E00F4,expect_at=80,source=1,channel=1,delay=30,partner=9A0,place=13C,vtable=8,pos=A0,activate=0280E398,area=D8,leash=24,start_delay=360,colour_fn=028F2DDC,colour_at=570,colour1=2,colour2=3,colour3=1"
 # yoshi3p-ui 2026-12-31 (USER: "update the add player screen to support a third player by shrinking the other two and
 # make the panel green ... only shown when we have 3 controllers connected"): runtime/extra_panel.h. The co-op
 # Controller Settings screen (task EnvPlayStyle, two EnvPlayStyleInfo panels, all children of the EnvManager task at
