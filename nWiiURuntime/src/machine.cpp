@@ -189,7 +189,21 @@ Machine::Machine(ExecutionImage& image, std::filesystem::path title_root,
                                                         companion_verify());
         std::fprintf(stderr, "COMPANION-NATIVE offered=%zu installed=%zu changed=%zu blocked=%zu verify=%d\n",
                      installed.offered, installed.installed, installed.changed, installed.blocked,
-                     companion_verify() ? 1 : 0);
+                     companion_lockstep() ? 2 : companion_verify() ? 1 : 0);
+        if (companion_lockstep()) {
+            // Diagnostic: every block entry is compared with the interpreter (single guest core only:
+            // another core's stores between the two executions would read as differences).
+            set_companion_lockstep(&executor_);
+            std::atexit([] {
+                const auto counts = companion_lockstep_counts();
+                std::fprintf(stderr, "COMPANION-LOCKSTEP blocks=%llu mismatches=%llu bails=%llu left=%llu unbounded=%llu\n",
+                             static_cast<unsigned long long>(counts.blocks),
+                             static_cast<unsigned long long>(counts.mismatches),
+                             static_cast<unsigned long long>(counts.bails),
+                             static_cast<unsigned long long>(counts.left),
+                             static_cast<unsigned long long>(counts.unbounded));
+            });
+        }
     }
 
     CPUContext main;
