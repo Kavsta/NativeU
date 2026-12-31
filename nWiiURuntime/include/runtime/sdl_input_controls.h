@@ -383,7 +383,11 @@ public:
         }
         std::fprintf(stderr, "[players] NWIIU_PLAYERS=%d: controllers join in connection order (P1 = GamePad + keyboard, P2-4 = Pro Controllers)%s\n",
                      count, synth_at >= 0 ? ", scripted P2 (NWIIU_P2_SYNTH)" : "");
-        players_->start(now_ms, synth_at);
+        // yoshi3p NWIIU_P3_SYNTH=1 (with NWIIU_P2_SYNTH=1): a scripted player 3 too
+        const char* synth3 = NWII_CACHED_GETENV("NWIIU_P3_SYNTH");
+        const int synth_count = synth_at >= 0 && synth3 && synth3[0] == '1' ? 2 : 1;
+        if (synth_count == 2) std::fprintf(stderr, "[players] scripted P3 (NWIIU_P3_SYNTH)\n");
+        players_->start(now_ms, synth_at, synth_count);
         controller_.follow(players_->p1_device());
         if (!bindings_.device.empty()) {
             std::fprintf(stderr, "[players] the controller chosen in the Input menu is not used with NWIIU_PLAYERS > 1: "

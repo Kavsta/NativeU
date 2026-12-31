@@ -1,0 +1,598 @@
+// yoshi3p: shadow player (runtime/shadow_player.h) on a synthetic guest heap.
+#include "runtime/shadow_player.h"
+#include "test_support.h"
+
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+
+namespace {
+namespace sh = nwii::runtime::shadow;
+using nwii::runtime::GuestMemory;
+
+constexpr const char* kSpec =
+    "stage=10000000,count=F4,objmgr=10000004,list=90,number=56C,device=574,spawn=02000000,"
+    "expect=915E00F4,expect_at=80,source=1,channel=1,delay=3,start_delay=0";
+
+constexpr uint32_t kBoth = 0b11;    // KPAD 0 (player 2) + KPAD 1 (player 3) connected
+constexpr uint32_t kP2Only = 0b01;  // only player 2's controller
+
+// Heap layout: 10000000 -> stage 10001000, 10000004 -> mgr 10002000,
+// mgr+0x90 -> list 10003000, list+8 -> sentinel 10003100, nodes from 10003200,
+// players from 10010000 (0x1000 apart).
+struct Rig {
+    GuestMemory mem;
+    uint32_t nodes = 0;
+    Rig() {
+        mem.map(0x02000000, 0x1000, {true, true, true});
+        mem.map(0x10000000, 0x40000, {true, true, false});
+        mem.write32(0x02000080, 0x915E00F4, 0);
+        mem.write32(0x10000000, 0x10001000, 0);
+        mem.write32(0x10001000 + 0xF4, 2, 0);
+        mem.write32(0x10000004, 0x10002000, 0);
+        mem.write32(0x10002000 + 0x90, 0x10003000, 0);
+        mem.write32(0x10003000 + 8, 0x10003100, 0);
+        mem.write32(0x10003100, 0x10003100, 0);  // empty ring
+    }
+    // Appends a player (number, controller id, active flag) at the list tail.
+    uint32_t add(uint32_t number, uint32_t device, uint32_t active = 1) {
+        const uint32_t obj = 0x10010000 + nodes * 0x1000;
+        const uint32_t node = 0x10003200 + nodes * 0x10;
+        ++nodes;
+        mem.write32(obj + 0xC, active, 0);
+        mem.write32(obj + 0x56C, number, 0);
+        mem.write32(obj + 0x574, device, 0);
+        uint32_t last = 0x10003100;
+        while (mem.read32(last, 0) != 0x10003100) last = mem.read32(last, 0);
+        mem.write32(node, 0x10003100, 0);
+        mem.write32(node + 8, obj, 0);
+        mem.write32(last, node, 0);
+        return obj;
+    }
+    void remove(uint32_t obj) {
+        uint32_t prev = 0x10003100;
+        for (uint32_t n = mem.read32(prev, 0); n != 0x10003100; prev = n, n = mem.read32(n, 0)) {
+            if (mem.read32(n + 8, 0) == obj) {
+                mem.write32(prev, mem.read32(n, 0), 0);
+                return;
+            }
+        }
+    }
+    uint32_t count() { return mem.read32(0x10001000 + 0xF4, 0); }
+};
+
+void test_parse() {
+    const sh::Spec s = sh::parse_spec(kSpec);
+    test::require(s.stage == 0x10000000 && s.count == 0xF4 && s.objmgr == 0x10000004 && s.list == 0x90 &&
+                      s.number == 0x56C && s.device == 0x574 && s.spawn == 0x02000000,
+                  "required keys");
+    test::require(s.has_expect && s.expect == 0x915E00F4 && s.expect_at == 0x80, "expect + offset");
+    test::require(s.source == 1 && s.channel == 1 && s.delay == 3 && s.partner == 0, "options");
+    const sh::Spec d = sh::parse_spec(" stage=1, count=2,objmgr=3,list=4,number=5,device=6,spawn=7 ,");
+    test::require(d.source == 1 && d.channel == 1 && d.delay == 30 && !d.has_expect,
+                  "defaults, spaces, trailing comma");
+    test::require(sh::parse_spec("stage=1,count=2,objmgr=3,list=4,number=5,device=6,spawn=7,delay=10").delay == 10,
+                  "delay is decimal");
+    test::require_throws([] { sh::parse_spec("stage=1,count=2,objmgr=3,list=4,number=5,device=6"); },
+                         "needs stage", "spawn missing");
+    test::require_throws([] { sh::parse_spec("stage=1,count=2,objmgr=3,list=4,number=5,device=6,spawn=7,foo=1"); },
+                         "unknown key", "unknown key");
+    test::require_throws([] { sh::parse_spec("stage=1,count=2,objmgr=3,list=4,number=5,device=6,spawn=XYZ"); },
+                         "bad value", "bad hex");
+    test::require_throws([] { sh::parse_spec("stage=1,count=2,objmgr=3,list=4,number=5,device=6,spawn"); },
+                         "no '='", "no equals");
+    test::require_throws([] { sh::parse_spec("stage=1,count=2,objmgr=3,list=4,number=5,device=6,spawn=7,channel=4"); },
+                         "channel", "channel range");
+}
+
+void test_enabled() {
+    test::require(!sh::enabled_in(nullptr) && !sh::enabled_in("") && !sh::enabled_in("0"), "off");
+    test::require(sh::enabled_in("1") && sh::enabled_in("2"), "on");
+}
+
+void test_version() {
+    Rig r;
+    sh::Shadow s(sh::parse_spec(kSpec));
+    test::require(s.check_version(r.mem), "expected word");
+    r.mem.write32(0x02000080, 0x60000000, 0);
+    test::require(!s.check_version(r.mem), "other word = other version");
+    sh::Shadow unmapped(sh::parse_spec(
+        "stage=1,count=2,objmgr=3,list=4,number=5,device=6,spawn=30000000,expect=1"));
+    test::require(!unmapped.check_version(r.mem), "unmapped = no");
+    sh::Shadow none(sh::parse_spec("stage=1,count=2,objmgr=3,list=4,number=5,device=6,spawn=30000000"));
+    test::require(none.check_version(r.mem), "no expect = yes");
+}
+
+void test_scan() {
+    Rig r;
+    sh::Shadow s(sh::parse_spec(kSpec));
+    test::require(s.scan(r.mem).players == 0, "empty list");
+    const uint32_t p1 = r.add(0, 5);
+    const uint32_t p2 = r.add(1, 1);
+    r.add(1, 1, 0);  // an inactive body is no player
+    sh::Bodies b = s.scan(r.mem);
+    test::require(b.players == 2 && b.source == p2 && b.shadow == 0, "P1 + P2, inactive skipped");
+    (void)p1;
+    const uint32_t sh3 = r.add(1, 1);
+    b = s.scan(r.mem);
+    test::require(b.players == 3 && b.source == p2 && b.shadow == sh3 && b.source_device == 1,
+                  "the second number-1 body is the shadow");
+    // a broken pointer chain is no bodies, not a fault
+    r.mem.write32(0x10000004, 0x30000000, 0);
+    test::require(s.scan(r.mem).players == 0, "unmapped manager");
+    r.mem.write32(0x10000004, 0, 0);
+    test::require(s.scan(r.mem).players == 0, "null manager");
+}
+
+void test_scan_bounded() {
+    Rig r;
+    sh::Shadow s(sh::parse_spec(kSpec));
+    const uint32_t p2 = r.add(1, 1);
+    // a ring that never returns to the sentinel
+    const uint32_t node = 0x10003200;
+    r.mem.write32(node, node, 0);
+    const sh::Bodies b = s.scan(r.mem);
+    test::require(b.source == p2 && b.players == static_cast<uint32_t>(sh::Shadow::kMaxNodes), "walk is bounded");
+}
+
+void test_spawn_cycle() {
+    Rig r;
+    sh::Shadow s(sh::parse_spec(kSpec));
+    r.add(0, 5);
+    // no P2 yet: nothing, however long
+    for (int i = 0; i < 10; ++i) test::require(!s.on_frame(r.mem, kBoth).spawn, "no source, no spawn");
+    const uint32_t p2 = r.add(1, 1);
+    // not connected: waits
+    for (int i = 0; i < 10; ++i) test::require(!s.on_frame(r.mem, kP2Only).spawn, "P3 pad not connected");
+    test::require(!s.on_frame(r.mem, kBoth).spawn && !s.on_frame(r.mem, kBoth).spawn, "delay 3: frames 1-2 wait");
+    const auto f = s.on_frame(r.mem, kBoth);
+    test::require(f.spawn && f.stage == 0x10001000 && f.bodies.source == p2, "frame 3 spawns with the stage");
+    test::require(s.pending() && !s.on_frame(r.mem, kBoth).spawn, "one spawn in flight at a time");
+    // the guest SpawnPlayer made a body with number 1 (controller 1) and bumped the count
+    const uint32_t body = r.add(1, 1);
+    r.mem.write32(0x10001000 + 0xF4, 3, 0);
+    test::require(s.after_spawn(r.mem, f.stage, body), "after_spawn");
+    test::require(r.mem.read32(body + 0x574, 0) == 2 && r.count() == 2 && !s.pending() && s.spawns() == 1,
+                  "controller id 2, count back to 2");
+    for (int i = 0; i < 10; ++i) {
+        const auto g = s.on_frame(r.mem, kBoth);
+        test::require(!g.spawn && g.bodies.shadow == body && g.bodies.source == p2, "shadow present: no spawn");
+    }
+    // the game resets the controller id: the shadow keeps its own
+    r.mem.write32(body + 0x574, 1, 0);
+    const auto g = s.on_frame(r.mem, kBoth);
+    test::require(g.bodies.shadow == body && g.bodies.source == p2, "remembered body stays the shadow");
+    test::require(r.mem.read32(body + 0x574, 0) == 2 && s.device_fixes() == 1, "controller id restored");
+    // the body is gone (death / level exit): respawn after the delay
+    r.remove(body);
+    test::require(!s.on_frame(r.mem, kBoth).spawn && !s.on_frame(r.mem, kBoth).spawn, "respawn waits");
+    test::require(s.on_frame(r.mem, kBoth).spawn, "respawn");
+    test::require(!s.after_spawn(r.mem, 0x10001000, 0) && !s.pending() && s.spawns() == 1, "a failed spawn");
+}
+
+void test_waits_reset() {
+    Rig r;
+    sh::Shadow s(sh::parse_spec(kSpec));
+    r.add(1, 1);
+    test::require(!s.on_frame(r.mem, kBoth).spawn && !s.on_frame(r.mem, kBoth).spawn, "2 frames");
+    test::require(!s.on_frame(r.mem, kP2Only).spawn, "disconnect resets the wait");
+    test::require(!s.on_frame(r.mem, kBoth).spawn && !s.on_frame(r.mem, kBoth).spawn, "waits again");
+    test::require(s.on_frame(r.mem, kBoth).spawn, "full delay after the reconnect");
+}
+
+void test_count_guard() {
+    Rig r;
+    sh::Shadow s(sh::parse_spec(kSpec));
+    r.add(1, 1);
+    r.mem.write32(0x10001000 + 0xF4, 1, 0);  // a 1-player count with a number-1 body (demo, scene change)
+    for (int i = 0; i < 10; ++i) test::require(!s.on_frame(r.mem, kBoth).spawn, "count <= source: no spawn");
+    r.mem.write32(0x10000000, 0, 0);
+    r.mem.write32(0x10001000 + 0xF4, 2, 0);
+    for (int i = 0; i < 10; ++i) test::require(!s.on_frame(r.mem, kBoth).spawn, "no stage: no spawn");
+}
+
+void test_savestate_adopt() {
+    Rig r;
+    sh::Shadow s(sh::parse_spec(kSpec));
+    r.add(0, 5);
+    r.add(1, 1);
+    const uint32_t old = r.add(1, 2);  // a shadow from before the load
+    for (int i = 0; i < 10; ++i) {
+        const auto f = s.on_frame(r.mem, kBoth);
+        test::require(!f.spawn && f.bodies.shadow == old, "adopted, not spawned again");
+    }
+}
+
+void test_after_spawn_count_floor() {
+    Rig r;
+    sh::Shadow s(sh::parse_spec(kSpec));
+    const uint32_t body = r.add(1, 1);
+    r.mem.write32(0x10001000 + 0xF4, 0, 0);
+    test::require(s.after_spawn(r.mem, 0x10001000, body) && r.count() == 0, "count never wraps below 0");
+}
+void test_partner_at_spawn() {
+    Rig r;
+    sh::Shadow s(sh::parse_spec(std::string(kSpec) + ",partner=9A0"));
+    const uint32_t p1 = r.add(0, 5);
+    r.mem.write32(p1 + 0, 0xAAAA0001, 0);
+    r.mem.write32(p1 + 4, 0xBBBB0002, 0);
+    r.add(1, 1);
+    s.on_frame(r.mem, kBoth);
+    s.on_frame(r.mem, kBoth);
+    const auto f = s.on_frame(r.mem, kBoth);
+    test::require(f.spawn && f.bodies.first == p1, "spawn");
+    const uint32_t body = r.add(1, 1);
+    test::require(s.after_spawn(r.mem, f.stage, body), "after_spawn");
+    test::require(r.mem.read32(body + 0x9A0, 0) == 0xAAAA0001 && r.mem.read32(body + 0x9A4, 0) == 0xBBBB0002,
+                  "the partner handle is set before the body's first update");
+}
+
+void test_join_parse() {
+    const std::string base = "stage=1,count=2,objmgr=3,list=4,number=5,device=6,spawn=7";
+    const sh::Spec j = sh::parse_spec(base + ",join=0211BB4C,slot=10C,slot_bytes=14");
+    test::require(j.join == 0x0211BB4C && j.slot == 0x10C && j.slot_bytes == 0x14, "join keys");
+    test::require(sh::parse_spec(base).join == 0, "join is optional");
+    test::require_throws([&] { sh::parse_spec(base + ",join=8"); }, "join needs slot", "join without a slot");
+    test::require_throws([&] { sh::parse_spec(base + ",join=8,slot=10C,slot_bytes=44"); }, "slot_bytes",
+                         "slot too big");
+    test::require_throws([&] { sh::parse_spec(base + ",join=8,slot=10C,slot_bytes=6"); }, "slot_bytes",
+                         "slot not whole words");
+}
+
+// The join call as the game makes it: it reads the number-1 lookup (hidden),
+// spawns a number-1 body, rewrites the join slot, pairs the first two list
+// members, bumps the count.
+void test_join_cycle() {
+    Rig r;
+    sh::Shadow s(sh::parse_spec(std::string(kSpec) + ",partner=9A0,join=02000100,slot=10C,slot_bytes=14"));
+    const uint32_t stage = 0x10001000;
+    const uint32_t p1 = r.add(0, 5);
+    const uint32_t p2 = r.add(1, 1);
+    r.mem.write32(p1 + 0, 0x11110000, 0);
+    r.mem.write32(p1 + 4, 0x11110004, 0);
+    r.mem.write32(p2 + 0, 0x22220000, 0);
+    r.mem.write32(p2 + 4, 0x22220004, 0);
+    r.mem.write32(p1 + 0x9A0, 0x22220000, 0);  // the game's own pairing
+    r.mem.write32(p1 + 0x9A4, 0x22220004, 0);
+    r.mem.write32(p2 + 0x9A0, 0x11110000, 0);
+    r.mem.write32(p2 + 0x9A4, 0x11110004, 0);
+    for (uint32_t i = 0; i < 5; ++i) r.mem.write32(stage + 0x10C + 4 * i, 0xC0DE0000 + i, 0);
+    s.on_frame(r.mem, kBoth);
+    s.on_frame(r.mem, kBoth);
+    const auto f = s.on_frame(r.mem, kBoth);
+    test::require(f.spawn && f.device == 2 && s.pending(), "asks for the join");
+    test::require(s.prepare_join(r.mem, f.stage, f.bodies), "prepare");
+    test::require(r.mem.read32(p2 + 0x56C, 0) == sh::Shadow::kHidden && r.count() == 1,
+                  "the source's number is hidden, the count one lower");
+    // the guest join
+    const uint32_t body = r.add(1, 1);
+    r.mem.write32(stage + 0x10C, 1, 0);
+    r.mem.write32(stage + 0x110, 2, 0);
+    r.mem.write32(p1 + 0x9A0, 0xBAD, 0);
+    r.mem.write32(p2 + 0x9A0, 0xBAD, 0);
+    r.mem.write32(stage + 0xF4, r.count() + 1, 0);
+    for (int i = 0; i < 10; ++i)
+        test::require(s.on_frame(r.mem, kBoth).spawn == false, "no second request while pending");
+    test::require(s.finish_join(r.mem) == body && !s.pending() && s.spawns() == 1, "adopts the new body");
+    test::require(r.mem.read32(p2 + 0x56C, 0) == 1 && r.count() == 2, "number + count back");
+    for (uint32_t i = 0; i < 5; ++i)
+        test::require(r.mem.read32(stage + 0x10C + 4 * i, 0) == 0xC0DE0000 + i, "the join slot back");
+    test::require(r.mem.read32(p1 + 0x9A0, 0) == 0x22220000 && r.mem.read32(p2 + 0x9A0, 0) == 0x11110000,
+                  "P1 and P2 partner handles back");
+    test::require(r.mem.read32(body + 0x574, 0) == 2 && r.mem.read32(body + 0x9A0, 0) == 0x11110000 &&
+                      r.mem.read32(body + 0x9A4, 0) == 0x11110004,
+                  "the shadow's controller + partner = P1");
+    const auto g = s.on_frame(r.mem, kBoth);
+    test::require(g.bodies.source == p2 && g.bodies.shadow == body && !g.spawn, "stable after the join");
+    test::require(s.finish_join(r.mem) == 0, "a second finish does nothing");
+}
+
+void test_join_failed() {
+    Rig r;
+    sh::Shadow s(sh::parse_spec(std::string(kSpec) + ",join=02000100,slot=10C,slot_bytes=14"));
+    r.add(0, 5);
+    const uint32_t p2 = r.add(1, 1);
+    s.on_frame(r.mem, kBoth);
+    s.on_frame(r.mem, kBoth);
+    const auto f = s.on_frame(r.mem, kBoth);
+    test::require(f.spawn && s.prepare_join(r.mem, f.stage, f.bodies), "prepare");
+    test::require(s.finish_join(r.mem) == 0 && !s.pending() && s.spawns() == 0, "no body = no shadow");
+    test::require(r.mem.read32(p2 + 0x56C, 0) == 1 && r.count() == 2, "restored anyway");
+    r.mem.write32(0x10001000 + 0xF4, 0, 0);
+    test::require(!s.prepare_join(r.mem, f.stage, f.bodies) && r.mem.read32(p2 + 0x56C, 0) == 1,
+                  "count 0: no call, nothing hidden");
+}
+
+void test_activate_once() {
+    Rig r;
+    sh::Shadow s(sh::parse_spec(std::string(kSpec) + ",activate=02000200,area=D8"));
+    const uint32_t p1 = r.add(0, 5);
+    r.mem.write32(p1 + 0xD8, 0xA2EA0000, 0);
+    r.add(1, 1);
+    s.on_frame(r.mem, kBoth);
+    s.on_frame(r.mem, kBoth);
+    const auto f = s.on_frame(r.mem, kBoth);
+    const uint32_t body = r.add(1, 1);
+    test::require(f.spawn && s.after_spawn(r.mem, f.stage, body), "spawn");
+    const auto g = s.on_frame(r.mem, kBoth);
+    test::require(g.call_fn == 0x02000200 && g.call_a0 == body && g.call_a1 == 0xA2EA0000 && s.activations() == 1,
+                  "activate into player 1's area the frame after");
+    test::require(s.on_frame(r.mem, kBoth).call_fn == 0, "only once");
+    {
+        Rig z;
+        sh::Shadow s0(sh::parse_spec(std::string(kSpec) + ",activate=02000200,area=D8"));
+        z.add(0, 5);  // area word 0 (the main area)
+        z.add(1, 1);
+        s0.on_frame(z.mem, kBoth);
+        s0.on_frame(z.mem, kBoth);
+        const auto f0 = s0.on_frame(z.mem, kBoth);
+        const uint32_t b0 = z.add(1, 1);
+        test::require(f0.spawn && s0.after_spawn(z.mem, f0.stage, b0), "spawn (area 0)");
+        const auto g0 = s0.on_frame(z.mem, kBoth);
+        test::require(g0.call_fn == 0x02000200 && g0.call_a0 == b0 && g0.call_a1 == 0, "area 0 is activated too");
+    }
+    sh::Shadow none(sh::parse_spec(kSpec));
+    none.on_frame(r.mem, kBoth);
+    test::require(none.on_frame(r.mem, kBoth).call_fn == 0, "no activate without the key");
+}
+
+void test_start_delay() {
+    Rig r;
+    sh::Shadow s(sh::parse_spec(std::string(kSpec) + ",start_delay=10"));
+    r.add(0, 5);
+    const uint32_t p2 = r.add(1, 1);
+    int first = -1;
+    for (int i = 0; i < 40 && first < 0; ++i)
+        if (s.on_frame(r.mem, kBoth).spawn) first = i;
+    test::require(first == 10 + 2, "the source must exist start_delay frames, then delay");
+    const uint32_t body = r.add(1, 1);
+    r.mem.write32(0x10001000 + 0xF4, 3, 0);  // the guest spawn counted it
+    s.after_spawn(r.mem, 0x10001000, body);
+    r.remove(body);  // the shadow dies: only `delay` applies
+    int again = -1;
+    for (int i = 0; i < 40 && again < 0; ++i)
+        if (s.on_frame(r.mem, kBoth).spawn) again = i;
+    test::require(again == 2, "a respawn waits delay only");
+    const uint32_t body2 = r.add(1, 1);
+    r.mem.write32(0x10001000 + 0xF4, 3, 0);  // the guest spawn counted it
+    s.after_spawn(r.mem, 0x10001000, body2);
+    r.remove(body2);
+    r.remove(p2);  // a new level: a new source body
+    r.add(1, 1);
+    int next = -1;
+    for (int i = 0; i < 40 && next < 0; ++i)
+        if (s.on_frame(r.mem, kBoth).spawn) next = i;
+    test::require(next == 10 + 2, "a new source restarts start_delay");
+    test::require(sh::parse_spec("stage=1,count=2,objmgr=3,list=4,number=5,device=6,spawn=7").start_delay == 360,
+                  "start_delay default");
+}
+
+void put_xy(Rig& r, uint32_t body, float x, float y) {
+    uint32_t w;
+    std::memcpy(&w, &x, 4);
+    r.mem.write32(body + 0xA0, w, 0);
+    std::memcpy(&w, &y, 4);
+    r.mem.write32(body + 0xA4, w, 0);
+}
+
+void test_place_then_activate_then_leash() {
+    Rig r;
+    sh::Shadow s(sh::parse_spec(std::string(kSpec) + ",place=13C,vtable=8,pos=A0,activate=02000200,area=D8,leash=24"));
+    const uint32_t p1 = r.add(0, 5);
+    put_xy(r, p1, 40.0f, 63.0f);
+    r.add(1, 1);
+    s.on_frame(r.mem, kBoth);
+    s.on_frame(r.mem, kBoth);
+    const auto f = s.on_frame(r.mem, kBoth);
+    const uint32_t body = r.add(1, 1);
+    r.mem.write32(body + 8, 0x10030000, 0);           // vtable
+    r.mem.write32(0x10030000 + 0x13C, 0x02000300, 0);  // setPosition
+    put_xy(r, body, 30.0f, 22.0f);
+    test::require(f.spawn && s.after_spawn(r.mem, f.stage, body), "spawn");
+    const auto g = s.on_frame(r.mem, kBoth);
+    test::require(g.call_fn == 0x02000300 && g.call_a0 == body && g.call_a1 == p1 + 0xA0 &&
+                      std::string(g.call_what) == "place",
+                  "first the body goes to player 1");
+    put_xy(r, body, 40.0f, 63.0f);  // the guest setPosition
+    const auto h = s.on_frame(r.mem, kBoth);
+    test::require(h.call_fn == 0x02000200 && std::string(h.call_what) == "activate", "then activate");
+    test::require(s.on_frame(r.mem, kBoth).call_fn == 0 && s.teleports() == 0, "then nothing while near");
+    put_xy(r, body, 40.0f, -500.0f);  // fell
+    const auto k = s.on_frame(r.mem, kBoth);
+    test::require(k.call_fn == 0x02000300 && s.teleports() == 1, "a fallen shadow is put back");
+    for (int i = 0; i < 59; ++i) test::require(s.on_frame(r.mem, kBoth).call_fn == 0, "cooldown");
+    test::require(s.on_frame(r.mem, kBoth).call_fn == 0x02000300 && s.teleports() == 2, "again after 60 frames");
+    put_xy(r, body, 40.0f + 23.0f, 63.0f);
+    for (int i = 0; i < 70; ++i) test::require(s.on_frame(r.mem, kBoth).call_fn == 0, "inside the leash");
+    put_xy(r, body, 40.0f - 25.0f, 63.0f);
+    test::require(s.on_frame(r.mem, kBoth).call_fn == 0x02000300, "left of player 1 too");
+    r.mem.write32(body + 0xA0, 0x7FC00000, 0);  // NaN
+    for (int i = 0; i < 59; ++i) s.on_frame(r.mem, kBoth);
+    test::require(s.on_frame(r.mem, kBoth).call_fn == 0x02000300, "NaN counts as off the leash");
+    r.mem.write32(body + 8, 0, 0);  // no vtable: no call
+    for (int i = 0; i < 61; ++i) test::require(s.on_frame(r.mem, kBoth).call_fn == 0, "no vtable, no call");
+}
+
+void test_review_cases() {
+    // a load resets the shadow; a failed call frees the next try (with backoff)
+    Rig r;
+    sh::Shadow s(sh::parse_spec(kSpec));
+    r.add(0, 5);
+    const uint32_t p2 = r.add(1, 1);
+    s.on_frame(r.mem, kBoth);
+    s.on_frame(r.mem, kBoth);
+    test::require(s.on_frame(r.mem, kBoth).spawn && s.pending(), "spawn asked");
+    s.reset();
+    test::require(!s.pending(), "reset clears a call a load dropped");
+    s.on_frame(r.mem, kBoth);
+    s.on_frame(r.mem, kBoth);
+    test::require(s.on_frame(r.mem, kBoth).spawn, "asks again after the reset");
+    s.call_failed(r.mem);
+    test::require(!s.pending(), "call_failed clears pending");
+    int n = 0;
+    while (!s.on_frame(r.mem, kBoth).spawn && n < 100) ++n;
+    test::require(n == 5, "one failure doubles the delay (3 -> 6)");
+    s.after_spawn(r.mem, 0x10001000, 0);
+    n = 0;
+    while (!s.on_frame(r.mem, kBoth).spawn && n < 100) ++n;
+    test::require(n == 11, "two failures: 12 frames");
+
+    // player 2 away: the shadow keeps off its last controller
+    Rig q;
+    sh::Shadow t(sh::parse_spec(kSpec));
+    q.add(0, 5);
+    const uint32_t q2 = q.add(1, 2);  // P2 confirmed on the shadow's channel (controller 2)
+    const uint32_t q3 = q.add(1, 1);  // the shadow on the other one
+    test::require(t.on_frame(q.mem, kBoth).device == 1, "shadow takes controller 1");
+    q.remove(q2);
+    const auto g = t.on_frame(q.mem, kBoth);
+    test::require(g.bodies.shadow == q3 && g.device == 1, "P2 away: no switch to its controller");
+    (void)p2;
+
+    // a refused join frees the next try
+    Rig j;
+    sh::Shadow u(sh::parse_spec(std::string(kSpec) + ",join=02000100,slot=10C,slot_bytes=14"));
+    j.add(0, 5);
+    const uint32_t j2 = j.add(1, 1);
+    u.on_frame(j.mem, kBoth);
+    u.on_frame(j.mem, kBoth);
+    const auto jf = u.on_frame(j.mem, kBoth);
+    j.mem.write32(0x10001000 + 0xF4, 0, 0);
+    test::require(!u.prepare_join(j.mem, jf.stage, jf.bodies) && !u.pending(), "count 0: no call, not pending");
+    j.mem.write32(0x10001000 + 0xF4, 2, 0);
+    const auto jg = u.on_frame(j.mem, kBoth);
+    (void)jg;
+    for (int i = 0; i < 3; ++i) u.on_frame(j.mem, kBoth);
+    // a join whose call could not start puts everything back
+    Rig k;
+    sh::Shadow v(sh::parse_spec(std::string(kSpec) + ",join=02000100,slot=10C,slot_bytes=14"));
+    k.add(0, 5);
+    const uint32_t k2 = k.add(1, 1);
+    v.on_frame(k.mem, kBoth);
+    v.on_frame(k.mem, kBoth);
+    const auto kf = v.on_frame(k.mem, kBoth);
+    test::require(v.prepare_join(k.mem, kf.stage, kf.bodies), "prepare");
+    v.call_failed(k.mem);
+    test::require(k.mem.read32(k2 + 0x56C, 0) == 1 && k.count() == 2 && !v.pending(), "call_failed restores");
+    (void)j2;
+
+    // a new level (stage pointer change) forgets the old bodies
+    Rig m;
+    sh::Shadow w(sh::parse_spec(kSpec));
+    m.add(0, 5);
+    m.add(1, 1);
+    m.add(1, 2);
+    test::require(w.on_frame(m.mem, kBoth).bodies.shadow != 0, "adopted");
+    m.mem.write32(0x10000000, 0x10001800, 0);  // another stage
+    m.mem.write32(0x10001800 + 0xF4, 2, 0);
+    test::require(w.on_frame(m.mem, kBoth).bodies.shadow != 0, "still found by order after the change");
+
+    // spec validation
+    test::require_throws([] { sh::parse_spec("stage=0,count=2,objmgr=3,list=4,number=5,device=6,spawn=7"); },
+                         "must be addresses", "stage 0");
+    test::require_throws([] { sh::parse_spec("stage=1,count=2,objmgr=3,list=4,number=5,device=6,spawn=7,source=0"); },
+                         "non-zero player", "source 0");
+    test::require_throws([] { sh::parse_spec("stage=1,count=2,objmgr=3,list=4,number=5,device=6,spawn=7,leash=5"); },
+                         "leash needs place", "leash without place");
+}
+
+void test_respawned_p2_adoption() {
+    // P2 died and respawned after the shadow: the later body is P2, the
+    // shadow is recognised by its controller after a load
+    Rig r;
+    sh::Shadow s(sh::parse_spec(kSpec));
+    r.add(0, 5);
+    const uint32_t shadow = r.add(1, 2);  // the shadow (controller 2) now first
+    const uint32_t p2 = r.add(1, 1);      // P2's new body later in the list
+    test::require(s.on_frame(r.mem, kBoth).bodies.shadow == p2, "no evidence yet: list order");
+    s.reset();
+    // the reset forgets the last shadow controller, so seed it with one frame of the shadow alone
+    Rig q;
+    sh::Shadow t(sh::parse_spec(kSpec));
+    q.add(0, 5);
+    const uint32_t qp2 = q.add(1, 1);
+    const uint32_t qsh = q.add(1, 2);
+    test::require(t.on_frame(q.mem, kBoth).bodies.shadow == qsh, "shadow 2nd");
+    q.remove(qp2);
+    const uint32_t qp2b = q.add(1, 1);  // respawned P2, after the shadow
+    // the remembered body still wins
+    const auto g = t.on_frame(q.mem, kBoth);
+    test::require(g.bodies.shadow == qsh && g.bodies.source == qp2b, "remembered shadow, new P2");
+    (void)shadow;
+}
+
+void test_pick_device() {
+    sh::Shadow s(sh::parse_spec(kSpec));  // channel 1 = controller id 2
+    test::require(s.pick_device(0b11, 1) == 2, "the spec channel");
+    test::require(s.pick_device(0b11, 2) == 1, "P2 confirmed on channel 1: the shadow takes channel 0");
+    test::require(s.pick_device(0b01, 1) == 0 && s.pick_device(0, 1) == 0, "nothing free = 0");
+    test::require(s.pick_device(0b1101, 1) == 3, "the lowest other connected channel");
+    test::require(s.pick_device(0b10, 5) == 2, "P2 on the GamePad (5)");
+}
+
+void test_device_follows_source() {
+    Rig r;
+    sh::Shadow s(sh::parse_spec(kSpec));
+    const uint32_t p2 = r.add(1, 2);  // P2 confirmed on the Mac's player-3 controller
+    test::require(!s.on_frame(r.mem, kBoth).spawn && !s.on_frame(r.mem, kBoth).spawn, "delay");
+    const auto f = s.on_frame(r.mem, kBoth);
+    test::require(f.spawn && f.device == 1, "spawn on the free channel 0");
+    const uint32_t body = r.add(1, 1);
+    test::require(s.after_spawn(r.mem, f.stage, body) && r.mem.read32(body + 0x574, 0) == 1, "controller id 1");
+    const auto g = s.on_frame(r.mem, kBoth);
+    test::require(g.bodies.source == p2 && g.bodies.shadow == body && s.device_fixes() == 0, "stable");
+}
+
+void test_partner() {
+    Rig r;
+    sh::Shadow s(sh::parse_spec(std::string(kSpec) + ",partner=9A0"));
+    const uint32_t p1 = r.add(0, 5);
+    r.mem.write32(p1 + 0, 0xAAAA0001, 0);
+    r.mem.write32(p1 + 4, 0xBBBB0002, 0);
+    r.add(1, 1);
+    const uint32_t body = r.add(1, 2);
+    auto f = s.on_frame(r.mem, kBoth);
+    test::require(f.bodies.first == p1 && f.bodies.shadow == body, "player 1 found");
+    test::require(r.mem.read32(body + 0x9A0, 0) == 0xAAAA0001 && r.mem.read32(body + 0x9A4, 0) == 0xBBBB0002 &&
+                      s.partner_sets() == 1,
+                  "the shadow's partner handle = player 1's");
+    s.on_frame(r.mem, kBoth);
+    test::require(s.partner_sets() == 1, "written once while it holds");
+    r.mem.write32(p1 + 0, 0xAAAA0003, 0);  // player 1 respawned
+    s.on_frame(r.mem, kBoth);
+    test::require(r.mem.read32(body + 0x9A0, 0) == 0xAAAA0003 && s.partner_sets() == 2, "follows player 1");
+    sh::Shadow none(sh::parse_spec(kSpec));
+    r.mem.write32(body + 0x9A0, 0, 0);
+    r.mem.write32(body + 0x9A4, 0, 0);
+    none.on_frame(r.mem, kBoth);
+    test::require(r.mem.read32(body + 0x9A0, 0) == 0 && none.partner_sets() == 0, "no partner key: untouched");
+}
+} // namespace
+
+int main() {
+    test_parse();
+    test_enabled();
+    test_version();
+    test_scan();
+    test_scan_bounded();
+    test_spawn_cycle();
+    test_waits_reset();
+    test_count_guard();
+    test_savestate_adopt();
+    test_after_spawn_count_floor();
+    test_partner();
+    test_pick_device();
+    test_partner_at_spawn();
+    test_join_parse();
+    test_join_cycle();
+    test_join_failed();
+    test_activate_once();
+    test_start_delay();
+    test_place_then_activate_then_leash();
+    test_review_cases();
+    test_respawned_p2_adoption();
+    test_device_follows_source();
+    std::puts("shadow_player_test: ok");
+    return 0;
+}

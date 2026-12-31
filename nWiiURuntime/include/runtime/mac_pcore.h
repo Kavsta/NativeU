@@ -1,13 +1,13 @@
 #pragma once
 // macyoshi2p (2026-12-30, USER: "lock Yoshi to performance cores") NWIIU_PCORE=1 (macOS only, default off; on in
-// the yoshi-fast family): every game-critical host thread asks for the performance cores.
+// the yoshi-direct profile and so yoshi-4k; not in yoshi-fast, which the Switch yoshi-nx carries): every game-critical host thread asks for the performance cores.
 // Apple Silicon has no hard core affinity; the scheduler keeps QOS_CLASS_USER_INTERACTIVE threads on the P-cores and
 // lets UTILITY / BACKGROUND / default work drift to the E-cores. Through the thread-role hook (thread_role.h):
 //   guest, render, audio, resolve  -> QOS_CLASS_USER_INTERACTIVE (set FIRST; NWIIU_MAC_THREAD_RT, installed after,
 //                                     chains this hook and then puts its time-constraint policy on guest / render)
 //   worker, loader, shader         -> unchanged (the shader pools lower themselves to UTILITY: shader_async.h)
 // Before this word the guest core workers, the coop guest thread (render live) and the pad thread were already
-// USER_INTERACTIVE and yoshi-fast's NWIIU_MAC_THREAD_RT=rt gave guest + render a time-constraint policy; the AX
+// USER_INTERACTIVE and the yoshi profiles' NWIIU_MAC_THREAD_RT=rt gave guest + render a time-constraint policy; the AX
 // offload (audio role), the resolve helper and an SDL main thread started from a shell (default QoS) were not.
 // Logs "[pcore] <role> user-interactive ok=<0|1>" once per role.
 
