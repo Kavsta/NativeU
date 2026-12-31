@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <string>
 
 namespace {
@@ -13,12 +14,12 @@ using nwii::runtime::GuestMemory;
 
 constexpr const char* kSpec =
     "actobj=4FC,actctrl=28,act=1D4,vt=20,bubble=4B4,bubble_arg=1,calm=26+27+28+6A+6B,skip=1F+20+22,ride=564,"
-    "cam=3C,cam2=24,cam_pos=14,cam_at=20,half_x=500,half_y=300,pos=A0,out=90,grace=120,retry=60";
+    "view=10000000,view1=E4,view2=1D0,planes=3D8,nplanes=6,margin=0,pos=AC,out=90,grace=120,retry=60";
 
 // Heap: body 10010000 (+4FC -> owner 10011000, owner+28 -> ctrl 10012000,
-// ctrl+20 -> vtable 10013000, vtable+4B4 -> 02000400), body+3C -> view
-// 10014000, view+24 -> camera 10015000 (eye z = 100 above the look-at = the
-// screen centre at (0, 0, 0): half width 50, half height 30).
+// ctrl+20 -> vtable 10013000, vtable+4B4 -> 02000400); [10000000] -> stage
+// 10014000, stage+E4 -> 10016000, +1D0 -> camera 10015000 whose six clip
+// planes at +3D8 bound the box x -50..50, y -30..30 around (cx, cy).
 constexpr uint32_t kBody = 0x10010000, kCtrl = 0x10012000, kCam = 0x10015000, kFn = 0x02000400;
 
 struct Rig {
@@ -30,56 +31,73 @@ struct Rig {
         mem.write32(0x10011000 + 0x28, kCtrl, 0);
         mem.write32(kCtrl + 0x20, 0x10013000, 0);
         mem.write32(0x10013000 + 0x4B4, kFn, 0);
-        mem.write32(kBody + 0x3C, 0x10014000, 0);
-        mem.write32(0x10014000 + 0x24, kCam, 0);
-        eye(0, 0, 100);
-        at(0, 0, 0);
+        mem.write32(0x10000000, 0x10014000, 0);
+        mem.write32(0x10014000 + 0xE4, 0x10016000, 0);
+        mem.write32(0x10016000 + 0x1D0, kCam, 0);
+        box(0, 0, 50, 30);
         act(0x14);
         pos(0, 0);
     }
     void putf(uint32_t a, float v) { uint32_t w; std::memcpy(&w, &v, 4); mem.write32(a, w, 0); }
-    void eye(float x, float y, float z) { putf(kCam + 0x14, x); putf(kCam + 0x18, y); putf(kCam + 0x1C, z); }
-    void at(float x, float y, float z) { putf(kCam + 0x20, x); putf(kCam + 0x24, y); putf(kCam + 0x28, z); }
-    void pos(float x, float y) { putf(kBody + 0xA0, x); putf(kBody + 0xA4, y); putf(kBody + 0xA8, 0); }
+    void plane(int k, float nx, float ny, float nz, float d) {
+        const uint32_t a = kCam + 0x3D8 + 16 * k;
+        putf(a, nx); putf(a + 4, ny); putf(a + 8, nz); putf(a + 12, d);
+    }
+    // n.p + d >= 0 inside: x >= cx - hx, x <= cx + hx, y likewise, |z| <= 1000
+    void box(float cx, float cy, float hx, float hy) {
+        plane(0, 1, 0, 0, hx - cx);
+        plane(1, -1, 0, 0, hx + cx);
+        plane(2, 0, 1, 0, hy - cy);
+        plane(3, 0, -1, 0, hy + cy);
+        plane(4, 0, 0, 1, 1000);
+        plane(5, 0, 0, -1, 1000);
+    }
+    void pos(float x, float y) { putf(kBody + 0xAC, x); putf(kBody + 0xB0, y); putf(kBody + 0xB4, 0); }
     void act(uint32_t a) { mem.write32(kCtrl + 0x1D4, a, 0); }
 };
 
 void test_parse() {
     const sb::Spec s = sb::parse_spec(kSpec);
     test::require(s.actobj == 0x4FC && s.actctrl == 0x28 && s.act == 0x1D4 && s.vt == 0x20 && s.bubble == 0x4B4 &&
-                      s.bubble_arg == 1 && s.ride == 0x564 && s.cam == 0x3C && s.cam2 == 0x24 && s.cam_pos == 0x14 &&
-                      s.cam_at == 0x20 && s.pos == 0xA0,
+                      s.bubble_arg == 1 && s.ride == 0x564 && s.view == 0x10000000 && s.view1 == 0xE4 &&
+                      s.view2 == 0x1D0 && s.planes == 0x3D8 && s.pos == 0xAC,
                   "hex keys");
-    test::require(s.half_x == 500 && s.half_y == 300 && s.out == 90 && s.grace == 120 && s.retry == 60, "decimal keys");
+    test::require(s.nplanes == 6 && s.margin == 0 && s.out == 90 && s.grace == 120 && s.retry == 60, "decimal keys");
     test::require(s.calm.test(0x26) && s.calm.test(0x6B) && !s.calm.test(0x25) && s.calm.count() == 5, "calm acts");
     test::require(s.skip.test(0x1F) && s.skip.test(0x22) && s.skip.count() == 3, "skip acts");
-    const sb::Spec d = sb::parse_spec("actobj=1,actctrl=2,act=3,bubble=4,cam=5,cam2=6,half_x=7,half_y=8,out=9");
-    test::require(d.vt == 0x20 && d.bubble_arg == 1 && d.cam_pos == 0x14 && d.cam_at == 0x20 && d.pos == 0xA0 &&
+    const sb::Spec d = sb::parse_spec("actobj=1,actctrl=2,act=3,bubble=4,view=5,view1=6,view2=7,planes=8,out=9");
+    test::require(d.vt == 0x20 && d.bubble_arg == 1 && d.nplanes == 6 && d.margin == 0 && d.pos == 0xAC &&
                       d.grace == 120 && d.retry == 60 && d.ride == 0 && d.calm.none() && d.skip.none(),
                   "defaults");
-    test::require(sb::parse_spec("actobj=1,actctrl=2,act=3,bubble=4,cam=5,cam2=6,half_x=7,half_y=8,out=10").out == 10,
+    test::require(sb::parse_spec("actobj=1,actctrl=2,act=3,bubble=4,view=5,view1=6,view2=7,planes=8,out=10").out == 10,
                   "out is decimal");
-    test::require_throws([] { sb::parse_spec("actobj=1,actctrl=2,act=3,bubble=4,cam=5,cam2=6,half_x=7,half_y=8"); },
+    test::require_throws([] { sb::parse_spec("actobj=1,actctrl=2,act=3,bubble=4,view=5,view1=6,view2=7,planes=8"); },
                          "needs actobj", "out missing");
     test::require_throws(
-        [] { sb::parse_spec("actobj=1,actctrl=2,act=3,bubble=4,cam=5,cam2=6,half_x=7,half_y=8,out=9,zz=1"); },
+        [] { sb::parse_spec("actobj=1,actctrl=2,act=3,bubble=4,view=5,view1=6,view2=7,planes=8,out=9,zz=1"); },
         "unknown key", "unknown key");
     test::require_throws(
-        [] { sb::parse_spec("actobj=1,actctrl=2,act=3,bubble=4,cam=5,cam2=6,half_x=0,half_y=8,out=9"); },
-        "half_x and half_y", "zero half width");
+        [] { sb::parse_spec("actobj=1,actctrl=2,act=3,bubble=4,view=0,view1=6,view2=7,planes=8,out=9"); },
+        "view must be", "zero view");
+    test::require_throws(
+        [] { sb::parse_spec("actobj=1,actctrl=2,act=3,bubble=4,view=5,view1=6,view2=7,planes=8,out=9,nplanes=9"); },
+        "nplanes", "too many planes");
+    test::require_throws(
+        [] { sb::parse_spec("actobj=1,actctrl=2,act=3,bubble=4,view=5,view1=6,view2=7,planes=8,out=9,nplanes=0"); },
+        "nplanes", "no planes");
     test::require_throws(
         [] { sb::parse_spec("actobj=1,actctrl=2,act=3,bubble=0,cam=5,cam2=6,half_x=7,half_y=8,out=9"); },
         "act and bubble", "zero bubble slot");
     test::require_throws(
-        [] { sb::parse_spec("actobj=1,actctrl=2,act=3,bubble=4,cam=5,cam2=6,half_x=7,half_y=8,out=9,calm=100"); },
+        [] { sb::parse_spec("actobj=1,actctrl=2,act=3,bubble=4,view=5,view1=6,view2=7,planes=8,out=9,calm=100"); },
         "above FF", "act id too big");
     test::require_throws(
-        [] { sb::parse_spec("actobj=1,actctrl=2,act=3,bubble=4,cam=5,cam2=6,half_x=7,half_y=8,out=9,calm=26+"); },
+        [] { sb::parse_spec("actobj=1,actctrl=2,act=3,bubble=4,view=5,view1=6,view2=7,planes=8,out=9,calm=26+"); },
         "empty value", "trailing plus");
     test::require_throws(
-        [] { sb::parse_spec("actobj=1,actctrl=2,act=3,bubble=4,cam=5,cam2=6,half_x=7,half_y=8,out=9,retry=0"); },
+        [] { sb::parse_spec("actobj=1,actctrl=2,act=3,bubble=4,view=5,view1=6,view2=7,planes=8,out=9,retry=0"); },
         "retry", "retry 0");
-    test::require_throws([] { sb::parse_spec("actobj=1,actctrl=2,act=3,bubble=4,cam=5,cam2=6,half_x=7,half_y=8,out=-1"); },
+    test::require_throws([] { sb::parse_spec("actobj=1,actctrl=2,act=3,bubble=4,view=5,view1=6,view2=7,planes=8,out=-1"); },
                          "bad value", "negative");
     test::require_throws([] { sb::parse_spec("actobj"); }, "no '='", "no equals");
 }
@@ -103,26 +121,38 @@ void test_screen() {
     test::require(b.screen(r.mem, kBody) == sb::Screen::off, "top");
     r.pos(0, -30.1f);
     test::require(b.screen(r.mem, kBody) == sb::Screen::off, "bottom (a pit)");
-    r.eye(0, 0, 200);  // zoomed out: twice the visible area
-    r.pos(99.0f, 59.0f);
-    test::require(b.screen(r.mem, kBody) == sb::Screen::on, "the view scales with the camera distance");
-    r.at(100, 0, 0);
-    r.eye(100, 0, 100);
-    r.pos(140, 0);
-    test::require(b.screen(r.mem, kBody) == sb::Screen::on, "relative to the look-at, not the origin");
-    r.pos(40, 0);
-    test::require(b.screen(r.mem, kBody) == sb::Screen::off, "left of a scrolled screen");
-    r.eye(100, 0, 0);  // eye on the target: no view
-    test::require(b.screen(r.mem, kBody) == sb::Screen::unknown, "degenerate camera");
-    r.eye(100, 0, 100);
-    r.mem.write32(kBody + 0xA0, 0x7FC00000, 0);
+    r.box(100, 10, 50, 30);  // the camera scrolled
+    r.pos(140, 35);
+    test::require(b.screen(r.mem, kBody) == sb::Screen::on, "inside the scrolled view");
+    r.pos(40, 10);
+    test::require(b.screen(r.mem, kBody) == sb::Screen::off, "left of the scrolled view");
+    {
+        sb::Bubble m(sb::parse_spec(std::string(kSpec) + ",margin=5"));
+        r.pos(45.5f, 10);
+        test::require(m.screen(r.mem, kBody) == sb::Screen::on, "inside the margin");
+        r.pos(44.5f, 10);
+        test::require(m.screen(r.mem, kBody) == sb::Screen::off, "beyond the margin");
+    }
+    r.plane(2, 0, 0, 0, 0);  // an unset plane is skipped
+    r.pos(100, -500);
+    test::require(b.screen(r.mem, kBody) == sb::Screen::on, "unset plane ignored");
+    for (int k = 0; k < 6; ++k) r.plane(k, 0, 0, 0, 0);
+    test::require(b.screen(r.mem, kBody) == sb::Screen::unknown, "no planes at all");
+    r.box(0, 0, 50, 30);
+    r.plane(1, 0, 0, 0, std::numeric_limits<float>::quiet_NaN());
+    r.pos(0, 0);
+    test::require(b.screen(r.mem, kBody) == sb::Screen::unknown, "NaN plane");
+    r.box(0, 0, 50, 30);
+    r.mem.write32(kBody + 0xAC, 0x7FC00000, 0);
     test::require(b.screen(r.mem, kBody) == sb::Screen::off, "NaN position counts as off");
-    r.mem.write32(0x10014000 + 0x24, 0, 0);
+    r.mem.write32(0x10016000 + 0x1D0, 0, 0);
     test::require(b.screen(r.mem, kBody) == sb::Screen::unknown, "no camera");
-    r.mem.write32(kBody + 0x3C, 0, 0);
-    test::require(b.screen(r.mem, kBody) == sb::Screen::unknown, "no view");
-    r.mem.write32(kBody + 0x3C, 0x20000000, 0);
-    test::require(b.screen(r.mem, kBody) == sb::Screen::unknown, "unreadable view");
+    r.mem.write32(0x10014000 + 0xE4, 0, 0);
+    test::require(b.screen(r.mem, kBody) == sb::Screen::unknown, "no holder");
+    r.mem.write32(0x10000000, 0, 0);
+    test::require(b.screen(r.mem, kBody) == sb::Screen::unknown, "no stage");
+    r.mem.write32(0x10000000, 0x20000000, 0);
+    test::require(b.screen(r.mem, kBody) == sb::Screen::unknown, "unreadable stage");
 }
 
 void test_timeout_then_bubble() {
@@ -231,9 +261,9 @@ void test_unknown_keeps_count() {
     sb::Bubble b(sb::parse_spec(kSpec));
     r.pos(80, 0);
     for (int i = 0; i < 50; ++i) b.step(r.mem, kBody);
-    r.eye(0, 0, 0);  // degenerate for a moment (cut, load)
+    r.mem.write32(0x10016000 + 0x1D0, 0, 0);  // no camera for a moment (cut, load)
     test::require(b.step(r.mem, kBody).count == 50, "unknown keeps the count");
-    r.eye(0, 0, 100);
+    r.mem.write32(0x10016000 + 0x1D0, kCam, 0);
     test::require(b.step(r.mem, kBody).count == 51, "and goes on");
 }
 

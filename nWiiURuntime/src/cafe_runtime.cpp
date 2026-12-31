@@ -282,7 +282,6 @@ struct BubbleRun {
     const void* owner = nullptr;
     std::unique_ptr<sbubble::Bubble> bubble;
     bool off = false;
-    bool dumped_camera = false;
     uint32_t last_act = 0xFFFFFFFFu;
     sbubble::Screen last_screen = sbubble::Screen::unknown;
 };
@@ -307,16 +306,15 @@ sbubble::Bubble* bubble_for(BubbleRun& run, const GuestMemory& memory) {
             return nullptr;
         }
         const sbubble::Spec& sp = run.bubble->spec();
-        std::fprintf(stderr, "SBUBBLE on: the extra body is bubbled after %u frames off screen (%u/1000 x %u/1000 of the view), "
-                             "leash fallback after %u more\n", sp.out, sp.half_x, sp.half_y, sp.grace);
+        std::fprintf(stderr, "SBUBBLE on: the extra body is bubbled after %u frames off screen (the camera's %u clip planes, margin %u), "
+                             "leash fallback after %u more\n", sp.out, sp.nplanes, sp.margin, sp.grace);
         (void)memory;
     }
     return run.bubble.get();
 }
 // NWIIU_SHADOW_PLAYER_TRACE=N (dev): every N frames one line per player body:
 // number, position, act, time in act (needs the bubble spec for the act path).
-void shadow_trace(const GuestMemory& memory, const shadow::Shadow& sh, const sbubble::Bubble* bub, uint64_t frame,
-                  BubbleRun& br) {
+void shadow_trace(const GuestMemory& memory, const shadow::Shadow& sh, const sbubble::Bubble* bub, uint64_t frame) {
     const shadow::Spec& sp = sh.spec();
     auto f32 = [](uint32_t w) { float v; std::memcpy(&v, &w, sizeof v); return v; };
     try {
@@ -346,15 +344,17 @@ void shadow_trace(const GuestMemory& memory, const shadow::Shadow& sh, const sbu
                          static_cast<unsigned long long>(frame), obj, memory.read32(obj + sp.number, 0),
                          f32(memory.read32(obj + sp.pos, 0)), f32(memory.read32(obj + sp.pos + 4, 0)),
                          f32(memory.read32(obj + sp.pos + 8, 0)), act, t, scr, memory.read32(obj + sp.device, 0));
-            if (bub != nullptr && !br.dumped_camera) {
-                const uint32_t view = memory.read32(obj + bub->spec().cam, 0);
-                const uint32_t camera = view != 0 ? memory.read32(view + bub->spec().cam2, 0) : 0;
-                if (camera != 0) {
-                    br.dumped_camera = true;
-                    std::fprintf(stderr, "STRACE-CAM %08X", camera);
-                    for (uint32_t o = 0; o < 0x100; o += 4) std::fprintf(stderr, " %X:%g", o, f32(memory.read32(camera + o, 0)));
-                    std::fprintf(stderr, "\n");
-                }
+        }
+        if (bub != nullptr && frame % 300 == 0) {  // the camera's clip planes (layout check)
+            const sbubble::Spec& bs = bub->spec();
+            const uint32_t stage = memory.read32(bs.view, 0);
+            const uint32_t holder = stage != 0 ? memory.read32(stage + bs.view1, 0) : 0;
+            const uint32_t camera = holder != 0 ? memory.read32(holder + bs.view2, 0) : 0;
+            if (camera != 0) {
+                std::fprintf(stderr, "STRACE-PLANES f=%llu camera=%08X", static_cast<unsigned long long>(frame), camera);
+                for (uint32_t o = 0; o < 16 * bs.nplanes; o += 4)
+                    std::fprintf(stderr, " %g", f32(memory.read32(camera + bs.planes + o, 0)));
+                std::fprintf(stderr, "\n");
             }
         }
     } catch (const GuestFault&) {
@@ -517,7 +517,7 @@ bool shadow_frame(CPUContext& cpu, GuestMemory& memory, Machine& machine, CafePa
     run.body = f.bodies.shadow;
     if (const char* tr = NWII_CACHED_GETENV("NWIIU_SHADOW_PLAYER_TRACE"); tr != nullptr) {
         const long every = std::strtol(tr, nullptr, 10);
-        if (every > 0 && run.frames % static_cast<uint64_t>(every) == 0) shadow_trace(memory, sh, bub, run.frames, br);
+        if (every > 0 && run.frames % static_cast<uint64_t>(every) == 0) shadow_trace(memory, sh, bub, run.frames);
     }
     if (f.call_fn == 0 && !f.spawn && bf.call_fn != 0 && bf.call_a0 != 0) {
         std::fprintf(stderr, "SBUBBLE bubble: %08X(%08X, %u) body=%08X after %u frames off screen (bubble #%llu)\n",

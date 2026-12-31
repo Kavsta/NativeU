@@ -38,13 +38,14 @@
 //     ride=564       optional: body + ride = a word that is non-zero while the
 //                    body is transformed / riding; then no bubble (the leash
 //                    is the fallback)
-//     cam=3C         body + cam = pointer to the view; view + cam2 = the
-//     cam2=24        camera object
-//     cam_pos=14     camera + cam_pos = eye x, y, z (floats)
-//     cam_at=20      camera + cam_at = look-at x, y, z (the screen centre)
-//     half_x=..      decimal, per mille of the eye-to-target distance: the
-//     half_y=..      half width / half height of the visible plane
-//     pos=A0         body + pos = the body's x, y, z (floats)
+//     view=102A7714  the game's view: a pointer (the stage manager), + view1
+//     view1=E4       -> + view2 -> the gameplay camera, whose clip planes the
+//     view2=1D0      game's own visibility test uses (n.p + d >= -r = inside)
+//     planes=3D8     camera + planes = nplanes planes of 4 floats (nx ny nz d)
+//     nplanes=6      decimal
+//     margin=0       decimal world units: off screen = further than this
+//                    outside a plane (the game's test uses a 0.25 radius)
+//     pos=AC         body + pos = the x, y, z the game's visibility test uses
 //     out=..         decimal frames off screen before the bubble starts
 //     grace=120      decimal frames after `out` before the leash may act
 //     retry=60       decimal frames between two bubble calls that did not take
@@ -66,8 +67,8 @@ namespace nwii::runtime::sbubble {
 
 struct Spec {
     uint32_t actobj = 0, actctrl = 0, act = 0, vt = 0x20, bubble = 0, bubble_arg = 1;
-    uint32_t ride = 0, cam = 0, cam2 = 0, cam_pos = 0x14, cam_at = 0x20;
-    uint32_t half_x = 0, half_y = 0, pos = 0xA0;
+    uint32_t ride = 0, view = 0, view1 = 0, view2 = 0, planes = 0, nplanes = 6;
+    uint32_t margin = 0, pos = 0xAC;
     uint32_t out = 0, grace = 120, retry = 60;
     std::bitset<256> calm, skip;
 };
@@ -110,10 +111,10 @@ inline Spec parse_spec(std::string_view text) {
         struct Key { std::string_view name; uint32_t Spec::*field; unsigned bit; int base; };
         static constexpr Key keys[] = {
             {"actobj", &Spec::actobj, 1, 16}, {"actctrl", &Spec::actctrl, 2, 16}, {"act", &Spec::act, 4, 16},
-            {"bubble", &Spec::bubble, 8, 16}, {"cam", &Spec::cam, 16, 16},     {"cam2", &Spec::cam2, 32, 16},
-            {"half_x", &Spec::half_x, 64, 10}, {"half_y", &Spec::half_y, 128, 10}, {"out", &Spec::out, 256, 10},
+            {"bubble", &Spec::bubble, 8, 16}, {"view", &Spec::view, 16, 16},   {"view1", &Spec::view1, 32, 16},
+            {"view2", &Spec::view2, 64, 16},  {"planes", &Spec::planes, 128, 16}, {"out", &Spec::out, 256, 10},
             {"vt", &Spec::vt, 0, 16},         {"bubble_arg", &Spec::bubble_arg, 0, 16},
-            {"ride", &Spec::ride, 0, 16},     {"cam_pos", &Spec::cam_pos, 0, 16}, {"cam_at", &Spec::cam_at, 0, 16},
+            {"ride", &Spec::ride, 0, 16},     {"nplanes", &Spec::nplanes, 0, 10}, {"margin", &Spec::margin, 0, 10},
             {"pos", &Spec::pos, 0, 16},       {"grace", &Spec::grace, 0, 10},     {"retry", &Spec::retry, 0, 10},
         };
         bool known = false;
@@ -126,9 +127,10 @@ inline Spec parse_spec(std::string_view text) {
         if (!known) throw std::runtime_error("bubble spec: unknown key " + std::string(k));
     }
     if (seen != 511)
-        throw std::runtime_error("bubble spec: needs actobj, actctrl, act, bubble, cam, cam2, half_x, half_y and out");
+        throw std::runtime_error("bubble spec: needs actobj, actctrl, act, bubble, view, view1, view2, planes and out");
     if (s.bubble == 0 || s.act == 0) throw std::runtime_error("bubble spec: act and bubble must be offsets");
-    if (s.half_x == 0 || s.half_y == 0) throw std::runtime_error("bubble spec: half_x and half_y must be > 0");
+    if (s.view == 0) throw std::runtime_error("bubble spec: view must be an address");
+    if (s.nplanes == 0 || s.nplanes > 8) throw std::runtime_error("bubble spec: nplanes must be 1..8");
     if (s.retry == 0) throw std::runtime_error("bubble spec: retry must be > 0");
     return s;
 }
@@ -163,26 +165,30 @@ public:
         }
     }
 
-    // On / off screen for a body (unknown: no camera, a degenerate view).
+    // On / off screen for a body, by the game camera's clip planes (unknown:
+    // no camera, unreadable memory).
     Screen screen(const GuestMemory& memory, uint32_t body) const {
         try {
-            const uint32_t view = memory.read32(body + spec_.cam, 0);
-            if (view == 0) return Screen::unknown;
-            const uint32_t camera = memory.read32(view + spec_.cam2, 0);
+            const uint32_t stage = memory.read32(spec_.view, 0);
+            if (stage == 0) return Screen::unknown;
+            const uint32_t holder = memory.read32(stage + spec_.view1, 0);
+            if (holder == 0) return Screen::unknown;
+            const uint32_t camera = memory.read32(holder + spec_.view2, 0);
             if (camera == 0) return Screen::unknown;
-            float eye[3], at[3], p[3];
-            for (uint32_t i = 0; i < 3; ++i) {
-                eye[i] = f32(memory.read32(camera + spec_.cam_pos + 4 * i, 0));
-                at[i] = f32(memory.read32(camera + spec_.cam_at + 4 * i, 0));
-                p[i] = f32(memory.read32(body + spec_.pos + 4 * i, 0));
+            float p[3];
+            for (uint32_t i = 0; i < 3; ++i) p[i] = f32(memory.read32(body + spec_.pos + 4 * i, 0));
+            if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2])) return Screen::off;
+            bool any = false;
+            for (uint32_t k = 0; k < spec_.nplanes; ++k) {
+                const uint32_t pl = camera + spec_.planes + 16 * k;
+                const float nx = f32(memory.read32(pl, 0)), ny = f32(memory.read32(pl + 4, 0));
+                const float nz = f32(memory.read32(pl + 8, 0)), d = f32(memory.read32(pl + 12, 0));
+                if (!std::isfinite(nx) || !std::isfinite(ny) || !std::isfinite(nz) || !std::isfinite(d)) return Screen::unknown;
+                if (nx == 0.0f && ny == 0.0f && nz == 0.0f) continue;  // an unset plane
+                any = true;
+                if (nx * p[0] + ny * p[1] + nz * p[2] + d < -static_cast<float>(spec_.margin)) return Screen::off;
             }
-            const float dx = eye[0] - at[0], dy = eye[1] - at[1], dz = eye[2] - at[2];
-            const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
-            if (!(dist > 1e-3f) || !std::isfinite(dist)) return Screen::unknown;
-            if (!std::isfinite(p[0]) || !std::isfinite(p[1])) return Screen::off;
-            const float hx = dist * static_cast<float>(spec_.half_x) / 1000.0f;
-            const float hy = dist * static_cast<float>(spec_.half_y) / 1000.0f;
-            return (std::fabs(p[0] - at[0]) > hx || std::fabs(p[1] - at[1]) > hy) ? Screen::off : Screen::on;
+            return any ? Screen::on : Screen::unknown;
         } catch (const GuestFault&) {
             return Screen::unknown;
         }
