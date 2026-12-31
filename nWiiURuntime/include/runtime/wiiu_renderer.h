@@ -11,6 +11,8 @@
 #include "runtime/draw_packet.h"
 #include "runtime/guest_cores.h"
 #include "runtime/thread_role.h"
+#include "runtime/executor.h"         // macyoshi-recompimpl: exit causes
+#include "runtime/exit_causes_line.h"  // macyoshi-recompimpl
 #include "runtime/render_arena.h"
 #include "runtime/alloc_line_hook.h"
 #include "runtime/pad_script.h"
@@ -17227,6 +17229,9 @@ private:
     // nxsync28: "thr:" (NWIIU_NX_THREAD_CPU) and "blk:" (NWIIU_NX_BLOCK_CENSUS), render thread, every 300 swaps.
     // The first call only takes the baseline.
     void thr_census_window() {
+#if !defined(__SWITCH__)
+        exit_causes_window();  // macyoshi-recompimpl: "exits:" (NWIIU_EXIT_CAUSES=1); the Switch bench prints "nxguest:"
+#endif
         if (!thrcensus::cpu_on() && !thrcensus::block_on() && !tpcensus::on()) return;
         if (thrcensus::t_role == thrcensus::kNone) thrcensus::set_role(thrcensus::kRender);
         thrcensus::beat(true);
@@ -17250,6 +17255,18 @@ private:
     }
     thrcensus::Snapshot thr_prev_{};
     uint64_t thr_wall_{}, thr_swap_{};
+    // macyoshi-recompimpl: lean-loop dispatches per frame on the desktop runner (runtime/exit_causes_line.h).
+    // The first call only takes the baseline.
+    void exit_causes_window() {
+        if (!Executor::exit_causes_on()) return;
+        const auto now = Executor::exit_causes();
+        if (exits_swap_ != 0)
+            framelog::print("%s\n", exitline::line(swap_count_, swap_count_ - exits_swap_, now, exits_prev_).c_str());
+        exits_prev_ = now;
+        exits_swap_ = swap_count_ == 0 ? 1 : swap_count_;
+    }
+    Executor::ExitCauses exits_prev_{};
+    uint64_t exits_swap_{};
     tpcensus::Snapshot tp_prev_{};
     static uint64_t tp_anchor() {
 #if defined(__SWITCH__)

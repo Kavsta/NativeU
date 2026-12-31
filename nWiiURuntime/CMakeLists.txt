@@ -1830,6 +1830,10 @@ foreach(t thread_cpu_test block_census_test)
     add_test(NAME ${t} COMMAND ${t})
     set_tests_properties(${t} PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
 endforeach()
+# macyoshi-recompimpl: "exits:" line (runtime/exit_causes_line.h), header only
+add_executable(exit_causes_line_test tests/exit_causes_line_test.cpp)
+target_include_directories(exit_causes_line_test PRIVATE include)
+add_test(NAME exit_causes_line_test COMMAND exit_causes_line_test)
 # fable-L4: census v2 tables (hold time per thread + import), header only
 add_executable(gate_census_test tests/gate_census_test.cpp)
 target_include_directories(gate_census_test PRIVATE include)
