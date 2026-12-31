@@ -2504,6 +2504,43 @@ static void poke(int depth, int x, int y, int pixels, uint32_t rgba, float depth
   newest_copy.frame = 0;
 }
 
+// Fills (the overlays of hud.h): every rectangle from one stretch of staging memory, in one
+// copy between one pair of barriers, so a few hundred cost about what one poke does.
+static void fill(const GxFill *fills, int count) {
+  enum { REGIONS_MOST = 1024 };
+  static VkBufferImageCopy regions[REGIONS_MOST];
+  if (count > REGIONS_MOST) count = REGIONS_MOST;
+  if (count <= 0) return;
+  flush_run();  // Strips gathered so far go first.
+  ready_to_read();
+  VkDeviceSize bytes = 0;
+  for (int i = 0; i < count; i++) {
+    int left = fills[i].x * EFB_SCALE, top = fills[i].y * EFB_SCALE;
+    int width = (fills[i].x + fills[i].width) * EFB_SCALE - left, height = (fills[i].y + fills[i].height) * EFB_SCALE - top;
+    regions[i] = (VkBufferImageCopy){.bufferOffset = bytes, .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                                     .imageOffset = {left, top, 0}, .imageExtent = {(uint32_t)width, (uint32_t)height, 1}};
+    bytes += (VkDeviceSize)width * (VkDeviceSize)height * BYTES_PER_PIXEL;
+  }
+  VkDeviceSize at = vk_ring_take(&vk.frame->staging, bytes, BYTES_PER_PIXEL);
+  if (at == (VkDeviceSize)-1) {
+    finish_commands();
+    at = vk_ring_take(&vk.frame->staging, bytes, BYTES_PER_PIXEL);
+    if (at == (VkDeviceSize)-1) return;  // More than the staging memory holds: not drawn.
+  }
+  for (int i = 0; i < count; i++) {
+    VkDeviceSize from = at + regions[i].bufferOffset, to = from + (VkDeviceSize)regions[i].imageExtent.width * regions[i].imageExtent.height * BYTES_PER_PIXEL;
+    for (VkDeviceSize b = from; b < to; b += BYTES_PER_PIXEL) memcpy(vk.frame->staging.mapped + b, &fills[i].rgba, sizeof fills[i].rgba);
+    regions[i].bufferOffset = from;
+  }
+  VkCommandBuffer commands = vk.frame->draw;
+  barrier(commands, vk.efb_color, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+          COLOR_ATTACHMENT_STAGE, COLOR_ATTACHMENT_ACCESS, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+  vkCmdCopyBufferToImage(commands, vk.frame->staging.buffer, vk.efb_color, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, (uint32_t)count, regions);
+  barrier(commands, vk.efb_color, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+          VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, COLOR_ATTACHMENT_STAGE, COLOR_ATTACHMENT_ACCESS);
+  newest_copy.frame = 0;
+}
+
 // The game sets the bounding box between draws, so the values go in with the commands.
 static int bounding_box_set(int first, int a, int b) {
   flush_run();  // Strips gathered so far go first.
@@ -2565,6 +2602,7 @@ const GxBackend gx_backend_vulkan = {
   .read_ready = read_ready,
   .read_finish = read_finish,
   .poke = poke,
+  .fill = fill,
   .bounding_box_set = bounding_box_set,
   .bounding_box_get = bounding_box_get,
 };

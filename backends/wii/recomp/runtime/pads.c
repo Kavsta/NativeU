@@ -40,6 +40,7 @@ typedef struct {
   uint64_t rumble_sent_ms, battery_ms;
   int samples;  // Gyro samples since the last stats line.
   ThrowMeter meter;  // [motion] throw = meter.
+  uint32_t last_wii;  // The remote's buttons at the last poll, to see throw_hold pressed for the hint.
   float rest[3];     // Gravity for swing_gain, in SDL's axes.
   int rest_known;
   uint64_t last_accel_ns;
@@ -164,6 +165,10 @@ static void pad_added(SDL_JoystickID id) {
   input_connect(pad->player, 1);
   fprintf(stderr, "controllers: %s%s%s is player %d%s\n", pad->name, pad->serial[0] ? " " : "", pad->serial, pad->player + 1,
           pad->has_gyro ? ", with its gyro as the pointer" : ", with no gyro");
+  const MotionSettings *motion = controllers_motion();
+  if (motion->throw_mode == THROW_METER) {
+    fprintf(stderr, "controllers: player %d throws with the meter: hold %s, let go at the strength wanted\n", pad->player + 1, motion->throw_button);
+  }
 }
 
 static void pad_removed(SDL_JoystickID id) {
@@ -301,6 +306,8 @@ static void pass_to_player(Pad *pad, float seconds, uint64_t now_ms) {
       fprintf(stderr, "controllers: player %d throws with the meter at %.2f, strength %.2f, a %.1f g swing\n", player + 1,
               pad->meter.position, pad->meter.strength, peak_g);
     }
+    throw_meter_offer(motion->throw_button, (wii & ~pad->last_wii & motion->throw_hold) != 0, seconds);
+    pad->last_wii = wii;
     if (pad->meter.held) wii |= motion->throw_hold;
     throw_meter_publish(player, &pad->meter, motion->meter_curve);
   } else if (pad->meter.held || pad->meter.shown_for > 0) {

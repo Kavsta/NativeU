@@ -69,6 +69,16 @@ typedef struct {
   int visible, player, held;
   float position, strength;
   float curve;  // meter_curve, so the bar's colours fall where the strengths do.
+  // The first-time hint ("Hold R to throw"), and the button it names (throw_button).
+  int hint;
+  char button[16];
 } ThrowMeterView;
 void throw_meter_publish(int player, const ThrowMeter *meter, float curve);
 ThrowMeterView throw_meter_view(void);
+
+// The hint: a controller that runs a meter tells, each poll, `seconds` after the last, whether
+// its throw_hold button (A) was just pressed. The hint shows for THROW_HINT_FIRST seconds
+// after the first such poll, and again for THROW_HINT_AGAIN after each press of A, until the
+// meter is first held; then never again.
+static const float THROW_HINT_FIRST = 10, THROW_HINT_AGAIN = 6;
+void throw_meter_offer(const char *button, int pressed_hold, float seconds);

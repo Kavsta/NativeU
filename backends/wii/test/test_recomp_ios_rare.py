@@ -72,8 +72,12 @@ class RareRequests(unittest.TestCase):
     def test_controller_mapping_and_gyro_pointer(self):
         self.build_and_run([HERE / "c/test_pad_map.c", RUNTIME / "pad_map.c"])
 
-    def test_swings_meter_and_overlay(self):
-        sources = [HERE / "c/test_swing.c"] + [RUNTIME / name for name in ("swing.c", "input.c", "hud.c", "pad_map.c")]
+    def test_swings_and_meter(self):
+        sources = [HERE / "c/test_swing.c"] + [RUNTIME / name for name in ("swing.c", "input.c", "pad_map.c")]
+        self.build_and_run(sources)
+
+    def test_meter_overlay_and_hint(self):
+        sources = [HERE / "c/test_hud.c"] + [RUNTIME / name for name in ("hud.c", "swing.c", "input.c")]
         self.build_and_run(sources)
 
     def test_controllers_through_sdl(self):

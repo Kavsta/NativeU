@@ -1,6 +1,7 @@
 // The power meter and made-up swings swing.h describes.
 #include <math.h>
 #include <pthread.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "input.h"
@@ -101,10 +102,25 @@ int throw_meter_step(ThrowMeter *meter, const MotionSettings *settings, int butt
 
 static pthread_mutex_t view_lock = PTHREAD_MUTEX_INITIALIZER;
 static ThrowMeterView view;
+static int hint_offered, meter_used;
+static float hint_left;  // Seconds.
+static char hint_button[16];
+
+void throw_meter_offer(const char *button, int pressed_hold, float seconds) {
+  pthread_mutex_lock(&view_lock);
+  if (!meter_used) {
+    if (!hint_offered) hint_offered = 1, hint_left = THROW_HINT_FIRST;
+    else if (seconds > 0) hint_left -= seconds;
+    if (pressed_hold && hint_left < THROW_HINT_AGAIN) hint_left = THROW_HINT_AGAIN;
+    snprintf(hint_button, sizeof hint_button, "%s", button ? button : "");
+  }
+  pthread_mutex_unlock(&view_lock);
+}
 
 void throw_meter_publish(int player, const ThrowMeter *meter, float curve) {
   int visible = meter->held || meter->shown_for > 0;
   pthread_mutex_lock(&view_lock);
+  if (meter->held) meter_used = 1;
   // A player's meter that isn't showing only clears the view if the view is theirs.
   int covers = !view.visible || view.player == player || meter->held || !view.held;
   if (visible && covers) view = (ThrowMeterView){1, player, meter->held, meter->position, meter->strength, curve};
@@ -115,6 +131,8 @@ void throw_meter_publish(int player, const ThrowMeter *meter, float curve) {
 ThrowMeterView throw_meter_view(void) {
   pthread_mutex_lock(&view_lock);
   ThrowMeterView copy = view;
+  copy.hint = hint_offered && !meter_used && hint_left > 0;
+  memcpy(copy.button, hint_button, sizeof copy.button);
   pthread_mutex_unlock(&view_lock);
   return copy;
 }

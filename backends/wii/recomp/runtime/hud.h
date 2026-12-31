@@ -1,6 +1,12 @@
 // What the console draws over the game's picture, just before it's shown: for now, the
-// power meter of [motion] throw = meter (swing.h). Drawn with the backend's pokes, into the
-// picture the game has finished, which the game clears for its next frame.
+// power meter of [motion] throw = meter (swing.h) and its first-time hint. Drawn into the
+// picture the game has finished (which the game clears for its next frame), after all of
+// it, so it stays on top of the game's own cards and menus.
+//
+// The meter is a vertical bar at the picture's right-hand edge: light (green) at both ends,
+// medium (yellow) either side of the middle, strong (red) in the middle, a white marker where
+// the meter is, and under it the strength the marker is on (the throw's, once let go). It is
+// laid out in the game's pixels, so it grows with the window and the scale like the picture.
 #pragma once
 #include "gx_backend.h"
 #include "swing.h"
@@ -8,8 +14,22 @@
 // Draws over `from`, the part of the picture about to be shown, in the game's pixels.
 void hud_draw(const GxRectangle *from);
 
-// The bar's runs of one color: light, medium and strong where the meter's strength is under
-// a third, under two thirds, and above (throw_peak_g's parts), for drawing and for tests: up to `most`, each a row's x, y,
-// width and color (red in the low byte). Returns how many.
-typedef struct { int x, y, width; uint32_t rgba; } HudRun;
-int hud_meter_runs(const ThrowMeterView *view, const GxRectangle *from, HudRun *runs, int most);
+// A small picture of the overlay's, in the game's pixels: `width` by `height` at x, y, one
+// rgba each (red in the low byte); alpha 0 leaves the game's pixel as it is.
+enum { HUD_CANVAS_MOST = 96 * 480 };
+typedef struct {
+  int x, y, width, height;
+  uint32_t rgba[HUD_CANVAS_MOST];
+} HudCanvas;
+
+// The meter's canvas for `view` over `from`, and the hint's. 0 when there's nothing to draw
+// (the view hides it, or the picture is too small for it).
+int hud_meter_canvas(const ThrowMeterView *view, const GxRectangle *from, HudCanvas *canvas);
+int hud_hint_canvas(const ThrowMeterView *view, const GxRectangle *from, HudCanvas *canvas);
+
+// The meter's strength as a word: "Light", "Medium" or "Strong", by the bar's thirds.
+const char *hud_strength_name(float strength);
+
+// A canvas as rectangles of one color (GxFill), the transparent pixels left out, clipped
+// to `from` and the picture buffer: up to `most`. Returns how many.
+int hud_canvas_fills(const HudCanvas *canvas, const GxRectangle *from, GxFill *fills, int most);

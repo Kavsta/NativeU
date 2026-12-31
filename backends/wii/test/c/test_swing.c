@@ -1,19 +1,17 @@
-// Swings for controllers that can't swing like a Wii Remote (swing.c, input.c, hud.c,
-// pad_map.c): the meter's sweep and strength, the shape of a made-up swing, the remote
-// carrying it in the console's time with its buttons let go at the throw, peak_hold
-// keeping a short flick, swing_gain around gravity, and the bar drawn on the picture.
-// Compiled with swing.c, input.c, hud.c and pad_map.c.
+// Swings for controllers that can't swing like a Wii Remote (swing.c, input.c, pad_map.c):
+// the meter's sweep and strength, the shape of a made-up swing, the remote carrying it in
+// the console's time with its buttons let go at the throw, peak_hold keeping a short flick
+// and swing_gain around gravity. The bar drawn on the picture is test_hud.c's.
+// Compiled with swing.c, input.c and pad_map.c.
 #include <math.h>
 #include <string.h>
 #include "harness.h"
-#include "hud.h"
 #include "input.h"
 #include "pad_map.h"
 #include "swing.h"
 
 static uint64_t now;
 uint64_t time_base(void) { return now; }
-const GxBackend *gx_backend;
 enum { TICKS_PER_MS = 60750 };
 
 static int near(float got, float want, float within) { return fabsf(got - want) <= within; }
@@ -22,14 +20,6 @@ static float accel_now(int axis) {
   PlayerState state;
   input_report_snapshot(0, &state);
   return state.accel[axis];
-}
-
-static int pokes;
-static uint32_t poked_at_middle;
-static void poke(int depth, int x, int y, int width, uint32_t rgba, float depth_value) {
-  (void)depth, (void)depth_value;
-  pokes++;
-  if (y == 420 && x <= 320 && x + width > 320) poked_at_middle = rgba;
 }
 
 int main(void) {
@@ -265,75 +255,5 @@ int main(void) {
   pad_rest_update(fresh, &unknown, (float[3]){0, 2, 0}, 0.005f);
   CHECK(!unknown);
 
-  // The bar: hidden, nothing; showing, within the picture, the middle strong, the ends light,
-  // and the marker where the meter is.
-  GxRectangle from = {0, 0, 640, 480};
-  HudRun runs[512];
-  ThrowMeterView hidden = {0};
-  CHECK_EQ(hud_meter_runs(&hidden, &from, runs, 512), 0);
-  ThrowMeterView middle = {1, 0, 1, 0, 1, 1};
-  int run_count = hud_meter_runs(&middle, &from, runs, 512);
-  CHECK(run_count > 40 && run_count < 70);  // Same-colored segments go as one run.
-  uint32_t at_middle = 0, at_left = 0, marker = 0;
-  for (int i = 0; i < run_count; i++) {
-    CHECK(runs[i].x >= 0 && runs[i].x + runs[i].width <= 640 && runs[i].y >= 0 && runs[i].y < 480 && runs[i].width > 0);
-    if (runs[i].y == 420 && runs[i].x <= 140 && runs[i].x + runs[i].width > 140) at_left = runs[i].rgba;
-    if (runs[i].width == 4 && runs[i].y == 414) marker = (uint32_t)runs[i].x;
-  }
-  for (int i = 0; i < run_count; i++) {
-    if (runs[i].y == 420 && runs[i].width > 4 && runs[i].x <= 320 && runs[i].x + runs[i].width > 320) at_middle = runs[i].rgba;
-  }
-  CHECK_EQ(at_middle & 0xff, 0xe0);  // Red: strong.
-  CHECK_EQ((at_middle >> 8) & 0xff, 0x40);
-  CHECK_EQ((at_left >> 8) & 0xff, 0xc0);  // Green: light.
-  CHECK_EQ(at_left & 0xff, 0x50);
-  CHECK(marker >= 316 && marker <= 320);
-  ThrowMeterView right = {1, 0, 1, 1, 0, 1};
-  run_count = hud_meter_runs(&right, &from, runs, 512);
-  marker = 0;
-  for (int i = 0; i < run_count; i++) {
-    if (runs[i].width == 4 && runs[i].y == 414) marker = (uint32_t)runs[i].x;
-  }
-  CHECK_EQ(marker, 128 + 384 - 4);
-  // A higher curve keeps the middle strong further out, and the colours follow.
-  ThrowMeterView wide = {1, 0, 1, 0, 1, 3};
-  run_count = hud_meter_runs(&wide, &from, runs, 512);
-  uint32_t at_side = 0;
-  for (int i = 0; i < run_count; i++) {
-    if (runs[i].y == 420 && runs[i].width > 4 && runs[i].x <= 200 && runs[i].x + runs[i].width > 200) at_side = runs[i].rgba;
-  }
-  CHECK_EQ(at_side, at_middle);
-  run_count = hud_meter_runs(&middle, &from, runs, 512);
-  for (int i = 0; i < run_count; i++) {
-    if (runs[i].y == 420 && runs[i].width > 4 && runs[i].x <= 200 && runs[i].x + runs[i].width > 200) at_side = runs[i].rgba;
-  }
-  CHECK_EQ((at_side >> 8) & 0xff, 0xc0);  // With an even curve, medium there: yellow.
-  CHECK_EQ(at_side & 0xff, 0xe0);
-  // A small picture clips it; a full list stops.
-  GxRectangle small = {0, 0, 300, 200};
-  run_count = hud_meter_runs(&middle, &small, runs, 512);
-  for (int i = 0; i < run_count; i++) CHECK(runs[i].x + runs[i].width <= 300 && runs[i].y < 200);
-  CHECK_EQ(hud_meter_runs(&middle, &from, runs, 5), 5);
-  GxRectangle huge = {-300, 0, 1200, 480};  // Never past the picture buffer, whatever the copy says.
-  run_count = hud_meter_runs(&middle, &huge, runs, 512);
-  CHECK(run_count > 0);
-  for (int i = 0; i < run_count; i++) CHECK(runs[i].x >= 0 && runs[i].x + runs[i].width <= EFB_WIDTH && runs[i].y < EFB_HEIGHT);
-  GxRectangle none = {0, 0, 0, 0};
-  CHECK_EQ(hud_meter_runs(&middle, &none, runs, 512), 0);
-
-  // Drawn through the backend's pokes, only while it shows.
-  static GxBackend backend;
-  backend.poke = poke;
-  gx_backend = &backend;
-  ThrowMeter showing = {.held = 1, .position = 0, .strength = 1};
-  throw_meter_publish(0, &showing, 1);
-  hud_draw(&from);
-  CHECK(pokes > 40);
-  CHECK_EQ(poked_at_middle & 0xff, 0xff);  // The white marker, poked over the middle segment.
-  ThrowMeter gone = {0};
-  throw_meter_publish(0, &gone, 1);
-  pokes = 0;
-  hud_draw(&from);
-  CHECK_EQ(pokes, 0);
   return finish();
 }
