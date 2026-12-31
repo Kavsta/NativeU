@@ -24,6 +24,14 @@ chain_blocks     = true
 batch_accounting = true
 lean_guard       = true
 
+# Shaders: Unity keeps its GX2 pipelines inside the serialized files of content/Data (resources.assets,
+# sharedassets*.assets, Resources/unity default resources, ...): Shader objects' "!!CAFE" blobs, keyed from
+# the GX2 struct words (runtime/unity_assets.h). Dump scan: 2,444 pipelines, 1,040 VS / 1,969 PS unique.
+[shader_scan]
+containers = ["unity_assets"]
+roots = ["content/Data"]
+key_path = "gx2_struct"
+
 # Shipped pipeline list (tools: docs/games/bringup-shader-list.md). Keep it commented until the first
 # harvest; the list switches (SHADER_LIST, SHADER_OPT_CACHE, prewarm) are already in the template and are
 # no-ops without a list.
