@@ -372,6 +372,31 @@ bool panel_frame(CPUContext& cpu, GuestMemory& memory, Machine& machine, CafePad
     cpu.gpr[6] = f.a3;
     return true;
 }
+// laneC: the shadow's intro steps as one chain of guest calls in this game
+// frame (each call's completion starts the next). true = a call was set up.
+bool shadow_intro_chain(CPUContext& cpu, GuestMemory& memory, Machine& machine, const void* owner, uint32_t ret) {
+    ShadowRun& r = shadow_run(owner);
+    if (!r.shadow) return false;
+    const shadow::Shadow::Call c = r.shadow->intro_next(memory, ret);
+    const bool log = NWII_CACHED_GETENV("NWIIU_SHADOW_PLAYER_LOG") != nullptr;
+    if (c.fn == 0) {
+        std::fprintf(stderr, "SHADOW intro done: intros=%llu faults=%llu\n",
+                     static_cast<unsigned long long>(r.shadow->intros()),
+                     static_cast<unsigned long long>(r.shadow->intro_faults()));
+        return false;
+    }
+    if (log) std::fprintf(stderr, "SHADOW intro step %u: %08X(%08X, %08X) ret=%08X\n", c.step, c.fn, c.a0, c.a1, ret);
+    try {
+        machine.call_guest_function(cpu, c.fn, c.a0, c.a1, [&memory, &machine, owner](CPUContext& cpu2, uint32_t res) {
+            shadow_intro_chain(cpu2, memory, machine, owner, res);
+        });
+    } catch (const GuestFault&) {
+        r.shadow->intro_failed();
+        std::fprintf(stderr, "SHADOW intro step %u: %08X is not guest code, steps dropped\n", c.step, c.fn);
+        return false;
+    }
+    return true;
+}
 // Once per GamePad read (channel 0). true = a guest SpawnPlayer call was set
 // up on this thread: the handler returns reschedule and the read's own result
 // (r3, the status buffer) is restored when the call returns.
@@ -428,6 +453,36 @@ bool shadow_frame(CPUContext& cpu, GuestMemory& memory, Machine& machine, CafePa
         shadow_dump(memory, "source", f.bodies.source);
         shadow_dump(memory, "shadow", f.bodies.shadow);
     }
+    // laneC NWIIU_SHADOW_PLAYER_POS=N: every N game frames each body's x, y (player positions over time)
+    if (const char* pv = NWII_CACHED_GETENV("NWIIU_SHADOW_PLAYER_POS"); pv != nullptr && f.bodies.source != 0) {
+        const long every = std::strtol(pv, nullptr, 10);
+        if (every > 0 && run.frames % static_cast<uint64_t>(every) == 0) {
+            const uint32_t pos = sh.spec().pos;
+            auto xy = [&](uint32_t b, float& x, float& y) {
+                x = y = 0.0f;
+                if (b == 0) return;
+                try {
+                    const uint32_t wx = memory.read32(b + pos, 0), wy = memory.read32(b + pos + 4, 0);
+                    std::memcpy(&x, &wx, 4);
+                    std::memcpy(&y, &wy, 4);
+                } catch (const GuestFault&) {
+                }
+            };
+            float x1, y1, x2, y2, x3, y3;
+            xy(f.bodies.first, x1, y1);
+            xy(f.bodies.source, x2, y2);
+            xy(f.bodies.shadow, x3, y3);
+            std::fprintf(stderr, "SHADOW-POS frame=%llu p1=%.2f,%.2f p2=%.2f,%.2f p3=%.2f,%.2f players=%u fresh=%llu intros=%llu fallbacks=%llu follows=%llu\n",
+                         static_cast<unsigned long long>(run.frames), x1, y1, x2, y2, x3, y3, f.bodies.players,
+                         static_cast<unsigned long long>(sh.fresh_starts()), static_cast<unsigned long long>(sh.intros()),
+                         static_cast<unsigned long long>(sh.fallbacks()), static_cast<unsigned long long>(sh.follows()));
+        }
+    }
+    if (f.intro) {
+        std::fprintf(stderr, "SHADOW level start: intro steps on the kept shadow %08X (starts=%llu)\n", f.bodies.shadow,
+                     static_cast<unsigned long long>(sh.fresh_starts()));
+        return shadow_intro_chain(cpu, memory, machine, owner, 0);
+    }
     if (f.call_fn != 0) {
         if (log || std::strcmp(f.call_what, "place") != 0 || sh.teleports() == 0)
             std::fprintf(stderr, "SHADOW %s: %08X(%08X, %08X) teleports=%llu\n", f.call_what, f.call_fn, f.call_a0,
@@ -476,16 +531,18 @@ bool shadow_frame(CPUContext& cpu, GuestMemory& memory, Machine& machine, CafePa
                  sh.spec().source, f.bodies.source, f.device);
     try {
     machine.call_guest_function(cpu, sh.spec().spawn, stage, sh.spec().source,
-        [&memory, owner, stage, dump, source = f.bodies.source](CPUContext&, uint32_t player) {
+        [&memory, &machine, owner, stage, dump, source = f.bodies.source](CPUContext& cpu2, uint32_t player) {
             ShadowRun& r = shadow_run(owner);
             if (!r.shadow) return;
             const bool ok = r.shadow->after_spawn(memory, stage, player);
-            std::fprintf(stderr, "SHADOW spawned body=%08X %s (spawn #%llu)\n", player, ok ? "ok" : "FAILED",
-                         static_cast<unsigned long long>(r.shadow->spawns()));
+            std::fprintf(stderr, "SHADOW spawned body=%08X %s (spawn #%llu)%s\n", player, ok ? "ok" : "FAILED",
+                         static_cast<unsigned long long>(r.shadow->spawns()),
+                         ok && r.shadow->intro_pending() ? " at the level start: intro steps" : "");
             if (dump && ok) {
                 shadow_dump(memory, "source@spawn", source);
                 shadow_dump(memory, "shadow@spawn", player);
             }
+            if (ok && r.shadow->intro_pending()) shadow_intro_chain(cpu2, memory, machine, owner, 0);
         });
     } catch (const GuestFault&) {
         sh.call_failed(memory);

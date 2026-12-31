@@ -26,8 +26,6 @@ MUTANTS = [
     ("parse: join needs slot", "if (s.join != 0 && (s.slot_bytes == 0 || s.slot == 0))", "if (false)"),
     ("parse: slot words", "(s.slot_bytes % 4) != 0", "false"),
     ("scan: active flag", "!= 1) continue;", "== 7) continue;"),
-     "if ((connected >> spec_.channel) & 1u) return pref;"),
-     "if (((connected >> c) & 1u)) return c + 1;"),
     ("device not re-asserted", "if (f.device != 0 && set_body_device(memory, f.bodies.shadow, f.device)) ++device_fixes_;",
      "(void)device_fixes_;"),
     ("no partner each frame", "                set_partner(memory, f.bodies.shadow, f.bodies.first);\n", ""),

@@ -861,6 +861,360 @@ void test_input_first_on_a_channel() {
     test::require(g.device == 0, "no free controller: none");
 }
 
+
+// ---- laneC: level start (fresh), intro steps, side place, fall + follow ----
+constexpr const char* kIntro =
+    "intro=028F00A0.me.#0+c9A8+0280E398.me.sD8+0293ACA4.m4EC+v13C.me.aA0+0280E0A0.me.sD0+02000400.ret.p1";
+
+float getf(Rig& r, uint32_t a) {
+    const uint32_t w = r.mem.read32(a, 0);
+    float v;
+    std::memcpy(&v, &w, 4);
+    return v;
+}
+void put_xyz(Rig& r, uint32_t body, float x, float y, float z) {
+    put_xy(r, body, x, y);
+    uint32_t w;
+    std::memcpy(&w, &z, 4);
+    r.mem.write32(body + 0xA8, w, 0);
+}
+std::string fresh_spec(const std::string& extra = "") {
+    return std::string(kSpec) + ",place=13C,vtable=8,pos=A0,fresh=5,side=1," + kIntro + extra;
+}
+
+void test_intro_parse() {
+    const sh::Spec s = sh::parse_spec(fresh_spec());
+    test::require(s.fresh == 5 && s.side == 1 && s.step_count == 7, "fresh, side, 7 steps");
+    test::require(s.steps[0].fn == 0x028F00A0 && s.steps[0].a0.kind == sh::Spec::kMe &&
+                      s.steps[0].a1.kind == sh::Spec::kConst && s.steps[0].a1.value == 0,
+                  "call with me + #0");
+    test::require(s.steps[1].copy && s.steps[1].fn == 0x9A8, "copy step");
+    test::require(s.steps[2].a1.kind == sh::Spec::kSrcWord && s.steps[2].a1.value == 0xD8, "sD8");
+    test::require(s.steps[3].a0.kind == sh::Spec::kMeWord && s.steps[3].a0.value == 0x4EC &&
+                      s.steps[3].a1.kind == sh::Spec::kNone,
+                  "mOFF as A0, no A1");
+    test::require(s.steps[4].virt && s.steps[4].fn == 0x13C && s.steps[4].a1.kind == sh::Spec::kMeAddr &&
+                      s.steps[4].a1.value == 0xA0,
+                  "virtual + aOFF");
+    test::require(s.steps[6].a0.kind == sh::Spec::kRet && s.steps[6].a1.kind == sh::Spec::kP1, "ret + p1");
+    const sh::Spec one = sh::parse_spec(std::string(kSpec) + ",intro=02000400");
+    test::require(one.step_count == 1 && one.steps[0].a0.kind == sh::Spec::kMe && one.steps[0].a1.kind == sh::Spec::kNone,
+                  "A0 defaults to me");
+    test::require(sh::parse_spec(std::string(kSpec) + ",intro=02000400.src").steps[0].a0.kind == sh::Spec::kSrc, "src");
+    test::require(sh::parse_spec(kSpec).fresh == 0 && sh::parse_spec(kSpec).step_count == 0, "off by default");
+    test::require(sh::parse_spec(std::string(kSpec) + ",fresh=12").fresh == 12, "fresh is decimal");
+    const std::string b = kSpec;
+    test::require_throws([&] { sh::parse_spec(b + ",intro=02000400.zz"); }, "bad intro argument", "bad token");
+    test::require_throws([&] { sh::parse_spec(b + ",intro=02000400.#"); }, "bad intro argument", "empty const");
+    test::require_throws([&] { sh::parse_spec(b + ",intro=02000400.#123456789"); }, "bad intro argument", "9 digits");
+    test::require_throws([&] { sh::parse_spec(b + ",intro=02000400.me.me.me"); }, "at most 2", "3 arguments");
+    test::require_throws([&] { sh::parse_spec(b + ",intro=c10.me"); }, "copy step", "copy with args");
+    test::require_throws([&] { sh::parse_spec(b + ",intro=0"); }, "call to 0", "call to 0");
+    test::require_throws([&] { sh::parse_spec(b + ",intro=02000400++02000400"); }, "empty intro step", "empty step");
+    test::require_throws([&] { sh::parse_spec(b + ",intro=02000400.sXY"); }, "bad intro argument", "bad hex");
+    std::string many = b + ",intro=1";
+    for (int i = 0; i < 16; ++i) many += "+1";
+    test::require_throws([&] { sh::parse_spec(many); }, "more than 16", "17 steps");
+    std::string sixteen = b + ",intro=1";
+    for (int i = 0; i < 15; ++i) sixteen += "+1";
+    test::require(sh::parse_spec(sixteen).step_count == 16, "16 steps ok");
+    test::require_throws([&] { sh::parse_spec(b + ",fall=10,drop=4"); }, "need place", "fall needs place");
+    test::require_throws([&] { sh::parse_spec(b + ",follow=10"); }, "need place", "follow needs place");
+    test::require_throws([&] { sh::parse_spec(b + ",place=13C,fall=10"); }, "fall needs drop", "fall needs drop");
+}
+
+// The level start as the game makes it: P1 and P2 appear in the same frame.
+struct Start {
+    Rig r;
+    uint32_t p1 = 0, p2 = 0;
+    explicit Start(sh::Shadow& s) {
+        s.on_frame(r.mem, kBoth);  // primes (empty list)
+        p1 = r.add(0, 5);
+        p2 = r.add(1, 1);
+        put_xyz(r, p1, 40.0f, 63.0f, 1.0f);
+        put_xyz(r, p2, 42.5f, 63.0f, 1.0f);
+        r.mem.write32(p2 + 0xD8, 0xA2EA0002, 0);
+        r.mem.write32(p2 + 0xD0, 2, 0);
+        r.mem.write32(p2 + 0x9A8, 0x00C0FFEE, 0);
+    }
+    uint32_t body() {
+        const uint32_t b = r.add(1, 1);
+        r.mem.write32(b + 8, 0x10030000, 0);
+        r.mem.write32(0x10030000 + 0x13C, 0x02000300, 0);
+        r.mem.write32(b + 0x4EC, 0x10031000, 0);
+        r.mem.write32(0x10001000 + 0xF4, 3, 0);
+        put_xyz(r, b, 30.0f, 22.0f, 0.0f);
+        return b;
+    }
+};
+
+void test_fresh_start_spawns_at_once_and_runs_steps() {
+    sh::Shadow s(sh::parse_spec(fresh_spec() + ",start_delay=360,delay=30"));
+    Start st(s);
+    const auto f = s.on_frame(st.r.mem, kBoth);
+    test::require(f.spawn && s.fresh_starts() == 1, "a level start spawns in the same frame (no delays)");
+    const uint32_t b = st.body();
+    test::require(s.after_spawn(st.r.mem, f.stage, b) && s.intro_pending(), "intro armed after the spawn");
+    test::require(st.r.count() == 2, "count back to 2");
+    auto c = s.intro_next(st.r.mem, 0);
+    test::require(c.fn == 0x028F00A0 && c.a0 == b && c.a1 == 0 && c.step == 0, "step 0");
+    test::require(getf(st.r, b + 0xA0) == 45.0f && getf(st.r, b + 0xA4) == 63.0f && getf(st.r, b + 0xA8) == 1.0f,
+                  "side place: P2 + (P2 - P1) once more");
+    c = s.intro_next(st.r.mem, 0x1234);
+    test::require(st.r.mem.read32(b + 0x9A8, 0) == 0x00C0FFEE, "copy step ran");
+    test::require(c.fn == 0x0280E398 && c.a0 == b && c.a1 == 0xA2EA0002 && c.step == 2, "activate into P2's area");
+    c = s.intro_next(st.r.mem, 0);
+    test::require(c.fn == 0x0293ACA4 && c.a0 == 0x10031000 && c.a1 == 0, "mOFF");
+    c = s.intro_next(st.r.mem, 0);
+    test::require(c.fn == 0x02000300 && c.a0 == b && c.a1 == b + 0xA0, "setPosition through the vtable");
+    c = s.intro_next(st.r.mem, 0);
+    test::require(c.fn == 0x0280E0A0 && c.a1 == 2, "P2's facing");
+    c = s.intro_next(st.r.mem, 0xBEEF);
+    test::require(c.fn == 0x02000400 && c.a0 == 0xBEEF && c.a1 == st.p1, "ret + p1");
+    test::require(s.intro_next(st.r.mem, 0).fn == 0 && !s.intro_pending() && s.intros() == 1, "done");
+    test::require(s.intro_next(st.r.mem, 0).fn == 0 && s.intros() == 1, "nothing after done");
+    for (int i = 0; i < 20; ++i) {
+        const auto g = s.on_frame(st.r.mem, kBoth);
+        test::require(!g.spawn && !g.intro && g.call_fn == 0, "no place/activate after the steps");
+    }
+}
+
+void test_fresh_side_zero_and_no_p1_offset() {
+    sh::Shadow s(sh::parse_spec(std::string(kSpec) + ",place=13C,pos=A0,fresh=5,side=0,intro=02000400"));
+    Start st(s);
+    const auto f = s.on_frame(st.r.mem, kBoth);
+    const uint32_t b = st.body();
+    test::require(f.spawn && s.after_spawn(st.r.mem, f.stage, b), "spawn");
+    test::require(s.intro_next(st.r.mem, 0).fn == 0x02000400, "step");
+    test::require(getf(st.r, b + 0xA0) == 42.5f, "side=0: the source's own spot");
+}
+
+void test_join_is_not_a_level_start() {
+    sh::Shadow s(sh::parse_spec(fresh_spec() + ",start_delay=10"));
+    Rig r;
+    s.on_frame(r.mem, kBoth);
+    r.add(0, 5);
+    for (int i = 0; i < 20; ++i) s.on_frame(r.mem, kBoth);  // player 1 is old
+    r.add(1, 1);                                          // P2 drops in
+    int first = -1;
+    for (int i = 0; i < 40 && first < 0; ++i)
+        if (s.on_frame(r.mem, kBoth).spawn) first = i;
+    test::require(first == 10 + 2 && s.fresh_starts() == 0, "a drop-in join waits start_delay + delay");
+    const uint32_t body = r.add(1, 1);
+    test::require(s.after_spawn(r.mem, 0x10001000, body) && !s.intro_pending(), "old path: no intro");
+}
+
+void test_fresh_window() {
+    // P2 appears `fresh` frames after P1: still a start; one frame later: not
+    for (int late = 5; late <= 6; ++late) {
+        sh::Shadow s(sh::parse_spec(fresh_spec() + ",start_delay=100"));
+        Rig r;
+        s.on_frame(r.mem, kBoth);
+        r.add(0, 5);
+        for (int i = 0; i < late; ++i) s.on_frame(r.mem, kBoth);
+        r.add(1, 1);
+        const bool spawn = s.on_frame(r.mem, kBoth).spawn;
+        test::require(spawn == (late == 5), late == 5 ? "inside the window" : "outside the window");
+    }
+}
+
+void test_first_frame_primes_only() {
+    sh::Shadow s(sh::parse_spec(fresh_spec() + ",start_delay=100"));
+    Rig r;
+    r.add(0, 5);
+    r.add(1, 1);
+    test::require(!s.on_frame(r.mem, kBoth).spawn && s.fresh_starts() == 0, "a state load mid-level is no start");
+    s.reset();
+    test::require(!s.on_frame(r.mem, kBoth).spawn && s.fresh_starts() == 0, "nor after reset");
+    // a new stage pointer primes again
+    r.mem.write32(0x10000000, 0x10001800, 0);
+    r.mem.write32(0x10001800 + 0xF4, 2, 0);
+    test::require(!s.on_frame(r.mem, kBoth).spawn && s.fresh_starts() == 0, "nor on a new stage");
+}
+
+void test_fresh_expires_without_controller() {
+    sh::Shadow s(sh::parse_spec(fresh_spec() + ",start_delay=100"));
+    Start st(s);
+    for (int i = 0; i < 10; ++i) test::require(!s.on_frame(st.r.mem, kP2Only).spawn, "no P3 controller");
+    int first = -1;
+    for (int i = 0; i < 200 && first < 0; ++i)
+        if (s.on_frame(st.r.mem, kBoth).spawn) first = i;
+    test::require(first > 50, "a late controller takes the start_delay path");
+    const uint32_t b = st.body();
+    test::require(s.after_spawn(st.r.mem, 0x10001000, b) && !s.intro_pending(), "no intro mid-level");
+}
+
+void test_fresh_keeps_a_surviving_shadow() {
+    sh::Shadow s(sh::parse_spec(fresh_spec()));
+    Rig r;
+    s.on_frame(r.mem, kBoth);
+    const uint32_t p1 = r.add(0, 5);
+    for (int i = 0; i < 10; ++i) s.on_frame(r.mem, kBoth);
+    const uint32_t p2 = r.add(1, 1);
+    const uint32_t old = r.add(1, 2);  // adopted shadow (P2 joined late: no level start)
+    r.mem.write32(old + 8, 0x10030000, 0);
+    r.mem.write32(0x10030000 + 0x13C, 0x02000300, 0);
+    for (int i = 0; i < 10; ++i) test::require(!s.on_frame(r.mem, kBoth).intro, "no start yet");
+    test::require(s.fresh_starts() == 0, "a join is no start");
+    // the game's setup makes P1 and P2 anew; the shadow survives
+    r.remove(p1);
+    r.remove(p2);
+    const uint32_t n1 = r.add(0, 5);
+    const uint32_t n2 = r.add(1, 1);
+    put_xyz(r, n1, 0.0f, 0.0f, 0.0f);
+    put_xyz(r, n2, 2.0f, 0.0f, 0.0f);
+    const auto f = s.on_frame(r.mem, kBoth);
+    test::require(f.intro && !f.spawn && f.bodies.shadow == old && f.bodies.source == n2 && s.intro_pending(),
+                  "intro on the kept shadow");
+    test::require(s.intro_next(r.mem, 0).fn == 0x028F00A0 && getf(r, old + 0xA0) == 4.0f, "steps + side place");
+    while (s.intro_next(r.mem, 0).fn != 0) {
+    }
+    test::require(!s.on_frame(r.mem, kBoth).intro, "once");
+}
+
+void test_intro_virtual_zero_is_a_fault() {
+    sh::Shadow s(sh::parse_spec(std::string(kSpec) + ",place=13C,pos=A0,fresh=5,intro=v13C.me.aA0+02000400"));
+    Start st(s);
+    const auto f = s.on_frame(st.r.mem, kBoth);
+    const uint32_t b = st.body();
+    st.r.mem.write32(0x10030000 + 0x13C, 0, 0);
+    test::require(f.spawn && s.after_spawn(st.r.mem, f.stage, b), "spawn");
+    test::require(s.intro_next(st.r.mem, 0).fn == 0 && s.intro_faults() == 1 && s.intros() == 0 && !s.intro_pending(),
+                  "a 0 virtual ends the steps");
+    sh::Shadow t(sh::parse_spec(std::string(kSpec) + ",place=13C,pos=A0,fresh=5,intro=02000400.s40000000"));
+    Start st2(t);
+    const auto g = t.on_frame(st2.r.mem, kBoth);
+    const uint32_t b2 = st2.body();
+    test::require(g.spawn && t.after_spawn(st2.r.mem, g.stage, b2), "spawn 2");
+    st2.r.mem.write32(st2.p2 + 0x40000000 - 0x40000000, 0, 0);
+    test::require(t.intro_next(st2.r.mem, 0).fn == 0 && t.intro_faults() == 1, "unreadable argument ends the steps");
+    t.intro_failed();
+    test::require(t.intro_faults() == 2 && !t.intro_pending(), "intro_failed counts");
+}
+
+void test_fall_fallback() {
+    sh::Shadow s(sh::parse_spec(fresh_spec(",fall=3,drop=4")));
+    Start st(s);
+    const auto f = s.on_frame(st.r.mem, kBoth);
+    const uint32_t b = st.body();
+    test::require(f.spawn && s.after_spawn(st.r.mem, f.stage, b), "spawn");
+    while (s.intro_next(st.r.mem, 0).fn != 0) {
+    }
+    // fine at its place: no fallback
+    test::require(s.on_frame(st.r.mem, kBoth).call_fn == 0 && s.on_frame(st.r.mem, kBoth).call_fn == 0, "wait");
+    put_xyz(st.r, b, 45.0f + 3.9f, 63.0f - 3.9f, 1.0f);
+    test::require(s.on_frame(st.r.mem, kBoth).call_fn == 0 && s.fallbacks() == 0, "inside drop: kept");
+    // a second run: it fell
+    sh::Shadow t(sh::parse_spec(fresh_spec(",fall=3,drop=4")));
+    Start s2(t);
+    const auto g = t.on_frame(s2.r.mem, kBoth);
+    const uint32_t c = s2.body();
+    test::require(g.spawn && t.after_spawn(s2.r.mem, g.stage, c), "spawn 2");
+    while (t.intro_next(s2.r.mem, 0).fn != 0) {
+    }
+    put_xyz(s2.r, c, 45.0f, 40.0f, 1.0f);
+    test::require(t.on_frame(s2.r.mem, kBoth).call_fn == 0 && t.on_frame(s2.r.mem, kBoth).call_fn == 0, "frames 1-2");
+    const auto h = t.on_frame(s2.r.mem, kBoth);
+    test::require(h.call_fn == 0x02000300 && h.call_a0 == c && h.call_a1 == c + 0xA0 && t.fallbacks() == 1 &&
+                      std::string(h.call_what) == "fallback",
+                  "frame 3: fallback");
+    test::require(getf(s2.r, c + 0xA0) == 41.25f && getf(s2.r, c + 0xA4) == 63.0f, "P2's spot, half way back to P1");
+    for (int i = 0; i < 10; ++i) test::require(t.on_frame(s2.r.mem, kBoth).call_fn == 0, "once");
+    // pushed sideways (a wall) counts too
+    sh::Shadow u(sh::parse_spec(fresh_spec(",fall=1,drop=4")));
+    Start s3(u);
+    const auto k = u.on_frame(s3.r.mem, kBoth);
+    const uint32_t d = s3.body();
+    test::require(k.spawn && u.after_spawn(s3.r.mem, k.stage, d), "spawn 3");
+    while (u.intro_next(s3.r.mem, 0).fn != 0) {
+    }
+    put_xyz(s3.r, d, 45.0f - 4.5f, 63.0f, 1.0f);
+    test::require(u.on_frame(s3.r.mem, kBoth).call_fn == 0x02000300 && u.fallbacks() == 1, "x off counts");
+    sh::Shadow v(sh::parse_spec(fresh_spec(",fall=1,drop=4")));
+    Start s4(v);
+    const auto m = v.on_frame(s4.r.mem, kBoth);
+    const uint32_t e = s4.body();
+    test::require(m.spawn && v.after_spawn(s4.r.mem, m.stage, e), "spawn 4");
+    while (v.intro_next(s4.r.mem, 0).fn != 0) {
+    }
+    s4.r.mem.write32(e + 0xA4, 0x7FC00000, 0);
+    test::require(v.on_frame(s4.r.mem, kBoth).call_fn == 0x02000300, "NaN counts");
+}
+
+void test_follow() {
+    sh::Shadow s(sh::parse_spec(fresh_spec(",follow=12")));
+    Start st(s);
+    const auto f = s.on_frame(st.r.mem, kBoth);
+    const uint32_t b = st.body();
+    test::require(f.spawn && s.after_spawn(st.r.mem, f.stage, b), "spawn");
+    while (s.intro_next(st.r.mem, 0).fn != 0) {
+    }
+    put_xyz(st.r, st.p2, 42.5f + 11.0f, 63.0f, 1.0f);  // walking/running: under 12 a frame
+    test::require(s.on_frame(st.r.mem, kBoth).call_fn == 0 && s.follows() == 0, "a step is no jump");
+    put_xyz(st.r, st.p2, 300.0f, 63.0f, 1.0f);  // a pipe: P2 elsewhere
+    const auto g = s.on_frame(st.r.mem, kBoth);
+    test::require(g.call_fn == 0x02000300 && s.follows() == 1 && std::string(g.call_what) == "follow", "follow");
+    test::require(getf(st.r, b + 0xA0) == 302.5f, "next to P2 with the start offset");
+    put_xyz(st.r, st.p2, 300.0f, 63.0f - 12.5f, 1.0f);
+    test::require(s.on_frame(st.r.mem, kBoth).call_fn == 0x02000300 && s.follows() == 2, "y jumps too");
+    put_xyz(st.r, st.p2, 300.0f, 63.0f + 12.5f, 1.0f);
+    test::require(s.on_frame(st.r.mem, kBoth).call_fn == 0x02000300 && s.follows() == 3, "both directions");
+    put_xyz(st.r, st.p2, 300.0f - 12.5f, 75.5f, 1.0f);
+    test::require(s.on_frame(st.r.mem, kBoth).call_fn == 0x02000300 && s.follows() == 4, "x left");
+    // no follow key: nothing
+    sh::Shadow t(sh::parse_spec(fresh_spec()));
+    Start s2(t);
+    const auto h = t.on_frame(s2.r.mem, kBoth);
+    const uint32_t c = s2.body();
+    test::require(h.spawn && t.after_spawn(s2.r.mem, h.stage, c), "spawn 2");
+    while (t.intro_next(s2.r.mem, 0).fn != 0) {
+    }
+    put_xyz(s2.r, s2.p2, 300.0f, 63.0f, 1.0f);
+    test::require(t.on_frame(s2.r.mem, kBoth).call_fn == 0, "follow off");
+}
+
+void test_follow_without_start_offset() {
+    // a shadow from the old path (no level start): the offset is P1 -> P2 at the jump
+    sh::Shadow s(sh::parse_spec(std::string(kSpec) + ",place=13C,vtable=8,pos=A0,follow=12"));
+    Rig r;
+    const uint32_t p1 = r.add(0, 5);
+    const uint32_t p2 = r.add(1, 1);
+    const uint32_t b = r.add(1, 2);
+    r.mem.write32(b + 8, 0x10030000, 0);
+    r.mem.write32(0x10030000 + 0x13C, 0x02000300, 0);
+    put_xyz(r, p1, 10.0f, 0.0f, 0.0f);
+    put_xyz(r, p2, 11.0f, 0.0f, 0.0f);
+    for (int i = 0; i < 3; ++i) s.on_frame(r.mem, kBoth);
+    put_xyz(r, p1, 100.0f, 0.0f, 0.0f);
+    put_xyz(r, p2, 103.0f, 0.0f, 0.0f);
+    const auto g = s.on_frame(r.mem, kBoth);
+    test::require(g.call_fn == 0x02000300 && getf(r, b + 0xA0) == 106.0f, "offset P1 -> P2 applied once more");
+    // a new source body is no jump
+    r.remove(p2);
+    const uint32_t q = r.add(1, 1);
+    put_xyz(r, q, 500.0f, 0.0f, 0.0f);
+    test::require(s.on_frame(r.mem, kBoth).call_fn == 0, "new source body: no follow");
+}
+
+void test_laneC_counters_survive_reset() {
+    sh::Shadow s(sh::parse_spec(fresh_spec(",fall=1,drop=4,follow=12")));
+    Start st(s);
+    const auto f = s.on_frame(st.r.mem, kBoth);
+    const uint32_t b = st.body();
+    test::require(f.spawn && s.after_spawn(st.r.mem, f.stage, b), "spawn");
+    while (s.intro_next(st.r.mem, 0).fn != 0) {
+    }
+    put_xyz(st.r, b, 0.0f, 0.0f, 0.0f);
+    s.on_frame(st.r.mem, kBoth);
+    put_xyz(st.r, st.p2, 300.0f, 63.0f, 1.0f);
+    s.on_frame(st.r.mem, kBoth);
+    test::require(s.fresh_starts() == 1 && s.intros() == 1 && s.fallbacks() == 1 && s.follows() == 1, "counts");
+    s.intro_failed();
+    s.reset();
+    test::require(s.fresh_starts() == 1 && s.intros() == 1 && s.fallbacks() == 1 && s.follows() == 1 &&
+                      s.intro_faults() == 1,
+                  "kept across reset");
+}
 } // namespace
 
 int main() {
@@ -900,6 +1254,19 @@ int main() {
     test_colour_before_place();
     test_input_adopt_by_byte();
     test_colour_count_survives_reset();
+    test_intro_parse();
+    test_fresh_start_spawns_at_once_and_runs_steps();
+    test_fresh_side_zero_and_no_p1_offset();
+    test_join_is_not_a_level_start();
+    test_fresh_window();
+    test_first_frame_primes_only();
+    test_fresh_expires_without_controller();
+    test_fresh_keeps_a_surviving_shadow();
+    test_intro_virtual_zero_is_a_fault();
+    test_fall_fallback();
+    test_follow();
+    test_follow_without_start_offset();
+    test_laneC_counters_survive_reset();
     std::puts("shadow_player_test: ok");
     return 0;
 }
