@@ -259,7 +259,7 @@ const char* scancode_name(unsigned short key) {
                            row.gamepad.empty() ? @"Set button…" : display_text(row.gamepad),
                            self, @selector(waitForGamepad:), index);
         pad.accessibilityLabel = [display_text(row.label) stringByAppendingString:@" Gamepad"];
-        pad.enabled = view.can_capture_gamepad;
+        pad.enabled = view.can_capture_gamepad && row.gamepad_allowed;
         auto* clearPad = button(rows, NSMakeRect(551, y, 65, 26), @"Clear",
                                 self, @selector(clearGamepad:), index);
         clearPad.accessibilityLabel = [@"Clear gamepad " stringByAppendingString:display_text(row.label)];

@@ -1,6 +1,9 @@
 #include "runtime/sdl_input_controls.h"
 #include "test_support.h"
 
+#include <iterator>
+#include <string>
+
 using namespace nwii::runtime;
 
 namespace {
@@ -59,6 +62,27 @@ void profile_bindings() {
     std::ofstream(old_file) << "keyboard.a = Q\n";  // a file from before the row: Tab by default
     auto old_bindings = input_bindings_for_profile(nullptr, old_file.string().c_str());
     test::require(old_bindings.load(error) && old_bindings.key_bound(panel, SDL_SCANCODE_TAB), "old files get Tab");
+    test::require(!old_bindings.rebind(panel, false, "south") && old_bindings.name(0, false) == "east",
+                  "no pad button for the pop-up row (and no swap away from A)");
+    std::ofstream(old_file) << "keyboard.l = Tab\n";  // an old file that put Tab on L: L keeps it alone
+    test::require(old_bindings.load(error) && !old_bindings.key_bound(panel, SDL_SCANCODE_TAB) &&
+                  press(old_bindings, SDL_SCANCODE_TAB) == vpad_button::l, "an old Tab binding wins");
+    std::ofstream(old_file) << "keyboard.l = Tab\nkeyboard.gamepad_panel = Tab\n";  // the file chose both: kept as written
+    test::require(old_bindings.load(error) && old_bindings.key_bound(panel, SDL_SCANCODE_TAB), "an explicit row is kept");
+    old_bindings.reset();
+    test::require(old_bindings.save(error), "save the defaults");
+    {
+        std::ifstream in(old_file);
+        const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        test::require(text.find("gamepad_panel") == std::string::npos, "the default pop-up row is not written (older builds load the file)");
+    }
+    test::require(old_bindings.rebind(panel, true, "G") && old_bindings.save(error), "save a chosen pop-up key");
+    {
+        std::ifstream in(old_file);
+        const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        test::require(text.find("keyboard.gamepad_panel = G") != std::string::npos &&
+                      text.find("gamepad.gamepad_panel") == std::string::npos, "a chosen key is written, never a pad line");
+    }
 }
 } // namespace
 

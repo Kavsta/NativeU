@@ -68,6 +68,15 @@ int main() {
         CHECK(h.apply(c, kX, 12000 * kMs, t) == 0 && t);           // the next hold toggles back
         CHECK(h.apply(c, 0, 12001 * kMs, t) == 0 && !t);
     }
+    // a clock read on another thread before `since` (Mac: VPADRead on several cores): no toggle, no progress
+    {
+        padpopup::Hold h;
+        bool t;
+        h.apply(c, kX, 5000 * kMs, t);
+        CHECK(h.apply(c, kX, 4999 * kMs, t) == 0 && !t);
+        CHECK(h.progress(c, 4000 * kMs) == 0.0f);
+        CHECK(h.apply(c, kX, 7000 * kMs, t) == 0 && t);  // then the real 2 s
+    }
     // a short press right after a toggle's release is a normal short press
     {
         padpopup::Hold h;

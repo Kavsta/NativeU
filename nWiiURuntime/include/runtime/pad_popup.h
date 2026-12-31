@@ -73,18 +73,21 @@ struct Hold {
         toggled = false;
         if (held & c.mask) {
             if (!down) down = true, fired = false, since = now;
-            if (!fired && now - since >= c.hold_ns) fired = true, toggled = true;
+            if (!fired && now >= since && now - since >= c.hold_ns) fired = true, toggled = true;  // (a clock read late on another thread
+            // can be older than `since`: never a toggle from that)
         } else if (down) {
             down = false;
             if (!fired) pulse_until = now + c.pulse_ns;
         }
         uint32_t out = held & ~c.mask;
+        // (a press again within the pulse: the pulse runs out first, so two taps closer than `pulse` reach the game
+        // as one; the new press is the next pulse after its own release)
         if (now < pulse_until) out |= c.mask;
         return out;
     }
     // how far the current hold is (0..1), for a hint; 0 when not held or already toggled
     float progress(const Config& c, uint64_t now) const {
-        if (!c.mask || !down || fired || !c.hold_ns) return 0.0f;
+        if (!c.mask || !down || fired || !c.hold_ns || now < since) return 0.0f;
         const uint64_t d = now - since;
         return d >= c.hold_ns ? 1.0f : float(double(d) / double(c.hold_ns));
     }

@@ -133,6 +133,7 @@ public:
             return true;
         }
         GamepadBinding binding;
+        if (index == gamepad_panel && !value.empty()) return false;  // asa-look: keyboard only (mask 0: a pad button did nothing)
         if (!value.empty()) {
             if (value.front() == '+' || value.front() == '-') {
                 binding.axis = SDL_GetGamepadAxisFromString(value.c_str() + 1);
@@ -206,6 +207,7 @@ public:
             return false;
         }
         InputBindings candidate(path_, preset_);
+        bool panel_line = false;  // asa-look: the file names the pop-up key
         std::string line;
         for (size_t number = 1; std::getline(file, line); ++number) {
             trim(line);
@@ -216,6 +218,7 @@ public:
                 auto value = line.substr(delimiter + 1);
                 trim(key);
                 trim(value);
+                if (key == "keyboard.gamepad_panel") panel_line = true;
                 if (candidate.parse(key, value)) continue;
             }
             error = "Invalid binding on line " + std::to_string(number) + ".";
@@ -224,6 +227,17 @@ public:
         if (!file.eof()) {
             error = "Could not read the bindings file.";
             return false;
+        }
+        // asa-look: a file from before the pop-up row that put its default key (Tab) on another row keeps that row
+        // alone: the pop-up key stays unbound until chosen
+        if (!panel_line) {
+            for (size_t i = 0; i < count; ++i) {
+                if (i == gamepad_panel) continue;
+                for (const auto key : candidate.keys_[gamepad_panel]) {
+                    if (key != SDL_SCANCODE_UNKNOWN && std::ranges::find(candidate.keys_[i], key) != candidate.keys_[i].end())
+                        candidate.keys_[gamepad_panel] = {SDL_SCANCODE_UNKNOWN, SDL_SCANCODE_UNKNOWN};
+                }
+            }
         }
         *this = std::move(candidate);
         return true;
@@ -256,6 +270,9 @@ public:
                      sources[static_cast<size_t>(source)].data(), device.c_str());
         for (const bool keyboard : {true, false}) {
             for (size_t i = 0; i < count; ++i) {
+                // asa-look: the pop-up row only when it is not the default (Tab), never as a pad line, so a file this
+                // build saves still loads in builds without the row (their load refuses unknown keys)
+                if (i == gamepad_panel && (!keyboard || keys_[i] == std::array{input_actions[i].key, SDL_SCANCODE_UNKNOWN})) continue;
                 std::fprintf(file, "%s.%s = %s\n", keyboard ? "keyboard" : "gamepad",
                              input_actions[i].name, name(i, keyboard).c_str());
             }

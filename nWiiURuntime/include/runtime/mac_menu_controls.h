@@ -14,6 +14,7 @@ struct InputControlsRow {
     std::string label;
     std::string keyboard;
     std::string gamepad;
+    bool gamepad_allowed{true};  // asa-look: false for the keyboard-only GamePad panel pop-up row
 };
 
 struct InputControlsView {

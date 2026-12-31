@@ -172,7 +172,8 @@ public:
     // asa-look NWIIU_PAD_POPUP=<Wii U button>[:<ms>] (a title profile row; ASA X:2000): a hold of that GamePad button
     // toggles the GamePad panel pop-up (the renderer polls pad_popup_toggles()); the game gets the button only as a
     // short press after its release (pad_popup.h). Applied to the buttons VPADRead reports (host pad + pad script).
-    uint32_t apply_pad_popup(uint32_t held, uint64_t now_ns);
+    uint32_t apply_pad_popup(uint32_t held, uint64_t now_ns);  // now_ns 0 = steady clock now
+    uint64_t pad_popup_hold_ms() const;
     uint64_t pad_popup_toggles() const { return pad_popup_toggles_.load(std::memory_order_acquire); }
     float pad_popup_progress() const { return pad_popup_progress_.load(std::memory_order_relaxed); }
     // The word's button name ("X"), nullptr when off.

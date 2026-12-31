@@ -342,6 +342,8 @@ const PadPopupWord& pad_popup_word() {
 }
 } // namespace
 
+uint64_t CafeRuntime::pad_popup_hold_ms() const { return pad_popup_word().config.hold_ns / 1000000ull; }
+
 const char* CafeRuntime::pad_popup_button() const {
     const auto& w = pad_popup_word();
     return w.config.mask ? w.name : nullptr;
@@ -351,6 +353,12 @@ uint32_t CafeRuntime::apply_pad_popup(uint32_t held, uint64_t now_ns) {
     const auto& w = pad_popup_word();
     if (!w.config.mask) return held;
     std::lock_guard lock(pad_popup_mutex_);
+    // 0 = now, read under the lock (several guest cores call VPADRead: a clock read before the lock could be older
+    // than the hold's start; pad_popup.h also refuses that); tests pass their own times
+    if (now_ns == 0) {
+        now_ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+    }
     bool toggled = false;
     const uint32_t out = pad_popup_hold_.apply(w.config, held, now_ns, toggled);
     if (toggled) {
@@ -1534,9 +1542,7 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                         }
                         uint32_t held = host_buttons | scripted;
                         // asa-look: the GamePad panel pop-up's held button (NWIIU_PAD_POPUP; off: unchanged)
-                        held = apply_pad_popup(held, static_cast<uint64_t>(
-                            std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                std::chrono::steady_clock::now().time_since_epoch()).count()));
+                        held = apply_pad_popup(held, 0);  // 0: the clock read under the pop-up's lock
                         {
                             // VPADStatus lStick +0x0C/+0x10, rStick +0x14/+0x18 (floats)
                             float lx = host.sticks[0];

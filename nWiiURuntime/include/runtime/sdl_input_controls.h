@@ -125,6 +125,7 @@ public:
     }
     std::string gamepad_panel_key_name() const {
         std::lock_guard lock(mu_);
+        if (bindings_.source == InputSource::gamepad || bindings_.source == InputSource::dsu) return {};
         return bindings_.name(InputBindings::gamepad_panel, true);
     }
 
@@ -255,7 +256,8 @@ public:
         }
         view.rows.clear();
         for (size_t i = 0; i < InputBindings::count; ++i) {
-            view.rows.push_back({input_actions[i].label, bindings_.name(i, true), bindings_.name(i, false)});
+            view.rows.push_back({input_actions[i].label, bindings_.name(i, true), bindings_.name(i, false),
+                                 i != InputBindings::gamepad_panel});
         }
     }
 

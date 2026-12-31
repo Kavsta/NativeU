@@ -223,6 +223,9 @@ void touch_case(int win_w, int win_h) {
     test::require(pad.popped() && pad.visible() && pad.layout() == GamePadLayout::corner, "hidden pops up via corner");
     pad.select_layout(GamePadLayout::stacked);
     test::require(!pad.popped(), "a layout chosen from the menu ends the pop-up");
+    pad.toggle_popped();
+    pad.select_layout(GamePadLayout::stacked);
+    test::require(!pad.popped() && pad.layout() == GamePadLayout::stacked, "choosing the shown layout ends it too");
     pad.select_layout(GamePadLayout::hidden);
     pad.toggle_popped();
     pad.toggle_popped();

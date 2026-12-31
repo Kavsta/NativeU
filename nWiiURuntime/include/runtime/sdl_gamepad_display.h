@@ -70,7 +70,7 @@ public:
     }
 
     void select_layout(GamePadLayout layout) {
-        if (layout_ != layout) set_layout(layout);
+        if (popped_ || layout_ != layout) set_layout(layout);  // (picking the shown layout ends a pop-up)
     }
 
     GamePadLayout layout() const { return layout_; }
