@@ -1,0 +1,39 @@
+"""Exercise the real configuration boundary without title data."""
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+SHARED = Path(__file__).resolve().parents[2] / "switch-swhd"
+
+
+class NativeKeys(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("c++"), "needs a host C++ compiler")
+    def test_runtime_keys(self):
+        settings = SHARED / "runtime/src/yexp"
+        keys = set()
+        for source in (SHARED / "runtime/src").rglob("*"):
+            if source.suffix in {".cpp", ".c", ".h", ".hpp"}:
+                keys.update(re.findall(r'"WWHD_([A-Z0-9_]+)"', source.read_text()))
+        self.assertIn("FPS", keys)
+        cases = {"NATIVEU_SAVE_DIR": "YEXP_SAVE_DIR", "NATIVEU_GAME_DIR": "YEXP_GAME_DIR",
+                 "NATIVEU_STRICT_MUL": "YEXP_STRICT_MUL", "OTHER": "OTHER"}
+        for suffix in sorted(keys):
+            original = "WWHD_" + suffix
+            alias = "NATIVEU_" + suffix
+            if alias in cases:
+                alias = "NATIVEU_ENGINE_" + suffix
+            cases[original] = cases[alias] = original
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "test"
+            subprocess.run(["c++", "-std=c++17", "-I", settings, "-x", "c++", "-", "-o", exe],
+                           input=r'''#include "nativeu_settings.h"
+#include <iostream>
+int main() {
+    std::string key;
+    while (std::getline(std::cin, key)) std::cout << nativeu::runtime_key(key) << '\n';
+}''', text=True, check=True)
+            result = subprocess.check_output([exe], input="\n".join(cases), text=True)
+            self.assertEqual(result.splitlines(), list(cases.values()))

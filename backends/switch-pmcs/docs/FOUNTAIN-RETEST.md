@@ -16,9 +16,9 @@ python3 "$pmcs/prepare.py" "$work/player" --variant player --fountain
 
 | Source | Verified Git tree before private inputs |
 |---|---|
-| Current shared lab | `69da2a9f5a38f93826d061a0a8b46c8b1427fc4c` |
-| Lab with fixes | `6fd736a0604f061bcac704422f464ce58aca4610` |
-| Player with fixes | `79d270ea97ed81334a14ffe9019a7a516cba3a38` |
+| Current shared lab | `d6deba214b18594dc883374c8fd9e5f2d7db5df5` |
+| Lab with fixes | `048219ddc9244757bc3c99dd7f43fe8e69e65fb2` |
+| Player with fixes | `df25b08c01ec2d498a161ce1bad8f96cde386e6d` |
 
 Continue with the [build instructions](BUILDING-switch-pmcs.md) or [player instructions](PLAYER.md) using the directory already prepared. Use your own EU inputs, shader pack and a disposable copy of your save. Keep the wireless launcher, test saves and HOME saves separate. The patches contain no game data, shaders, save files, device configuration or binaries.
 

@@ -29,7 +29,7 @@ cmake -S . -B build/switch -G Ninja \
 cmake --build build/switch --target scbl_nro --parallel 5
 ~~~
 
-The prepared source tree ID is `28fb43e987035c33519764b2f4d690a91c94193a`. The variant supplies the player sources. The CMake option enables the player in this build. Keep both settings. You can supply your own 256×256 JPEG through `SCBL_ICON`.
+The prepared source tree ID is `e0269a7695dd1384e8a88e146bd826b7b15b7934`. The variant supplies the player sources. The CMake option enables the player in this build. Keep both settings. You can supply your own 256×256 JPEG through `SCBL_ICON`.
 
 ## Use a private installation
 
@@ -39,6 +39,8 @@ The prepared source tree ID is `28fb43e987035c33519764b2f4d690a91c94193a`. The v
 4. Keep `NATIVEU_SAVE_DIR` at `sdmc:/switch/pmcs-eu/save`. The player uses `logs/player.log` and rotates the preceding session into `logs/previous.log`. Archive both before repeated launches. Launcher arguments and old lab argument files are ignored.
 
 ## Frame counter and settings
+
+For shared engine options, replace the `WWHD_` prefix with `NATIVEU_` and keep the suffix, including for diagnostics. For example, `WWHD_DK_GPU_PASSES` becomes `NATIVEU_DK_GPU_PASSES`. Three suffixes already configure the title loader. Keep using `NATIVEU_GAME_DIR`, `NATIVEU_SAVE_DIR` and `NATIVEU_STRICT_MUL` in player profiles. Only when translating the separate low-level WWHD options for these three names, use `NATIVEU_ENGINE_GAME_DIR`, `NATIVEU_ENGINE_SAVE_DIR` or `NATIVEU_ENGINE_STRICT_MUL`. The mapping applies to Switch profile files and launch overrides. It does not change host build variables or add features that are absent from a build.
 
 The player reads `sdmc:/switch/pmcs-eu/env.txt` at launch. Set `NATIVEU_FPS=1` for FPS and average frame time in the upper left, `2` for extra load details or `0` to hide it. The rate updates every half second.
 

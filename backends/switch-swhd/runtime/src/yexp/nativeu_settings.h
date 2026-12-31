@@ -9,21 +9,9 @@ inline std::string runtime_key(const std::string& key) {
     if (key.compare(0, 8, "NATIVEU_") != 0) return key;
     struct Entry { const char* setting; const char* runtime; };
     static constexpr Entry entries[] = {
-        {"NATIVEU_AUDIO_GAMEPAD_VOLUME", "WWHD_AUDIO_GAMEPAD_VOLUME"},
         {"NATIVEU_AUDIO_POLL", "YEXP_AUDIO_POLL"},
-        {"NATIVEU_AUDIO_VOLUME", "WWHD_AUDIO_VOLUME"},
         {"NATIVEU_AX_ELASTIC", "YEXP_AX_ELASTIC"},
-        {"NATIVEU_AX_STATS", "WWHD_AX_STATS"},
-        {"NATIVEU_CAPTURE", "WWHD_CAPTURE"},
         {"NATIVEU_DKSH_PACK", "YEXP_DKSH_PACK"},
-        {"NATIVEU_DK_DEPTH_COMPRESSION", "WWHD_DK_DEPTH_COMPRESSION"},
-        {"NATIVEU_DK_GPU_PASSES", "WWHD_DK_GPU_PASSES"},
-        {"NATIVEU_DK_RT_COMPRESSION", "WWHD_DK_RT_COMPRESSION"},
-        {"NATIVEU_DK_SHADER_BUDGET", "WWHD_DK_SHADER_BUDGET"},
-        {"NATIVEU_DK_SKIP_TV", "WWHD_DK_SKIP_TV"},
-        {"NATIVEU_DK_SUBMIT_DRAWS", "WWHD_DK_SUBMIT_DRAWS"},
-        {"NATIVEU_DK_UF_CACHE", "WWHD_DK_UF_CACHE"},
-        {"NATIVEU_DYNAMIC_RES", "WWHD_DYNAMIC_RES"},
         {"NATIVEU_DYNRES_SAMPLE", "YEXP_DYNRES_SAMPLE"},
         {"NATIVEU_DYNRES_STEADY", "YEXP_DYNRES_STEADY"},
         {"NATIVEU_EXIT_AFTER_S", "YEXP_EXIT_AFTER_S"},
@@ -32,7 +20,6 @@ inline std::string runtime_key(const std::string& key) {
         {"NATIVEU_EXP_INDEX", "YEXP_EXP_INDEX"},
         {"NATIVEU_FEEDBACK_REUSE", "YEXP_FEEDBACK_REUSE"},
         {"NATIVEU_FOLLOW_SCREEN", "PMCS_FOLLOW_SCREEN"},
-        {"NATIVEU_FPS", "WWHD_FPS"},
         {"NATIVEU_FSR", "SCBL_FSR"},
         {"NATIVEU_GAMEPAD", "SCBL_GAMEPAD"},
         {"NATIVEU_GAME_DIR", "YEXP_GAME_DIR"},
@@ -45,19 +32,15 @@ inline std::string runtime_key(const std::string& key) {
         {"NATIVEU_HUD_LOAD", "YEXP_HUD_LOAD"},
         {"NATIVEU_IO_BOUNCE", "YEXP_IO_BOUNCE"},
         {"NATIVEU_LATE_FLIP_NOWAIT", "YEXP_LATE_FLIP_NOWAIT"},
-        {"NATIVEU_LOG_FILE", "WWHD_LOG_FILE"},
         {"NATIVEU_LZ", "YEXP_PMCS_LZ"},
-        {"NATIVEU_MAIN_SAMPLER", "WWHD_MAIN_SAMPLER"},
         {"NATIVEU_MASK_DETAIL", "YEXP_MASK_DETAIL"},
         {"NATIVEU_MOVIE_ASSETS", "YEXP_MOVIE_ASSETS"},
         {"NATIVEU_MOVIE_QOS", "YEXP_MOVIE_QOS"},
         {"NATIVEU_NO_PCV", "YEXP_NO_PCV"},
         {"NATIVEU_PORT_SWAPS", "PMCS_PORT_SWAPS"},
-        {"NATIVEU_PROFILE", "WWHD_PROFILE"},
         {"NATIVEU_READY_CLOCK", "YEXP_READY_CLOCK"},
         {"NATIVEU_RECT", "YEXP_RECT"},
         {"NATIVEU_REMOTE_FRESH", "YEXP_REMOTE_FRESH"},
-        {"NATIVEU_RES_SCALE", "WWHD_RES_SCALE"},
         {"NATIVEU_ROUTE", "YEXP_ROUTE"},
         {"NATIVEU_RUN_SHOTS", "PMCS_RUN_SHOTS"},
         {"NATIVEU_SAVE_DIR", "YEXP_SAVE_DIR"},
@@ -74,6 +57,14 @@ inline std::string runtime_key(const std::string& key) {
     };
     for (const auto& entry : entries)
         if (key == entry.setting) return entry.runtime;
-    return key;
+    // The three title settings above have distinct engine-level counterparts.
+    if (key == "NATIVEU_ENGINE_GAME_DIR") return "WWHD_GAME_DIR";
+    if (key == "NATIVEU_ENGINE_SAVE_DIR") return "WWHD_SAVE_DIR";
+    if (key == "NATIVEU_ENGINE_STRICT_MUL") return "WWHD_STRICT_MUL";
+    // All other shared engine controls use the same suffix, including new
+    // diagnostic switches added by the underlying runtime.
+    if (key.size() == 8 || key.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_", 8) != std::string::npos)
+        return key;
+    return "WWHD_" + key.substr(8);
 }
 }  // namespace nativeu
