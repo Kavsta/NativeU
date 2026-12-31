@@ -124,7 +124,57 @@ static _Atomic uint32_t pe_status, pe_token;
 static _Atomic uint32_t token_parsed;
 static int frame_shown;  // A copy to the screen was just read.
 void interrupts_signal_sent(void);  // interrupts.c
-static _Atomic uint64_t finish_due, token_due;
+// Every token and draw done the chip comes to gets its own interrupt, in the order the chip
+// came to them, a token's with its own value. The chip here can be through several before the
+// game's thread looks (a frame's end token, then the next frame's start token, while that
+// thread is busy or not scheduled): kept in one place, a later one overwrote the one waiting,
+// so the game read the frame's start token where its end should have been, never freed the
+// frame, gave up on it 10 retraces later (GXAbortFrame) and showed no picture again (Boom
+// Blox, more often on a loaded machine). Written on the commands thread, taken on the game's.
+enum { SIGNALS = 256 };
+typedef struct { uint64_t due; uint32_t token; int finish; } Signal;
+static Signal signals[SIGNALS];
+static unsigned signal_first, signal_count;  // Under signal_lock.
+static atomic_flag signal_lock = ATOMIC_FLAG_INIT;
+static _Atomic unsigned tokens_waiting, finishes_waiting;
+static _Atomic uint64_t signal_next_due;  // The first's, or 0 with none waiting.
+static unsigned long long signals_merged;  // A full queue: the newest joins the last of its kind.
+
+static void signals_lock(void) { while (atomic_flag_test_and_set_explicit(&signal_lock, memory_order_acquire)) {} }
+static void signals_unlock(void) { atomic_flag_clear_explicit(&signal_lock, memory_order_release); }
+
+static void signal_add(int finish, uint32_t token) {
+  uint64_t due = time_base() + SIGNAL_DELAY_TICKS;
+  signals_lock();
+  if (signal_count == SIGNALS) {
+    signals_merged++;
+    for (unsigned i = signal_count; i-- > 0;) {
+      Signal *last = &signals[(signal_first + i) % SIGNALS];
+      if (last->finish == finish) { last->token = token; break; }
+    }
+  } else {
+    signals[(signal_first + signal_count++) % SIGNALS] = (Signal){due, token, finish};
+    atomic_fetch_add(finish ? &finishes_waiting : &tokens_waiting, 1);
+    if (signal_count == 1) atomic_store(&signal_next_due, due);
+  }
+  signals_unlock();
+}
+
+// The first signal waiting, if it's due by `now`.
+static int signal_take(uint64_t now, Signal *taken) {
+  if (!atomic_load(&signal_next_due) || now < atomic_load(&signal_next_due)) return 0;
+  signals_lock();
+  int got = signal_count && now >= signals[signal_first].due;
+  if (got) {
+    *taken = signals[signal_first];
+    signal_first = (signal_first + 1) % SIGNALS;
+    signal_count--;
+    atomic_fetch_sub(taken->finish ? &finishes_waiting : &tokens_waiting, 1);
+    atomic_store(&signal_next_due, signal_count ? signals[signal_first].due : 0);
+  }
+  signals_unlock();
+  return got;
+}
 static int at_breakpoint;
 static uint32_t fifo_flags;  // Overflow and underflow, until the game clears them.
 // Games that drive the chip with breakpoints check at a retrace that the frame token is
@@ -268,15 +318,15 @@ static void write_bp(uint32_t value) {
   if (reg == BP_DRAW_DONE) {
     TIMELINE_MOMENT("draw done read");
     gx_stats.draw_done++;
-    finish_due = time_base() + SIGNAL_DELAY_TICKS;
+    signal_add(1, 0);
     interrupts_signal_sent();
   }
   else if (reg == BP_TOKEN || reg == BP_TOKEN_NOW) {
     atomic_store(&token_parsed, data & 0xffff);
     // With no interrupt for it, the value shows at once unless a handler is on its way.
-    if (reg == BP_TOKEN_NOW && !atomic_load(&token_due) && !(pe_status & PE_TOKEN_DONE)) pe_token = data & 0xffff;
+    if (reg == BP_TOKEN_NOW && !atomic_load(&tokens_waiting) && !(pe_status & PE_TOKEN_DONE)) pe_token = data & 0xffff;
     TIMELINE_MOMENT("token read");
-    if (reg == BP_TOKEN) token_due = time_base() + SIGNAL_DELAY_TICKS;
+    if (reg == BP_TOKEN) signal_add(0, data & 0xffff);
     interrupts_signal_sent();
     if (reg == BP_TOKEN && paces_by_token) {
       held_at_token = 1;
@@ -1450,9 +1500,7 @@ void graphics_pipe_reset(void) {
 
 uint64_t graphics_next_due(void) {
   graphics_show_commands();  // The game is going idle: the commands thread gets all it was sent.
-  uint64_t token = atomic_load(&token_due), finish = atomic_load(&finish_due);
-  if (token && finish) return token < finish ? token : finish;
-  return token ? token : finish;
+  return atomic_load(&signal_next_due);
 }
 
 uint64_t gx_field_nanoseconds(void) { return atomic_load(&field_length); }
@@ -1481,16 +1529,13 @@ void graphics_update(void) {
   // The game's acknowledgement rewrites the whole status register, so a signal
   // sent while another is waiting would be wiped. One at a time.
   if (pe_status & (PE_TOKEN_DONE | PE_FINISH_DONE)) return;
-  // The other thread can set either at any moment, so each is taken only if unchanged.
-  uint64_t token = atomic_load(&token_due);
-  if (token && time_base() >= token && atomic_compare_exchange_strong(&token_due, &token, 0)) {
-    pe_token = atomic_load(&token_parsed);
-    raise_pe(PE_TOKEN_DONE, 1, IRQ_PE_TOKEN);
-    return;
-  }
-  uint64_t finish = atomic_load(&finish_due);
-  if (finish && time_base() >= finish && atomic_compare_exchange_strong(&finish_due, &finish, 0)) {
+  Signal signal;
+  if (!signal_take(time_base(), &signal)) return;
+  if (signal.finish) {
     raise_pe(PE_FINISH_DONE, 2, IRQ_PE_FINISH);
+  } else {
+    pe_token = signal.token;
+    raise_pe(PE_TOKEN_DONE, 1, IRQ_PE_TOKEN);
   }
 }
 
@@ -1525,10 +1570,10 @@ void gx_stream_report(void) {
 static void fifo_reset(void) {
   static int told;
   if (told++ < 8) {
-    fprintf(stderr, "gx: the game aborted the frame (FIFO reset): %llu bytes not yet parsed, stream %u, burst %u, control %x, read %x, write %x, cpu write %x, at breakpoint %d, held at token %d, resume %d, pe status %x, token due %d, finish due %d\n",
+    fprintf(stderr, "gx: the game aborted the frame (FIFO reset): %llu bytes not yet parsed, stream %u, burst %u, control %x, read %x, write %x, cpu write %x, at breakpoint %d, held at token %d, resume %d, pe status %x, tokens due %u, draws done due %u, merged %llu\n",
             (unsigned long long)(threaded > 0 ? atomic_load(&ring_written) - atomic_load(&ring_parsed) : 0), stream_used, burst_used,
             hw_peek(CP_CONTROL, 2), read_pair(CP_FIFO_READ), read_pair(CP_FIFO_WRITE), hw_peek(PI_FIFO_WRITE, 4), at_breakpoint,
-            held_at_token, (int)resume_state, (unsigned)pe_status, atomic_load(&token_due) != 0, atomic_load(&finish_due) != 0);
+            held_at_token, (int)resume_state, (unsigned)pe_status, atomic_load(&tokens_waiting), atomic_load(&finishes_waiting), signals_merged);
   }
   burst_used = 0;
   stream_used = 0;
@@ -1589,13 +1634,13 @@ int graphics_write(uint32_t address, uint32_t value, int bytes) {
     pe_enabled = value & PE_ENABLE_BITS;
     pe_status &= ~(value & (PE_TOKEN_DONE | PE_FINISH_DONE));
     if (value & PE_TOKEN_DONE) clear_irq(IRQ_PE_TOKEN);
-    if ((value & PE_TOKEN_DONE) && !atomic_load(&token_due)) pe_token = atomic_load(&token_parsed);  // Nothing on its way: up to date.
+    if ((value & PE_TOKEN_DONE) && !atomic_load(&tokens_waiting)) pe_token = atomic_load(&token_parsed);  // Nothing on its way: up to date.
     // The SDK's handler acknowledges the token's interrupt once it has read the value and
     // run the game's draw-sync callback. While the chip is held at that token the value
     // can't have moved on, so the game has seen it. Games that pace frames through the
     // callback alone (Mario Power Tennis) never read the token otherwise, and would wait
     // out the hold's last resort, a frame every two seconds.
-    if ((value & PE_TOKEN_DONE) && held_at_token && !atomic_load(&token_due)) token_seen = 1;
+    if ((value & PE_TOKEN_DONE) && held_at_token && !atomic_load(&tokens_waiting)) token_seen = 1;
     if (value & PE_FINISH_DONE) clear_irq(IRQ_PE_FINISH);
     return 1;
   }
@@ -1623,7 +1668,7 @@ int graphics_read(uint32_t address, uint32_t *value) {
     stage_note(NOTE_TOKEN_READ);
     // The SDK's interrupt handler also reads it, which doesn't count. That read comes
     // with the token's signal still up, and can be late enough to land on a newer token.
-    int signal_up = atomic_load(&token_due) || ((pe_status & PE_TOKEN_DONE) && (pe_enabled & 1));
+    int signal_up = atomic_load(&tokens_waiting) || ((pe_status & PE_TOKEN_DONE) && (pe_enabled & 1));
     if (held_at_token && !signal_up) token_seen = 1;
   }
   else return 0;

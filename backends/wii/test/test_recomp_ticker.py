@@ -135,8 +135,8 @@ class DeadlineTicker(unittest.TestCase):
 
     def test_graphics_signals_ask_for_a_check(self):
         fifo = (RUNTIME / "gx_fifo.c").read_text()
-        for stored in ("finish_due", "token_due"):
-            self.assertRegex(fifo, stored + r" = time_base\(\) \+ SIGNAL_DELAY_TICKS;\n\s*interrupts_signal_sent\(\);")
+        for queued in (r"signal_add\(1, 0\);", r"signal_add\(0, data & 0xffff\);"):
+            self.assertRegex(fifo, queued + r"\n\s*interrupts_signal_sent\(\);")
 
     def test_word_is_exactly_1(self):
         glue = (RUNTIME / "swhd/swhd_glue_title.h").read_text()
