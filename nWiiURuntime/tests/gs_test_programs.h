@@ -103,6 +103,54 @@ inline std::vector<uint8_t> gs_program(uint32_t cut_after = 0, bool emit_cut = f
     return b;
 }
 
+// ---- gsfur: a GS that emits in a loop with indexed MEM_RING writes (the form the GX2 compiler gives a loop:
+// the index register holds the ring address in vec4 elements, KILLGE_UINT guards the ring's end).
+// ALU op2 instruction: dst.chan = op(src0, src1); `last` ends the group, `write` = write mask.
+inline void alu_op2(std::vector<uint8_t>& b, size_t at, uint32_t op, uint32_t src0_sel, uint32_t src0_chan,
+                    uint32_t src1_sel, uint32_t src1_chan, uint32_t dst, uint32_t dst_chan, bool write = true) {
+    put(b, at, src0_sel | src0_chan << 10 | src1_sel << 13 | src1_chan << 23 | 1u << 31);
+    put(b, at + 4, op << 7 | (write ? 1u << 4 : 0u) | dst << 21 | dst_chan << 29);
+}
+inline uint32_t ring_ind_w0(uint32_t base, uint32_t gpr, uint32_t index_gpr, uint32_t type = 1) {
+    return base | type << 13 | gpr << 15 | index_gpr << 23 | 3u << 30;
+}
+// Vertex record = 8 dwords (2 vec4). R1 = ES vertex 0, R5.x = kcache(block 2)[0].x, R6.x = `start` (the ring
+// index, an integer). Each loop pass: KILLGE_UINT(R6.x, kill_at) ends the invocation; element 0 + R6.x = R1,
+// element 1 + R6.x (x only) = R5; EMIT_VERTEX; R6.x += step (integer), R1.x += 1.0.
+// So pass j writes the vertex at element start + j * step with x = vertex0.x + j.
+inline std::vector<uint8_t> gs_loop_program(int32_t start, int32_t step, uint32_t kill_at, uint32_t write_type = 1) {
+    std::vector<uint8_t> b;
+    cf(b, 0, 20, cf_clause(2, 3));                       // VTX clause at unit 20: R1..R3 = the ES vertices
+    cf(b, 1, cf_alu_w0(10, 2), cf_alu_w1(3));            // init
+    cf(b, 2, 9, 0x07u << 23 | kBarrier);                 // LOOP_START_NO_AL
+    cf(b, 3, cf_alu_w0(13, 0), cf_alu_w1(2));            // the ring guard
+    cf(b, 4, ring_ind_w0(0, 1, 6, write_type), ring_w1(0xF));
+    cf(b, 5, ring_ind_w0(4, 5, 6, write_type), ring_w1(0x1));
+    cf(b, 6, 0, emit_w1(false));
+    cf(b, 7, cf_alu_w0(15, 0), cf_alu_w1(4));            // advance
+    cf(b, 8, 3, 0x05u << 23 | kBarrier);                 // LOOP_END
+    cf(b, 9, 0, 1u << 21 | kBarrier);                    // NOP, end of program
+    alu_mov(b, 10 * 8, 128, 0, 5, 0);                    // R5.x = kcache[0].x
+    alu_mov(b, 11 * 8, 253, 0, 6, 0);                    // R6.x = literal 0
+    put(b, 12 * 8, static_cast<uint32_t>(start));
+    put(b, 12 * 8 + 4, 0);
+    alu_op2(b, 13 * 8, 0x41, 6, 0, 253, 0, 0, 0, false);  // KILLGE_UINT R6.x, literal
+    put(b, 14 * 8, kill_at);
+    put(b, 14 * 8 + 4, 0);
+    alu_op2(b, 15 * 8, 0x34, 6, 0, 253, 0, 6, 0);        // ADD_INT R6.x += literal
+    put(b, 16 * 8, static_cast<uint32_t>(step));
+    put(b, 16 * 8 + 4, 0);
+    alu_op2(b, 17 * 8, 0x00, 1, 0, 253, 0, 1, 0);        // ADD R1.x += 1.0
+    put(b, 18 * 8, 0x3F800000u);
+    put(b, 18 * 8 + 4, 0);
+    put(b, 19 * 8, 0);
+    put(b, 19 * 8 + 4, 0);
+    ring_fetch(b, 20 * 8 + 0, 1, 0, 0);
+    ring_fetch(b, 20 * 8 + 16, 2, 1, 0);
+    ring_fetch(b, 20 * 8 + 32, 3, 3, 0);
+    return b;
+}
+
 // Copy shader: R1 = ring[16] (dwords 4-7 of the record), R2 = ring[0]; EXPORT POS0 from R2, EXPORT_DONE PARAM0
 // from R1 (end of program). Mirrors the game form (a VTX clause, then POS + PARAM exports).
 inline std::vector<uint8_t> copy_program(bool swizzled_export = false, uint32_t buffer = 0x9F) {

@@ -912,7 +912,11 @@ private:
                 case 0x41:
                 case 0x47:
                 case 0x48: {
-                    if (std::string_view(stage_) != "pixel") {
+                    // gsfur: a KILL in a geometry shader ends the invocation (the vertices emitted so far
+                    // stay): the GX2 compiler guards each EMIT_VERTEX of a loop with KILLGE_UINT(ring index,
+                    // ring size). Vertex / export shaders: still refused.
+                    const bool gs_kill = ring_ == Ring::gs;
+                    if (std::string_view(stage_) != "pixel" && !gs_kill) {
                         throw std::runtime_error("KILL outside pixel shader");
                     }
                     std::string a = first, b = second;
@@ -926,7 +930,7 @@ private:
                     const char* cmp = (opcode == 0x2D || opcode == 0x40 ||
                                        opcode == 0x47) ? " > "
                                       : opcode == 0x2F ? " != " : " >= ";
-                    output << "  if (" << a << cmp << b << ") discard;\n";
+                    output << "  if (" << a << cmp << b << ") " << (gs_kill ? "return" : "discard") << ";\n";
                     continue;
                 }
                 default:
@@ -1358,24 +1362,48 @@ private:
     }
 
     // macyoshi-gs MEM_RING_WRITE (Cemu _emitCFRingWriteCode): array base =
-    // w0[0:12] in dwords, source GPR = w0[15:21], write type w0[13:14] (0 =
-    // plain), element size w0[30:31] (3 = vec4), component mask w1[12:15],
+    // w0[0:12] in dwords, source GPR = w0[15:21], write type w0[13:14] (bit 0 =
+    // indexed, bit 1 = acknowledge: no effect here; GS only, an ES with either
+    // is refused), index GPR w0[23:29],
+    // element size w0[30:31] (3 = vec4), component mask w1[12:15],
     // burst w1[17:20] (burst + 1 consecutive GPRs to consecutive vec4s).
     //   ES: the vertex's ring (esRing[esK + base / 4 + b], esK = vertex slot).
-    //   GS: the output vertex being built; its byte offset inside the record is
-    //       (base * 4 + b * 16) mod the GSVS vertex size (Cemu: parameterOffset).
+    //   GS, no indexed write in the program: the output vertex being built; its
+    //       byte offset inside the record is (base * 4 + b * 16) mod the GSVS
+    //       vertex size (Cemu: parameterOffset). EMIT_VERTEX stores the vertex.
+    //   GS with an indexed write (gsfur: a loop that emits; the index register's
+    //       x holds the ring address in elements = vec4s, the compiler adds the
+    //       vertex size to it per emitted vertex): every write of the program
+    //       goes to the invocation's GSVS ring itself, element base / 4 + b +
+    //       index, as on the hardware; EMIT_VERTEX only advances the vertex
+    //       count. A write outside the invocation's ring item is dropped.
     void emit_ring_write(std::ostringstream& output, uint32_t w0, uint32_t w1) {
         const uint32_t base = w0 & 0x1FFFu;
         const uint32_t type = (w0 >> 13) & 3u;
         const uint32_t gpr = (w0 >> 15) & 0x7Fu;
+        const uint32_t index_gpr = (w0 >> 23) & 0x7Fu;
         const uint32_t elem = (w0 >> 30) & 3u;
         const uint32_t mask = (w1 >> 12) & 0xFu;
         const uint32_t burst = (w1 >> 17) & 0xFu;
-        if (type != 0 || elem != 3 || (base & 3u) != 0 || ((w0 >> 22) & 1u) != 0) {
+        const bool indexed = (type & 1u) != 0;  // only read on the ring-addressed path
+        if ((type != 0 && ring_ != Ring::gs) || elem != 3 || (base & 3u) != 0 || ((w0 >> 22) & 1u) != 0) {
             throw std::runtime_error("unsupported Latte MEM_RING write form type=" + std::to_string(type) +
                                      " elem=" + std::to_string(elem) + " base=" + std::to_string(base));
         }
         for (uint32_t b = 0; b <= burst; ++b) {
+            if (ring_ == Ring::gs && gs_ring_addressed_) {
+                // element address as a signed sum (a negative index lands outside and is dropped)
+                output << "  if (execActive) { int ringEl = " << (base / 4u + b);
+                if (indexed) output << " + floatBitsToInt(R[" << index_gpr << "].x)";
+                output << ";\n    if (ringEl >= 0 && ringEl < int(MAX_VERTS * VERT_DWORDS / 4u)) {\n";
+                for (uint32_t i = 0; i < 4; ++i) {
+                    if ((mask & (1u << i)) == 0) continue;
+                    output << "      soOut[gsRingBase + uint(ringEl) * 4u + " << i << "u] = floatBitsToUint(R["
+                           << (gpr + b) << "]." << kChannel[i] << ");\n";
+                }
+                output << "  } }\n";
+                continue;
+            }
             for (uint32_t i = 0; i < 4; ++i) {
                 if ((mask & (1u << i)) == 0) continue;
                 const std::string value = "R[" + std::to_string(gpr + b) + "]." + kChannel[i];
@@ -1392,14 +1420,31 @@ private:
         }
     }
 
+    // gsfur: does the program hold an indexed MEM_RING write (type bit 0)? Walks the CF list as emit() does.
+    static bool has_indexed_ring_write(std::span<const uint8_t> program) {
+        for (size_t at = 0; at + 8 <= program.size(); at += 8) {
+            const uint32_t w0 = word(program, at, "geometry");
+            const uint32_t w1 = word(program, at + 4, "geometry");
+            const uint32_t type = (w1 >> 28) & 3u;
+            const uint32_t inst = (w1 >> 23) & 0x7Fu;
+            if (type == 1 && inst == 0x26u && ((w0 >> 13) & 1u) != 0) return true;
+            if (((type == 0 || type == 1) && ((w1 >> 21) & 1u) != 0) || (inst == 0x14 && type == 0)) break;
+        }
+        return false;
+    }
+
 public:
     enum class Ring { none, es, gs };
     // macyoshi-gs: ES = MEM_RING writes go to esRing; GS = also ring fetches, EMIT / CUT.
-    void set_ring(Ring r, uint32_t gs_vert_dwords = 0) {
+    // index_ignored (reference form only, LatteGsShape::ring_index_ignored): an indexed write is taken as a
+    // plain one, the way Cemu's decompiler reads it.
+    void set_ring(Ring r, uint32_t gs_vert_dwords = 0, bool index_ignored = false) {
         ring_ = r;
         gs_vert_dwords_ = gs_vert_dwords;
         if (r == Ring::gs && gs_vert_dwords == 0) throw std::runtime_error("GS vertex size 0");
+        gs_ring_addressed_ = r == Ring::gs && !index_ignored && has_indexed_ring_write(program_);
     }
+    bool gs_ring_addressed() const { return gs_ring_addressed_; }  // GS: writes go to the ring by address
     uint32_t es_ring_vec4() const { return es_ring_vec4_; }  // ES: vec4s written per vertex
     uint32_t gs_fetch_end() const { return gs_fetch_end_; }  // GS: bytes read per vertex
     uint32_t emits() const { return emits_; }
@@ -1412,6 +1457,7 @@ private:
     uint32_t gs_fetch_end_{};
     uint32_t emits_{};
     bool has_loops_{};
+    bool gs_ring_addressed_{};
 
     void emit_export(std::ostringstream& output, uint32_t w0, uint32_t w1) {
         const uint32_t base0 = w0 & 0x1FFFu;
@@ -2743,7 +2789,7 @@ LatteGsKernel translate_gs_expand(std::span<const uint8_t> es_program, std::span
     if (!es.samplers().empty()) throw std::runtime_error("GS export shader samples textures");
     if (es.stream_mask() != 0) throw std::runtime_error("GS export shader with stream-out");
     Emitter gs("geometry", gs_program);
-    gs.set_ring(Emitter::Ring::gs, shape.vert_dwords);
+    gs.set_ring(Emitter::Ring::gs, shape.vert_dwords, shape.ring_index_ignored);
     std::ostringstream gs_body;
     gs.emit(gs_body);
     if (!gs.samplers().empty()) throw std::runtime_error("geometry shader samples textures");
@@ -2758,6 +2804,7 @@ LatteGsKernel translate_gs_expand(std::span<const uint8_t> es_program, std::span
     k.max_verts = gs.has_loops() ? shape.max_verts : std::min(shape.max_verts, std::max(3u, gs.emits()));
     k.index_slots = (k.max_verts - 2) * 3;
     k.pos_dword = shape.pos_dword;
+    k.ring_addressed = gs.gs_ring_addressed();
     k.es_vec4 = std::max({1u, es.es_ring_vec4(), (gs.gs_fetch_end() + 15u) / 16u});
     const uint32_t es_bytes = k.es_vec4 * 16u;
     {  // both stages' images in one 32 KiB push (2048 vec4): the fetch blocks split what c/gc/b/gb leave
@@ -2790,7 +2837,8 @@ LatteGsKernel translate_gs_expand(std::span<const uint8_t> es_program, std::span
        << "u, INDEX_SLOTS = " << k.index_slots << "u;\n"
           "vec4 esRing[" << k.prim_verts * k.es_vec4 << "];\n"
           "uint gsV[" << k.vert_dwords << "];\n"
-          "uint gsOut = 0u, gsStrip = 0u, gsTri = 0u, gsPrim = 0u;\n";
+          "uint gsOut = 0u, gsStrip = 0u, gsTri = 0u, gsPrim = 0u;\n"
+       << (gs.gs_ring_addressed() ? "uint gsRingBase = 0u;\n" : "");  // other programs: the text they always had
     // ES: one call per vertex of the primitive; row = soIn row (inputs, then the vertex id)
     cs << "void es_run(uint row, uint esK) {\n"
           "  vec4 R[128]; vec4 PV=vec4(0.0); float PS=0.0;\n"
@@ -2831,8 +2879,11 @@ LatteGsKernel translate_gs_expand(std::span<const uint8_t> es_program, std::span
     cs << "void gs_emit() {\n"
           "  if (gsOut >= MAX_VERTS) return;\n"
           "  uint slot = 1u + gsPrim * MAX_VERTS + gsOut;\n"
-          "  uint rb = so.z + (slot - 1u) * VERT_DWORDS;\n"
-          "  for (uint i = 0u; i < VERT_DWORDS; ++i) soOut[rb + i] = gsV[i];\n"
+       << (gs.gs_ring_addressed()
+               ? "" /* gsfur: the program wrote the record in place (ring-addressed MEM_RING writes) */
+               : "  uint rb = so.z + (slot - 1u) * VERT_DWORDS;\n"
+                 "  for (uint i = 0u; i < VERT_DWORDS; ++i) soOut[rb + i] = gsV[i];\n")
+       <<
           "  if (gsStrip >= 2u && gsTri * 3u < INDEX_SLOTS) {\n"
           "    uint ib = so.w + gsPrim * INDEX_SLOTS + gsTri * 3u;\n"
           "    bool odd = ((gsStrip - 2u) & 1u) != 0u;\n"
@@ -2862,6 +2913,11 @@ LatteGsKernel translate_gs_expand(std::span<const uint8_t> es_program, std::span
           "  }\n"
           "  if (gid >= so.x) return;\n"
           "  gsPrim = gid;\n"
+       << (gs.gs_ring_addressed()
+               ? "  gsRingBase = so.z + gid * MAX_VERTS * VERT_DWORDS;\n"
+                 "  for (uint i = 0u; i < MAX_VERTS * VERT_DWORDS; ++i) soOut[gsRingBase + i] = 0u;\n"
+               : "")
+       <<
           "  for (uint i = 0u; i < ES_VEC4 * PRIM_VERTS; ++i) esRing[i] = vec4(0.0);\n"
           "  for (uint i = 0u; i < VERT_DWORDS; ++i) gsV[i] = 0u;\n"
           "  for (uint v = 0u; v < PRIM_VERTS; ++v) es_run(gid * PRIM_VERTS + v, v * ES_VEC4);\n"

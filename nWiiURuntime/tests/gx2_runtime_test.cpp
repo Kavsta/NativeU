@@ -7,6 +7,7 @@
 #include "runtime/executor.h"
 #include "runtime/machine.h"
 #include "runtime/gx2_runtime.h"
+#include "runtime/gs_rows.h"
 #include "runtime/gx2_sampler_init.h"
 #include "runtime/gx2_depth_array.h"
 #include "runtime/gx2_format.h"
@@ -1644,6 +1645,49 @@ void test_init_fetch_shader_emits_exact_latte_program() {
 // FMT_2_10_10_10 (0x19), R in the low bits. Expected words = the fetch
 // microcode Wind Waker HD builds itself for its 10_10_10_2 normals (same
 // three words), and the vertex input the translator reads back.
+// macyoshi-gs4: gsrows::fetch_program (the offline GS-row generator) builds byte-for-byte the program this HLE
+// writes, for every GX2 attribute format, flags, masks, endian modes, buffers and a two-clause (18-stream) set.
+void test_init_fetch_shader_matches_gs_rows_builder() {
+    std::vector<std::vector<nwii::runtime::gsrows::Stream>> sets;
+    {
+        std::vector<nwii::runtime::gsrows::Stream> all;
+        for (uint32_t t = 0; t <= 0x13; ++t) {
+            const uint32_t flags[4] = {0, 0x200, 0x100 | 0x200, 0x800};
+            const uint32_t fmt = t | flags[t % 4];
+            all.push_back({t % 32, t % 3, t * 4, fmt, nwii::runtime::gsrows::default_mask(fmt), t % 4});
+        }
+        sets.push_back({all.begin(), all.begin() + 16});
+        sets.push_back({all.begin() + 2, all.end()});           // 18 streams: two VTX clauses
+        sets.push_back({{15, 0, 48, 0x813, 0x00010203, 3}, {5, 0, 64, 0x80D, 0x00010405, 3}});
+        sets.push_back({{7, 2, 0xFFFF, 0x20B, 0x03020100, 1}});
+        sets.push_back({{3, 0, 8, 0x900 | 0x0D, 0x00010405, 3}, {4, 1, 0, 0xB00 | 0x05, 0x00040405, 2}});  // int+scaled
+        sets.push_back({});
+    }
+    for (size_t k = 0; k < sets.size(); ++k) {
+        const auto& set = sets[k];
+        const uint32_t n = static_cast<uint32_t>(set.size());
+        const auto want = nwii::runtime::gsrows::fetch_program(set);
+        auto image = make_image();
+        image.memory.map(kFetchShader, 0x20, {true, true, false});
+        image.memory.map(kFetchBuffer, 0x1000, {true, true, false});
+        image.memory.map(kAttribStreams, 0x20 * 32, {true, true, false});
+        image.imports.emplace(kInitFetchShaderImport, nwii::runtime::ImportTarget{"gx2", "GX2InitFetchShaderEx"});
+        for (uint32_t i = 0; i < n; ++i)
+            write_attrib_stream(image, i, set[i].location, set[i].buffer, set[i].offset, set[i].format, 0, 0,
+                                set[i].mask, set[i].endian);
+        CafeRuntime runtime(image);
+        Executor executor(image);
+        runtime.register_imports(executor);
+        auto cpu = init_fetch_cpu(n);
+        const auto stop = executor.run(cpu, 1);
+        test::require(stop.category == StopCategory::instruction_budget, "gs4: HLE fetch build returns");
+        test::require(image.memory.read32(kFetchShader + 0x08, 0) == want.size(), "gs4: program size equal");
+        bool same = true;
+        for (size_t i = 0; i < want.size(); ++i) same = same && image.memory.read8(kFetchBuffer + static_cast<uint32_t>(i), 0) == want[i];
+        test::require(same, "gs4: gsrows::fetch_program == GX2InitFetchShaderEx HLE bytes");
+    }
+}
+
 void test_init_fetch_shader_10_10_10_2_is_fmt_2_10_10_10() {
     auto image = make_image();
     image.memory.map(kFetchShader, 0x20, {true, true, false});
@@ -5779,6 +5823,7 @@ int main() {
     test_invalidate_unmapped_buffer_is_noop();
     test_calc_fetch_shader_size_matches_latte_formula();
     test_init_fetch_shader_emits_exact_latte_program();
+    test_init_fetch_shader_matches_gs_rows_builder();
     test_init_fetch_shader_10_10_10_2_is_fmt_2_10_10_10();
     test_init_fetch_shader_empty_attrib_set();
     test_init_fetch_shader_struct_fault_is_atomic();

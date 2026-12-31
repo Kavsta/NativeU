@@ -35,7 +35,7 @@ add_library(nwiiu_runtime STATIC ${lzma920_sources} src/cafe_lzma.cpp src/memory
                                   src/shader_cache.cpp src/zcache.cpp src/nxpak.cpp src/content_pack.cpp src/pipeline_list.cpp src/lz.cpp
                                   src/shader_optimizer.cpp
                                   src/pm4_shader.cpp src/nw4f_bfsha.cpp src/gfac.cpp src/gfd.cpp src/sharc.cpp
-                                  src/shader_scan.cpp src/msl_convert.cpp src/msl_shgen.cpp src/title_config.cpp src/first_launch.cpp src/gs_prep.cpp src/pretranslate.cpp
+                                  src/shader_scan.cpp src/msl_convert.cpp src/msl_shgen.cpp src/title_config.cpp src/first_launch.cpp src/gs_prep.cpp src/gs_rows.cpp src/pretranslate.cpp
                                   src/cemu_entries.cpp
                                   src/metalfx_upscale.cpp src/card_text.cpp
                                   src/gpu_time_metal.cpp src/mtl_draw_direct_metal.cpp src/so_cpu.cpp src/latte_so_gather.cpp src/draw_cull.cpp
@@ -1489,6 +1489,9 @@ add_executable(nwiiu_cache_pack tools/cache_pack.cpp)
 target_link_libraries(nwiiu_cache_pack PRIVATE nwiiu_runtime)
 add_executable(nwiiu_pipeline_merge tools/pipeline_merge.cpp)
 target_link_libraries(nwiiu_pipeline_merge PRIVATE nwiiu_runtime)
+# macyoshi-gs4: GS rows derived offline from model + shader files (runtime/gs_rows.h)
+add_executable(nwiiu_gs_rows tools/gs_rows.cpp)
+target_link_libraries(nwiiu_gs_rows PRIVATE nwiiu_runtime)
 
 add_executable(cafe_swkbd_test tests/cafe_swkbd_test.cpp)
 target_link_libraries(cafe_swkbd_test PRIVATE nwiiu_runtime)
@@ -1765,6 +1768,11 @@ add_executable(gs_prep_test tests/gs_prep_test.cpp)
 target_link_libraries(gs_prep_test PRIVATE nwiiu_runtime)
 target_include_directories(gs_prep_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME gs_prep_test COMMAND gs_prep_test)
+# macyoshi-gs4: GS rows derived offline from model + shader files (runtime/gs_rows.h)
+add_executable(gs_rows_test tests/gs_rows_test.cpp)
+target_link_libraries(gs_rows_test PRIVATE nwiiu_runtime)
+target_include_directories(gs_rows_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME gs_rows_test COMMAND gs_rows_test)
 add_executable(so_gpu_test tests/so_gpu_test.cpp)
 target_link_libraries(so_gpu_test PRIVATE nwiiu_runtime)
 target_include_directories(so_gpu_test PRIVATE ../nWiiUAnalyzer/tests)

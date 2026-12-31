@@ -226,6 +226,82 @@ void kernel_text() {
     test::require(threw, "unsupported MEM_RING form refused");
     threw = false;
     try {
+        auto bad = gstest::es_program();
+        gstest::put(bad, 8, gstest::ring_w0(0, 1, 1));  // an indexed write in the export shader
+        translate_gs_expand(bad, regs, inputs, gstest::gs_program(), shape, false);
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    test::require(threw, "indexed MEM_RING write in the ES refused");
+    {  // gsfur: a loop that emits with indexed ring writes + the KILLGE_UINT ring guard
+        const auto has = [](const std::string& t, const char* w) { return t.find(w) != std::string::npos; };
+        const auto loop = translate_gs_expand(es, regs, inputs, gstest::gs_loop_program(0, 2, 10), shape, true);
+        test::require(loop.ring_addressed && !loop.spirv.empty(), "indexed write: ring-addressed kernel compiles");
+        test::require(loop.max_verts == 8 && loop.index_slots == 18, "a loop keeps the register's vertex count");
+        test::require(has(loop.glsl, "int ringEl = 0 + floatBitsToInt(R[6].x);") &&
+                          has(loop.glsl, "int ringEl = 1 + floatBitsToInt(R[6].x);"),
+                      "element = array base / 4 + the index register's x");
+        test::require(has(loop.glsl, "if (ringEl >= 0 && ringEl < int(MAX_VERTS * VERT_DWORDS / 4u))"),
+                      "writes outside the ring item are dropped");
+        test::require(has(loop.glsl, "soOut[gsRingBase + uint(ringEl) * 4u + 3u] = floatBitsToUint(R[1].w);") &&
+                          has(loop.glsl, "soOut[gsRingBase + uint(ringEl) * 4u + 0u] = floatBitsToUint(R[5].x);") &&
+                          !has(loop.glsl, "+ 1u] = floatBitsToUint(R[5].y);"),
+                      "component mask kept, records written in place");
+        test::require(has(loop.glsl, "gsRingBase = so.z + gid * MAX_VERTS * VERT_DWORDS;") &&
+                          has(loop.glsl, "soOut[gsRingBase + i] = 0u;"),
+                      "the invocation's ring item is located and cleared");
+        test::require(!has(loop.glsl, "soOut[rb + i] = gsV[i]"), "EMIT_VERTEX does not copy a built vertex");
+        test::require(has(loop.glsl, "if (floatBitsToUint(R[6].x) >= floatBitsToUint(") && has(loop.glsl, ") return;") &&
+                          !has(loop.glsl, "discard"),
+                      "KILLGE_UINT ends the GS invocation");
+        {  // a burst: R1, R2 to consecutive elements, both through the index
+            auto burst = gstest::gs_loop_program(0, 2, 10);
+            gstest::put(burst, 4 * 8 + 4, gstest::ring_w1(0x5, 1));
+            const auto kb = translate_gs_expand(es, regs, inputs, burst, shape, true);
+            test::require(has(kb.glsl, "int ringEl = 0 + floatBitsToInt(R[6].x);") &&
+                              has(kb.glsl, "soOut[gsRingBase + uint(ringEl) * 4u + 2u] = floatBitsToUint(R[1].z);") &&
+                              has(kb.glsl, "soOut[gsRingBase + uint(ringEl) * 4u + 2u] = floatBitsToUint(R[2].z);") &&
+                              !has(kb.glsl, "floatBitsToUint(R[2].y)") && !has(kb.glsl, "floatBitsToUint(R[1].w)"),
+                          "burst: consecutive registers, the mask on each");
+            const size_t second = kb.glsl.find("floatBitsToUint(R[2].x)");
+            const size_t el1 = kb.glsl.rfind("int ringEl = 1 + floatBitsToInt(R[6].x);", second);
+            const size_t el0 = kb.glsl.rfind("int ringEl = 0 + floatBitsToInt(R[6].x);", second);
+            test::require(second != std::string::npos && el1 != std::string::npos && el0 != std::string::npos && el1 > el0,
+                          "burst: the second register lands one element on");
+        }
+        // plain programs keep the built-vertex form
+        test::require(has(loop.glsl, "  if (execActive) { int ringEl = 0 + floatBitsToInt(R[6].x);") &&
+                          !has(loop.glsl, "if (true) { int ringEl"),
+                      "ring writes obey the exec mask");
+        test::require(has(loop.glsl, "uint gsRingBase = 0u;"), "ring base declared");
+        test::require(!k.ring_addressed && has(k.glsl, "soOut[rb + i] = gsV[i]") && !has(k.glsl, "ringEl") &&
+                          !has(k.glsl, "gsRingBase") &&
+                          has(k.glsl, "uint gsOut = 0u, gsStrip = 0u, gsTri = 0u, gsPrim = 0u;\nvoid es_run("),
+                      "no indexed write: unchanged kernel form");
+        // acknowledge forms: type 3 = indexed, type 2 = plain (absolute element)
+        const auto ack = translate_gs_expand(es, regs, inputs, gstest::gs_loop_program(0, 2, 10, 3), shape, false);
+        test::require(ack.ring_addressed && has(ack.glsl, "int ringEl = 0 + floatBitsToInt(R[6].x);"), "type 3");
+        const auto plain = translate_gs_expand(es, regs, inputs, gstest::gs_loop_program(0, 2, 10, 2), shape, false);
+        test::require(!plain.ring_addressed && has(plain.glsl, "gsV[4u] = floatBitsToUint(R[5].x)"), "type 2");
+        // the reference form reads an indexed write as a plain one
+        LatteGsShape ref = shape;
+        ref.ring_index_ignored = true;
+        const auto r = translate_gs_expand(es, regs, inputs, gstest::gs_loop_program(0, 2, 10), ref, true);
+        test::require(!r.ring_addressed && has(r.glsl, "gsV[4u] = floatBitsToUint(R[5].x)") && !r.spirv.empty(),
+                      "reference form: index ignored");
+        // a KILL in the export shader is still refused
+        threw = false;
+        try {
+            auto bad = gstest::es_program();
+            gstest::alu_op2(bad, 16, 0x41, 1, 0, 1, 1, 0, 0, false);
+            translate_gs_expand(bad, regs, inputs, gstest::gs_program(), shape, false);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        test::require(threw, "KILL in the export shader refused");
+    }
+    threw = false;
+    try {
         translate_gs_expand(es, regs, inputs, gstest::gs_program(), LatteGsShape{3, 2, 8, 8, 6}, false);
     } catch (const std::exception&) {
         threw = true;
