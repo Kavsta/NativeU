@@ -16,6 +16,7 @@ uint32_t hw_peek(uint32_t address, int bytes) { return 0x40; }
 void audio_dma_interrupt(void) {}
 int audio_dma_interrupt_unanswered(void) { return 0; }
 void gap_hit(const char *id, uint32_t detail) {}
+void dsp_finish_work(void) {}  // audio.c calls it where the mix has a worker of its own.
 uint32_t hw_read(uint32_t address, int bytes) { return 0; }
 void hw_write(uint32_t address, uint32_t value, int bytes) {}
 
