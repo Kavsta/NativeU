@@ -1,6 +1,6 @@
 # Wii games on Switch 1 (experimental)
 
-The Wii backend also builds as a Switch homebrew program (`platform/switch`, devkitA64, libnx and deko3d). The game's translated code is compiled into one NRO with the runtime, and the console needs only the NRO, its settings file, the disc and a shader pack built from your own play. The first title with a profile for this target is Kirby's Epic Yarn (RK5E01, `configs/wii-epic-yarn/`); other titles need their own profile.
+The Wii backend also builds as a Switch homebrew program (`platform/switch`, devkitA64, libnx and deko3d). The game's translated code is compiled into one NRO with the runtime, and the console needs only the NRO, its settings file, the disc and a shader pack built from your own play. There are separate profiles for [Kirby’s Epic Yarn](../../../configs/wii-epic-yarn/) and [New Super Mario Bros. Wii](../../../configs/wii-smne01/).
 
 Everything game-derived stays with you: the disc, the generated C, the NRO, the shader pack, recipes, saves, logs and pictures. NativeU ships only the tools. Shaders are built on your own computer from your own game and are never distributed.
 
@@ -42,9 +42,17 @@ python3 -m unittest discover test -p 'test_recomp_switch_platform.py'
 
 ## New Super Mario Bros. Wii (USA revision 2)
 
-The SMNE01 revision 2 translation linked as a Switch NRO with the generic Wii runtime. The uncompressed disc pack verified all 1,189 files. These checks cover packaging and linking only. The performance target is 60 presented frames per second (16.67 ms per frame). Measure gameplay separately from menus and record missing shaders and skipped draws.
+The SMNE01 revision 2 translation linked as a Switch NRO with the generic Wii runtime. The uncompressed disc pack verified all 1,189 files. The [SMNE01 profile](../../../configs/wii-smne01/) includes controller bindings and card settings for the Wii target. The performance target is 60 presented frames per second (16.67 ms per frame). Measure gameplay separately from menus and record missing shaders and skipped draws.
 
 Use a separate `NX_WII_ROOT` such as `sdmc:/nativeu-smne01` and set `NATIVEU_WII_DISC_PACK=sdmc:/nativeu-smne01/disc.cpak` in that folder. Copy the index and all its parts together. Start with a sideways Wii Remote without an attachment. Omit the Kirby entry hooks, stage list and title-specific optimisations. Collect fresh recipes for this disc revision before assessing rendering.
+
+### Emulator checks
+
+A private dev build in Ryujinx loaded a save, entered World 1-1 and responded to a scripted jump. Two consecutive five-second sampling windows near the start of 1-1 averaged 16.89 and 16.84 ms per picture (about 59 FPS). This short sample does not cover a complete level or physical Switch performance.
+
+A 540-entry shader pack left the World 1 terrain pale and substituted 16 fragment shaders. The first level also skipped draws. Capturing the missing texts and rebuilding at the same scale produced 566 entries on this route, restored the green terrain and brought the missing-stage and skipped-draw counts to zero through the start of 1-1. Pack size depends on the route. Neither the shader harvest nor the opening sequence alone establishes coverage for later levels.
+
+The world map remains slow in Ryujinx. At one point the backend submitted about 11,600 draws per picture and spent 134 ms per picture on graphics work. Keep that scene separate from 1-1 and investigate submission overhead before drawing conclusions about the physical GPU. The opening sequence also slowed down. Sound output, other levels, multiplayer and physical Switch performance still need verification.
 
 ## The card
 

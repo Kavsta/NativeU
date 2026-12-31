@@ -2,7 +2,7 @@
 
 [NativeU](../README.md) · [Build guide](dual-native-build.md) · [Wii U performance](wiiu-performance.md)
 
-**Updated 30 December 2026** · [Wii](#wii) · [Wii U](#wii-u) · [Related projects](#related-projects) · [Report a result](#report-a-result)
+**Updated 31 December 2026** · [Wii](#wii) · [Wii U](#wii-u) · [Related projects](#related-projects) · [Report a result](#report-a-result)
 
 These results cover macOS. [Switch 1 development](switch.md) has separate validation requirements. Each entry records the furthest point demonstrated for that version. **Playable** and **Gameplay** mean controls worked during play. **Opening** means the game reached its intro or initial controls. **Startup only** means there is still a blocker before play. No entry certifies a complete playthrough. Unlisted games have no documented result here.
 
@@ -15,6 +15,8 @@ The [December integration](handoff/december-integration.md) updates Yoshi’s pi
 | **New Super Mario Bros. Wii** · USA rev. 2 · `SMNE01` | Gameplay | The RVZ build reached the World 1 map and entered 1-1. Mario moved, jumped onto blocks and collected coins. Level completion, multiplayer and later worlds are unverified. |
 
 Build with [`--sideways`](dual-native-build.md#wii) for this game. Use the arrows to move, **2** to jump, **1** to run and **Q** to shake. The bundled Wii backend includes a [terrain lighting fix](../backends/wii/INTEGRATION.md) for World 1.
+
+For the separate Switch target, see the [SMNE01 setup](../configs/wii-smne01/) and [Ryujinx results](../backends/wii/docs/switch.md#new-super-mario-bros-wii-usa-revision-2). The macOS rating above does not establish Switch hardware performance.
 
 The builder also accepts ISO, WBFS and extracted discs. ISO and WBFS have passed synthetic format checks. The gameplay result above is specific to RVZ.
 
