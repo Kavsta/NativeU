@@ -336,6 +336,17 @@ static void load_indexed(int command, uint32_t value) {
   gx_xf_note(address, count);
 }
 
+// The memory a called list reads, or 0 when any of it lies outside the memory it starts
+// in, as Dolphin's InterpretDisplayList declines such a list. A length taken from stray
+// bytes, as when the parser has strayed into data, would otherwise walk it past the end of
+// main memory, through the guard pages and out of the window: Boom Blox did so once.
+static uint8_t *list_memory(uint32_t address, uint32_t bytes) {
+  uint8_t *first = host(address);
+  if (!first || bytes <= 1) return first;
+  uint8_t *last = host(address + bytes - 1);
+  return last && last > first && (uint32_t)(last - first) == bytes - 1 ? first : 0;
+}
+
 // Parses one command, returns its bytes, or 0 if it isn't all here yet.
 static uint32_t parse_command(const uint8_t *p, uint32_t left) {
   int command = p[0];
@@ -371,7 +382,9 @@ static uint32_t parse_command(const uint8_t *p, uint32_t left) {
   if (command == COMMAND_CALL_LIST) {
     if (left < 9) return 0;
     uint32_t address = big32(p + 1) | 0x80000000u, list_bytes = big32(p + 5);
-    uint8_t *list = host(address);
+    uint8_t *list = list_memory(address, list_bytes);
+    static int refused;
+    if (!list && host(address) && refused++ < 20) fprintf(stderr, "gx: a list at %08x of %u bytes runs past its memory, so it's skipped\n", address, list_bytes);
     if (list) {
       GxCalledList outer = gx_called_list;
       // Watched only for keeping its draws (gx_read_list_vertices): watching takes a lock for each call,

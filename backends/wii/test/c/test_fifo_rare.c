@@ -71,5 +71,36 @@ int main(void) {
   write_pair(CP_FIFO_WRITE, BASE + 0x20);
   CHECK(graphics_read(CP_DISTANCE_LOW, &value));
   CHECK_EQ(value, 0x60);
+
+  // A called list is read only when all of it is memory: one that ends exactly at the end
+  // of main memory is, one a byte longer, or with a length from stray bytes, is skipped,
+  // where before the parser walked on past the end and out of the window.
+  const uint32_t tail = 0x80000000u + MEM1_SIZE - 0x20;
+  uint8_t *at = host(tail);
+  memset(at, COMMAND_NOP, 0x20);
+  const uint8_t set[] = {COMMAND_BP, 0xf4, 0x00, 0x00, 0x01};
+  memcpy(at, set, sizeof set);
+  uint8_t call[9] = {COMMAND_CALL_LIST, tail >> 24, tail >> 16, tail >> 8, tail, 0, 0, 0, 0x20};
+  gx.bp[0xf4] = 0;
+  gx_parse(call, sizeof call);
+  CHECK_EQ(gx.bp[0xf4], 1);
+  at[4] = 2;
+  call[8] = 0x21;
+  gx_parse(call, sizeof call);
+  CHECK_EQ(gx.bp[0xf4], 1);
+  call[5] = 0x40, call[8] = 0x20;  // 0x40000020 bytes.
+  gx_parse(call, sizeof call);
+  CHECK_EQ(gx.bp[0xf4], 1);
+  // A list of one byte, at the very last byte, is still memory.
+  at[0x1f] = COMMAND_NOP;
+  const uint32_t last = tail + 0x1f;
+  uint8_t one[9] = {COMMAND_CALL_LIST, last >> 24, last >> 16, last >> 8, last, 0, 0, 0, 1};
+  gx_parse(one, sizeof one);
+  CHECK(list_memory(last, 1) == at + 0x1f);
+  CHECK(list_memory(last, 2) == 0);
+  CHECK(list_memory(0x80000000u + MEM1_SIZE, 4) == 0);
+  CHECK(list_memory(0x90000000u, MEM2_SIZE) == host(0x90000000u));
+  CHECK(list_memory(0x90000000u, MEM2_SIZE + 1) == 0);
+  CHECK(list_memory(0xfffffff0u, 0x20) == 0);  // Wraps past the top of the address space.
   return finish();
 }
