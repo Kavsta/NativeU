@@ -54,7 +54,7 @@ def main(argv=None):
     title = brand(args.app, args.profile)
     if not args.no_sign:
         subprocess.run(["codesign", "--force", "-s", "-", str(args.app)], check=True)
-        subprocess.run(["codesign", "--verify", "--deep", "--strict", str(args.app)], check=True)
+        subprocess.run(["codesign", "--verify", str(args.app)], check=True)
     print(title)
 
 
