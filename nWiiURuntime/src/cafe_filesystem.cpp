@@ -2345,7 +2345,8 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
             }
         }
         if (file.position >= size) {
-            return finish(client, kErrorEndFile, mask);
+            finish(client, kErrorEndFile, mask);  // last error; reads map END_OF_FILE to OK
+            return kStatusEnd;
         }
         return success(client);
     });
