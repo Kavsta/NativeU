@@ -25,7 +25,12 @@ tool, so the two read alike. Used by translate/swhd_wii.py through SWHD's native
   ("state",) the r2 displacement every lwz from r2 in the row and its callees has (the GX library's state pointer:
   one displacement, or the row is not placed),
   ("self",) the function's own address, ("in", i, spec) spec in the callee reached from word i,
-  ("near", part) the one address within 128 KiB whose code is the part;
+  ("near", part) the one address within 128 KiB whose code is the part,
+  ("callee", i, ...) the translated function the bl at word i calls (its C name, f_X: the translator's later rename
+  makes it s_X), for a body that calls it as the game's code does, with the registers the game's code sets there
+  (several words: they must call one function). These words need no name in `calls` (what the callee is does not
+  matter: the body hands it the game's own registers); a bl to the function itself is one too,
+  ("enabled", row) 1 when that row is on in this translation, else 0;
 - `batch`: rows of a named batch are off unless the title's profile (`batch gx1 on`) or
   WII_RECOMP_NATIVELIB_BATCH turns the batch on; rows without one are on with `nativelib on`;
 - `body`: host C; `%(game)s` names the game's own code (kept as s_X_game), `%(name)s` a param.
@@ -43,7 +48,8 @@ Words:
   WII_RECOMP_NATIVELIB_BATCH=gx1,gx2 (or `all`, `none`): the batches on, in place of the profile's `batch` lines;
 - run time (runtime/wii_nativelib.c): WII_NATIVE=0 all rows off, WII_NATIVE_OFF=row,batch,..., WII_NATIVE_<ROW>=0|1 one row,
   WII_NATIVE_COUNT=1 calls + fallbacks per row at the exit and every 262144 calls of a row ("[native] rows: ...");
-  WII_NATIVE_BSPLINE_CHECK=1 (dev runs) every call of bspline2_eval both ways in the real game, compared and timed.
+  WII_NATIVE_BSPLINE_CHECK=1 (dev runs) every call of bspline2_eval both ways in the real game, compared and timed;
+  WII_NATIVE_SUBDIV_CHECK=1 (dev runs) every outermost call of yarn_subdiv both ways, compared and timed.
 - per-title rows: configs/<title>/native.txt lines `ADDR row` (where the title expects a row; a row the scan does not
   place there is reported as MISSING, so a profile notices when its code is not the expected one).
 
@@ -292,6 +298,35 @@ ROWS += [
 """, note="a planar cubic B-spline point: four basis values (Cox - de Boor, written out) times four control points"),
 ]
 
+# kirbyyarnfull: the same engine's adaptive subdivision of a strand between two points (runtime/swhd/wii_nativelib.h
+# "batch yarn2"): a recursion that halves the parameter span until the chord is short (or ten levels deep), puts each
+# end point into a staging array, and evaluates every new mid point with one of three evaluators: the spline point
+# above (word 110: bspline2_eval, so its constants come along and the body calls that row's body directly) or two
+# others (words 104, 116: called as the game's code calls them, `callee`). Its own two recursive calls (128, 137) are
+# a callee too: the body lays the frames itself, and hands a subtree past its host depth to the function (the row).
+# Params: the 0.0 (two loads) and the 0.5 in small data, the staging array and the skip table (lis + addi), the
+# function's address (the return addresses its calls leave).
+_BS = next(r for r in ROWS if r.name == "bspline2_eval").params
+_BS_KEYS = ("z0", "o0", "z1", "o1", "z2", "o2", "z3", "o3", "um", "ua", "ub", "uo", "uz")
+ROWS += [
+    # -- batch yarn2
+    Row("yarn_subdiv", 155, 0xD36E4BBB, batch="yarn2", calls={110: "bspline2_eval"},
+        params={"k_zero": ("sda", 68, 96), "k_half": ("sda", 72), "stage": ("abs", 40, 42), "table": ("abs", 59, 62),
+                "self": ("self",), "ev_a": ("callee", 104), "ev_s": ("callee", 110), "ev_b": ("callee", 116),
+                "again": ("callee", 128, 137), "bs_on": ("enabled", "bspline2_eval"),
+                **{"bs_" + k: ("in", 110, _BS[k]) for k in _BS_KEYS}},
+        body="""\
+    static const int32_t bs[13] = {%(bs_z0)s, %(bs_o0)s, %(bs_z1)s, %(bs_o1)s, %(bs_z2)s, %(bs_o2)s, %(bs_z3)s, %(bs_o3)s,
+                                   %(bs_um)s, %(bs_ua)s, %(bs_ub)s, %(bs_uo)s, %(bs_uz)s};
+    static const NlSdK k = {%(k_zero)s, %(k_half)s, %(self)s, %(stage)s, %(table)s, %(bs_on)s ? %(bs_id)s : -1, bs,
+                            %(ev_a)s, %(ev_s)s, %(ev_b)s, %(again)s};
+    if (__builtin_expect(wii_nl_sd_check, 0)) { nl_yarn_subdiv_checked(c, &k, %(game)s); return; }
+    if (__builtin_expect(!nl_yarn_subdiv(c, &k), 0)) {
+        NL_FALLBACK(%(id)s); %(game)s(c); return;
+    }
+""", note="a strand's adaptive subdivision: chord test, staging array, mid points by the spline row, recursion in host code"),
+]
+
 # Functions the bodies above stand in for without being rows: only shapes. `exact`: CRC of the raw words, for the ones
 # too short for a shape.
 
@@ -486,6 +521,13 @@ def _param(row, p, words, addr, words_at):
     if p[0] == "in":
         sub, at, w = _callee(row, words, addr, words_at, p[1])
         return _param(sub, p[2], w, at, words_at)
+    if p[0] == "callee":
+        for i in p[1:]:
+            if words[i] >> 26 != BRANCH or words[i] & 3 != 1:
+                raise NoParam("callee: word %d is no bl" % i)
+        return "f_%08X" % _one([_branch_target(addr + 4 * i, words[i]) for i in p[1:]], "callee")
+    if p[0] == "enabled":
+        return "1" if ENABLED and p[1] in ENABLED else "0"
     raise ValueError("%s: unknown param kind %r" % (row.name, p[0]))
 
 
@@ -553,9 +595,14 @@ def whole_words(row, words_at, addr):
     return None
 
 
+def callee_words(row):
+    """the words of the row's `callee` params: calls the body makes as the game's code does"""
+    return {i for p in row.params.values() if p[0] == "callee" for i in p[1:]}
+
+
 def unnamed_calls(row, words):
     return [i for i, w in enumerate(words) if w >> 26 == BRANCH and w & 1 and i not in row.calls
-            and i not in getattr(row, "cold", ())]
+            and i not in getattr(row, "cold", ()) and i not in callee_words(row)]
 
 
 def saves_registers(words_at, addr):
@@ -678,7 +725,7 @@ def body_text(row, addr, head, game_text, words, words_at=None):
     game_name = "s_%08X_game" % addr
     game = "static __attribute__((noinline, cold)) " + game_text.replace(head, "void %s(Cpu* __restrict c) {\n" % game_name, 1)
     rid = ROW_ID[row.name]
-    values = dict(param_values(row, words, addr, words_at), game=game_name, id=rid)
+    values = dict(param_values(row, words, addr, words_at), game=game_name, id=rid, bs_id=ROW_ID["bspline2_eval"])
     off = "%s(c); return;" % game_name
     if row.over and ENABLED and row.over in ENABLED:  # off: the row it stands over (its own state, count, guard, body)
         base = BY_NAME[row.over]

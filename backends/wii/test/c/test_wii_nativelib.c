@@ -21,6 +21,11 @@ static unsigned long nw_fused_hits, nw_window_hits;
 static unsigned long bs_hits;
 #define NL_BSPLINE_HIT() (bs_hits++)
 void wii_nl_bs_counts(unsigned long long out[8]);
+// batch yarn2: the outermost calls yarn_subdiv's body took, the subtrees it handed to the function past its host frames
+static unsigned long sd_hits, sd_again_n;
+#define NL_SUBDIV_HIT() (sd_hits++)
+#define NL_SUBDIV_AGAIN() (sd_again_n++)
+void wii_nl_sd_counts(unsigned long long out[8]);
 #include "swhd/swhd_glue.h"
 #include "swhd/wii_nativelib.h"
 #include "wii_nativelib_rows.h"
@@ -1290,6 +1295,340 @@ static void test_spline(void) {
 #endif
 }
 
+// ---- batch yarn2 (kirbyyarnfull): yarn_subdiv against the game's code written out plainly (sd_game: the
+// translation's way, every value in a local mirroring its register, the register file written at each call and read
+// after it, the frame stored and read back), with made-up evaluators that save callee-saved registers on their own
+// frames (so a wrong r27-r31 / f28-f31 shows in memory), write the mid point and log what they were called with.
+#define SD_MEM 0x80600000u
+#define SD_SIZE 0x30000u
+#define SD_STACK (SD_MEM + 0x20000u)
+#define SD_R2 (SD_MEM + 0x28000u)
+#define SD_Z (-0x7FCC)
+#define SD_H (-0x7FA4)
+#define SD_SELF 0x80016898u
+#define SD_STAGE (SD_MEM + 0x24000u)
+#define SD_TABLE (SD_MEM + 0x24100u)
+#define SD_OBJ (SD_MEM + 0x100u)
+#define SD_PTS (SD_MEM + 0x1000u)
+#define SD_AB (SD_MEM + 0x6000u)
+#define SD_WTS (SD_MEM + 0x8000u)
+static unsigned long sd_again;  /* calls of the function from the body (the row's wrapper here) */
+typedef struct { uint32_t lr, r1, r3, r4, r5, r6, r27[5]; double f1, f2, f28[4][2]; char which; } SdLog;
+static SdLog sd_log[2][4096];
+static int sd_n[2], sd_side;
+static void sd_note(Cpu* c, char which) {
+  if (sd_n[sd_side] >= 4096) return;
+  SdLog* l = &sd_log[sd_side][sd_n[sd_side]++];
+  memset(l, 0, sizeof *l);
+  l->lr = c->lr; l->r1 = c->r[1]; l->r3 = c->r[3]; l->r4 = c->r[4]; l->r5 = c->r[5]; l->r6 = c->r[6]; l->which = which;
+  for (int i = 0; i < 5; i++) l->r27[i] = c->r[27 + i];
+  l->f1 = c->f[1]; l->f2 = c->f[2];
+  for (int i = 0; i < 4; i++) { l->f28[i][0] = c->f[28 + i]; l->f28[i][1] = c->p[28 + i]; }
+}
+// an evaluator: a frame of 0x30 below r1 (back chain, the return address in the caller's frame, r30 / r31 and f31's
+// pair saved), out = (mid * 3 + obj's word 0x40, the weights word or -1), r3 / r4 / f1 / f2 / r0 / r5 / f0 / f31's
+// second half changed as a callee may (f31 restored from its pair: flushed)
+static void sd_eval(Cpu* __restrict c, char which) {
+  sd_note(c, which);
+  const uint32_t sp = c->r[1] - 0x30u, out = c->r[6];
+  w32(sp, c->r[1]); w32(c->r[1] + 4, c->lr);
+  w32(sp + 0x10, c->r[30]); w32(sp + 0x14, c->r[31]);
+  w32(sp + 0x18, double_to_single_flushed(c->f[31])); w32(sp + 0x1C, double_to_single_flushed(c->p[31]));
+  const double x = (double)(float)(c->f[1] * 3.0 + (double)bitsf(r32(c->r[3] + 0x40)));
+  w32(out, fbits((float)x)); w32(out + 4, c->r[5] ? r32(c->r[5]) : 0xBF800000u);
+  c->r[0] = 0x1234; c->r[3] = out; c->r[4] = sp; c->r[5] = 0x5555; c->f[0] = -2.0; c->f[1] = x; c->p[1] = 7.0; c->f[2] = x;
+  c->p[31] = single_to_double(r32(sp + 0x1C));
+}
+static void sd_ev_a(Cpu* __restrict c) { sd_eval(c, 'a'); }
+static void sd_ev_s(Cpu* __restrict c) { sd_eval(c, 's'); }
+static void sd_ev_b(Cpu* __restrict c) { sd_eval(c, 'b'); }
+static void sd_game_fn(Cpu* __restrict c);
+static NlSdK sd_k = {SD_Z, SD_H, SD_SELF, SD_STAGE, SD_TABLE, -1, 0, sd_ev_a, sd_ev_s, sd_ev_b, 0};
+// the row as the build places it: its body, or the game's code when the body hands back
+static void sd_row(Cpu* __restrict c) { if (!nl_yarn_subdiv(c, &sd_k)) sd_game_fn(c); }
+static void sd_again_row(Cpu* __restrict c) { sd_again++; sd_row(c); }
+static double sd_ld(uint32_t a) { return ppc_lfs_value(r32(a)); }
+static void sd_std(uint32_t a, double d) { uint64_t v = f64_as_u64(d); w32(a, (uint32_t)(v >> 32)); w32(a + 4, (uint32_t)v); }
+static double sd_ldd(uint32_t a) { return u64_as_f64((uint64_t)r32(a) << 32 | r32(a + 4)); }
+static void (*sd_self)(Cpu* __restrict) = sd_game_fn;  // the recursion's callee in the game's code (the row, in a build)
+// the game's code, as the translation has it: locals for the registers it uses, loaded on entry, written back at a
+// call (the evaluators': r0, r3-r7, r11, r27-r31, f0-f2, f4-f6, f28-f31; the recursion's: r0, r3-r7, f1-f3,
+// f28-f31), read again after one (r0, r3, r4, r6, r11, f0-f6; callee-saved ones trusted), and at the return r3, r4,
+// r27-r31, f28-f31 from the frame
+static void sd_game_fn(Cpu* __restrict c) {
+  uint32_t r0 = c->r[0], r3 = c->r[3], r4 = c->r[4], r5 = c->r[5], r6 = c->r[6], r7 = c->r[7], r11 = c->r[11];
+  uint32_t r27 = c->r[27], r28 = c->r[28], r29 = c->r[29], r30 = c->r[30], r31 = c->r[31];
+  double f0 = c->f[0], f1 = c->f[1], f1b = c->p[1], f2 = c->f[2], f2b = c->p[2], f3 = c->f[3], f4 = c->f[4], f5 = c->f[5], f6 = c->f[6];
+  double f28 = c->f[28], f28b = c->p[28], f29 = c->f[29], f29b = c->p[29], f30 = c->f[30], f30b = c->p[30], f31 = c->f[31], f31b = c->p[31];
+  const uint32_t r2 = c->r[2];
+  uint32_t sp = c->r[1] - 0x70u;
+  w32(sp, c->r[1]); c->r[1] = sp;
+  r0 = c->lr; w32(sp + 0x74, r0); r11 = sp + 0x30;
+  sd_std(sp + 0x60, f31); w32(sp + 0x68, double_to_single_flushed(f31)); w32(sp + 0x6C, double_to_single_flushed(f31b));
+  sd_std(sp + 0x50, f30); w32(sp + 0x58, double_to_single_flushed(f30)); w32(sp + 0x5C, double_to_single_flushed(f30b));
+  sd_std(sp + 0x40, f29); w32(sp + 0x48, double_to_single_flushed(f29)); w32(sp + 0x4C, double_to_single_flushed(f29b));
+  sd_std(sp + 0x30, f28); w32(sp + 0x38, double_to_single_flushed(f28)); w32(sp + 0x3C, double_to_single_flushed(f28b));
+  w32(r11 - 0x14, r27); w32(r11 - 0x10, r28); w32(r11 - 0x0C, r29); w32(r11 - 0x08, r30); w32(r11 - 0x04, r31);
+  f28 = f1; r27 = r3; f29 = f2; r28 = r4; f30 = f3; r29 = r5; r30 = r6; r31 = r7;
+#define SD_WB_EVAL() do { c->r[0] = r0; c->r[3] = r3; c->r[4] = r4; c->r[5] = r5; c->r[6] = r6; c->r[7] = r7; c->r[11] = r11; \
+    c->r[27] = r27; c->r[28] = r28; c->r[29] = r29; c->r[30] = r30; c->r[31] = r31; c->f[0] = f0; c->p[0] = f0; c->f[1] = f1; c->p[1] = f1b; \
+    c->f[2] = f2; c->p[2] = f2b; c->f[4] = f4; c->p[4] = f4; c->f[5] = f5; c->p[5] = f5; c->f[6] = f6; c->p[6] = f6; \
+    c->f[28] = f28; c->p[28] = f28b; c->f[29] = f29; c->p[29] = f29b; c->f[30] = f30; c->p[30] = f30b; c->f[31] = f31; c->p[31] = f31b; } while (0)
+#define SD_RELOAD() do { r0 = c->r[0]; r3 = c->r[3]; r4 = c->r[4]; r6 = c->r[6]; r11 = c->r[11]; f0 = c->f[0]; f1 = c->f[1]; f1b = c->p[1]; \
+    f2 = c->f[2]; f2b = c->p[2]; f3 = c->f[3]; f4 = c->f[4]; f5 = c->f[5]; f6 = c->f[6]; } while (0)
+#define SD_WB_SELF() do { c->r[0] = r0; c->r[3] = r3; c->r[4] = r4; c->r[5] = r5; c->r[6] = r6; c->r[7] = r7; c->f[1] = f1; c->p[1] = f1b; \
+    c->f[2] = f2; c->p[2] = f2b; c->f[3] = f3; c->f[28] = f28; c->p[28] = f28b; c->f[29] = f29; c->p[29] = f29b; c->f[30] = f30; c->p[30] = f30b; \
+    c->f[31] = f31; c->p[31] = f31b; c->r[27] = r27; c->r[28] = r28; c->r[29] = r29; c->r[30] = r30; c->r[31] = r31; } while (0)
+  if (f1 == f2) goto out;
+  f4 = sd_ld(r4 + 4); f0 = sd_ld(r5 + 4); f6 = sd_ld(r4);
+  f4 = to_single(f4 - f0);
+  f5 = sd_ld(r5); f0 = sd_ld(r3 + 0xDC);
+  f5 = to_single(f6 - f5);
+  w32(sp + 0x0C, fbits((float)f4)); f4 = to_single(f4 * f4); w32(sp + 0x08, fbits((float)f5)); f4 = to_single(f5 * f5 + f4);
+  if (!(f4 < f0 || f4 == f0)) {
+    r4 = r32(r3 + 0xE0);
+    if ((int32_t)r4 < 10) goto split;
+  }
+  {
+    r4 = SD_STAGE; r0 = r7 << 2;
+    const uint32_t wx = r32(r5); f0 = ppc_lfs_value(wx);
+    r6 = r4 + r0; r0 = r32(r4 + r0); r4 = r32(r6 + 12); r0 <<= 3;
+    r4 = r4 + r0; w32(r4, wx);
+    const uint32_t wy = r32(r5 + 4); f0 = ppc_lfs_value(wy); w32(r4 + 4, wy);
+    r4 = r32(r6); r0 = r4 + 1; w32(r6, r0);
+    r4 = rd8s(r3 + 0x10); r0 = r32(r3 + 0xE0);
+    if ((int32_t)r0 < (int32_t)r4) {
+      r0 = (r4 - r0) << 2; r5 = r32(r3 + 0xE4); r0 = r32(SD_TABLE + r0); r4 = r0 + r5; r0 = r4 - 1; w32(r3 + 0xE4, r0);
+    }
+    goto out;
+  }
+split: {
+    const uint32_t wz = r32(r2 + (uint32_t)SD_Z); f0 = ppc_lfs_value(wz);
+    f2 = to_single(f1 + f2); f2b = f2;
+    w32(sp + 0x10, wz);
+    r5 = 0;
+    f1 = sd_ld(r2 + (uint32_t)SD_H); f1b = f1;
+    w32(sp + 0x14, wz);
+    f31 = to_single(f1 * f2); f31b = f31;
+    r0 = rd8s(r3 + 0x10);
+    if ((int32_t)r4 < (int32_t)r0) {
+      r7 = r32(r3 + 0x0C); r5 = r32(r3 + 0xE4);
+      if (r7) { r4 = rd8s(r3 + 0x11); r0 = r6 - 3; r0 = r4 * r0; r0 = r5 + r0; r5 = r7 + (r0 << 2); } else r5 = 0;
+      r4 = r32(r3 + 0xE4); r0 = r4 + 1; w32(r3 + 0xE4, r0);
+    }
+    r0 = ((uint32_t)rd8s(r3 + 0x14) << 8 | rd8s(r3 + 0x15)) & 2;
+    if (r0) {
+      f0 = sd_ld(r2 + (uint32_t)SD_Z);
+      if (f0 == f3) { f1 = f31; r3 = r27; r4 = r30; r6 = sp + 0x10; c->lr = SD_SELF + 0x1BC; SD_WB_EVAL(); sd_k.ev_s(c); }
+      else { f1 = f31; r3 = r27; f2 = f30; r4 = r30; r6 = sp + 0x10; c->lr = SD_SELF + 0x1A4; SD_WB_EVAL(); sd_k.ev_a(c); }
+    } else { f1 = f31; r3 = r27; r4 = r30; r6 = sp + 0x10; c->lr = SD_SELF + 0x1D4; SD_WB_EVAL(); sd_k.ev_b(c); }
+    SD_RELOAD();
+    r4 = r32(r27 + 0xE0); f1 = f28; f2 = f31; r3 = r27; r0 = r4 + 1; f3 = f30; w32(r27 + 0xE0, r0);
+    r4 = r28; r6 = r30; r7 = r31; r5 = sp + 0x10;
+    c->lr = SD_SELF + 0x204; SD_WB_SELF(); sd_self(c); SD_RELOAD(); r5 = c->r[5]; r7 = c->r[7];
+    f1 = f31; r3 = r27; f2 = f29; r5 = r29; f3 = f30; r6 = r30; r7 = r31; r4 = sp + 0x10;
+    c->lr = SD_SELF + 0x228; SD_WB_SELF(); sd_self(c); SD_RELOAD();
+    r3 = r32(r27 + 0xE0); r0 = r3 - 1; w32(r27 + 0xE0, r0);
+  }
+out:
+  c->f[31] = sd_ldd(sp + 0x60); c->p[31] = sd_ld(sp + 0x6C);
+  c->f[30] = sd_ldd(sp + 0x50); c->p[30] = sd_ld(sp + 0x5C);
+  c->f[29] = sd_ldd(sp + 0x40); c->p[29] = sd_ld(sp + 0x4C);
+  c->f[28] = sd_ldd(sp + 0x30); c->p[28] = sd_ld(sp + 0x3C);
+  for (int i = 0; i < 5; i++) c->r[27 + i] = r32(sp + 0x1C + 4 * (uint32_t)i);
+  c->lr = r32(sp + 0x74); c->r[1] = sp + 0x70; c->r[3] = r3; c->r[4] = r4;
+#undef SD_WB_EVAL
+#undef SD_RELOAD
+#undef SD_WB_SELF
+}
+// a setup: obj with its fields, the two points, t's, the staging slot, the table
+static void sd_make(Cpu* c, int tol_kind, int32_t depth) {
+  memset(ppc_ptr(SD_MEM), 0, SD_SIZE);
+  memset(c, 0, sizeof *c);
+  for (int i = 0; i < 32; i++) { c->r[i] = nw_rnd(); c->f[i] = single_to_double(nw_word(0)); c->p[i] = single_to_double(nw_word(0)); }
+  c->lr = nw_rnd(); c->spr[912] = 0; c->preempt = 0;
+  if (nw_rnd() % 3 == 0) { c->f[28 + nw_rnd() % 4] = single_to_double(nw_rnd() & 0x807FFFFFu); c->p[28 + nw_rnd() % 4] = single_to_double(nw_rnd() & 0x807FFFFFu); }  // denormal (the pairs are flushed)
+  c->r[1] = SD_STACK; c->r[2] = SD_R2; c->r[3] = SD_OBJ; c->r[4] = SD_AB; c->r[5] = SD_AB + 8; c->r[6] = 3 + nw_rnd() % 6; c->r[7] = nw_rnd() % 3;
+  c->f[1] = (double)(float)((double)(nw_rnd() % 1000) / 64.0); c->f[2] = (double)(float)(c->f[1] + 1.0 + (double)(nw_rnd() % 100) / 32.0);
+  c->f[3] = nw_rnd() % 5 ? 0.0 : 0.5;
+  for (int i = 0; i < 4; i++) w32(SD_AB + 4 * (uint32_t)i, fbits((float)((int)(nw_rnd() % 4001) - 2000) / 16.0f));
+  if (nw_rnd() % 8 == 0) { w32(SD_AB + 8, r32(SD_AB)); w32(SD_AB + 12, r32(SD_AB + 4)); }  // a chord of 0 (<= a tolerance of 0)
+  static const float tols[] = {0.0f, 1e-6f, 4.0f, 100.0f, 1e30f};
+  w32(SD_OBJ + 0xDC, tol_kind < 5 ? fbits(tols[tol_kind]) : 0x7FC00000u);
+  w32(SD_OBJ + 0xE0, (uint32_t)depth); w32(SD_OBJ + 0xE4, nw_rnd() % 64);
+  w32(SD_OBJ + 0x40, fbits((float)(nw_rnd() % 100) / 8.0f));
+  wr8s(SD_OBJ + 0x10, (uint8_t)(nw_rnd() % 13)); wr8s(SD_OBJ + 0x11, (uint8_t)(nw_rnd() % 4));
+  wr8s(SD_OBJ + 0x15, nw_rnd() % 6 ? 2 : 0);
+  w32(SD_OBJ + 0x0C, nw_rnd() % 3 ? SD_WTS : 0);
+  for (uint32_t i = 0; i < 0x1000; i++) w32(SD_WTS + 4 * i, nw_rnd());
+  w32(SD_R2 + (uint32_t)SD_Z, 0); w32(SD_R2 + (uint32_t)SD_H, 0x3F000000u);
+  w32(SD_STAGE + 4 * c->r[7], nw_rnd() % 50); w32(SD_STAGE + 4 * c->r[7] + 12, SD_PTS);
+  for (uint32_t i = 0; i < 32; i++) w32(SD_TABLE + 4 * i, (1u << (i < 12 ? i : 12)) - 1u);
+}
+typedef struct { uint32_t r[23], lr; double f[18], p[18]; } SdLive;
+static void sd_live(const Cpu* c, SdLive* s) {
+  memset(s, 0, sizeof *s);
+  for (int i = 0; i < 4; i++) s->r[i] = c->r[1 + i];
+  for (int i = 0; i < 19; i++) s->r[4 + i] = c->r[13 + i];
+  s->lr = c->lr;
+  for (int i = 0; i < 18; i++) { s->f[i] = c->f[14 + i]; s->p[i] = c->p[14 + i]; }
+}
+static uint8_t sd_before[SD_SIZE + 0x101000u], sd_want[SD_SIZE + 0x101000u];
+static uint32_t sd_size = SD_SIZE;  /* the bytes compared from SD_MEM */
+// the body against the game's code on c's setup: memory, live registers, the evaluators' calls; 1 when the body took it
+static int sd_same(Cpu* c, const char* what, int round) {
+  Cpu g = *c, h = *c;
+  memcpy(sd_before, ppc_ptr(SD_MEM), sd_size);
+  sd_side = 0; sd_n[0] = 0; sd_self = sd_game_fn;
+  sd_game_fn(&g);
+  memcpy(sd_want, ppc_ptr(SD_MEM), sd_size);
+  memcpy(ppc_ptr(SD_MEM), sd_before, sd_size);
+  sd_side = 1; sd_n[1] = 0;
+  const unsigned long hits = sd_hits, again = sd_again;
+  const int took = nl_yarn_subdiv(&h, &sd_k);
+  CHECK(sd_hits - (sd_again - again) == hits + (unsigned long)took, "%s (round %d): the body's count", what, round);  // (the function past the host frames: the row again)
+  if (!took) {
+    CHECK(!memcmp(ppc_ptr(SD_MEM), sd_before, sd_size) && !memcmp(&h, c, sizeof h), "%s (round %d): a call handed back has changed nothing", what, round);
+    return 0;
+  }
+  if (memcmp(ppc_ptr(SD_MEM), sd_want, sd_size)) {
+    uint32_t i = 0; while (((uint8_t*)ppc_ptr(SD_MEM))[i] == sd_want[i]) i++;
+    CHECK(0, "%s (round %d): memory differs at %08X: game %02X body %02X", what, round, SD_MEM + i, sd_want[i], ((uint8_t*)ppc_ptr(SD_MEM))[i]);
+  }
+  SdLive a, b; sd_live(&g, &a); sd_live(&h, &b);
+  CHECK(!memcmp(&a, &b, sizeof a), "%s (round %d): the live registers", what, round);
+  CHECK(sd_n[0] == sd_n[1] && !memcmp(sd_log[0], sd_log[1], sizeof sd_log[0][0] * (size_t)sd_n[0]),
+        "%s (round %d): the evaluators' calls (%d against %d)", what, round, sd_n[0], sd_n[1]);
+  return 1;
+}
+static int sd_refused(Cpu* c) {
+  Cpu h = *c;
+  memcpy(sd_before, ppc_ptr(SD_MEM), sd_size);
+  const unsigned long hits = sd_hits;
+  const int took = nl_yarn_subdiv(&h, &sd_k);
+  return !took && sd_hits == hits && !memcmp(ppc_ptr(SD_MEM), sd_before, sd_size) && !memcmp(&h, c, sizeof h);
+}
+static int sd_break;
+static void sd_game_broken(Cpu* __restrict c) {  // the game's code, one thing off
+  const uint32_t sp = c->r[1];
+  sd_game_fn(c);
+  if (sd_break == 0) w32(SD_STAGE + 4 * 0, r32(SD_STAGE) ^ 1);    // the staging count (slot 0 is always in the region? see below)
+  if (sd_break == 1) w32(sp - 0x70 + 0x08, r32(sp - 0x70 + 0x08) ^ 1);  // the dead frame's dx
+  if (sd_break == 2) c->r[31] ^= 4;  // (the last live register: a check that stops short misses it)
+  if (sd_break == 3) c->p[30] = -c->p[30];
+  if (sd_break == 4) { swhd_polls++; w32(sp - 0x200, 7); }        // a poll answered inside: not compared
+}
+static void test_subdiv(void) {
+#if NL_SUBDIV
+  Cpu c;
+  int took = 0, splits = 0, rounds = 3000;
+  for (int i = 0; i < rounds; i++) {
+    sd_make(&c, i % 6, (int32_t)(nw_rnd() % 12));
+    sd_k.again = sd_again_row;
+    if (i % 11 == 3) c.f[2] = c.f[1];                     // tA == tB
+    const int t = sd_same(&c, "random strand", i);
+    took += t; splits += sd_n[0] > 0;
+    if (failures) { printf("  (round %d)\n", i); break; }
+  }
+  CHECK(took == rounds, "every ordinary strand is taken: %d of %d", took, rounds);
+  CHECK(splits > rounds / 3, "most strands split (evaluators called): %d", splits);
+  // deeper than the body's host frames (17 levels: the depth word from -7, tolerance 0): the subtrees past 16 frames
+  // go to the function (here the row again, as in a build), the point buffer past the usual region
+  sd_again = 0;
+  for (int i = 0; i < 3; i++) {
+    sd_make(&c, 0, -7); wr8s(SD_OBJ + 0x15, (uint8_t)(i == 2 ? 0 : 2)); c.f[3] = i == 1 ? 0.5 : 0.0;
+    w32(SD_STAGE + 4 * c.r[7] + 12, SD_MEM + SD_SIZE); sd_size = SD_SIZE + 0x101000u;
+    CHECK(sd_same(&c, "a deep strand", i) == 1, "a 17-level strand is taken (%d)", i);
+    sd_size = SD_SIZE;
+  }
+  CHECK(sd_again > 1000, "past 16 host frames the function is called: %lu times", sd_again);
+  // the evaluators' registers: the spline point (w 0.0, bit set), the two others
+  for (int which = 0; which < 3; which++) {
+    sd_make(&c, 0, 8);
+    w32(SD_AB + 8, fbits(bitsf(r32(SD_AB)) + 1.0f));  // a chord over the tolerance: a split
+    wr8s(SD_OBJ + 0x15, which == 2 ? 0 : 2); c.f[3] = which == 1 ? 0.25 : 0.0;
+    CHECK(sd_same(&c, "an evaluator", which) == 1 && sd_n[1] == 3 && sd_log[1][0].which == "sab"[which], "evaluator %c called (%d calls)", "sab"[which], sd_n[1]);
+    CHECK(sd_log[1][0].lr == SD_SELF + (which == 0 ? 0x1BCu : which == 1 ? 0x1A4u : 0x1D4u) && sd_log[1][0].r1 == SD_STACK - 0x70 &&
+          sd_log[1][0].r6 == SD_STACK - 0x70 + 0x10 && sd_log[1][0].r3 == SD_OBJ, "evaluator %c: lr, r1, r3, out", "sab"[which]);
+    CHECK(sd_log[1][0].f2 == (which == 1 ? 0.25 : (double)(float)(c.f[1] + c.f[2])), "evaluator %c: f2", "sab"[which]);
+  }
+  // emit: the staging slot's point and count, the weights cache's slots skipped
+  sd_make(&c, 4, 3); c.r[7] = 1; w32(SD_STAGE + 4, 5); w32(SD_STAGE + 16, SD_PTS); wr8s(SD_OBJ + 0x10, 7); w32(SD_OBJ + 0xE4, 10);
+  CHECK(sd_same(&c, "a leaf", 0) == 1 && r32(SD_STAGE + 4) == 6 && r32(SD_PTS + 40) == r32(SD_AB + 8) && r32(SD_PTS + 44) == r32(SD_AB + 12) &&
+        r32(SD_OBJ + 0xE4) == 10 + 15 - 1 && sd_n[1] == 0, "a leaf puts B at the count, the count + 1, the cache + table[7 - 3] - 1");
+  // the guards: each hands the call back with nothing changed
+  sd_make(&c, 0, 0); c.spr[912] = 0x00040004u;
+  CHECK(sd_refused(&c), "a quantised GQR0 hands back");
+  sd_make(&c, 0, 0); c.f[1] = u64_as_f64(0x7FF8000000000001ull);
+  CHECK(sd_refused(&c), "a NaN tA hands back");
+  sd_make(&c, 0, 0); c.f[2] = 0x1p127;
+  CHECK(sd_refused(&c), "a huge tB hands back");
+  sd_make(&c, 0, 0); c.f[2] = -0x1p126;
+  CHECK(sd_same(&c, "the largest t", 0) == 1, "t = -2^126 is taken");
+  sd_make(&c, 0, 0); w32(SD_R2 + (uint32_t)SD_H, fbits(0.25f));
+  CHECK(sd_refused(&c), "a 0.5 that is not 0.5 hands back");
+  sd_make(&c, 0, 0); c.r[1] = 0xCC008000u + 0x300;
+  CHECK(sd_refused(&c), "a hardware stack hands back");
+  sd_make(&c, 0, 0); c.r[1] = 0x80000000u + 0x500;
+  CHECK(sd_refused(&c), "a stack whose reach leaves the memory hands back");
+  sd_make(&c, 0, 0); c.r[3] = 0xCC000000u;
+  CHECK(sd_refused(&c), "a hardware obj hands back");
+  sd_make(&c, 0, 0); c.r[4] = 0xCD000000u;
+  CHECK(sd_refused(&c), "a hardware A hands back");
+  sd_make(&c, 0, 0); c.r[5] = 0x87FFFFFCu;
+  CHECK(sd_refused(&c), "a B across a memory's end hands back");
+  sd_make(&c, 0, 0); c.r[7] = (0xCC000000u - SD_STAGE) >> 2;
+  CHECK(sd_refused(&c), "a hardware staging slot hands back");
+  sd_make(&c, 0, 0); c.r[2] = 0xCC010000u;
+  CHECK(sd_refused(&c), "hardware constants hand back");
+  // memory over memory: obj inside the stack's frames, the point buffer over a frame: the game's order of loads and stores
+  for (int k = 0; k < 40; k++) {
+    sd_make(&c, k % 3, 7);
+    if (k & 1) { w32(SD_STAGE + 4 * c.r[7] + 12, SD_STACK - 0x70 * (uint32_t)(1 + k % 4) + 4 * (uint32_t)(k % 7)); w32(SD_STAGE + 4 * c.r[7], 0); }
+    else c.r[5] = SD_STACK - 0x70 * (uint32_t)(1 + k % 3) + 8 + 4 * (uint32_t)(k % 9);
+    CHECK(sd_same(&c, "memory over memory", k) == 1, "overlaps are taken and come out as the game's (%d)", k);
+  }
+  // WII_NATIVE_SUBDIV_CHECK=1: both ways on a call, the game's code's result kept, differences counted
+  unsigned long long n0[8], n1[8];
+  sd_k.again = sd_row;
+  wii_nl_sd_counts(n0);
+  for (int i = 0; i < 200; i++) {
+    sd_make(&c, i % 5, (int32_t)(nw_rnd() % 11));
+    Cpu g = c, h = c;
+    memcpy(sd_before, ppc_ptr(SD_MEM), SD_SIZE);
+    sd_side = 0; sd_n[0] = 0; sd_self = sd_game_fn;
+    sd_game_fn(&g);
+    memcpy(sd_want, ppc_ptr(SD_MEM), SD_SIZE);
+    memcpy(ppc_ptr(SD_MEM), sd_before, SD_SIZE);
+    nl_yarn_subdiv_checked(&h, &sd_k, sd_game_fn);
+    CHECK(!memcmp(ppc_ptr(SD_MEM), sd_want, SD_SIZE), "the check leaves the game's code's memory (call %d)", i);
+    CHECK(!memcmp(&g, &h, sizeof g), "the check leaves the game's code's registers (call %d)", i);
+  }
+  wii_nl_sd_counts(n1);
+  CHECK(n1[0] - n0[0] == 200 && n1[1] == n0[1] && n1[2] == n0[2], "the check: 200 calls alike (%llu alike, %llu + %llu differ, %llu back, %llu not checked)",
+        n1[0] - n0[0], n1[1] - n0[1], n1[2] - n0[2], n1[3] - n0[3], n1[4] - n0[4]);
+  for (sd_break = 0; sd_break < 5; sd_break++)
+    for (int turn = 0; turn < 2; turn++) {  // either way first
+      wii_nl_sd_counts(n0);
+      sd_make(&c, 0, 6); c.r[7] = 0; w32(SD_STAGE, 3); w32(SD_STAGE + 12, SD_PTS);
+      nl_yarn_subdiv_checked(&c, &sd_k, sd_game_broken);
+      wii_nl_sd_counts(n1);
+      const int want = sd_break < 2 ? 2 : sd_break < 4 ? 1 : 4;
+      CHECK(n1[want] == n0[want] + 1 && n1[0] == n0[0], "a game's code that differs (%d) is counted as %d", sd_break, want);
+    }
+  wii_nl_sd_counts(n0);
+  sd_make(&c, 0, 0); c.preempt = 1;
+  nl_yarn_subdiv_checked(&c, &sd_k, sd_game_fn);
+  sd_make(&c, 0, 0); c.spr[912] = 0x00040004u;
+  nl_yarn_subdiv_checked(&c, &sd_k, sd_game_fn);
+  wii_nl_sd_counts(n1);
+  CHECK(n1[4] == n0[4] + 1 && n1[3] == n0[3] + 1, "an interrupt waiting: not checked; a body handing back: counted as handed back");
+#else
+  Cpu c; memset(&c, 0, sizeof c);
+  CHECK(nl_yarn_subdiv(&c, &sd_k) == 0, "no body on this host: the game's code");
+#endif
+}
+
 int main(void) {
   if (mmap(GUEST_BASE, 0x40000000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) != GUEST_BASE) return 3;
   test_words();
@@ -1309,6 +1648,7 @@ int main(void) {
   test_sdk();
   test_nw4r();
   test_spline();
+  test_subdiv();
   printf(failures ? "%d failures\n" : "all passed\n", failures);
   return failures != 0;
 }

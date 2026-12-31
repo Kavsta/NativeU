@@ -56,6 +56,7 @@ static const char *const wii_nl_rows[] = {
     "ps_mtx_concat_v",
     "gx_set_dirty_state_v",
     "bspline2_eval",
+    "yarn_subdiv",
 };
 #define WII_NL_NUM_ROWS ((int)(sizeof wii_nl_rows / sizeof wii_nl_rows[0]))
 
@@ -71,6 +72,7 @@ static const struct { const char *name; int first, count; } wii_nl_batches[] = {
     {"sdk1", 39, 6},
     {"sdk2", 45, 2},
     {"spline1", 49, 1},
+    {"yarn2", 50, 1},
 };
 #define WII_NL_NUM_BATCHES ((int)(sizeof wii_nl_batches / sizeof wii_nl_batches[0]))
 

@@ -51,6 +51,17 @@ builds' flags (-O2 -ffp-contract=off ...), and runs both from the same random st
   Yoshi-model GEN_DIR is fine; one made with a hot list (si_X inline twins) is not read by this tool: there the
   check word WII_NATIVE_BSPLINE_CHECK=1 compares in the running game.
 
+- yarn_subdiv (batch yarn2, kind 31: the same engine's subdivision of a strand, a recursion that calls the spline
+  point and two other evaluators, all translated): a curve header as bspline2_eval's plus the subdivision's fields
+  (tolerance: zero, tiny, a chord's, huge or NaN; the depth word from below zero (past the body's host frames: the
+  row is called again) to past 10; the weights cache: none, or filled words; the flag that picks the evaluator, the
+  third float w: 0.0 or not), the two points (finite, any float), tA / tB in the span, equal, a double that is no
+  float, NaN or huge (handed back), the 0.5 other than 0.5 (handed back), GQR0 quantised (handed back), the
+  staging slot's count and point buffer, the skip table; the spline row's word on or off (its body called directly
+  or the translation of 80013E7C). Memory: all of it, the dead frames of the recursion and of the evaluators too,
+  and the staging array's and the skip table's pages. Registers: as the gx rows' (void: r3 and r4 are compared, f1
+  and f2 not).
+
 Compared per call: the whole register file (Cpu: r, f, p, CR bits, lr, ctr, XER bits, SPRs ...) bit for bit, and guest
 memory (the test's arena, 2 MiB from 0x80000000) except the callee's dead frame below r1. Then the run-time words: with the row's
 state off the build calls the game's copy. --mutants: small changes to the bodies (runtime/swhd/wii_nativelib.h) must each
@@ -218,6 +229,9 @@ void wii_nl_fallback(int row) { falls[row]++; }
 volatile unsigned char wii_nl_bs_check;  /* (the check word: off here; test_wii_nativelib.c has it) */
 void wii_nl_bs_note(int what, uint64_t g, uint64_t r, uint32_t span, double t) { (void)what; (void)g; (void)r; (void)span; (void)t; }
 void wii_nl_bs_detail(int where, uint32_t g, uint32_t b, uint32_t w) { (void)where; (void)g; (void)b; (void)w; }
+volatile unsigned char wii_nl_sd_check;  /* (the subdivision's check word: off here) */
+void wii_nl_sd_note(int what, uint64_t g, uint64_t r) { (void)what; (void)g; (void)r; }
+void wii_nl_sd_detail(int where, uint32_t g, uint32_t b) { (void)where; (void)g; (void)b; }
 unsigned long swhd_polls;
 
 #define ARENA 0x80000000u  /* from 0: a state read from the hardware (zeros) writes near address 0 */
@@ -738,6 +752,65 @@ static void prep_bench(Cpu* c, const char* row) {  /* WII_NL_BENCH_N bytes (24),
     for (uint32_t i = 0; i < n; i++) { wr8s(a + i, 'a' + i % 26); wr8s(b + i, 'a' + i % 26); }
     wr8s(a + n, 0); wr8s(b + n, 0);
 }
+/* kind 31 (kirbyyarnfull), yarn_subdiv: obj = a curve header (rows, knots as prep_spline's) with the subdivision's
+ * fields, two points, t's in the span; the staging slot and the skip table at the row's own addresses (their pages
+ * opened in main). Not here: an unfilled weights word (the game's packer reads tables this arena does not have). */
+static char sd_said[200];  /* the round's inputs, said with a failure */
+static void prep_subdiv(Cpu* c, size_t t) {
+    memset(ppc_ptr(ARENA), 0, ASIZE);
+    const int bench = apart;
+    const int* d = T[t].sd;  /* k_zero, k_half, z0, o0, um, ua, ub (r2 displacements) */
+    const uint32_t n = 4 + (bench ? 12 : (uint32_t)rnd() % 13), span = bench ? 7 : 3 + (uint32_t)rnd() % (n - 3);
+    const uint32_t obj = ST, knots = LINES + 0x100, rows = BUFS + 0x100, pts = BUFS + 0x2000, ab = BUFS + 0x5000, wts = BUFS + 0x6000;
+    w32(obj + 4, rows); w32(obj + 8, knots);
+    float k = (float)((int)(rnd() % 2001) - 1000) / 16.0f;
+    for (uint32_t i = 0; i < n + 4; i++) { w32(knots + 4 * i, fbits(k)); k += bench ? 1.0f : (float)(rnd() % 1000 + 1) / 64.0f; }
+    for (uint32_t i = 0; i < 5 * n; i++) w32(rows + 4 * i, fbits((double)((int)(rnd() % 20001) - 10000) / 8.0));
+    float k0, k1; { uint32_t v = rdl32(knots + 4 * span); memcpy(&k0, &v, 4); v = rdl32(knots + 4 * (span + 1)); memcpy(&k1, &v, 4); }
+    float ta = k0 + (k1 - k0) * (float)(rnd() % 4097) / 4096.0f, tb = k0 + (k1 - k0) * (float)(rnd() % 4097) / 4096.0f;
+    if (bench) { ta = k0; tb = k1; }
+    c->f[1] = ta; c->f[2] = tb;
+    const int odd = bench || tame ? 99 : (int)(rnd() % 40);
+    if (odd == 0) c->f[2] = c->f[1];                                          /* tA == tB: a return */
+    if (odd == 1) c->f[1] = c->f[1] * 1.0000001;                              /* a double that is no float */
+    if (odd == 2) { uint64_t u = rnd() | 0x7FF0000000000000ull; memcpy(&c->f[2], &u, 8); }   /* NaN or inf: handed back */
+    if (odd == 3) c->f[1] = 0x1p127;                                          /* huge: handed back */
+    /* the points: ordinary, near each other, or any float */
+    for (int i = 0; i < 4; i++) w32(ab + 4 * (uint32_t)i, odd == 4 ? rf() : fbits((double)((int)(rnd() % 4001) - 2000) / 16.0));
+    /* the subdivision's fields */
+    static const float tols[] = {0.0f, 1e-6f, 0.25f, 4.0f, 100.0f, 1e30f};
+    w32(obj + 0xDC, odd == 5 ? rf() : fbits(tols[rnd() % 6]));
+    int32_t depth = bench ? 6 : (int32_t)(rnd() % 11);
+    if (odd == 6) depth = -(int32_t)(rnd() % 6);                              /* deep: up to 2^15 points, over the stack and r2's constants */
+    if (odd == 7) depth = 10 + (int32_t)(rnd() % 3);
+    w32(obj + 0xE0, (uint32_t)depth);
+    const uint32_t nb = bench ? 10 : (uint32_t)(rnd() % 13), stride = (uint32_t)(rnd() % 4);
+    wr8s(obj + 0x10, (uint8_t)nb); wr8s(obj + 0x11, (uint8_t)stride);
+    const uint32_t e4 = (uint32_t)(rnd() % 64);
+    w32(obj + 0xE4, e4);
+    w32(obj + 0x0C, rnd() % 3 ? wts : 0);
+    for (uint32_t i = 0; i < 0x1800; i++) { uint32_t w = (uint32_t)rnd(); if (rnd() % 4 == 0) w = ((uint32_t)(rnd() % 300) << 22) | ((uint32_t)(rnd() % 700) << 11) | (uint32_t)(rnd() % 700); w32(wts + 4 * i, w == 0xFFFFFFFFu ? 0 : w); }
+    /* which evaluator: bit 1 of the halfword (mostly set) and w (mostly 0.0: the spline point) */
+    const uint32_t fl = (bench || rnd() % 6) ? 2u : 0u;
+    wr8s(obj + 0x14, (uint8_t)((uint32_t)rnd() & 0xFF)); wr8s(obj + 0x15, (uint8_t)(((uint32_t)rnd() & 0xFD) | fl));
+    c->f[3] = (bench || rnd() % 6) ? 0.0 : single_to_double(rf_finite());
+    /* r2's constants: the 0.0 word, the 0.5, the spline row's (0.0, 1.0, the unpacker's three) */
+    w32(c->r[2] + d[0], !bench && !tame && rnd() % 30 == 0 ? rf() : 0);
+    w32(c->r[2] + d[1], !bench && !tame && rnd() % 40 == 0 ? rf() : 0x3F000000u);
+    w32(c->r[2] + d[2], 0); w32(c->r[2] + d[3], 0x3F800000u);
+    w32(c->r[2] + d[4], 0x43300000u); w32(c->r[2] + d[4] + 4, 0); w32(c->r[2] + d[5], 0x3A802008u); w32(c->r[2] + d[6], 0x3A001002u);
+    /* the staging slot (count, point buffer), the skip table */
+    const uint32_t slot = (uint32_t)(rnd() % 3), at = T[t].pages[0] + 4 * slot;
+    for (uint32_t i = 0; i < 6; i++) w32(T[t].pages[0] + 4 * i, 0);
+    w32(at, (uint32_t)(rnd() % 100)); w32(at + 12, pts);
+    for (uint32_t i = 0; i < 32; i++) w32(T[t].pages[1] + 4 * i, rnd() % 8 ? (1u << (i < 12 ? i : 12)) - 1u : (uint32_t)(rnd() % 50));
+    c->r[3] = obj; c->r[4] = ab; c->r[5] = ab + 8; c->r[6] = span; c->r[7] = slot;
+    if (odd == 8) c->r[4] = c->r[5];                                          /* the same point twice */
+    c->spr[912] = !bench && !tame && rnd() % 40 == 0 ? 0x00040004u | ((uint32_t)rnd() & 0x3F003F00u) : 0;
+    wii_nl_state[T[t].bsid] = bench || rnd() % 4 ? 1 : 2;                    /* the spline row's word: its body called directly, or not */
+    snprintf(sd_said, sizeof sd_said, "odd %d, depth %d, n %u, stride %u, span %u, flags %u, w %a, tol %08X, slot %u, count %u, weights %08X, spline row %s, tA %a, tB %a",
+             odd, depth, nb, stride, span, fl, c->f[3], rdl32(obj + 0xDC), slot, rdl32(at), rdl32(obj + 0x0C), wii_nl_state[T[t].bsid] == 1 ? "on" : "off", c->f[1], c->f[2]);
+}
 /* the pipe (and any other hardware store) of the game's translation against the row's. The viewport's floats are
  * computed: a NaN against a NaN there is the compiler's choice of payload, as in memory. */
 static int compare_hw(const char* row, int round, unsigned long* nans) {
@@ -782,6 +855,15 @@ static void drop_dead_spline(const Cpu* g, Cpu* h) {
     for (int i = 0; i <= 13; i++) if (i != 1 && i != 2) { h->f[i] = g->f[i]; h->p[i] = g->p[i]; }
 #endif
 }
+/* kind 31: what a return leaves dead (a void function: f1 and f2 too; r3 and r4 compared, the translation writes them) */
+static void drop_dead_subdiv(const Cpu* g, Cpu* h) {
+    h->r[0] = g->r[0]; for (int i = 5; i <= 12; i++) h->r[i] = g->r[i];
+    h->ctr = g->ctr; h->ca = g->ca; h->ov = g->ov; h->pc = g->pc;
+    for (int i = 0; i < 32; i++) if (i < 8 || i >= 20) h->crb[i] = g->crb[i];
+    for (int i = 0; i <= 13; i++) { h->f[i] = g->f[i]; h->p[i] = g->p[i]; }
+}
+static uint8_t page_snap[2][0x8000], page_game[2][0x8000];
+static uint32_t page_at(size_t t, int i);
 static uint32_t cur_asize = ASIZE;
 #define IS_FLUSH(t) (!strcmp(T[t].base, "gx_set_dirty_state"))  /* --bench: maps, counts, descriptor, a format, matrices */
 typedef void (*Fn)(Cpu* __restrict);
@@ -810,7 +892,7 @@ static int compare(const char* row, int kind, int round, Cpu* g, Cpu* h) {
     const uint8_t* mem = (const uint8_t*)ppc_ptr(ARENA);
     for (uint32_t i = 0; i < cur_asize; i += 4) {
         uint32_t a = ARENA + i;
-        if (kind != 30 && a >= r1 - 0x100 && a < r1) continue;  /* the callee's frame: dead once it returned (kind 30: its bytes too) */
+        if (kind != 30 && kind != 31 && a >= r1 - 0x100 && a < r1) continue;  /* the callee's frame: dead once it returned (kinds 30, 31: its bytes too) */
         uint32_t x, y;
         memcpy(&x, after_game + i, 4); memcpy(&y, mem + i, 4);
         if (x == y) continue;
@@ -864,6 +946,7 @@ static void set_consts(size_t t, int vary) {  /* r2's constants at the row's own
     w32(SDA2 + d[3], 0x43300000u); w32(SDA2 + d[3] + 4, 0x80000000u);
     w32(SDA2 + d[4], vary && rnd() % 8 == 0 ? rf() : 0);
 }
+static uint32_t page_at(size_t t, int i) { return T[t].pages[i] & ~0x3FFFu; }
 int main(int argc, char** argv) {
     int rounds = argc > 1 ? atoi(argv[1]) : 20000;
     no_nan = getenv("WII_NL_NO_NAN") && !strcmp(getenv("WII_NL_NO_NAN"), "1");
@@ -874,6 +957,8 @@ int main(int argc, char** argv) {
         if (T[t].unit || T[t].tab)
             mprotect(GUEST_BASE + (((T[t].unit | T[t].tab) & 0x3fffffffu) & ~0x3fffu), 0x8000, PROT_READ | PROT_WRITE);
     for (int i = 0; i < NZONES; i++) mprotect(ppc_ptr(ZONES[i].at), ZONES[i].bytes, PROT_READ | PROT_WRITE);
+    for (size_t t = 0; t < sizeof T / sizeof T[0]; t++)
+        for (int i = 0; i < 2; i++) if (T[t].pages[i]) mprotect(ppc_ptr(page_at(t, i)), 0x8000, PROT_READ | PROT_WRITE);
     if (sysconf(_SC_PAGESIZE) > (long)PAGE) { printf("FAIL: the host's pages are over 16 KiB\n"); return 3; }
     setvbuf(stdout, NULL, _IONBF, 0);
     struct sigaction sa; memset(&sa, 0, sizeof sa); sa.sa_sigaction = on_fault; sa.sa_flags = SA_SIGINFO;
@@ -885,7 +970,7 @@ int main(int argc, char** argv) {
             Cpu c; unsigned long f0;
             for (int tries = 0;; tries++) {
                 memset(&c, 0, sizeof c); c.r[1] = STACK; c.r[2] = SDA2;
-                if (T[t].kind == 0) prep_reverb(&c); else if (T[t].kind == 30) prep_spline(&c, t); else if (T[t].kind == 20) prep_bench(&c, T[t].row); else if (T[t].kind == 21) prep_delay(&c); else if (T[t].kind >= 10) prep_gx(&c, t); else if (T[t].kind == 3) prep_sdk(&c, t, 0); else prep_mtx(&c, T[t].kind);
+                if (T[t].kind == 0) prep_reverb(&c); else if (T[t].kind == 30) prep_spline(&c, t); else if (T[t].kind == 31) prep_subdiv(&c, t); else if (T[t].kind == 20) prep_bench(&c, T[t].row); else if (T[t].kind == 21) prep_delay(&c); else if (T[t].kind >= 10) prep_gx(&c, t); else if (T[t].kind == 3) prep_sdk(&c, t, 0); else prep_mtx(&c, T[t].kind);
                 if (T[t].kind == 21) w32(ST + 0x34, 0);
                 c.spr[912] = 0;
                 if (T[t].kind < 10) w32(ST + 0x10C, 0);
@@ -895,7 +980,8 @@ int main(int argc, char** argv) {
                 if (falls[T[t].id] == f0) break;
                 if (tries > 1000) { printf("%s: no input the body takes\n", T[t].row); return 4; }
             }
-            int n = T[t].kind == 0 || T[t].kind == 21 ? 20000 : 2000000;
+            int n = T[t].kind == 0 || T[t].kind == 21 ? 20000 : T[t].kind == 31 ? 2000 : 2000000;
+            const uint32_t sd_count = T[t].kind == 31 ? T[t].pages[0] + 4 * c.r[7] : 0, sd_e4 = T[t].kind == 31 ? rdl32(ST + 0xE4) : 0;
             if (T[t].kind == 30 && getenv("WII_NL_BENCH_PRINT")) printf("bench %s: span %u, t %.6f\n", T[t].row, c.r[4], c.f[1]);
             if (T[t].kind == 0) memcpy(snap, ppc_ptr(ARENA), ASIZE);
             /* the first call may have used the input up: made again (tries as above, the generator's state differs) */
@@ -911,6 +997,7 @@ int main(int argc, char** argv) {
                     clock_gettime(CLOCK_MONOTONIC, &a);
                     for (int i = 0; i < n; i++) {
                         x.r[3] = c.r[3];
+                        if (T[t].kind == 31) { x = c; w32(sd_count, 0); w32(ST + 0xE4, sd_e4); }  /* what a call uses up: the count, the cache's slot */
                         if (T[t].kind >= 10) {  /* what a call uses up: the arguments, what the next draw must send */
                             for (int r = 4; r <= 10; r++) x.r[r] = c.r[r];
                             for (int r = 1; r <= 3; r++) x.f[r] = c.f[r];
@@ -925,6 +1012,7 @@ int main(int argc, char** argv) {
                     double ns = ((b.tv_sec - a.tv_sec) * 1e9 + (b.tv_nsec - a.tv_nsec)) / n;
                     if (ns < best[k]) best[k] = ns;
                 }
+            if (T[t].kind == 31) printf("bench %s: delegated %lu\n", T[t].row, sd_delegated);
             printf("bench %s%s: game's translation %.1f ns/call, row %.1f ns/call (x%.2f)\n", T[t].row, T[t].kind != 30 ? "" : bench_word ? " (a filled weights word)" : " (the basis functions)", best[0], best[1], best[0] / best[1]);
             if (T[t].kind == 30 && !bench_word) { bench_word = 1; t--; continue; }
             bench_word = 0;
@@ -955,11 +1043,12 @@ int main(int argc, char** argv) {
             wii_nl_ax_fx_fast = T[t].kind == 0 && (round >> 1) & 1;
             apart = wii_nl_ax_fx_fast && rnd() % 4 != 0;  /* the rest as before: overlaps the loop must refuse */
             if (T[t].kind == 0) prep_reverb(&c); else if (gx_kind) prep_gx(&c, t); else if (mem_kind) prep_mem(&c, T[t].row);
-            else if (T[t].kind == 21) prep_delay(&c); else if (T[t].kind == 3) prep_sdk(&c, t, 1); else if (T[t].kind == 30) prep_spline(&c, t); else prep_mtx(&c, T[t].kind);
+            else if (T[t].kind == 21) prep_delay(&c); else if (T[t].kind == 3) prep_sdk(&c, t, 1); else if (T[t].kind == 30) prep_spline(&c, t); else if (T[t].kind == 31) prep_subdiv(&c, t); else prep_mtx(&c, T[t].kind);
             /* r2's constants: 1.0, two gains, the int-to-double magic, 0.0 (sometimes other values) */
             if (T[t].kind == 0) set_consts(t, 1);
             if (T[t].unit) { w32(T[t].unit, rf()); w32(T[t].unit + 4, rf()); w32(T[t].unit + 8, rf()); w32(T[t].unit + 12, rf()); }
             memcpy(snap, ppc_ptr(ARENA), cur_asize);
+            for (int i = 0; i < 2; i++) if (T[t].pages[i]) memcpy(page_snap[i], ppc_ptr(page_at(t, i)), 0x8000);
             uint8_t unit_snap[16]; if (T[t].unit) memcpy(unit_snap, ppc_ptr(T[t].unit), 16);
             if (places) for (int i = 0; i < NZONES; i++) memcpy(zone_snap[i], ppc_ptr(ZONES[i].at), ZONES[i].bytes);
             cin = c; cgame = c; cur_row = T[t].row; cur_side = 0; cur_round = round;
@@ -968,7 +1057,7 @@ int main(int argc, char** argv) {
             /* kind 30: the game's code and the body under every rounding mode, with and without flush-to-zero */
             uint64_t fpcr0 = 0;
             __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr0));
-            bs_mode = T[t].kind != 30 ? 0 : (round >> 1) % 16 >= 13 ? (round >> 1) % 16 - 12 + (round & 32 ? 4 : 0) : (round >> 1) & 1 ? 4 : 0;
+            bs_mode = T[t].kind != 30 && T[t].kind != 31 ? 0 : (round >> 1) % 16 >= 13 ? (round >> 1) % 16 - 12 + (round & 32 ? 4 : 0) : (round >> 1) & 1 ? 4 : 0;
             const unsigned long bs_before = bs_hits;
             if (bs_mode) { const uint64_t v = (fpcr0 & ~(7ull << 22)) | ((uint64_t)(bs_mode & 3) << 22) | ((uint64_t)(bs_mode >> 2) << 24); __asm__ volatile("msr fpcr, %0" : : "r"(v)); }
 #endif
@@ -985,6 +1074,7 @@ int main(int argc, char** argv) {
             hw_game_n = hw_n; memcpy(hw_game, hw_log, sizeof hw_log[0] * (size_t)(hw_n < HW_MAX ? hw_n : HW_MAX)); hw_n = 0;
             memcpy(after_game, ppc_ptr(ARENA), cur_asize);
             memcpy(ppc_ptr(ARENA), snap, cur_asize);
+            for (int i = 0; i < 2; i++) if (T[t].pages[i]) { memcpy(page_game[i], ppc_ptr(page_at(t, i)), 0x8000); memcpy(ppc_ptr(page_at(t, i)), page_snap[i], 0x8000); }
             if (T[t].unit) memcpy(ppc_ptr(T[t].unit), unit_snap, 16);
             if (places) {
                 cur_side = 2;
@@ -1002,7 +1092,7 @@ int main(int argc, char** argv) {
             T[t].host(&ch);
 #if defined(__aarch64__)
             if (bs_mode) __asm__ volatile("msr fpcr, %0" : : "r"(fpcr0));
-            if ((bs_mode & 3) && bs_hits != bs_before) { printf("FAIL %s round %d: the body took a call under a directed rounding mode\n", T[t].row, round); bad = 1; }
+            if ((bs_mode & 3) && bs_hits != bs_before && T[t].kind == 30) { printf("FAIL %s round %d: the body took a call under a directed rounding mode\n", T[t].row, round); bad = 1; }
 #endif
             int by_body = wii_nl_state[T[t].id] == 1 && falls[T[t].id] == f0;
             native += (unsigned long)by_body;
@@ -1018,6 +1108,16 @@ int main(int argc, char** argv) {
             if (T[t].kind >= 20) bad |= compare_hw(T[t].row, round, &nan_pairs);
             if (gx_kind) { drop_dead(&cgame, &ch, !strcmp(T[t].base, "gx_set_dirty_state")); bad |= compare_hw(T[t].base, round, &nan_pairs); }
             if (T[t].kind == 30) { drop_dead_spline(&cgame, &ch); if (hw_n != hw_game_n) { printf("FAIL %s round %d: hardware accesses differ\n", T[t].row, round); bad = 1; } }
+            if (T[t].kind == 31) {
+                drop_dead_subdiv(&cgame, &ch);
+                if (hw_n != hw_game_n) { printf("FAIL %s round %d: hardware accesses differ\n", T[t].row, round); bad = 1; }
+                for (int i = 0; i < 2 && !bad; i++)
+                    if (T[t].pages[i] && memcmp(page_game[i], ppc_ptr(page_at(t, i)), 0x8000)) {
+                        const uint8_t* x = page_game[i]; const uint8_t* y = ppc_ptr(page_at(t, i)); uint32_t o = 0; while (x[o] == y[o]) o++;
+                        printf("FAIL %s round %d: memory differs at %08X (the %s's page: game %02X, row %02X; %s)\n", T[t].row, round, page_at(t, i) + o, i ? "skip table" : "staging array", x[o], y[o], sd_said);
+                        bad = 1;
+                    }
+            }
 #ifdef NL_CHECK_WINDOW
             if (gx_kind && !bad) bad |= window_compare(T[t].row, round);
 #endif
@@ -1047,6 +1147,11 @@ int main(int argc, char** argv) {
             fast_hits = 0;
         }
 #endif
+        if (T[t].kind == 31) {
+            printf("%s: %lu outermost calls by the body, %lu spline points by its body, %lu rounds past the body's host frames\n", T[t].row, sd_hits, bs_hits, sd_delegated);
+            if (!bad && sd_hits < native) { printf("FAIL %s: the body's count is below the rounds it took\n", T[t].row); bad = 1; }  /* (the calls past its host frames: the row again, counted too) */
+            sd_hits = 0; bs_hits = 0; sd_delegated = 0;
+        }
         if (T[t].kind == 30) {
             printf("%s: %lu rounds by the body's arithmetic (round-to-nearest, flush-to-zero on and off; the directed modes handed back)\n", T[t].row, bs_hits);
             if (!bad && bs_hits != native) { printf("FAIL %s: the body's count differs from the rounds it took\n", T[t].row); bad = 1; }
@@ -1065,6 +1170,7 @@ KIND = {"axfx_reverb_kernel": 0, "ps_mtx_concat": 1, "ps_mtx_copy": 2, "ps_mtx_c
         "c_memmove": 20, "c_memset": 20, "c_strcmp": 20, "c_strncmp": 20, "c_strlen": 20, "axfx_delay_kernel": 21}
 KIND.update({r: 3 for r in SDK1})
 KIND["bspline2_eval"] = 30  # kirbyyarnnative: a title's own spline point (prep_spline)
+KIND["yarn_subdiv"] = 31  # kirbyyarnfull: its subdivision (prep_subdiv)
 
 # (old, new) in runtime/swhd/wii_nativelib.h: each must make the check fail
 MUTANTS = [
@@ -1372,6 +1478,24 @@ SDK_MUTANTS += [
     ("ps_mtx_concat_v", "if (!nl_gqr0_floats(c) || !nl_range_ok(a, 48) || !nl_range_ok(b, 48) || !nl_range_ok(ab, 48) || !nl_range_ok(k_unit, 8)) return 0;\n    const uint8_t* const pa", "if (!nl_range_ok(a, 48) || !nl_range_ok(b, 48) || !nl_range_ok(ab, 48) || !nl_range_ok(k_unit, 8)) return 0;\n    const uint8_t* const pa"),
 ]
 # kirbyyarnnative: bspline2_eval's body (and its helpers above it: the last place each text stands)
+# kind 31 (kirbyyarnfull): yarn_subdiv's body against the game's translated recursion and evaluators
+SUBDIV_MUTANTS = [(("yarn_subdiv",) + m) for m in (
+    ("nl_bs_st(pf + 0x74, lr);", "nl_bs_st(pf + 0x70, lr);"),
+    ("nl_bs_st(pf + 0x3C + 0x10 * i, double_to_single_flushed(in->f[i][1]));", "nl_bs_st(pf + 0x3C + 0x10 * i, double_to_single_flushed(in->f[i][0]));"),
+    ("double f4 = to_single(ay - by);", "double f4 = to_single(by - ay);"),
+    ("if (!(f4 < tol || f4 == tol)) {", "if (!(f4 < tol)) {"),
+    ("if (d < 10) goto split;", "if (d < 9) goto split;"),
+    ("nl_wr32(B, obj + 0xE4, tv + e4 - 1u);", "nl_wr32(B, obj + 0xE4, tv + e4);"),
+    ("r5 = r7 ? r7 + ((r5 + (uint32_t)po[0x11] * (s->span - 3u)) << 2) : 0;", "r5 = r7 ? r7 + ((r5 + (uint32_t)po[0x11] * (s->span - 2u)) << 2) : 0;"),
+    ("const uint32_t flags = (((uint32_t)po[0x14] << 8) | po[0x15]) & 2u;", "const uint32_t flags = po[0x15] & 1u;"),
+    ("c->f[1] = mid; c->p[1] = kh;", "c->f[1] = sum; c->p[1] = kh;"),
+    ("            c->f[2] = w;\n", ""),
+    ("if (z == w) {", "if (z != w) {"),
+    ("nl_wr32(B, obj + 0xE0, e0 + 1u);", "nl_wr32(B, obj + 0xE0, e0);"),
+    ("out[0] = e0b; out[1] = o[1];", "out[0] = e0b - 1u; out[1] = o[1];"),
+    ("c->p[28 + i] = ppc_lfs_value(__builtin_bswap32(lo));", "c->p[28 + i] = c->f[28 + i];"),
+    ("    if (!nl_gqr0_floats(c)) return 0;\n", ""),
+)]
 SPLINE_MUTANTS = [(("bspline2_eval",) + m) for m in (
     ("return (float)(-((double)den * (double)sq - (double)two));", "return e;"),                             # no Newton step
     # (the step in float, -(den * sq - two), is no mutant under round-to-nearest: den * sq and 2e lie within a factor
@@ -1466,7 +1590,10 @@ def gx_mutant(text, row, old, new):
 F32_HIT = ("static unsigned long f32_hits;\n#define NL_REVERB_F32_HIT() (f32_hits++)\n"
            "static unsigned long fast_hits;\n#define NL_PS_FAST_HIT() (fast_hits++)\n"
            "static unsigned long pw_hits;\n#define NL_PW_TAKEN() (pw_hits++)\n"
-           "static unsigned long bs_hits;\n#define NL_BSPLINE_HIT() (bs_hits++)\n")  # kirbynw4r: the fused form's own way
+           "static unsigned long bs_hits;\n#define NL_BSPLINE_HIT() (bs_hits++)\n"
+           "static unsigned long sd_hits;\n#define NL_SUBDIV_HIT() (sd_hits++)\n"
+           "static unsigned long sd_delegated;\n#define NL_SUBDIV_AGAIN() (sd_delegated++)\n"
+           "#define NL_SD_DEPTH 5  /* (kind 31: the subtrees past 5 host frames go to the row again, often) */\n")  # kirbynw4r: the fused form's own way
 PRELUDE = []  # the generated folder's own #define lines (swhd_funcs.h: WII_CPU_MODEL_YOSHI ...), before the headers
 
 
@@ -1565,15 +1692,20 @@ def build_and_run(texts, rows, rounds, runtime=RUNTIME):
         body = nl.body_text(r, addr, head, texts[addr], words, words_at).replace(nl.RUNTIME_INCLUDE, "")
         body = body.replace(head, "void h_%08X(Cpu* __restrict c) {\n" % addr)
         body = body.replace("f_%08X)" % addr, "h_%08X)" % addr).replace("%s)" % name, "h_%08X)" % addr)
+        body = re.sub(r"\bf_%08X\b" % addr, "h_%08X" % addr, body)  # a `callee` that is the function itself: the row
+        body = re.sub(r"\bf_([0-9A-F]{8})\b", r"g_\1", body)          # other `callee`s: the game's translated functions
         out.append(_CALLS.sub(r"g_\1", body) + "\n")
         pv = values[row]
         sda = ", ".join(pv.get(k, "0") for k in (("z0", "o0", "um", "ua", "ub") if KIND.get(row) == 30 else ("k_zero", "k_one", "k_half", "k_three", "k_none") if KIND.get(row) == 3 else
                                                   ("k_one", "k_k1", "k_k2", "k_magic", "k_zero"))) if row in KIND else "0"
-        table.append('{.row = "%s", .base = "%s", .unit = %s, .game = g_%08X, .host = h_%08X, .kind = %d, .id = %d, .sda = {%s}, %s}'
-                     % (row, r.over or row, pv.get("k_unit", "0"), addr, addr, KIND.get(row, 10), nl.ROW_ID[row], sda, fields.get(row, ".dbl = -1")))
+        sd = ", ".join(pv.get(k, "0") for k in ("k_zero", "k_half", "bs_z0", "bs_o0", "bs_um", "bs_ua", "bs_ub"))
+        pages = "%s, %s" % (pv.get("stage", "0"), pv.get("table", "0"))
+        table.append('{.row = "%s", .base = "%s", .unit = %s, .game = g_%08X, .host = h_%08X, .kind = %d, .id = %d, .sda = {%s}, .sd = {%s}, .pages = {%s}, .bsid = %d, %s}'
+                     % (row, r.over or row, pv.get("k_unit", "0"), addr, addr, KIND.get(row, 10), nl.ROW_ID[row], sda, sd, pages,
+                        nl.ROW_ID["bspline2_eval"], fields.get(row, ".dbl = -1")))
     out.append("static const struct { const char* row; const char* base; uint32_t unit; void (*game)(Cpu* __restrict); "
                "void (*host)(Cpu* __restrict); int kind; int id; int sda[5]; int kgx; uint32_t tab, near; int nr13, r13[8], "
-               "nr2, r2[8], dbl, ncases; uint32_t cases[40]; } T[] = {%s};\n" % ",\n".join(table))
+               "nr2, r2[8], dbl, ncases; uint32_t cases[40]; int sd[7]; uint32_t pages[2]; int bsid; } T[] = {%s};\n" % ",\n".join(table))
     out.append("static const struct { uint32_t at; void (*fn)(Cpu* __restrict); } F[] = {%s};\n"
                % ", ".join("{0x%08Xu, g_%08X}" % (a, a) for a in game))
     out.append("static uint32_t rdl32(uint32_t a) { return rd32s(a); }\n")
@@ -1613,7 +1745,7 @@ def main():
         [(row, addr) for addr, row in nl.title_rows(a.profile)[0]]
     words_at = gen_reader(texts)
     if any("WII_CPU_MODEL_YOSHI" in ln for ln in PRELUDE):
-        other = sorted({row for row, _ in want if KIND.get(row) not in (1, 2, 3, 30)})
+        other = sorted({row for row, _ in want if KIND.get(row) not in (1, 2, 3, 30, 31)})
         if other:  # their inputs put pointers in the hardware block, which a Yoshi-model translation reaches unchecked
             sys.exit("a Yoshi-model GEN_DIR (swhd_funcs.h): only the ps_* rows are checked on it; check %s on a "
                      "translation without WII_CPU_MODEL=yoshi" % ", ".join(other))
@@ -1642,7 +1774,7 @@ def main():
                 sys.exit("mutant text not found: %r" % old)
             todo.append((old_rows, old, text[:at] + new + text[at + len(old):]))
     window = os.environ.get("WII_NL_PIPE_WINDOW") == "1"
-    for row, old, new in GX_MUTANTS + MEM_MUTANTS + SDK_MUTANTS + SPLINE_MUTANTS + ([] if yoshi else SPLINE_PLAIN_MUTANTS) + (GX_WINDOW_MUTANTS if window else []):
+    for row, old, new in GX_MUTANTS + MEM_MUTANTS + SDK_MUTANTS + SPLINE_MUTANTS + SUBDIV_MUTANTS + ([] if yoshi else SPLINE_PLAIN_MUTANTS) + (GX_WINDOW_MUTANTS if window else []):
         rows = [w for w in want if w[0] == row or (nl.BY_NAME[w[0]].over == row and row.startswith("gx_"))]  # a gx row over another: its body too
         if not rows:
             continue

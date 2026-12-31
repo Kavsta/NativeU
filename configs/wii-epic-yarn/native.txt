@@ -87,3 +87,9 @@ batch nw4r1 off
 # both ways) and faster on the Switch (HW A/B, boss 307: game CPU p50 -1.0 ms). WII_NATIVE_OFF=bspline2_eval turns it off.
 batch spline1 on
 80013E7C bspline2_eval
+
+# yarn2 (kirbyyarnfull): the yarn strands' adaptive subdivision (the recursion that calls the spline point above for
+# every new mid point): a native recursion that lays the game's frames itself and calls the spline row's body
+# directly. Off until its HW A/B (WII_NATIVE_OFF=yarn_subdiv is the A arm of a build with it on).
+batch yarn2 off
+80016898 yarn_subdiv
