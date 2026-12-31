@@ -303,12 +303,14 @@ NWIIU_VSYNC_GRACE_RECOVER_US = "1000"
 # yoshi3p 2026-12-30 (USER: a 3rd player on the Mac, sharing P2's stats): the layout of the shadow player
 # (runtime/shadow_player.h). Inert unless NWIIU_SHADOW_PLAYERS=1 (play_yoshi NWIIU_YOSHI_PLAYERS=3, which also needs
 # NWIIU_PLAYERS >= 3): a second body with P2's number 1 (P2's colour, settings, counters and records), controller
-# id 2 = KPAD channel 1 (the Mac's player 3; another connected channel if P2 confirmed on that one), spawned through
-# the game's own drop-in join 0211BB4C (spawn + area + a bubble next to P1; the bare SpawnPlayer 02119998 leaves a
-# body that never enters the level) once P2 is in a level, and again 30 frames after it is gone. For the call P2's
-# number is hidden and the count lowered; afterwards they, P1/P2's partner handles and P2's join slot (stage +0x10C,
-# 0x14 bytes) are restored. The shadow's partner handle (+0x9A0, set by the game only between its two players) is
-# player 1's. The live count (stage +0xF4) stays 2, so every 2-slot array and count stays as the game knows it. No generated-code change (it runs from the GamePad read).
+# id 2 = KPAD channel 1 (the Mac's player 3; another connected channel if P2 confirmed on that one). It is spawned
+# with the game's SpawnPlayer 02119998 360 frames after P2's body appears (after the level's START intro, which
+# releases only the game's own players), again 30 frames after it is gone, then put at P1's position through the
+# body's setPosition (vtable +0x13C; a bare spawn sits inside the ground at (30,22)) and activated (0280E398), and
+# put back at P1 when more than 24 units away. Its partner handle (+0x9A0, which the game's 2-player update calls
+# through unchecked) is P1's. The live count (stage +0xF4) stays 2, so every 2-slot array and count stays as the game
+# knows it. The game's own drop-in join (join=0211BB4C,slot=10C,slot_bytes=14) also works but leaves the co-op join
+# event waiting for its pull-in, which froze P2 too (yoshi3p c7-c14): not used. No generated-code change.
 NWIIU_SHADOW_PLAYER_SPEC = "stage=102A7714,count=F4,objmgr=102B473C,list=90,number=56C,device=574,spawn=02119998,expect=915E00F4,expect_at=80,source=1,channel=1,delay=30,partner=9A0,place=13C,vtable=8,pos=A0,activate=0280E398,area=D8,leash=24,start_delay=360"
 # macbest NWIIU_MAC_THREAD_RT=rt (macOS only, mac_thread_rt.h; no-op elsewhere): Mach time-constraint policy on the guest
 # thread and the render-ring consumer (period = 1/FPS_CAP, 50 % computation). On top of the rows above, mac-best34

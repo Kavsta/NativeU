@@ -250,6 +250,7 @@ struct ShadowRun {
     std::unique_ptr<shadow::Shadow> shadow;
     bool off = false;
     uint64_t frames = 0;
+    uint64_t load_generation = 0;
 };
 ShadowRun& shadow_run(const void* owner) {
     static ShadowRun run;
@@ -298,25 +299,15 @@ bool shadow_frame(CPUContext& cpu, GuestMemory& memory, Machine& machine, CafePa
                      sp.source, sp.channel, sp.channel + 1, sp.spawn, sp.partner != 0 ? ", partner = player 1" : "");
     }
     shadow::Shadow& sh = *run.shadow;
+    if (padscore.load_generation() != run.load_generation) {  // a savestate load: another guest world
+        run.load_generation = padscore.load_generation();
+        sh.reset();
+    }
     uint32_t connected = 0;
     for (uint32_t c = 0; c < 4; ++c) {
         if (padscore.player_connected(c)) connected |= 1u << c;
     }
     const shadow::Shadow::Frame f = sh.on_frame(memory, connected);
-    // NWIIU_SHADOW_PLAYER_CLEAR_BYTE=off (hex, diagnostic): the shadow's byte at +off is held at 0
-    if (const char* cb = NWII_CACHED_GETENV("NWIIU_SHADOW_PLAYER_CLEAR_BYTE"); cb != nullptr && f.bodies.shadow != 0) {
-        try {
-            memory.write8(f.bodies.shadow + static_cast<uint32_t>(std::strtoul(cb, nullptr, 16)), 0, 0);
-        } catch (const GuestFault&) {
-        }
-    }
-    // NWIIU_SHADOW_PLAYER_FORCE_DEVICE=n (diagnostic): the shadow reads controller id n
-    if (const char* fd = NWII_CACHED_GETENV("NWIIU_SHADOW_PLAYER_FORCE_DEVICE"); fd != nullptr && f.bodies.shadow != 0) {
-        try {
-            memory.write32(f.bodies.shadow + sh.spec().device, static_cast<uint32_t>(std::strtoul(fd, nullptr, 10)), 0);
-        } catch (const GuestFault&) {
-        }
-    }
     const bool log = NWII_CACHED_GETENV("NWIIU_SHADOW_PLAYER_LOG") != nullptr;
     const bool dump = NWII_CACHED_GETENV("NWIIU_SHADOW_PLAYER_DUMP") != nullptr;
     ++run.frames;
@@ -336,7 +327,12 @@ bool shadow_frame(CPUContext& cpu, GuestMemory& memory, Machine& machine, CafePa
         if (log || std::strcmp(f.call_what, "place") != 0 || sh.teleports() == 0)
             std::fprintf(stderr, "SHADOW %s: %08X(%08X, %08X) teleports=%llu\n", f.call_what, f.call_fn, f.call_a0,
                          f.call_a1, static_cast<unsigned long long>(sh.teleports()));
-        machine.call_guest_function(cpu, f.call_fn, f.call_a0, f.call_a1, [](CPUContext&, uint32_t) {});
+        try {
+            machine.call_guest_function(cpu, f.call_fn, f.call_a0, f.call_a1, [](CPUContext&, uint32_t) {});
+        } catch (const GuestFault&) {
+            std::fprintf(stderr, "SHADOW %s: %08X is not guest code, no call\n", f.call_what, f.call_fn);
+            return false;
+        }
         return true;
     }
     if (!f.spawn) return false;
@@ -348,20 +344,12 @@ bool shadow_frame(CPUContext& cpu, GuestMemory& memory, Machine& machine, CafePa
         }
         std::fprintf(stderr, "SHADOW join: join(stage=%08X, controller id %u) next to %08X\n", stage, f.device,
                      f.bodies.source);
+        try {
         machine.call_guest_function(cpu, sh.spec().join, stage, f.device,
             [&memory, owner, dump, source = f.bodies.source](CPUContext&, uint32_t) {
                 ShadowRun& r = shadow_run(owner);
                 if (!r.shadow) return;
                 const uint32_t body = r.shadow->finish_join(memory);
-                // NWIIU_SHADOW_PLAYER_COUNT_PLUS=1 (diagnostic): the live count includes the shadow
-                if (body != 0 && NWII_CACHED_GETENV("NWIIU_SHADOW_PLAYER_COUNT_PLUS") != nullptr) {
-                    try {
-                        const uint32_t st = memory.read32(r.shadow->spec().stage, 0);
-                        const uint32_t at = st + r.shadow->spec().count;
-                        memory.write32(at, memory.read32(at, 0) + 1, 0);
-                    } catch (const GuestFault&) {
-                    }
-                }
                 std::fprintf(stderr, "SHADOW joined body=%08X %s (spawn #%llu)\n", body, body != 0 ? "ok" : "FAILED",
                              static_cast<unsigned long long>(r.shadow->spawns()));
                 if (dump && body != 0) {
@@ -370,12 +358,18 @@ bool shadow_frame(CPUContext& cpu, GuestMemory& memory, Machine& machine, CafePa
                 }
             },
             0u);
+        } catch (const GuestFault&) {
+            sh.call_failed(memory);  // puts the number, count and slot back
+            std::fprintf(stderr, "SHADOW join: %08X is not guest code, no call\n", sh.spec().join);
+            return false;
+        }
         cpu.gpr[6] = 0;
         cpu.gpr[7] = 0;
         return true;
     }
     std::fprintf(stderr, "SHADOW spawn: SpawnPlayer(stage=%08X, %u) next to %08X, controller id %u\n", stage,
                  sh.spec().source, f.bodies.source, f.device);
+    try {
     machine.call_guest_function(cpu, sh.spec().spawn, stage, sh.spec().source,
         [&memory, owner, stage, dump, source = f.bodies.source](CPUContext&, uint32_t player) {
             ShadowRun& r = shadow_run(owner);
@@ -388,6 +382,11 @@ bool shadow_frame(CPUContext& cpu, GuestMemory& memory, Machine& machine, CafePa
                 shadow_dump(memory, "shadow@spawn", player);
             }
         });
+    } catch (const GuestFault&) {
+        sh.call_failed(memory);
+        std::fprintf(stderr, "SHADOW spawn: %08X is not guest code, no call\n", sh.spec().spawn);
+        return false;
+    }
     return true;
 }
 } // namespace

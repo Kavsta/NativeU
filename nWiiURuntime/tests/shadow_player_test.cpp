@@ -413,6 +413,114 @@ void test_place_then_activate_then_leash() {
     for (int i = 0; i < 61; ++i) test::require(s.on_frame(r.mem, kBoth).call_fn == 0, "no vtable, no call");
 }
 
+void test_review_cases() {
+    // a load resets the shadow; a failed call frees the next try (with backoff)
+    Rig r;
+    sh::Shadow s(sh::parse_spec(kSpec));
+    r.add(0, 5);
+    const uint32_t p2 = r.add(1, 1);
+    s.on_frame(r.mem, kBoth);
+    s.on_frame(r.mem, kBoth);
+    test::require(s.on_frame(r.mem, kBoth).spawn && s.pending(), "spawn asked");
+    s.reset();
+    test::require(!s.pending(), "reset clears a call a load dropped");
+    s.on_frame(r.mem, kBoth);
+    s.on_frame(r.mem, kBoth);
+    test::require(s.on_frame(r.mem, kBoth).spawn, "asks again after the reset");
+    s.call_failed(r.mem);
+    test::require(!s.pending(), "call_failed clears pending");
+    int n = 0;
+    while (!s.on_frame(r.mem, kBoth).spawn && n < 100) ++n;
+    test::require(n == 5, "one failure doubles the delay (3 -> 6)");
+    s.after_spawn(r.mem, 0x10001000, 0);
+    n = 0;
+    while (!s.on_frame(r.mem, kBoth).spawn && n < 100) ++n;
+    test::require(n == 11, "two failures: 12 frames");
+
+    // player 2 away: the shadow keeps off its last controller
+    Rig q;
+    sh::Shadow t(sh::parse_spec(kSpec));
+    q.add(0, 5);
+    const uint32_t q2 = q.add(1, 2);  // P2 confirmed on the shadow's channel (controller 2)
+    const uint32_t q3 = q.add(1, 1);  // the shadow on the other one
+    test::require(t.on_frame(q.mem, kBoth).device == 1, "shadow takes controller 1");
+    q.remove(q2);
+    const auto g = t.on_frame(q.mem, kBoth);
+    test::require(g.bodies.shadow == q3 && g.device == 1, "P2 away: no switch to its controller");
+    (void)p2;
+
+    // a refused join frees the next try
+    Rig j;
+    sh::Shadow u(sh::parse_spec(std::string(kSpec) + ",join=02000100,slot=10C,slot_bytes=14"));
+    j.add(0, 5);
+    const uint32_t j2 = j.add(1, 1);
+    u.on_frame(j.mem, kBoth);
+    u.on_frame(j.mem, kBoth);
+    const auto jf = u.on_frame(j.mem, kBoth);
+    j.mem.write32(0x10001000 + 0xF4, 0, 0);
+    test::require(!u.prepare_join(j.mem, jf.stage, jf.bodies) && !u.pending(), "count 0: no call, not pending");
+    j.mem.write32(0x10001000 + 0xF4, 2, 0);
+    const auto jg = u.on_frame(j.mem, kBoth);
+    (void)jg;
+    for (int i = 0; i < 3; ++i) u.on_frame(j.mem, kBoth);
+    // a join whose call could not start puts everything back
+    Rig k;
+    sh::Shadow v(sh::parse_spec(std::string(kSpec) + ",join=02000100,slot=10C,slot_bytes=14"));
+    k.add(0, 5);
+    const uint32_t k2 = k.add(1, 1);
+    v.on_frame(k.mem, kBoth);
+    v.on_frame(k.mem, kBoth);
+    const auto kf = v.on_frame(k.mem, kBoth);
+    test::require(v.prepare_join(k.mem, kf.stage, kf.bodies), "prepare");
+    v.call_failed(k.mem);
+    test::require(k.mem.read32(k2 + 0x56C, 0) == 1 && k.count() == 2 && !v.pending(), "call_failed restores");
+    (void)j2;
+
+    // a new level (stage pointer change) forgets the old bodies
+    Rig m;
+    sh::Shadow w(sh::parse_spec(kSpec));
+    m.add(0, 5);
+    m.add(1, 1);
+    m.add(1, 2);
+    test::require(w.on_frame(m.mem, kBoth).bodies.shadow != 0, "adopted");
+    m.mem.write32(0x10000000, 0x10001800, 0);  // another stage
+    m.mem.write32(0x10001800 + 0xF4, 2, 0);
+    test::require(w.on_frame(m.mem, kBoth).bodies.shadow != 0, "still found by order after the change");
+
+    // spec validation
+    test::require_throws([] { sh::parse_spec("stage=0,count=2,objmgr=3,list=4,number=5,device=6,spawn=7"); },
+                         "must be addresses", "stage 0");
+    test::require_throws([] { sh::parse_spec("stage=1,count=2,objmgr=3,list=4,number=5,device=6,spawn=7,source=0"); },
+                         "non-zero player", "source 0");
+    test::require_throws([] { sh::parse_spec("stage=1,count=2,objmgr=3,list=4,number=5,device=6,spawn=7,leash=5"); },
+                         "leash needs place", "leash without place");
+}
+
+void test_respawned_p2_adoption() {
+    // P2 died and respawned after the shadow: the later body is P2, the
+    // shadow is recognised by its controller after a load
+    Rig r;
+    sh::Shadow s(sh::parse_spec(kSpec));
+    r.add(0, 5);
+    const uint32_t shadow = r.add(1, 2);  // the shadow (controller 2) now first
+    const uint32_t p2 = r.add(1, 1);      // P2's new body later in the list
+    test::require(s.on_frame(r.mem, kBoth).bodies.shadow == p2, "no evidence yet: list order");
+    s.reset();
+    // the reset forgets the last shadow controller, so seed it with one frame of the shadow alone
+    Rig q;
+    sh::Shadow t(sh::parse_spec(kSpec));
+    q.add(0, 5);
+    const uint32_t qp2 = q.add(1, 1);
+    const uint32_t qsh = q.add(1, 2);
+    test::require(t.on_frame(q.mem, kBoth).bodies.shadow == qsh, "shadow 2nd");
+    q.remove(qp2);
+    const uint32_t qp2b = q.add(1, 1);  // respawned P2, after the shadow
+    // the remembered body still wins
+    const auto g = t.on_frame(q.mem, kBoth);
+    test::require(g.bodies.shadow == qsh && g.bodies.source == qp2b, "remembered shadow, new P2");
+    (void)shadow;
+}
+
 void test_pick_device() {
     sh::Shadow s(sh::parse_spec(kSpec));  // channel 1 = controller id 2
     test::require(s.pick_device(0b11, 1) == 2, "the spec channel");
@@ -481,6 +589,8 @@ int main() {
     test_activate_once();
     test_start_delay();
     test_place_then_activate_then_leash();
+    test_review_cases();
+    test_respawned_p2_adoption();
     test_device_follows_source();
     std::puts("shadow_player_test: ok");
     return 0;

@@ -153,7 +153,11 @@ inline Spec parse_spec(std::string_view text) {
     if (s.channel > 3) throw std::runtime_error("shadow spec: channel must be 0..3");
     if (s.slot_bytes > 64 || (s.slot_bytes % 4) != 0)
         throw std::runtime_error("shadow spec: slot_bytes must be a multiple of 4, at most 64");
-    if (s.join != 0 && s.slot_bytes == 0) throw std::runtime_error("shadow spec: join needs slot and slot_bytes");
+    if (s.join != 0 && (s.slot_bytes == 0 || s.slot == 0))
+        throw std::runtime_error("shadow spec: join needs slot and slot_bytes");
+    if (s.stage == 0 || s.objmgr == 0 || s.spawn == 0) throw std::runtime_error("shadow spec: stage, objmgr and spawn must be addresses");
+    if (s.source == 0 || s.source >= 0xFFFF) throw std::runtime_error("shadow spec: source must be a non-zero player number");
+    if (s.leash != 0 && s.place == 0) throw std::runtime_error("shadow spec: leash needs place");
     return s;
 }
 
@@ -214,8 +218,18 @@ public:
                     second = obj;
                 }
             }
-            // no remembered body (state load, new session): the later one
-            if (b.shadow == 0) b.shadow = second;
+            // no remembered body (state load, new session): the later one,
+            // unless the earlier one reads the shadow's last controller and
+            // the later one does not (player 2 respawned after the shadow)
+            if (b.shadow == 0 && second != 0) {
+                b.shadow = second;
+                if (last_shadow_device_ != 0 &&
+                    memory.read32(b.source + spec_.device, 0) == last_shadow_device_ &&
+                    memory.read32(second + spec_.device, 0) != last_shadow_device_) {
+                    b.shadow = b.source;
+                    b.source = second;
+                }
+            }
             if (b.source != 0) b.source_device = memory.read32(b.source + spec_.device, 0);
         } catch (const GuestFault&) {
             return {};
@@ -249,14 +263,29 @@ public:
     // Once per game frame. `connected`: bit c = KPAD channel c has a controller.
     Frame on_frame(GuestMemory& memory, uint32_t connected) {
         Frame f;
+        uint32_t stage_now = 0;
+        try {
+            stage_now = memory.read32(spec_.stage, 0);
+        } catch (const GuestFault&) {
+        }
+        if (stage_now != stage_seen_) {  // a new level (or none): nothing carries over
+            stage_seen_ = stage_now;
+            remembered_ = place_due_ = activate_due_ = 0;
+            source_seen_ = 0;
+            source_age_ = 0;
+            fails_ = 0;
+        }
         f.bodies = scan(memory);
+        if (f.bodies.source != 0 && f.bodies.source_device != 0) last_source_device_ = f.bodies.source_device;
         if (f.bodies.source != source_seen_) {
             source_seen_ = f.bodies.source;
             source_age_ = 0;
         } else if (source_age_ < 0xFFFFFFFFu) {
             ++source_age_;
         }
-        f.device = pick_device(connected, f.bodies.source_device);
+        // while player 2 is away (respawning) keep away from its last controller
+        f.device = pick_device(connected, f.bodies.source != 0 ? f.bodies.source_device : last_source_device_);
+        if (f.device != 0) last_shadow_device_ = f.device;
         if (f.bodies.shadow != 0) {
             remembered_ = f.bodies.shadow;
             wait_ = 0;
@@ -271,10 +300,14 @@ public:
                 set_partner(memory, f.bodies.shadow, f.bodies.first);
                 if (cooldown_ > 0) --cooldown_;
                 if (place_due_ == f.bodies.shadow) {
-                    place_due_ = 0;
                     if (place_call(memory, f)) {
+                        place_due_ = 0;
                         activate_due_ = f.bodies.shadow;
                         return f;
+                    }
+                    if (++place_tries_ >= 30) {  // no player 1 / vtable: the leash may still catch it
+                        place_due_ = 0;
+                        activate_due_ = f.bodies.shadow;
                     }
                 }
                 if (activate_due_ == f.bodies.shadow && spec_.activate != 0 && f.bodies.first != 0) {
@@ -313,7 +346,9 @@ public:
             wait_ = 0;
             return f;
         }
-        if (++wait_ < spec_.delay) return f;
+        // failed spawns back off: delay, 2x, 4x ... up to 32x
+        const uint32_t need = spec_.delay << (fails_ < 5 ? fails_ : 5);
+        if (++wait_ < need) return f;
         wait_ = 0;
         pending_ = true;
         spawn_device_ = f.device;
@@ -327,7 +362,10 @@ public:
     // the body became the shadow.
     bool after_spawn(GuestMemory& memory, uint32_t stage, uint32_t player) {
         pending_ = false;
-        if (player == 0) return false;
+        if (player == 0) {
+            ++fails_;
+            return false;
+        }
         try {
             memory.write32(player + spec_.device, spawn_device_, 0);
             set_partner(memory, player, spawn_partner_);  // before the body's first update
@@ -337,6 +375,8 @@ public:
             return false;
         }
         remembered_ = player;
+        fails_ = 0;
+        place_tries_ = 0;
         if (spec_.place != 0) {
             place_due_ = player;
         } else {
@@ -363,7 +403,10 @@ public:
                     saved_.source_partner[w] = memory.read32(b.source + spec_.partner + 4 * w, 0);
                 }
             }
-            if (saved_.count == 0) return false;
+            if (saved_.count == 0) {
+                pending_ = false;
+                return false;
+            }
             memory.write32(b.source + spec_.number, kHidden, 0);
             memory.write32(stage + spec_.count, saved_.count - 1, 0);
         } catch (const GuestFault&) {
@@ -395,7 +438,10 @@ public:
             }
             remembered_ = 0;
             const Bodies b = scan(memory);
-            if (b.shadow == 0 || b.source != saved_.source) return 0;
+            if (b.shadow == 0 || b.source != saved_.source) {
+                ++fails_;
+                return 0;
+            }
             body = b.shadow;
             memory.write32(body + spec_.device, spawn_device_, 0);
             set_partner(memory, body, spawn_partner_);
@@ -403,11 +449,32 @@ public:
             return 0;
         }
         remembered_ = body;
+        fails_ = 0;
         ++spawns_;
         return body;
     }
 
     static constexpr uint32_t kHidden = 0xFFFF;  // the source's number during a join call
+
+    // A guest call the runtime could not start (or a savestate load dropped):
+    // put a join's changes back and allow the next try.
+    void call_failed(GuestMemory& memory) {
+        if (saved_.armed) {
+            finish_join(memory);
+        }
+        pending_ = false;
+        ++fails_;
+    }
+
+    // After a savestate load: the guest world is another one.
+    void reset() {
+        const Spec spec = spec_;
+        const uint64_t spawns = spawns_, fixes = device_fixes_, partners = partner_sets_;
+        *this = Shadow(spec);
+        spawns_ = spawns;
+        device_fixes_ = fixes;
+        partner_sets_ = partners;
+    }
 
     uint64_t spawns() const { return spawns_; }
     uint64_t activations() const { return activations_; }
@@ -475,6 +542,11 @@ private:
     uint32_t spawn_partner_ = 0;
     uint32_t activate_due_ = 0;
     uint32_t place_due_ = 0;
+    uint32_t place_tries_ = 0;
+    uint32_t fails_ = 0;
+    uint32_t stage_seen_ = 0;
+    uint32_t last_source_device_ = 0;
+    uint32_t last_shadow_device_ = 0;
     uint32_t cooldown_ = 0;
     uint64_t teleports_ = 0;
     uint32_t source_seen_ = 0;

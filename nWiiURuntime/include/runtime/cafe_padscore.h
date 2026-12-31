@@ -126,12 +126,16 @@ public:
     // After a savestate load the game's view of its players is unknown: the
     // next tick tells every player channel with a callback its current state.
     void players_state_loaded();
+    // Bumped by every savestate load (state that lives beside the guest, such
+    // as the shadow player, resets when it changes).
+    uint64_t load_generation() const { return load_generation_; }
 
     // The generic VPADRead adapter applies configured orientation only to the
     // direction field. Gyro samples remain the host-provided raw values.
     cafe_input::Direction vpad_direction_for_read(uint32_t channel) const;
 
 private:
+    uint64_t load_generation_ = 0;
     // KPADRead / KPADReadEx on a channel with the Pro Controller: writes one
     // sample (or none, see kpad_pro::Reader::take) and returns the count.
     uint32_t read_pro(GuestMemory& memory, uint32_t pc, uint32_t buffer,
