@@ -16,6 +16,11 @@ constexpr const char* kSpec =
     "ctx_obj=10000020,ctx_arg=7,prio=91,index=1,claim_fn=02000300,press_fn=02000400,press_arg=1,press_mask=20,"
     "tint=W_blue+W_label,title=T_title,x2a=-296,x2b=296,x3a=-416,x3b=0,x3c=416,scale=70";
 
+// + the cursor stops (panes I_a, I_b, I_c in the order of the panel's button list)
+const std::string kSpecStops = std::string(kSpec) + ",items=I_a+I_b+I_c";
+// The stops' offsets from the root pane in the rig's pane tree (sum of the translations on the path).
+constexpr float kLx[3] = {-208.0f, 0.0f, 100.0f}, kLy[3] = {-186.0f, -282.0f, 55.0f};
+
 constexpr uint32_t kThree = 0b11;  // KPAD 0 + KPAD 1 connected (with the main pad: three controllers)
 constexpr uint32_t kTwo = 0b01;    // only KPAD 0
 constexpr uint32_t kDtor = 0x02000500;
@@ -66,7 +71,9 @@ struct Rig {
             at = rec + 0x1C;
         }
     }
-    uint32_t pane(uint32_t at, const char* name, uint32_t parent) {
+    uint32_t pane(uint32_t at, const char* name, uint32_t parent, float tx = 0.0f, float ty = 0.0f) {
+        mem.write32(at + 0x1C, bits(tx), 0);
+        mem.write32(at + 0x20, bits(ty), 0);
         for (size_t i = 0; i <= std::strlen(name); ++i) mem.write8(at + 0x80 + static_cast<uint32_t>(i), static_cast<uint8_t>(name[i]), 0);
         mem.write32(at + 0x14, at + 0x14, 0);  // empty children ring
         mem.write32(at + 0x34, bits(1.0f), 0);
@@ -97,8 +104,24 @@ struct Rig {
         mem.write32(p + 0x500 + 4, p + 0x540, 0);
         mem.write32(p + 0x540 + 0x7C, p + 0x600, 0);
         mem.write32(p + 0x600 + 0xC, p + 0x700, 0);
-        const uint32_t root = pane(p + 0x700, "RootPane", 0);
-        const uint32_t base = pane(p + 0x900, "N_base", root);
+        const uint32_t root = pane(p + 0x700, "RootPane", 0, 999.0f, 999.0f);  // its own translation never counts
+        const uint32_t base = pane(p + 0x900, "N_base", root, 0.0f, 5.0f);
+        const uint32_t info = pane(p + 0x1C00, "N_info", base, -12.0f, -7.0f);
+        pane(p + 0x1D00, "I_a", info, -196.0f, -184.0f);
+        pane(p + 0x1E00, "I_b", info, 12.0f, -280.0f);
+        pane(p + 0x1F00, "I_c", base, 100.0f, 50.0f);
+        // button list (three stops, not laid out yet) and the cursor with its own layout
+        mem.write32(p + 0x78, p + 0x1400, 0);
+        mem.write32(p + 0x1400 + 0x5C, p + 0x1440, 0);
+        mem.write32(p + 0x1400 + 0x60, p + 0x1440 + 12, 0);
+        for (uint32_t i = 0; i < 3; ++i) mem.write32(p + 0x1440 + i * 4, p + 0x1500 + i * 0x100, 0);
+        mem.write32(p + 0x7C, p + 0x1800, 0);
+        mem.write32(p + 0x1800 + 0x58, p + 0x1900, 0);
+        mem.write32(p + 0x1900 + 4, p + 0x1940, 0);
+        mem.write32(p + 0x1940 + 0x7C, p + 0x1A00, 0);
+        mem.write32(p + 0x1A00 + 0xC, p + 0x1B00, 0);
+        mem.write32(p + 0x1B00 + 0x34, bits(1.0f), 0);
+        mem.write32(p + 0x1B00 + 0x38, bits(1.0f), 0);
         const uint32_t blue = pane(p + 0xD00, "W_blue", base);
         const uint32_t label = pane(p + 0xF00, "W_label", base);
         const uint32_t title = pane(p + 0x1100, "T_title", base);
@@ -146,6 +169,33 @@ struct Rig {
         std::memcpy(&v, &w, sizeof v);
         return v;
     }
+    // What the game does when a panel is claimed: the stops at origin + scale * offset, the cursor on stop `on`
+    // (dy = the game's own offset for some stops).
+    void lay_out(uint32_t panel, float ox, float oy, float scale, uint32_t on, float dy = 0.0f) {
+        for (uint32_t i = 0; i < 3; ++i) {
+            mem.write32(panel + 0x1500 + i * 0x100 + 0x38, bits(ox + scale * kLx[i]), 0);
+            mem.write32(panel + 0x1500 + i * 0x100 + 0x3C, bits(oy + scale * kLy[i]), 0);
+        }
+        for (uint32_t at : {0x38u, 0xF0u}) {
+            mem.write32(panel + 0x1800 + at, bits(ox + scale * kLx[on]), 0);
+            mem.write32(panel + 0x1800 + at + 4, bits(oy + scale * kLy[on] + dy), 0);
+        }
+    }
+    float f(uint32_t at) {
+        float v;
+        const uint32_t w = mem.read32(at, 0);
+        std::memcpy(&v, &w, sizeof v);
+        return v;
+    }
+    bool stop_at(uint32_t panel, uint32_t i, float x, float y) {
+        const float dx = f(panel + 0x1500 + i * 0x100 + 0x38) - x, dy = f(panel + 0x1500 + i * 0x100 + 0x3C) - y;
+        return dx < 0.01f && dx > -0.01f && dy < 0.01f && dy > -0.01f;
+    }
+    bool cursor_at(uint32_t panel, uint32_t at, float x, float y) {
+        const float dx = f(panel + 0x1800 + at) - x, dy = f(panel + 0x1800 + at + 4) - y;
+        return dx < 0.01f && dx > -0.01f && dy < 0.01f && dy > -0.01f;
+    }
+    uint32_t cursor_scale(uint32_t panel, uint32_t axis = 0) { return mem.read32(panel + 0x1B00 + 0x34 + axis * 4, 0); }
     uint32_t scale_bits(uint32_t panel, uint32_t axis = 0) { return mem.read32(panel + 0x700 + 0x34 + axis * 4, 0); }
     uint32_t sel(uint32_t panel, uint32_t i) { return mem.read32(panel + 0x200 + i * 0x90 + 0x84, 0); }
     uint16_t title_char(uint32_t panel, uint32_t i) { return mem.read16(panel + 0x1100 + 0x100 + i * 2, 0); }
@@ -181,8 +231,16 @@ void test_parse() {
                   "layout defaults");
     const std::string base = "root=1,screen=S,panel=P,ctor=2,ctx_fn=3,ctx_obj=4,claim_fn=5,press_fn=6";
     test::require(xp::parse_spec(base + ",p_claim=40, hold=30 ,").p_claim == 0x40, "offsets are keys; spaces, trailing comma");
-    test::require(xp::parse_spec(base).tint.empty() && xp::parse_spec(base).title.empty() && !xp::parse_spec(base).has_expect,
-                  "tint, title and expect are optional");
+    test::require(xp::parse_spec(base).tint.empty() && xp::parse_spec(base).title.empty() && !xp::parse_spec(base).has_expect &&
+                      xp::parse_spec(base).items.empty(),
+                  "tint, title, items and expect are optional");
+    const xp::Spec st = xp::parse_spec(kSpecStops);
+    test::require(st.items.size() == 3 && st.items[0] == "I_a" && st.items[2] == "I_c" && st.tint.size() == 2,
+                  "items list (tint list untouched)");
+    test::require(st.p_group == 0x78 && st.g_items == 0x5C && st.i_pos == 0x38 && st.p_cursor == 0x7C && st.c_target == 0xF0,
+                  "stop layout defaults");
+    test::require_throws([&] { xp::parse_spec(base + ",items=I_a"); }, "items needs", "one stop cannot give a scale");
+    test::require_throws([&] { xp::parse_spec(base + ",items=a+b+c+d+e+f+g+h+i+j+k+l+m+n+o+p+q"); }, "items needs", "17 stops");
     test::require_throws([] { xp::parse_spec("root=1,screen=S,panel=P,ctor=2,ctx_fn=3,ctx_obj=4,claim_fn=5"); },
                          "needs root", "press_fn missing");
     test::require_throws([] { xp::parse_spec("root=1,panel=P,ctor=2,ctx_fn=3,ctx_obj=4,claim_fn=5,press_fn=6"); },
@@ -595,6 +653,130 @@ void test_dress_retry() {
     test::require(w.title_char(p3, 1) == '3' && w.title_char(p3, 7) == '2', "the first only");
 }
 
+// The cursor stops and the cursor move with their panel (USER picture u1: the P1 cursor ring stayed at the old
+// OK button, full size).
+void test_stops_follow() {
+    Rig r;
+    r.open_screen();
+    r.claim(r.p0(), 0);
+    r.lay_out(r.p0(), -296.0f, -5.0f, 1.0f, 1);  // the game laid panel 1 out at its own place, cursor on stop 1
+    xp::Panel s(xp::parse_spec(kSpecStops));
+    const uint32_t third = create_third(r, s);
+    const uint32_t p0 = r.p0();
+    for (uint32_t i = 0; i < 3; ++i)
+        test::require(r.stop_at(p0, i, -416.0f + 0.7f * kLx[i], -5.0f + 0.7f * kLy[i]), "stop = new place + 70 % of its offset");
+    test::require(r.cursor_at(p0, 0x38, -416.0f, -5.0f + 0.7f * -282.0f) && r.cursor_at(p0, 0xF0, -416.0f, -5.0f + 0.7f * -282.0f),
+                  "the cursor and its target went with stop 1");
+    test::require(r.cursor_scale(p0) == bits(0.7f) && r.cursor_scale(p0, 1) == bits(0.7f), "the cursor layout at 70 %");
+    test::require(s.fits() == 1, "one fit");
+    test::require(r.f(r.p1() + 0x1500 + 0x38) == 0.0f && r.cursor_scale(r.p1()) == bits(1.0f) &&
+                      r.f(third + 0x1500 + 0x38) == 0.0f,
+                  "stops that are not laid out yet stay 0");
+    for (int i = 0; i < 5; ++i) s.on_frame(r.mem, kThree);
+    test::require(s.fits() == 1 && r.stop_at(p0, 0, -416.0f + 0.7f * kLx[0], -5.0f + 0.7f * kLy[0]), "in place: no more writes");
+    // the game lays the panel out again (a device change): unscaled at the panel's current origin, the cursor
+    // moving to stop 0 with the game's own -10 offset
+    r.lay_out(p0, -416.0f, -5.0f, 1.0f, 0, -10.0f);
+    r.mem.write32(p0 + 0x1800 + 0x38, bits(-416.0f + 50.0f), 0);  // the cursor is still on its way
+    r.mem.write32(p0 + 0x1800 + 0x3C, bits(-5.0f - 100.0f), 0);
+    s.on_frame(r.mem, kThree);
+    test::require(s.fits() == 2 && r.stop_at(p0, 2, -416.0f + 0.7f * kLx[2], -5.0f + 0.7f * kLy[2]), "fitted again");
+    test::require(r.cursor_at(p0, 0xF0, -416.0f + 0.7f * kLx[0], -5.0f + 0.7f * (kLy[0] - 10.0f)), "target: the offset scales too");
+    test::require(r.cursor_at(p0, 0x38, -416.0f + 0.7f * 50.0f, -5.0f + 0.7f * -100.0f), "a moving cursor keeps its relative place");
+    // the third panel is claimed: the game lays it out at its own origin (the third panel's place)
+    r.claim(r.p1(), 1);
+    r.lay_out(third, 416.0f, -5.0f, 1.0f, 1);
+    s.on_frame(r.mem, kThree);
+    test::require(r.stop_at(third, 1, 416.0f, -5.0f + 0.7f * -282.0f) && r.cursor_scale(third) == bits(0.7f) && s.fits() == 3,
+                  "the third panel's stops too");
+    // the controller leaves: everything back at full size and at the game's places
+    auto f = s.on_frame(r.mem, kTwo);
+    test::require(f.fn == kDtor, "destroy");
+    r.remove_task(third);
+    s.after_call(r.mem, 0);
+    s.on_frame(r.mem, kTwo);
+    for (uint32_t i = 0; i < 3; ++i) test::require(r.stop_at(p0, i, -296.0f + kLx[i], -5.0f + kLy[i]), "the game's own stop");
+    test::require(r.cursor_at(p0, 0xF0, -296.0f + kLx[0], -5.0f + kLy[0] - 10.0f) && r.cursor_scale(p0) == bits(1.0f) &&
+                      r.cursor_scale(p0, 1) == bits(1.0f),
+                  "the cursor too");
+}
+
+// Stops that cannot be read as "origin + scale * offset" are left alone.
+void test_stops_guards() {
+    auto ready = [](Rig& r) {
+        r.open_screen();
+        r.claim(r.p0(), 0);
+        r.lay_out(r.p0(), -296.0f, -5.0f, 1.0f, 1);
+    };
+    {
+        Rig r;
+        ready(r);
+        xp::Panel s(xp::parse_spec(kSpec));  // no items in the spec
+        create_third(r, s);
+        test::require(r.stop_at(r.p0(), 1, -296.0f, -287.0f) && s.fits() == 0 && r.cursor_scale(r.p0()) == bits(1.0f), "no items: untouched");
+    }
+    {
+        Rig r;
+        ready(r);
+        r.mem.write8(r.p0() + 0x1E00 + 0x80, 'X', 0);  // pane I_b renamed: one stop pane missing
+        xp::Panel s(xp::parse_spec(kSpecStops));
+        create_third(r, s);
+        test::require(r.stop_at(r.p0(), 0, -296.0f + kLx[0], -5.0f + kLy[0]) && s.fits() == 0, "a pane missing: untouched");
+    }
+    {
+        Rig r;
+        ready(r);
+        r.mem.write32(r.p0() + 0x1400 + 0x60, r.p0() + 0x1440 + 8, 0);  // the game's list has two stops only
+        xp::Panel s(xp::parse_spec(kSpecStops));
+        create_third(r, s);
+        test::require(r.stop_at(r.p0(), 0, -296.0f + kLx[0], -5.0f + kLy[0]) && s.fits() == 0, "a shorter list: untouched");
+    }
+    {
+        Rig r;
+        ready(r);
+        r.mem.write32(r.p0() + 0x1500 + 0x38, 0x7FC00000, 0);  // not a number
+        xp::Panel s(xp::parse_spec(kSpecStops));
+        create_third(r, s);
+        test::require(r.mem.read32(r.p0() + 0x1500 + 0x38, 0) == 0x7FC00000 && s.fits() == 0, "not a number: untouched");
+    }
+    {
+        Rig r;
+        ready(r);
+        r.mem.write32(r.p0() + 0x78, 0, 0);  // no button list
+        xp::Panel s(xp::parse_spec(kSpecStops));
+        create_third(r, s);
+        test::require(s.fits() == 0 && r.x(r.p0()) == -416.0f, "no list: the panel still moves");
+        r.mem.write32(r.p0() + 0x78, r.p0() + 0x1400, 0);
+        r.mem.write32(r.p0() + 0x7C, 0, 0);  // no cursor object: the stops alone
+        s.on_frame(r.mem, kThree);
+        test::require(s.fits() == 1 && r.stop_at(r.p0(), 1, -416.0f, -5.0f + 0.7f * -282.0f), "stops without a cursor");
+    }
+    {
+        // stops the game computed from scaled global positions (already in place): nothing to do, but the cursor
+        // layout still gets the scale
+        Rig r;
+        r.open_screen();
+        r.claim(r.p0(), 0);
+        r.lay_out(r.p0(), -416.0f, -5.0f, 0.7f, 1);
+        xp::Panel s(xp::parse_spec(kSpecStops));
+        create_third(r, s);
+        test::require(s.fits() == 0 && r.cursor_scale(r.p0()) == bits(0.7f), "already fitted");
+    }
+    {
+        // the right scale at another origin (x only differs): moved
+        Rig r;
+        r.open_screen();
+        r.claim(r.p0(), 0);
+        r.lay_out(r.p0(), -296.0f, -5.0f, 0.7f, 1);
+        xp::Panel s(xp::parse_spec(kSpecStops));
+        create_third(r, s);
+        test::require(s.fits() == 1 && r.stop_at(r.p0(), 0, -416.0f + 0.7f * kLx[0], -5.0f + 0.7f * kLy[0]), "origin x");
+        const uint64_t fits = s.fits();
+        s.reset();
+        test::require(s.fits() == fits, "the fit count survives a reset");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -615,6 +797,8 @@ int main() {
     test_orphan();
     test_adopt_after_load();
     test_dress_retry();
+    test_stops_follow();
+    test_stops_guards();
     std::puts("extra_panel_test: ok");
     return 0;
 }

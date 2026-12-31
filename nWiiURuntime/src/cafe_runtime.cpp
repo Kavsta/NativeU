@@ -338,10 +338,11 @@ bool panel_frame(CPUContext& cpu, GuestMemory& memory, Machine& machine, CafePad
                      : panel.decision() == xpanel::Decision::declined ? "declined"
                                                                       : "was not asked");
     if (log && f.screen != 0 && run.frames % 60 == 0)
-        std::fprintf(stderr, "PANEL3 frame=%llu screen=%08X third=%08X kpad=%X creates=%llu destroys=%llu claims=%llu tints=%llu\n",
+        std::fprintf(stderr, "PANEL3 frame=%llu screen=%08X third=%08X kpad=%X creates=%llu destroys=%llu claims=%llu tints=%llu fits=%llu\n",
                      static_cast<unsigned long long>(run.frames), f.screen, f.third, connected,
                      static_cast<unsigned long long>(panel.creates()), static_cast<unsigned long long>(panel.destroys()),
-                     static_cast<unsigned long long>(panel.claims()), static_cast<unsigned long long>(panel.tints()));
+                     static_cast<unsigned long long>(panel.claims()), static_cast<unsigned long long>(panel.tints()),
+                     static_cast<unsigned long long>(panel.fits()));
     if (f.fn == 0) return false;
     const bool quiet = std::strcmp(f.what, "press") == 0;  // every frame while the panel is free
     if (log || !quiet)

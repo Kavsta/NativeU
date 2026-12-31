@@ -325,9 +325,11 @@ NWIIU_SHADOW_PLAYER_SPEC = "stage=102A7714,count=F4,objmgr=102B473C,list=90,numb
 # Controller Settings screen (task EnvPlayStyle, two EnvPlayStyleInfo panels, all children of the EnvManager task at
 # [102A55B4]) gets a third panel built by the game's own panel constructor 02A22F34 (index 1 = player 2's settings,
 # which the shadow shares), the three panels at x -416 / 0 / 416 and 70 %, the third one's blue window textures with
-# green and blue swapped and its "Player 2" title as "Player 3". Inert unless NWIIU_SHADOW_PLAYERS=1 and two KPAD
+# green and blue swapped and its "Player 2" title as "Player 3". items= are the panes of the six cursor stops (controls
+# A / B, throw style patient / hasty / tilt, OK) in the order of the panel's button list, so the cursor ring follows its
+# shrunk panel. Inert unless NWIIU_SHADOW_PLAYERS=1 and two KPAD
 # controllers are connected; NWIIU_EXTRA_PANEL=0 keeps the game's two-panel screen.
-NWIIU_EXTRA_PANEL_SPEC = "root=102A55B4,screen=EnvPlayStyle,panel=EnvPlayStyleInfo,ctor=02A22F34,expect=3884AA44,expect_at=3C,ctx_fn=02B379BC,ctx_obj=1029AA20,ctx_arg=7,prio=91,index=1,claim_fn=02A22EC4,press_fn=0209BE00,press_arg=1,press_mask=20,tint=W_base_blue+W_playerbase_02,title=T_player_02,x2a=-296,x2b=296,x3a=-416,x3b=0,x3c=416,scale=70"
+NWIIU_EXTRA_PANEL_SPEC = "root=102A55B4,screen=EnvPlayStyle,panel=EnvPlayStyleInfo,ctor=02A22F34,expect=3884AA44,expect_at=3C,ctx_fn=02B379BC,ctx_obj=1029AA20,ctx_arg=7,prio=91,index=1,claim_fn=02A22EC4,press_fn=0209BE00,press_arg=1,press_mask=20,tint=W_base_blue+W_playerbase_02,title=T_player_02,items=N_concheck_00+N_concheck_01+N_concheck_03+N_concheck_04+N_concheck_05+N_button_ok,x2a=-296,x2b=296,x3a=-416,x3b=0,x3c=416,scale=70"
 # macyoshi-speedimpl (12-31) NWIIU_SO_GATHER + NWIIU_SO_LAND (so_cpu.h Op::Gather, so_land.h; active with the launcher's
 # SO_CPU/SO_FAST words): the bone-palette stream-out kernels run on the CPU instead of a GPU job + batch flush per frame,
 # landed with one write + indexed stream-cache invalidate per buffer. b1 A-B-B-A at 1-5 (yoshi-4k): SO GPU jobs 900 -> 0
