@@ -723,6 +723,9 @@ Machine::Thread* Machine::select_ready(uint32_t excluded_thread) {
 // a stopped thread's registers and stack pointer from there.
 void Machine::publish_os_context(const Thread& t) {
     if (!os_context_publish_ || t.state == ThreadState::moribund) return;
+    // A queued callback borrowing this thread runs on its CPUContext; the thread's own registers wait in
+    // callback_saved_context_ and its OSContext keeps what was published when it stopped (review asa-gcctx).
+    if (active_callback_ && t.address == callback_thread_address_) return;
     oscontext::publish(image_.memory, t.address, t.cpu);
 }
 

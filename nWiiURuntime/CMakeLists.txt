@@ -2157,6 +2157,8 @@ add_test(NAME os_context_publish_suspend_coop_test COMMAND os_context_publish_te
 add_test(NAME os_context_publish_suspend_cores3_test COMMAND os_context_publish_test suspend 3)
 add_test(NAME os_context_publish_quantum_coop_test COMMAND os_context_publish_test quantum 1)
 add_test(NAME os_context_publish_quantum_cores3_test COMMAND os_context_publish_test quantum 3)
+add_test(NAME os_context_publish_callback_coop_test COMMAND os_context_publish_test callback 1)
+add_test(NAME os_context_publish_callback_cores3_test COMMAND os_context_publish_test callback 3)
 # nxreview24: guest-context restores keep the live dispatch's import_tls / import_direct
 add_executable(restore_host_fields_test tests/restore_host_fields_test.cpp)
 target_link_libraries(restore_host_fields_test PRIVATE nwiiu_runtime)

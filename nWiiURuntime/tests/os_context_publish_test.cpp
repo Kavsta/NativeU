@@ -7,6 +7,7 @@
 //                                    worker threads): its OSContext then holds its lowered r1, non-volatile GPRs, LR,
 //                                    CTR, CR, the resume pc, FPRs / paired singles and GQRs; NWIIU_OSCONTEXT=0 keeps
 //                                    the creation values (the old behaviour: r1 = the stack top)
+//   os_context_publish_test callback <cores>  a queued callback borrowing the thread does not overwrite its OSContext
 //   os_context_publish_test quantum <cores>  a thread preempted at a quantum end (spinning, never calls the OS) has its live
 //                                    registers published too (cooperative + host workers)
 #undef NDEBUG
@@ -31,6 +32,7 @@ using nwii::runtime::Machine;
 
 constexpr uint32_t kCode = 0x02000000;
 constexpr uint32_t kSuspend = 0xC0001000;  // coreinit::OSSuspendThread import
+constexpr uint32_t kCallback = kCode + 0x800;
 
 constexpr uint32_t d_form(uint32_t op, uint32_t rt, uint32_t ra, int32_t d) {
     return op << 26 | rt << 21 | ra << 16 | (static_cast<uint32_t>(d) & 0xFFFF);
@@ -72,7 +74,11 @@ ExecutionImage make_image(const std::vector<uint32_t>& words) {
     std::vector<uint8_t> bytes;
     for (const uint32_t v : words)
         for (int s = 24; s >= 0; s -= 8) bytes.push_back(static_cast<uint8_t>(v >> s));
-    bytes.resize((bytes.size() + 0xFF) & ~size_t{0xFF}, 0);
+    bytes.resize(0x900, 0);
+    // kCallback: r20 = 0xDEAD, r1 -= 0x40, spin (a queued callback that is still running when run() returns)
+    const uint32_t cb[] = {li(20, 0xDEA), addi(1, 1, -0x40), kSelfLoop};
+    for (size_t i = 0; i < 3; ++i)
+        for (int k = 0; k < 4; ++k) bytes[0x800 + i * 4 + k] = static_cast<uint8_t>(cb[i] >> (24 - 8 * k));
     image.memory.map(kCode, static_cast<uint32_t>(bytes.size()), {true, false, true}, bytes);
     image.memory.map(0x4FFF0000, 0x10000, {true, true, false});
     image.imports.emplace(kSuspend, nwii::runtime::ImportTarget{"coreinit", "OSSuspendThread"});
@@ -204,6 +210,26 @@ int unit() {
     return 0;
 }
 
+// A queued callback borrows the (spinning) thread and is still running when run() returns: the thread's OSContext
+// keeps the thread's own registers (published before the callback), not the callback's (r20 = 0xDEA).
+int callback_arm(uint32_t cores) {
+    set_mode(cores, nullptr);
+    auto image = make_image(body(false));
+    Machine machine(image);
+    const uint32_t thread = machine.main_thread_address();
+    auto& cpu = machine.main_context();
+    cpu.running = true;
+    cpu.pc = kCode;
+    machine.run(20000, 1000);
+    const uint32_t r20 = ctx32(image, thread, abi::kOsContextGprOffset + 20 * 4);
+    test::require(r20 == ((0x1000u + 20) << 16 | (0xA000u + 20)), "callback: thread registers published first");
+    machine.queue_callback(kCallback, 0);
+    machine.run(20000, 1000);
+    test::require(ctx32(image, thread, abi::kOsContextGprOffset + 20 * 4) == r20,
+                  "callback: a running callback's registers are not the thread's OSContext");
+    return 0;
+}
+
 // NWIIU_GUEST_CORES is read once per process (env_cache.h): one scheduler mode per process.
 int machine_arms(bool suspend, uint32_t cores) {
     int fails = 0;
@@ -221,6 +247,7 @@ int main(int argc, char** argv) {
     if (mode == "unit") return unit();
     if (mode == "suspend") return machine_arms(true, cores);
     if (mode == "quantum") return machine_arms(false, cores);
+    if (mode == "callback") return callback_arm(cores);
     std::fprintf(stderr, "usage: os_context_publish_test unit | suspend <cores> | quantum <cores>\n");
     return 2;
 }
