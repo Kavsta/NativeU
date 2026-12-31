@@ -13,6 +13,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 #include "drive.h"
 #include "gx_backend.h"
@@ -199,8 +202,15 @@ unsigned gx_recipes_write_waiting(void) {
 // At the program's end (atexit, console_power_off, the Switch's exits): what waits, then nothing more. The drawing
 // thread still runs while the process ends; a record it (or a later push) began then was cut part way (rig 12-31).
 void gx_recipes_write_last(void) {
-  gx_recipes_write_waiting();
+  unsigned count = gx_recipes_write_waiting();
   pthread_mutex_lock(&write_lock);
+  if (!closed && file) {
+    fflush(file);
+#ifndef _WIN32
+    fsync(fileno(file));  // Committed before the process ends (the Switch rig kept part of a record without it).
+#endif
+    if (count) fprintf(stderr, "shader recipes: %u written at the end\n", count);
+  }
   closed = 1;
   pthread_mutex_unlock(&write_lock);
 }
