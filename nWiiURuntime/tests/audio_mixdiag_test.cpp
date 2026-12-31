@@ -37,6 +37,7 @@ void test_dbfs() {
     // half amplitude: -6.02 dB
     test::require(std::fabs(dbfs(16384.0 * 16384.0 * 4, 4) + 6.0206) < 1e-3, "half scale -6 dB");
     test::require(dbfs(1e-30, 1) == -99.0, "floor at -99");
+    test::require(dbfs(std::nan(""), 1) == -99.0, "NaN energy reads as silence");
 }
 
 void test_energy_line() {
@@ -44,10 +45,10 @@ void test_energy_line() {
     for (int i = 0; i < 10; ++i) {
         e.add(MixEnergy::kTv + 4, 16384);  // centre channel only
         e.add(MixEnergy::kDrc0 + 0, 32768);
-        e.add(MixEnergy::kOut, 8192);
     }
+    for (int i = 0; i < 40; ++i) e.add(MixEnergy::kOut, 8192);  // host side counts its own samples
     e.samples = 10;
-    e.out_samples = 10;
+    e.out_samples = 40;
     e.frames = 7;
     const std::string line = e.line();
     test::require(line.find("AX-MIX frames=7 ") == 0, "line prefix");
