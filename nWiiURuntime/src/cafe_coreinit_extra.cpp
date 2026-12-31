@@ -652,13 +652,13 @@ void CafeCoreinit::register_extra_handlers(CafeRuntime& runtime) {
             return HleAction::return_to_lr;
         });
 
-    // OSTicksToCalendarTime(OSTime ticks in r3:r4, OSCalendarTime* in r5):
-    // ten int32 fields: sec min hour mday mon year wday yday msec usec.
-    const auto calendar = [this](CPUContext& cpu, int64_t ticks, uint32_t out) {
+    // OSCalendarTime: ten int32 fields: sec min hour mday mon year wday yday msec usec.
+    // seconds since 2000-01-01 plus the sub-second part already split into
+    // milliseconds / microseconds (each caller splits in its own unit, so an
+    // FSTime keeps its exact microseconds).
+    const auto calendar = [this](CPUContext& cpu, int64_t seconds, int32_t msec,
+                                 int32_t usec, uint32_t out) {
             validate_range(out, 0x28, cpu.pc, MemoryAccess::write);
-            const int64_t tps = static_cast<int64_t>(kTicksPerSecond);
-            const int64_t seconds = floor_div(ticks, tps);
-            const int64_t rem = ticks - seconds * tps;
             const int64_t days = floor_div(seconds, 86400);
             const int64_t day_seconds = seconds - days * 86400;
             // 2000-01-01 is 10957 days after the Unix epoch.
@@ -682,18 +682,23 @@ void CafeCoreinit::register_extra_handlers(CafeRuntime& runtime) {
                 year,
                 wday,
                 yday,
-                static_cast<int32_t>(rem * 1000 / tps),
-                static_cast<int32_t>((rem * 1000000 / tps) % 1000)};
+                msec,
+                usec};
             for (uint32_t index = 0; index < fields.size(); ++index) {
                 abi::write_u32(memory_, out, index * 4,
                                static_cast<uint32_t>(fields[index]), cpu.pc);
             }
     };
+    // OSTicksToCalendarTime(OSTime ticks in r3:r4, OSCalendarTime* in r5).
     runtime.register_handler(
         "coreinit", "OSTicksToCalendarTime",
         [calendar](CPUContext& cpu, GuestMemory&) {
-            calendar(cpu, static_cast<int64_t>((uint64_t{cpu.gpr[3]} << 32) | cpu.gpr[4]),
-                     cpu.gpr[5]);
+            const int64_t ticks = static_cast<int64_t>((uint64_t{cpu.gpr[3]} << 32) | cpu.gpr[4]);
+            const int64_t tps = static_cast<int64_t>(kTicksPerSecond);
+            const int64_t seconds = floor_div(ticks, tps);
+            const int64_t rem = ticks - seconds * tps;
+            calendar(cpu, seconds, static_cast<int32_t>(rem * 1000 / tps),
+                     static_cast<int32_t>((rem * 1000000 / tps) % 1000), cpu.gpr[5]);
             return HleAction::return_to_lr;
         });
     // pushmo 12-31: FSTimeToCalendarTime(FSTime in r3:r4, OSCalendarTime* r5).
@@ -703,10 +708,10 @@ void CafeCoreinit::register_extra_handlers(CafeRuntime& runtime) {
         "coreinit", "FSTimeToCalendarTime",
         [calendar](CPUContext& cpu, GuestMemory&) {
             const int64_t us = static_cast<int64_t>((uint64_t{cpu.gpr[3]} << 32) | cpu.gpr[4]);
-            const int64_t tps = static_cast<int64_t>(kTicksPerSecond);
             const int64_t seconds = floor_div(us, 1000000);
             const int64_t rem_us = us - seconds * 1000000;
-            calendar(cpu, seconds * tps + rem_us * tps / 1000000, cpu.gpr[5]);
+            calendar(cpu, seconds, static_cast<int32_t>(rem_us / 1000),
+                     static_cast<int32_t>(rem_us % 1000), cpu.gpr[5]);
             return HleAction::return_to_lr;
         });
 }
