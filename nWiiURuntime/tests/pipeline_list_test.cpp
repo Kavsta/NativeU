@@ -1669,6 +1669,18 @@ void test_translate_only_prewarm() {
     test::require(cache.translate_only_records(&status).empty() && status == "no sidecar", "no sidecar");
     unsetenv("NWIIU_PREWARM_LIST");
     test::require(cache.translate_only_records(&status).empty() && status == "no list", "no list");
+    {  // every pipeline record is tier 1: the translate-only records after them stay a background tail
+        test::require(plist::write_list(list_file, {listed}, {}) &&
+                          plist::write_translate_only(plist::translate_only_path(list_file), {t_ok}),
+                      "list + sidecar for the tier boundary");
+        setenv("NWIIU_PREWARM_LIST", list_file.c_str(), 1);
+        cache.set_prewarm_priority({plist::record_identity(listed)});
+        res = run();
+        test::require(res.entries == 2 && res.tail_threads != 0,
+                      "tier boundary kept after the pipeline records (translate-only = tail)");
+        cache.set_prewarm_priority({});
+        unsetenv("NWIIU_PREWARM_LIST");
+    }
     {  // a sidecar alone (empty journals, empty list) still runs
         test::require(plist::write_list(list_file, {}, {}), "empty list");
         test::require(plist::write_translate_only(plist::translate_only_path(list_file), {t_ok}), "sidecar");
