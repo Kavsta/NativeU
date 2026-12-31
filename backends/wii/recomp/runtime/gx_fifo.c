@@ -483,6 +483,11 @@ static uint64_t ring_added;  // Every byte handed to the commands thread, for th
 #define EMPTY_SLEEP_NANOSECONDS 50000
 static uint8_t *ring;
 static _Atomic uint64_t ring_written, ring_parsed;
+// Where GXAbortFrame last reset the FIFO, in the ring's bytes. A command begun before it
+// but not finished there is dropped, as Dolphin's PI_FIFO_RESET resets the video thread's
+// buffer: what came after it is the game's fresh FIFO, not the rest of that command, and a
+// draw waiting for vertices that will never come stopped the picture for good.
+static _Atomic uint64_t ring_cut;
 #ifdef __SWITCH__
 int nx_gx_thread_wanted(void);   // NX_WII_GX_THREAD=1; asked on the game's thread.
 void nx_gx_thread_placed(void);  // On the commands thread: its core (NX_WII_GX_CORE) and a log line.
@@ -630,6 +635,24 @@ static uint32_t parse_wrapped(const uint8_t *ring_start, uint32_t ring_bytes, ui
 }
 
 static void linear_mirror_step(uint64_t written);
+// The next command at `parsed`, of at most `left` bytes: a plain ring's may cross its end.
+static uint32_t ring_parse(uint64_t parsed, uint32_t left) {
+  uint32_t at = (uint32_t)(parsed & (RING_BYTES - 1));
+  return ring_copies ? parse_wrapped(ring, RING_BYTES, at, left) : parse_one(ring + at, left);
+}
+
+// Parses the next command in the ring from parsed on. Returns the bytes it took, or 0
+// when the next command isn't all there yet. `written`: ring_written as the caller read it. Before a reset's cut, a command that doesn't
+// end by the cut is dropped whole.
+static uint32_t ring_step(uint64_t parsed, uint64_t written) {
+  uint64_t cut = atomic_load_explicit(&ring_cut, memory_order_acquire);
+  if (cut > parsed) {
+    uint32_t left = (uint32_t)(cut - parsed), used = ring_parse(parsed, left);
+    return used ? used : left;
+  }
+  return written == parsed ? 0 : ring_parse(parsed, (uint32_t)(written - parsed));
+}
+
 static void *commands_thread(void *unused) {
   (void)unused;
   on_commands_thread = 1;
@@ -648,9 +671,7 @@ static void *commands_thread(void *unused) {
   while (1) {
     uint64_t written = atomic_load_explicit(&ring_written, memory_order_acquire);
     linear_mirror_step(written);  // The FIFO's memory before the commands are read (the ring's bytes stay till then).
-    uint32_t used = written == parsed ? 0
-                  : ring_copies ? parse_wrapped(ring, RING_BYTES, (uint32_t)(parsed & (RING_BYTES - 1)), (uint32_t)(written - parsed))
-                  : parse_one(ring + (parsed & (RING_BYTES - 1)), (uint32_t)(written - parsed));
+    uint32_t used = ring_step(parsed, written);
     // Work handed over after commands came in after `written` was read: those commands go
     // first (the hand-over publishes them before the work), so the work sees every command
     // sent before it. Only a part of a command left over lets the work run in between.
@@ -1487,17 +1508,34 @@ void gx_stream_report(void) {
           (unsigned long long)fast_bursts, pipe_fast);
   fprintf(stderr, "\n  the CPU's write pipe holds %u bytes not yet sent:", burst_used);
   for (uint32_t i = 0; i < burst_used; i++) fprintf(stderr, " %02x", burst[i]);
+  if (threaded > 0) {
+    uint64_t parsed = atomic_load(&ring_parsed), written = atomic_load(&ring_written);
+    fprintf(stderr, "\n  the commands thread has %llu bytes it hasn't parsed:", (unsigned long long)(written - parsed));
+    for (uint64_t i = 0; i < 24 && parsed + i < written; i++) fprintf(stderr, " %02x", ring[(parsed + i) & (RING_BYTES - 1)]);
+  }
   fprintf(stderr, "\n  vertex format %x %x, needs %u for one vertex of format 0\n", gx.cp[0x50], gx.cp[0x60], gx_vertices_size(0, 1));
 }
 
 // GXAbortFrame throws away what the chip hasn't drawn yet, as Dolphin's
 // ProcessorInterface.cpp does it: the CPU's half-filled burst and the commands read but
 // not run are dropped, and the chip's FIFO control goes back to linked, with reads and
-// interrupts off and the marks at their limits. Commands already handed to the commands
-// thread count as drawn, as this chip is never behind by more.
+// interrupts off and the marks at their limits. Whole commands already handed to the
+// commands thread count as drawn, as this chip is never behind by more; one it has only
+// part of is dropped there (ring_cut).
 static void fifo_reset(void) {
+  static int told;
+  if (told++ < 8) {
+    fprintf(stderr, "gx: the game aborted the frame (FIFO reset): %llu bytes not yet parsed, stream %u, burst %u, control %x, read %x, write %x, cpu write %x, at breakpoint %d, held at token %d, resume %d, pe status %x, token due %d, finish due %d\n",
+            (unsigned long long)(threaded > 0 ? atomic_load(&ring_written) - atomic_load(&ring_parsed) : 0), stream_used, burst_used,
+            hw_peek(CP_CONTROL, 2), read_pair(CP_FIFO_READ), read_pair(CP_FIFO_WRITE), hw_peek(PI_FIFO_WRITE, 4), at_breakpoint,
+            held_at_token, (int)resume_state, (unsigned)pe_status, atomic_load(&token_due) != 0, atomic_load(&finish_due) != 0);
+  }
   burst_used = 0;
   stream_used = 0;
+  if (threaded > 0) {
+    atomic_store_explicit(&ring_cut, atomic_load_explicit(&ring_written, memory_order_relaxed), memory_order_release);
+    wake_idle();
+  }
   at_breakpoint = 0;
   resume_state = RUNNING;
   fifo_flags = 0;
