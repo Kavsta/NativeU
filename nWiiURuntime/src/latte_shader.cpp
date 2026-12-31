@@ -1385,7 +1385,7 @@ private:
         const uint32_t elem = (w0 >> 30) & 3u;
         const uint32_t mask = (w1 >> 12) & 0xFu;
         const uint32_t burst = (w1 >> 17) & 0xFu;
-        const bool indexed = (type & 1u) != 0 && !gs_ring_index_ignored_;
+        const bool indexed = (type & 1u) != 0;  // only read on the ring-addressed path
         if ((type != 0 && ring_ != Ring::gs) || elem != 3 || (base & 3u) != 0 || ((w0 >> 22) & 1u) != 0) {
             throw std::runtime_error("unsupported Latte MEM_RING write form type=" + std::to_string(type) +
                                      " elem=" + std::to_string(elem) + " base=" + std::to_string(base));
@@ -1442,7 +1442,6 @@ public:
         ring_ = r;
         gs_vert_dwords_ = gs_vert_dwords;
         if (r == Ring::gs && gs_vert_dwords == 0) throw std::runtime_error("GS vertex size 0");
-        gs_ring_index_ignored_ = index_ignored;
         gs_ring_addressed_ = r == Ring::gs && !index_ignored && has_indexed_ring_write(program_);
     }
     bool gs_ring_addressed() const { return gs_ring_addressed_; }  // GS: writes go to the ring by address
@@ -1459,7 +1458,6 @@ private:
     uint32_t emits_{};
     bool has_loops_{};
     bool gs_ring_addressed_{};
-    bool gs_ring_index_ignored_{};
 
     void emit_export(std::ostringstream& output, uint32_t w0, uint32_t w1) {
         const uint32_t base0 = w0 & 0x1FFFu;
@@ -2839,7 +2837,8 @@ LatteGsKernel translate_gs_expand(std::span<const uint8_t> es_program, std::span
        << "u, INDEX_SLOTS = " << k.index_slots << "u;\n"
           "vec4 esRing[" << k.prim_verts * k.es_vec4 << "];\n"
           "uint gsV[" << k.vert_dwords << "];\n"
-          "uint gsOut = 0u, gsStrip = 0u, gsTri = 0u, gsPrim = 0u, gsRingBase = 0u;\n";
+          "uint gsOut = 0u, gsStrip = 0u, gsTri = 0u, gsPrim = 0u;\n"
+       << (gs.gs_ring_addressed() ? "uint gsRingBase = 0u;\n" : "");  // other programs: the text they always had
     // ES: one call per vertex of the primitive; row = soIn row (inputs, then the vertex id)
     cs << "void es_run(uint row, uint esK) {\n"
           "  vec4 R[128]; vec4 PV=vec4(0.0); float PS=0.0;\n"

@@ -103,6 +103,10 @@ void check_records(const Run& r, const LatteGsKernel& k, uint32_t prims, float e
 template <class PassOf>
 void check_loop(const Run& r, const LatteGsKernel& k, uint32_t prims, float es_value, float gs_value,
                 uint32_t emitted, PassOf&& pass_of, const char* what) {
+    // slot 0 (the degenerate vertex) sits right below prim 0's ring item: a write that slips under the item
+    // (a negative element) would land here
+    for (uint32_t d = 0; d < k.vert_dwords; ++d)
+        test::require(r.out[d] == (d == 3 ? u(1.0f) : 0u), std::string(what) + ": slot 0 = (0, 0, 0, 1), untouched");
     for (uint32_t p = 0; p < prims; ++p) {
         const uint32_t b = 1 + p * k.max_verts;
         const uint32_t id = p * 3;
@@ -256,7 +260,8 @@ int compare_dir(WiiUGpu& gpu, const std::filesystem::path& dir) {
     }
     std::printf("GS-COMPARE groups=%zu ring_addressed=%zu different=%zu refused=%zu\n", groups, compared, differ,
                 refused);
-    return differ == 0 ? 0 : 1;
+    if (compared == 0) std::puts("GS-COMPARE: no ring-addressed GS group found in that directory");
+    return differ == 0 && compared != 0 ? 0 : 1;
 }
 }  // namespace
 
@@ -315,6 +320,8 @@ int main() {
             {
                 const auto a = run(gpu, fwd, 9, -1.5f, 4.0f, 0x6753000000000010ull);
                 const auto b = run(gpu, fwd_ref, 9, -1.5f, 4.0f, 0x6753000000000011ull);
+                // (the GPU output buffer is reused between runs and the reference form leaves never-emitted slots
+                // alone, so those words are the ring run's zeros: the compare is about the emitted records + lists)
                 test::require(a.out == b.out, "in-order loop: ring-addressed = reference form, word for word");
             }
             // the guard never fires inside the ring: writes past the item are dropped, emits stop at the maximum
@@ -345,7 +352,7 @@ int main() {
     if (const char* dir = std::getenv("NWIIU_GS_COMPARE_DIR"); dir != nullptr && dir[0] != '\0') {
         WiiUGpu gpu;
         if (compare_dir(gpu, dir) != 0) {
-            std::puts("gs_kernel_render_test FAILED: ring-addressed and reference kernels differ");
+            std::puts("gs_kernel_render_test FAILED: ring-addressed and reference kernels differ (or none compared)");
             return 1;
         }
     }

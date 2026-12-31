@@ -254,8 +254,29 @@ void kernel_text() {
         test::require(has(loop.glsl, "if (floatBitsToUint(R[6].x) >= floatBitsToUint(") && has(loop.glsl, ") return;") &&
                           !has(loop.glsl, "discard"),
                       "KILLGE_UINT ends the GS invocation");
+        {  // a burst: R1, R2 to consecutive elements, both through the index
+            auto burst = gstest::gs_loop_program(0, 2, 10);
+            gstest::put(burst, 4 * 8 + 4, gstest::ring_w1(0x5, 1));
+            const auto kb = translate_gs_expand(es, regs, inputs, burst, shape, true);
+            test::require(has(kb.glsl, "int ringEl = 0 + floatBitsToInt(R[6].x);") &&
+                              has(kb.glsl, "soOut[gsRingBase + uint(ringEl) * 4u + 2u] = floatBitsToUint(R[1].z);") &&
+                              has(kb.glsl, "soOut[gsRingBase + uint(ringEl) * 4u + 2u] = floatBitsToUint(R[2].z);") &&
+                              !has(kb.glsl, "floatBitsToUint(R[2].y)") && !has(kb.glsl, "floatBitsToUint(R[1].w)"),
+                          "burst: consecutive registers, the mask on each");
+            const size_t second = kb.glsl.find("floatBitsToUint(R[2].x)");
+            const size_t el1 = kb.glsl.rfind("int ringEl = 1 + floatBitsToInt(R[6].x);", second);
+            const size_t el0 = kb.glsl.rfind("int ringEl = 0 + floatBitsToInt(R[6].x);", second);
+            test::require(second != std::string::npos && el1 != std::string::npos && el0 != std::string::npos && el1 > el0,
+                          "burst: the second register lands one element on");
+        }
         // plain programs keep the built-vertex form
-        test::require(!k.ring_addressed && has(k.glsl, "soOut[rb + i] = gsV[i]") && !has(k.glsl, "ringEl"),
+        test::require(has(loop.glsl, "  if (execActive) { int ringEl = 0 + floatBitsToInt(R[6].x);") &&
+                          !has(loop.glsl, "if (true) { int ringEl"),
+                      "ring writes obey the exec mask");
+        test::require(has(loop.glsl, "uint gsRingBase = 0u;"), "ring base declared");
+        test::require(!k.ring_addressed && has(k.glsl, "soOut[rb + i] = gsV[i]") && !has(k.glsl, "ringEl") &&
+                          !has(k.glsl, "gsRingBase") &&
+                          has(k.glsl, "uint gsOut = 0u, gsStrip = 0u, gsTri = 0u, gsPrim = 0u;\nvoid es_run("),
                       "no indexed write: unchanged kernel form");
         // acknowledge forms: type 3 = indexed, type 2 = plain (absolute element)
         const auto ack = translate_gs_expand(es, regs, inputs, gstest::gs_loop_program(0, 2, 10, 3), shape, false);
