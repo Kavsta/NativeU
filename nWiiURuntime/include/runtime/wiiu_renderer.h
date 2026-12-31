@@ -72,6 +72,7 @@
 #include "runtime/gx2_mrt.h"
 #include "runtime/gx2_rt_sample.h"
 #include "runtime/gx2_rt_mip.h"
+#include "runtime/render_guard.h"
 #include "runtime/gx2_blend_constant.h"
 #include "runtime/target_dump.h"
 #include "runtime/gx2_scan_convert.h"
@@ -2078,14 +2079,28 @@ private:
             found != targets_.end()) {
             return found->second;
         }
+        // asa-popup-1231 (render_guard.h): refuse a size no SDL texture can have, and keep SDL's own reason (the
+        // old cleanup's SDL_DestroyTexture(nullptr) replaced it with "Parameter 'texture' is invalid").
+        if (sdl_target_max_side_ == 0) {
+            sdl_target_max_side_ = renderguard::max_side(SDL_GetNumberProperty(
+                SDL_GetRendererProperties(renderer_), SDL_PROP_RENDERER_MAX_TEXTURE_SIZE_NUMBER, 0));
+        }
+        const auto refuse = [&](const char* why) {
+            throw std::runtime_error(renderguard::target_failure(value.width, value.height, value.format,
+                                                                 value.image, descriptor, why));
+        };
+        if (!renderguard::target_size_ok(value.width, value.height, sdl_target_max_side_)) {
+            refuse(value.width == 0 || value.height == 0 ? "empty surface" : "larger than the renderer's textures");
+        }
         SDL_Texture* texture = SDL_CreateTexture(
             renderer_, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_TARGET,
             static_cast<int>(value.width), static_cast<int>(value.height));
-        if (texture == nullptr ||
-            !SDL_SetTextureScaleMode(texture, SDL_SCALEMODE_LINEAR) ||
+        if (texture == nullptr) refuse(SDL_GetError());
+        if (!SDL_SetTextureScaleMode(texture, SDL_SCALEMODE_LINEAR) ||
             !SDL_SetTextureBlendMode(texture, SDL_BLENDMODE_BLEND)) {
+            const std::string why = SDL_GetError();
             SDL_DestroyTexture(texture);
-            fail("SDL GX2 color target");
+            refuse(why.c_str());
         }
         return targets_
             .emplace(target_key(value),
@@ -14171,13 +14186,21 @@ private:
                 break;
             }
         } catch (const std::exception& error) {
-            if (!dumping) {
-                throw;
+            if (dumping) {
+                std::fprintf(stderr, "DUMP-SKIP: event=%u draw=%llu swap=%u %s\n",
+                             static_cast<unsigned>(event),
+                             static_cast<unsigned long long>(state.draw_count),
+                             state.swap_count, error.what());
+                return;
             }
-            std::fprintf(stderr, "DUMP-SKIP: event=%u draw=%llu swap=%u %s\n",
-                         static_cast<unsigned>(event),
-                         static_cast<unsigned long long>(state.draw_count),
-                         state.swap_count, error.what());
+            // asa-popup-1231 (render_guard.h): one GX2 event failed; skip it and keep running (an exception out of
+            // here reaches the guest's import call and std::terminate). First 16, then every 1024th, are logged.
+            if (render_skips_.note()) {
+                std::fprintf(stderr, "RENDER-SKIP event=%u draw=%llu swap=%u skipped=%llu %s\n",
+                             static_cast<unsigned>(event),
+                             static_cast<unsigned long long>(state.draw_count), state.swap_count,
+                             static_cast<unsigned long long>(render_skips_.skipped), error.what());
+            }
         }
     }
 
@@ -14346,6 +14369,8 @@ private:
     enum class CaptureExperiment { baseline, measure, shader_reuse, vertex_reuse, profile, uniform_reserve, stage_reuse, stage_profile, resident_geometry };
     CaptureExperiment capture_experiment_{CaptureExperiment::baseline};
     int capture_focus_last_{-1};
+    renderguard::SkipCounter render_skips_;  // asa-popup-1231: GX2 events skipped after an exception
+    uint32_t sdl_target_max_side_{};        // asa-popup-1231: the renderer's texture side limit (0 = not read yet)
     uint64_t pad_popup_seen_{};        // asa-look: pop-up toggles applied (cafe_.pad_popup_toggles)
     uint64_t pad_popup_hint_since_{};  // the first frame the hint could show (SDL ticks ns)
     uint64_t pad_popup_key_taps_{};    // pop-up key taps (the hint goes once the player used either way)

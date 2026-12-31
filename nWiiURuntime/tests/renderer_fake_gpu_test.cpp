@@ -199,6 +199,9 @@ constexpr uint32_t kVs = kData + 0x3000, kPs = kData + 0x3600, kFs = kData + 0x3
 constexpr uint32_t kVsProg = kData + 0x6000, kPsProg = kData + 0x6400, kFsProg = kData + 0x6800;
 constexpr uint32_t kColor = kData + 0x1000, kTexA = kData + 0x1200, kTexB = kData + 0x1400;
 constexpr uint32_t kSamp = kData + 0x1600;
+// asa-popup-1231 NWIIU_RFG_BADCB=1: colour buffers no SDL texture can have (0x64, 20000x16), each drawn once
+constexpr uint32_t kBadEmpty = kData + 0x1800, kBadHuge = kData + 0x1900;
+bool rfg_badcb() { return std::getenv("NWIIU_RFG_BADCB") != nullptr; }
 constexpr uint32_t kVb0 = kData + 0x10000, kVb1 = kData + 0x11000;  // own pages (generations are per 4 KiB)
 constexpr uint32_t kIb0 = kData + 0x12000, kIb1 = kData + 0x13000;
 constexpr uint32_t kUb = kData + 0x14000, kUbSize = 1024;  // nxublock: own page
@@ -241,6 +244,10 @@ struct Scenario {
         }
         surface(kTexA, 16, 16, kImgA, 1);
         surface(kTexB, 16, 16, kImgB, 1);
+        if (rfg_badcb()) {
+            surface(kBadEmpty, 0, 64, kImg + 0x8000, 2);
+            surface(kBadHuge, 20000, 16, kImg + 0x8000, 2);
+        }
         for (uint32_t i = 0; i < 16; ++i) m.write32(kSamp + i * 4, 0, 0);
         vertices(kVb0, 1);
         vertices(kVb1, 2);
@@ -380,6 +387,11 @@ struct Scenario {
                 issue(Call, {list_a, size_a});
                 issue(Call, {kList + 0x1000, size_b});
                 issue(Call, {list_a, size_a});
+            }
+            if (rfg_badcb() && (f == 60 || f == 61)) {  // asa-popup-1231: one draw into an impossible target
+                issue(ColorBuffer, {f == 60 ? kBadEmpty : kBadHuge, 0});
+                issue(Call, {list_a, size_a});
+                issue(ColorBuffer, {kColor, 0});
             }
             if (!rfg_ublock_lag()) issue(DrawDone, {});
             if (rfg_dres()) issue(CopyScan, {kColor, 1});
@@ -799,6 +811,32 @@ int main(int argc, char** argv) {
         ::setenv(k, v, 1);
     const char* tmp = std::getenv("TMPDIR");
     const std::string dir = tmp ? tmp : "/tmp";
+    if (argc > 1 && std::string(argv[1]) == "badcb") {  // asa-popup-1231 (ctest renderer_fake_gpu_badcb_test)
+        // USER 12-31 ASA crash: an SDL colour target that cannot be created threw out of the GX2 event and
+        // std::terminate'd. Now: the event is skipped with a RENDER-SKIP line naming the surface and SDL's reason,
+        // and the run goes on with exactly the draws of a run without the bad buffers. Sync render and the render
+        // thread both.
+        for (const char* thread : {"1", "0"}) {
+            const std::string t = std::string("badcb_rt") + thread;
+            const Run ref = run_mode(argv[0], dir, nullptr, nullptr, {{"NWIIU_RENDER_THREAD", thread}}, t + "_ref");
+            const Run bad = run_mode(argv[0], dir, nullptr, nullptr,
+                                     {{"NWIIU_RENDER_THREAD", thread}, {"NWIIU_RFG_BADCB", "1"}}, t);
+            test::require(ref.err.find("RENDER-SKIP") == std::string::npos, t + ": no skip without the bad buffers");
+            test::require(bad.draws == ref.draws && bad.digest == ref.digest && bad.draws > 0,
+                          t + ": the same draws as without the bad buffers (only theirs skipped)");
+            test::require(bad.err.find("RENDER-SKIP event=") != std::string::npos &&
+                              bad.err.find("SDL GX2 color target 0x64 fmt=1A") != std::string::npos &&
+                              bad.err.find("empty surface") != std::string::npos,
+                          t + ": the empty target is named");
+            test::require(bad.err.find("SDL GX2 color target 20000x16 fmt=1A") != std::string::npos &&
+                              bad.err.find("larger than the renderer's textures") != std::string::npos,
+                          t + ": the oversized target is named");
+            test::require(bad.err.find("Parameter 'texture' is invalid") == std::string::npos,
+                          t + ": SDL's reason is not replaced");
+        }
+        std::printf("badcb: ok\n");
+        return 0;
+    }
     if (argc > 1 && std::string(argv[1]) == "s2") {  // nxresolves2 (ctest renderer_fake_gpu_s2_test)
         s2_tests(argv[0], dir);
         return 0;

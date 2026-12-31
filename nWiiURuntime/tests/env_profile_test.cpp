@@ -915,6 +915,9 @@ void test_asa_profile() {
     test::require(has(asa.vars, "NWIIU_TEX_R16", "2"), "asa reads R16 little-endian");
     test::require(has(asa.vars, "NWIIU_COMPANION_NATIVE", "1") && has(asa.vars, "NWIIU_INTERP_CHAIN", "2"),
                   "asa module code: companion blocks + interpreter chain");
+    // asa-popup-1231: the pop-up panel's pointer, gyro on in a window too (USER 12-31: no pointer for the gyro)
+    test::require(has(asa.vars, "NWIIU_PAD_POPUP", "X:2000") && has(asa.vars, "NWIIU_PAD_POINTER", "on"),
+                  "asa pop-up on X 2 s with the pointer (gyro always)");
 }
 
 void test_yoshi_fast_profile() {
