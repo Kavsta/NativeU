@@ -25,11 +25,18 @@ struct ExecutionImage {
     std::map<uint32_t, uint32_t> branch_overrides;
     std::map<uint32_t, ImportTarget> imports;
     uint32_t preinit_user{};
+    // Thread-local storage template of the RPX (.thrdata/.thrbss sections, kShfRplTls):
+    // guest range copied into each thread's block by __tls_get_addr. Size 0 = no TLS.
+    uint32_t tls_start{};
+    uint32_t tls_size{};
     uint32_t mem2_heap_base{abi::kMem2Heap};
     uint32_t mem2_heap_start() const {
         return mem2_heap_base + abi::kMem2HeapHeaderSize;
     }
 };
+
+// The loader's TLS module number of the RPX (Cemu numbers loaded modules from 1).
+inline constexpr uint32_t kRpxTlsModule = 1;
 
 ExecutionImage make_execution_image(const nwiiu::analyzer::RpxImage& rpx);
 void initialize_cpu(const ExecutionImage& image, CPUContext& cpu);

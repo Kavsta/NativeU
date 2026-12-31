@@ -11,6 +11,8 @@ inline constexpr uint32_t kShfWrite = 0x1;
 inline constexpr uint32_t kShfAlloc = 0x2;
 inline constexpr uint32_t kShfExec = 0x4;
 inline constexpr uint32_t kShfRplZlib = 0x08000000;
+// Cafe thread-local storage section (.thrdata / .thrbss): its bytes are the per-thread template.
+inline constexpr uint32_t kShfRplTls = 0x04000000;
 inline constexpr uint32_t kShtProgbits = 1;
 inline constexpr uint32_t kShtSymtab = 2;
 inline constexpr uint32_t kShtStrtab = 3;
@@ -28,6 +30,10 @@ inline constexpr uint32_t kRppcAddr16Ha = 6;
 inline constexpr uint32_t kRppcRel24 = 10;
 inline constexpr uint32_t kRppcRel14 = 11;
 inline constexpr uint32_t kRppcEmbSda21 = 109;
+// TLS: tls_index.module (the loader's module number) and the offset of the
+// symbol inside the module's TLS block; both are 32-bit data words.
+inline constexpr uint32_t kRppcDtpmod32 = 68;
+inline constexpr uint32_t kRppcDtprel32 = 78;
 inline constexpr uint32_t kRppcRel16Ha = 251;
 inline constexpr uint32_t kRppcRel16Hi = 252;
 inline constexpr uint32_t kRppcRel16Lo = 253;
@@ -48,6 +54,7 @@ struct Section {
     [[nodiscard]] bool analyzable_code() const {
         return type == kShtProgbits && executable();
     }
+    [[nodiscard]] bool thread_local_storage() const { return (flags & kShfRplTls) != 0; }
 };
 
 struct Symbol {
@@ -68,6 +75,10 @@ struct Relocation {
     std::string symbol_name;
     int32_t addend{};
     std::optional<uint32_t> target_address;
+    // DTPMOD32 / DTPREL32: the target is a TLS block offset, not an address.
+    [[nodiscard]] bool thread_local_storage() const {
+        return type == kRppcDtpmod32 || type == kRppcDtprel32;
+    }
 };
 
 struct ImportModule {

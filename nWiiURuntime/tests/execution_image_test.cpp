@@ -144,8 +144,43 @@ void test_relocated_export_table_permissions() {
 }
 } // namespace
 
+// asa: an RPX with a TLS section (.thrbss, kShfRplTls) and tls_index words
+// filled by DTPMOD32 (module number) and DTPREL32 (offset in the block).
+void test_thread_local_storage() {
+    auto rpx = make_rpx();
+    test::require(nwii::runtime::make_execution_image(rpx).tls_size == 0,
+                  "an image without TLS sections has no TLS template");
+    constexpr uint32_t kTls = 0x10000200;
+    const auto section = static_cast<uint32_t>(rpx.sections.size());
+    rpx.sections.push_back(
+        {section, ".thrbss", nwiiu::analyzer::kShtNobits,
+         nwiiu::analyzer::kShfAlloc | nwiiu::analyzer::kShfWrite |
+             nwiiu::analyzer::kShfRplTls,
+         kTls, 0, 16, 0, 0, 4, 0, {}});
+    rpx.relocations.push_back(
+        {1, kData, nwiiu::analyzer::kRppcDtpmod32, 1, "tlsvar", 0, 0xC});
+    rpx.relocations.push_back(
+        {1, kData + 4, nwiiu::analyzer::kRppcDtprel32, 1, "tlsvar", 0, 0xC});
+    // The template relocation at kData is replaced by the TLS pair.
+    rpx.relocations.erase(rpx.relocations.begin());
+    rpx.relocations.erase(rpx.relocations.begin());
+    const auto image = nwii::runtime::make_execution_image(rpx);
+    test::require(image.tls_start == kTls && image.tls_size == 16,
+                  "the TLS template covers the TLS section");
+    test::require(image.memory.read32(kData, 0) == nwii::runtime::kRpxTlsModule,
+                  "DTPMOD32 writes the RPX module number");
+    test::require(image.memory.read32(kData + 4, 0) == 0xC,
+                  "DTPREL32 writes the offset inside the block");
+    test::require(Relocation{1, kData, nwiiu::analyzer::kRppcDtprel32, 1, "", 0, 0}
+                          .thread_local_storage() &&
+                      !Relocation{1, kData, nwiiu::analyzer::kRppcAddr32, 1, "", 0, 0}
+                           .thread_local_storage(),
+                  "only DTPMOD32 / DTPREL32 are TLS relocations");
+}
+
 int main() {
     test_relocated_export_table_permissions();
+    test_thread_local_storage();
     {
         namespace abi = nwii::runtime::abi;
         auto rpx = make_rpx();

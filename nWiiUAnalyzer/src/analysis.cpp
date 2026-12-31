@@ -593,7 +593,9 @@ Analysis analyze(const RpxImage& image, const std::set<uint32_t>& extra_roots) {
         }
     }
     for (const auto& relocation : image.relocations) {
-        if (relocation.target_address.has_value()) {
+        // A TLS relocation's target is an offset in the TLS block, never code.
+        if (relocation.target_address.has_value() &&
+            !relocation.thread_local_storage()) {
             add_root(*relocation.target_address, "relocation");
         }
     }

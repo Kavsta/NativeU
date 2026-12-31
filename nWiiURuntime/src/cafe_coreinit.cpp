@@ -2821,6 +2821,7 @@ void CafeCoreinit::initialize_thread(uint32_t address, uint16_t id,
                                      int32_t priority, uint32_t stack_start,
                                      uint32_t stack_end) {
     validate_range(address, abi::kOsThreadSize, 0, MemoryAccess::write);
+    tls_blocks_.forget(address);  // a re-created thread starts from the TLS template
     abi::write_u64(memory_, address, abi::kOsContextTagOffset,
                    abi::kOsContextTag, 0);
     abi::write_u32(memory_, address, abi::kOsThreadCancelStateOffset, 1, 0);
@@ -6470,5 +6471,20 @@ runtime.register_handler(
         });
     register_extra_handlers(runtime);
     register_mp_handlers(runtime);
+    // __tls_get_addr (cafe_tls.h): only an RPX with TLS sections calls it.
+    if (image_.tls_size != 0) {
+        memory_.map(kTlsArea, kTlsAreaSize, {true, true, false});
+    }
+    runtime.register_handler(
+        "coreinit", "__tls_get_addr",
+        [this](CPUContext& cpu, GuestMemory& memory) {
+            if (machine_ == nullptr) {
+                fault("__tls_get_addr requires Cafe scheduler", cpu.pc, 4, cpu.pc);
+            }
+            cpu.gpr[3] = tls_get_addr(tls_blocks_, memory, cpu.gpr[3],
+                                      machine_->current_thread_address(),
+                                      image_.tls_start, image_.tls_size, cpu.pc);
+            return HleAction::return_to_lr;
+        });
 }
 } // namespace nwii::runtime

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "runtime/cafe_tls.h"
+
 #include "runtime/state_archive.h"
 
 #include "runtime/cafe_abi.h"
@@ -480,6 +482,8 @@ HleAction unlock_fast_mutex(uint32_t address, CPUContext& cpu);
     ExecutionImage& image_;
     GuestMemory& memory_;
     Machine* machine_{};
+    // __tls_get_addr blocks of the RPX's TLS template (cafe_tls.h).
+    TlsBlocks tls_blocks_{kTlsArea, kTlsAreaSize};
     taskwait::Registry task_wait_;
     // pmstall NWIIU_HOT_IMPORT (hot_imports.h): fast_mutexes_ and task_wait_'s registry are guarded by this spin
     // (as well as the HLE gate), so OSFastMutex_Lock / _Unlock may run gate-free when uncontended.

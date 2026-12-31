@@ -3,6 +3,7 @@
 
 #include "nwiiu/analyzer/ppc_instruction.h"
 
+#include <algorithm>
 #include <set>
 #include <stdexcept>
 
@@ -116,6 +117,20 @@ ExecutionImage make_execution_image(const nwiiu::analyzer::RpxImage& rpx) {
     image.memory.map(image.stack_base, file_info.core_stack_size,
                      {true, true, false});
 
+    // TLS template: one contiguous range over the RPX's TLS sections (as Cemu).
+    {
+        uint64_t tls_begin = UINT64_MAX, tls_end = 0;
+        for (const auto& section : rpx.sections) {
+            if (!is_mapped_section(section) || !section.thread_local_storage()) continue;
+            tls_begin = std::min<uint64_t>(tls_begin, section.address);
+            tls_end = std::max<uint64_t>(tls_end, uint64_t{section.address} + section.decompressed_size);
+        }
+        if (tls_end != 0) {
+            image.tls_start = static_cast<uint32_t>(tls_begin);
+            image.tls_size = static_cast<uint32_t>(tls_end - tls_begin);
+        }
+    }
+
     std::set<uint32_t> relocation_sources;
     for (const auto& relocation : rpx.relocations) {
         uint32_t width;
@@ -124,6 +139,8 @@ ExecutionImage make_execution_image(const nwiiu::analyzer::RpxImage& rpx) {
         case nwiiu::analyzer::kRppcRel24:
         case nwiiu::analyzer::kRppcRel14:
         case nwiiu::analyzer::kRppcEmbSda21:
+        case nwiiu::analyzer::kRppcDtpmod32:
+        case nwiiu::analyzer::kRppcDtprel32:
             width = 4;
             break;
         case nwiiu::analyzer::kRppcAddr16Lo:
@@ -162,6 +179,14 @@ case nwiiu::analyzer::kRppcRel16Ha:
         const uint32_t target = *relocation.target_address;
         switch (relocation.type) {
         case nwiiu::analyzer::kRppcAddr32:
+            image.memory.patch32(relocation.source_address, target);
+            break;
+        case nwiiu::analyzer::kRppcDtpmod32:
+            // tls_index.module: __tls_get_addr finds the RPX block by it.
+            image.memory.patch32(relocation.source_address, kRpxTlsModule);
+            break;
+        case nwiiu::analyzer::kRppcDtprel32:
+            // tls_index.offset: the symbol's offset inside the TLS block.
             image.memory.patch32(relocation.source_address, target);
             break;
         case nwiiu::analyzer::kRppcAddr16Lo:
