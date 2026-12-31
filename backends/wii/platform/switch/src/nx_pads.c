@@ -17,6 +17,9 @@
 // sensor above; players 2-4 through their own controller's sensor, NX_PLAYERS > 1, which also gives them motion), the
 // right stick when there is no sensor or NX_POINTER says stick, a recentre button; words NX_POINTER, NX_POINTER_SPEED,
 // NX_POINTER_DEADZONE, NX_POINTER_SMOOTH, NX_POINTER_RECENTRE (nxpointer.h). A route's own `pointer` lines win.
+// (boomblox-nxmeter-1231) [motion] throw = meter (the title's preset or controllers.ini): every player's throw button runs
+// the power meter and letting go swings the remote, as pads.c on the Mac (nxmeter.h); hud.c draws the bar. Routes:
+// "pad rstick <x> <y>" holds player 1's right stick (the pointer's), as "pad stick" the left.
 // TODO(switch): rumble (hidSendVibrationValues).
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,6 +36,8 @@
 #define NXPLAYERS_IMPLEMENTATION
 #include "nxplayers.h"
 #include "nxpointer.h"
+#define NXMETER_LOG nx_wii_log
+#include "nxmeter.h"
 
 _Static_assert(NXP_A == HidNpadButton_A && NXP_DOWN == HidNpadButton_Down && NXP_RIGHT_SR == HidNpadButton_RightSR,
                "nxplayers' buttons are libnx's");
@@ -73,6 +78,11 @@ static int other_published[NXP_MAX_PLAYERS];
 static PadPointer other_motion[NXP_MAX_PLAYERS];  // players 2-4: gravity + the gyro's zero, pointer or not (review 12-31)  // players 2-4: motion sent from their sensor
 // Players 2-4's sensors (NX_PLAYERS > 1), by nxplayers' device: started for the style it had.
 static HidSixAxisSensorHandle device_sensor[NXP_DEVICES];
+
+// ---- the throw meter (nxmeter.h) ----
+static NxMeter meters[NXP_MAX_PLAYERS];
+static uint64_t meter_tick;
+static float poll_seconds;  // since the last poll, by the system clock (the meter's sweep)
 static uint32_t device_sensor_style[NXP_DEVICES];
 static uint64_t device_sensor_retry[NXP_DEVICES];
 
@@ -282,6 +292,7 @@ void pads_start(void) {
   nx_wii_log("controllers: libnx pads, player 1 = handheld or first controller");
   motion_start();
   pointer_start();
+  nxmeter_join_log(0, controllers_motion());
   const char *chord = getenv("NX_WII_SHOT_CHORD");
   shot_chord_on = chord && !strcmp(chord, "1");
   if (shot_chord_on) nx_wii_log("controllers: Minus + D-pad Down takes a picture (NX_WII_SHOT_CHORD=1, up to %d a run)", NX_WII_SHOT_CHORD_MAX);
@@ -303,8 +314,8 @@ static double script_done;
 // would; other commands are the Wii's (input.c).
 static uint32_t script_held, script_pressed;
 static double script_press_until, script_now;
-static float script_stick[2];
-static int script_stick_on;
+static float script_stick[2], script_rstick[2];
+static int script_stick_on, script_rstick_on;
 
 static int pad_script_command(const char *command) {
   char verb[16], what[32];
@@ -312,6 +323,11 @@ static int pad_script_command(const char *command) {
   if (sscanf(command, "pad stick %f %f", &x, &y) == 2) {
     script_stick[0] = x, script_stick[1] = y;
     script_stick_on = x != 0 || y != 0;
+    return 1;
+  }
+  if (sscanf(command, "pad rstick %f %f", &x, &y) == 2) {
+    script_rstick[0] = x, script_rstick[1] = y;
+    script_rstick_on = x != 0 || y != 0;
     return 1;
   }
   if (sscanf(command, "pad %15s %31s", verb, what) != 2) return 0;
@@ -401,6 +417,7 @@ static void nxp_release(int player) {
   input_classic_sticks(player, centre, centre);
   input_nunchuk_stick(player, 0, 0);
   if (player > 0) nxp_last_buttons[player] = 0, nxp_last_stick[player] = 0;
+  nxmeter_leave(&meters[player], player);  // (boomblox-nxmeter-1231) no bar left up, no throw from the old hold
 }
 
 // (nxinput-1230) players 2-4: join / leave with their controllers; buttons and sticks through the player's mapping
@@ -415,6 +432,7 @@ static void other_players(void) {
       nxpointer_reset(&pointers[player]), pad_pointer_reset(&other_motion[player]), pointer_tick[player] = 0;
       input_connect(player, p->connected);
       nx_wii_log("controllers: player %d %s", player + 1, p->connected ? nxp_style_name(p->style) : "left");
+      if (p->connected) nxmeter_join_log(player, controllers_motion());
     }
     if (!p->connected) continue;
     // a single Joy-Con is a bare remote held sideways: nothing plugged in while it is (the player's own setting back after)
@@ -434,10 +452,12 @@ static void other_players(void) {
     state.triggers[1] = (p->buttons & NXP_ZR) ? 1.0f : 0.0f;
     uint32_t pressed = state.buttons & ~nxp_last_buttons[player];
     nxp_last_buttons[player] = state.buttons;
-    input_pad_buttons(player, pad_wii_buttons_mapped(&state, layout, &settings->buttons));
+    uint32_t throw_button;
+    input_pad_buttons(player, nxmeter_poll(&meters[player], player, controllers_motion(), &state, layout, &settings->buttons,
+                                           poll_seconds, &throw_button));
     if (layout == PAD_AS_CLASSIC) input_classic_sticks(player, state.left, state.right);
     else if (layout == PAD_AS_REMOTE) input_nunchuk_stick(player, state.left[0], state.left[1]);
-    if (pressed & pad_shake_buttons(layout, &settings->buttons)) input_shake(player);
+    if (pressed & pad_shake_buttons(layout, &settings->buttons) & ~throw_button) input_shake(player);
     // (boomblox-switch-1231) their own sensor: motion (was flat) and the pointer; gravity / the gyro's zero from the pointer's
     float accel[3], gyro[3];
     int sample = !motion_scripted && other_sample(p, accel, gyro);
@@ -473,8 +493,17 @@ void nx_pads_stop_quiet(void) {
   if (nxp_players > 1) nxp_host_stop(&nxp, 0, 0);
 }
 
+static void poll_players(void);
 void pads_poll(void) {
   if (!started) return;
+  uint64_t now = armGetSystemTick();
+  poll_seconds = meter_tick ? (float)armTicksToNs(now - meter_tick) / 1e9f : 0;
+  meter_tick = now;
+  poll_players();
+  throw_meter_hint_tick(poll_seconds);  // once a poll, after every player offered the meter or didn't
+}
+
+static void poll_players(void) {
   run_script();
   padUpdate(&pad);
   const NxpPlayer *p1 = 0;
@@ -507,6 +536,7 @@ void pads_poll(void) {
       nxp_single_now[0] = p1->single;
     }
   } else if (!padIsConnected(&pad)) {
+    if (meters[0].meter.held || meters[0].meter.shown_for > 0) nxmeter_leave(&meters[0], 0);
     return;
   }
   int player = 0;
@@ -540,15 +570,18 @@ void pads_poll(void) {
   state.right[0] = stick_axis(right.x), state.right[1] = stick_axis(right.y);
   if (p1) state.left[0] = p1->lx, state.left[1] = p1->ly, state.right[0] = p1->rx, state.right[1] = p1->ry;
   if (script_stick_on) state.left[0] = script_stick[0], state.left[1] = script_stick[1];
+  if (script_rstick_on) state.right[0] = script_rstick[0], state.right[1] = script_rstick[1];
   state.stick = last_stick = pad_stick_dpad(state.left[0], state.left[1], last_stick);
   state.triggers[0] = (held & HidNpadButton_ZL) ? 1.0f : 0.0f;
   state.triggers[1] = (held & HidNpadButton_ZR) ? 1.0f : 0.0f;
   uint32_t pressed = state.buttons & ~last_buttons;
   last_buttons = state.buttons;
-  input_pad_buttons(player, pad_wii_buttons_mapped(&state, layout, &settings->buttons));
+  uint32_t throw_button;
+  input_pad_buttons(player, nxmeter_poll(&meters[0], player, controllers_motion(), &state, layout, &settings->buttons,
+                                         poll_seconds, &throw_button));
   if (layout == PAD_AS_CLASSIC) input_classic_sticks(player, state.left, state.right);
   else if (layout == PAD_AS_REMOTE) input_nunchuk_stick(player, state.left[0], state.left[1]);
-  if (pressed & pad_shake_buttons(layout, &settings->buttons)) input_shake(player);
+  if (pressed & pad_shake_buttons(layout, &settings->buttons) & ~throw_button) input_shake(player);
   int sampled = motion_poll(player, sideways);
   pointer_poll(player, sampled ? motion_accel : 0, sampled ? motion_gyro : 0, state.right, pressed, sideways, layout);
   input_pad_sampled(player);

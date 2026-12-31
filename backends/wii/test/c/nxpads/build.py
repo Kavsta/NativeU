@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MPL-2.0
 # Builds the host programs around a given nx_pads.c: a temporary tree with the sources' own layout (so its relative
-# includes resolve), the fake libnx, and the real pad_map.c, nx_portable.c and nx_remote_logic.c.
+# includes resolve), the fake libnx, and the real pad_map.c, swing.c (the throw meter), nx_portable.c and nx_remote_logic.c.
 import shutil
 import subprocess
 from pathlib import Path
@@ -9,7 +9,7 @@ HERE = Path(__file__).resolve().parent
 WII = HERE.parents[2]
 SRC = WII / "platform/switch/src"
 RUNTIME = WII / "recomp/runtime"
-REAL = [RUNTIME / "pad_map.c", SRC / "nx_portable.c", SRC / "nx_remote_logic.c"]
+REAL = [RUNTIME / "pad_map.c", RUNTIME / "swing.c", SRC / "nx_portable.c", SRC / "nx_remote_logic.c"]
 FLAGS = ["clang", "-std=gnu11", "-O0", "-w", "-Werror=implicit-function-declaration", "-Werror=incompatible-pointer-types"]
 
 
@@ -27,7 +27,7 @@ def program(folder, name, harness, nx_pads_text, objs):
     src, runtime = tree / "platform/switch/src", tree / "recomp/runtime"
     src.mkdir(parents=True)
     runtime.mkdir(parents=True)
-    for header in ("nx_remote.h", "nx_wii.h", "nxplayers.h", "nxpointer.h"):
+    for header in ("nx_remote.h", "nx_wii.h", "nxplayers.h", "nxpointer.h", "nxmeter.h"):
         shutil.copy(SRC / header, src / header)
     for header in RUNTIME.glob("*.h"):
         shutil.copy(header, runtime / header.name)

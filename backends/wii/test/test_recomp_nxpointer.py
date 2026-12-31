@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MPL-2.0
 # boomblox-switch-1231: nxpointer.h (the Switch's Wii Remote pointer) and nxfps.h (the on-screen frame-rate meter),
-# their C tests (nxfps also as C++), and their mutation check.
+# their C tests (nxfps also as C++), and their mutation check; (boomblox-nxmeter-1231) nxmeter.h, the throw meter.
 import subprocess
 import sys
 import tempfile
@@ -24,6 +24,10 @@ class NxPointerFps(unittest.TestCase):
 
     def test_pointer_c(self):
         self.run_test("clang", ["-std=c99", "-Wall", "-Wextra", "-Werror", "-O1"], "test_nxpointer.c", ["pad_map.c"])
+
+    def test_meter_c(self):  # (boomblox-nxmeter-1231) nxmeter.h, the throw meter per player, with swing.c
+        self.run_test("clang", ["-std=c99", "-Wall", "-Wextra", "-Werror", "-Wno-missing-field-initializers", "-O1"], "test_nxmeter.c",
+                      ["swing.c", "pad_map.c"])
 
     def test_fps_c(self):
         self.run_test("clang", ["-std=c99", "-Wall", "-Wextra", "-Werror", "-O1"], "test_nxfps.c")

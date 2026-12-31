@@ -102,7 +102,39 @@ def run(header_name, mutations, test, extra):
     return killed == len(mutations)
 
 
+# (boomblox-nxmeter-1231) nxmeter.h, the throw meter per player. Left out as equivalent: clearing the ZL / ZR trigger
+# values with their button (pad_map.c's buttons come from the PAD_ZL / PAD_ZR bits only; kept to match pads.c).
+METER = [
+    ("meter whatever the mode", "if (!motion || motion->throw_mode != THROW_METER || layout == PAD_AS_CLASSIC) return 0;",
+     "if (!motion || layout == PAD_AS_CLASSIC) return 0;"),
+    ("classic has a meter", "if (!motion || motion->throw_mode != THROW_METER || layout == PAD_AS_CLASSIC) return 0;",
+     "if (!motion || motion->throw_mode != THROW_METER) return 0;"),
+    ("button not named", "return pad_button_named(motion->throw_button);", "return PAD_R;"),
+    ("throw button not reported", "if (throw_button) *throw_button = button;", "if (throw_button) *throw_button = 0;"),
+    ("throw button not masked", "mapped.buttons &= ~button;", ";"),
+    ("map ignored", "pad_wii_buttons_mapped(&mapped, layout, map);", "pad_wii_buttons_mapped(&mapped, layout, 0);"),
+    ("starts while swinging", "(m->meter.held || !input_swinging(player))", "(1)"),
+    ("held stops for a swing", "(m->meter.held || !input_swinging(player))", "(!input_swinging(player))"),
+    ("never throws", "input_swing(player, (const float (*)[3])swing, count, release, motion->throw_hold);", ";"),
+    ("swing for player 0", "input_swing(player, (const float (*)[3])swing,", "input_swing(0, (const float (*)[3])swing,"),
+    ("swing holds nothing", "count, release, motion->throw_hold);", "count, release, 0);"),
+    ("swing lets go at once", "count, release, motion->throw_hold);", "count, 0, motion->throw_hold);"),
+    ("hint never offered", "throw_meter_offer(motion->throw_button, (wii & ~m->last_wii & motion->throw_hold) != 0);", ";"),
+    ("hint every A down", "(wii & ~m->last_wii & motion->throw_hold) != 0", "(wii & motion->throw_hold) != 0"),
+    ("last buttons not kept", "    m->last_wii = wii;\n    if (m->meter.held)", "    if (m->meter.held)"),
+    ("hold not added", "if (m->meter.held) wii |= motion->throw_hold;", ";"),
+    ("hold always added", "if (m->meter.held) wii |= motion->throw_hold;", "wii |= motion->throw_hold;"),
+    ("never published", "    throw_meter_publish(player, &m->meter, motion->meter_curve);\n  } else", "  } else"),
+    ("classic keeps the bar", "    m->meter = (ThrowMeter){0};  // no meter", "    (void)0;  // no meter"),
+    ("leave keeps holding", "static inline void nxmeter_leave(NxMeter *m, int player) {\n  m->meter = (ThrowMeter){0};",
+     "static inline void nxmeter_leave(NxMeter *m, int player) {\n  (void)0;"),
+    ("leave keeps last buttons", "  m->last_wii = 0;\n  throw_meter_publish(player, &m->meter, 1);", "  throw_meter_publish(player, &m->meter, 1);"),
+    ("leave not published", "  throw_meter_publish(player, &m->meter, 1);\n}", "}"),
+]
+
+
 if __name__ == "__main__":
     ok = run("nxpointer.h", POINTER, "test_nxpointer.c", ["pad_map.c"])
+    ok = run("nxmeter.h", METER, "test_nxmeter.c", ["pad_map.c", "swing.c"]) and ok
     ok = run("nxfps.h", FPS, "test_nxfps.c", []) and ok
     sys.exit(0 if ok else 1)

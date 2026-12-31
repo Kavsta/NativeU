@@ -69,6 +69,23 @@ MUTATIONS = [
     ("P1 single not turned", "int single_joycon = p1 ? p1->single :", "int single_joycon = p1 ? 0 :"),
     ("P1 reads the default pad's buttons", "uint64_t held = p1 ? p1->buttons : padGetButtons(&pad);", "uint64_t held = padGetButtons(&pad);"),
     ("P1 reads the default pad's sticks", "if (p1) state.left[0] = p1->lx", "if (0) state.left[0] = p1->lx"),
+    # (boomblox-nxmeter-1231) the throw meter and the route's right stick
+    ("P1 meter not run", "input_pad_buttons(player, nxmeter_poll(&meters[0], player, controllers_motion(),",
+     "input_pad_buttons(player, nxmeter_poll(&meters[0], player, 0,"),
+    ("P1 throw button shakes", "if (pressed & pad_shake_buttons(layout, &settings->buttons) & ~throw_button) input_shake(player);\n  int sampled",
+     "if (pressed & pad_shake_buttons(layout, &settings->buttons)) input_shake(player);\n  int sampled"),
+    ("other players' meter not run", "input_pad_buttons(player, nxmeter_poll(&meters[player], player, controllers_motion(),",
+     "input_pad_buttons(player, nxmeter_poll(&meters[player], player, 0,"),
+    ("other players' meter is P1's", "nxmeter_poll(&meters[player], player,", "nxmeter_poll(&meters[0], player,"),
+    ("other players' throw button shakes", "    if (pressed & pad_shake_buttons(layout, &settings->buttons) & ~throw_button) input_shake(player);\n    // (boomblox",
+     "    if (pressed & pad_shake_buttons(layout, &settings->buttons)) input_shake(player);\n    // (boomblox"),
+    ("leave keeps the meter", "  nxmeter_leave(&meters[player], player);  // (boomblox-nxmeter-1231)", "  //"),
+    ("hint never ticks", "  throw_meter_hint_tick(poll_seconds);", "  (void)0;"),
+    ("meter time never moves", "  poll_seconds = meter_tick ? (float)armTicksToNs(now - meter_tick) / 1e9f : 0;", "  poll_seconds = 0;"),
+    ("no P1 join line", "  nxmeter_join_log(0, controllers_motion());", "  (void)0;"),
+    ("no other join line", "      if (p->connected) nxmeter_join_log(player, controllers_motion());", "      ;"),
+    ("route rstick ignored", "  if (script_rstick_on) state.right[0] = script_rstick[0], state.right[1] = script_rstick[1];", "  ;"),
+    ("route rstick never centred", "    script_rstick_on = x != 0 || y != 0;", "    script_rstick_on = 1;"),
 ]
 
 

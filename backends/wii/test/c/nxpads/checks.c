@@ -518,6 +518,168 @@ static void t_pointer_words(void) {
   check(g_pointer_sent[0] == 0, "NX_POINTER=off: nothing sent");
 }
 
+
+// ---- (boomblox-nxmeter-1231) the throw meter (nxmeter.h) through nx_pads.c ----
+static void start_meter(int players) {
+  harness_reset();
+  g_motion.throw_mode = THROW_METER;
+  char word[4];
+  snprintf(word, sizeof word, "%d", players);
+  setenv("NX_PLAYERS", word, 1);
+  for (int i = 0; i < PLAYERS; i++) g_attachment[i] = ATTACHMENT_NUNCHUK;
+  pads_start();
+}
+
+// Player 1, the single-controller path (NX_PLAYERS=1): hold R = A held + the bar, let go = one swing; R never shakes.
+static void t_meter_p1(void) {
+  size_t m0 = mark();
+  start_meter(1);
+  check(count(m0, "log controllers: player 1 throws with the meter: hold r") == 1, "P1's join line names the button");
+  plug(HANDHELD, HELD), polls(2);
+  ThrowMeterView v = throw_meter_view();
+  check(v.hint && !strcmp(v.button, "r") && !v.visible, "the hint shows before the meter is used");
+  press(HANDHELD, HidNpadButton_R);
+  size_t m = mark();
+  polls(10);
+  v = throw_meter_view();
+  check(v.visible && v.held && v.player == 0, "R held: P1's bar is up, held");
+  check(!v.hint, "the hint goes once the meter is held");
+  check((g_buttons[0] & BUTTON_A) && !(g_buttons[0] & ~(uint32_t)BUTTON_A), "R held holds A (throw_hold) and nothing else");
+  check(count(m, "shake") == 0, "R runs the meter, never a shake");
+  check(count(m, "swing") == 0, "no swing while held");
+  float at = v.position;
+  check(at > -1 && at < 1, "the marker has left the end in 160 ms");
+  press(HANDHELD, 0);
+  m = mark();
+  poll();
+  check(count(m, "swing 0 ") == 1, "let go: one swing for P1");
+  check(count(m, "log controllers: player 1 throws with the meter at") == 1, "the throw is logged");
+  char hold[32];
+  snprintf(hold, sizeof hold, " 0x%x", (unsigned)BUTTON_A);
+  check(strstr(g_log + m, hold) != 0, "the swing holds A until it lets go");
+  v = throw_meter_view();
+  check(v.visible && !v.held, "the bar lingers, not held");
+  check(!(g_buttons[0] & BUTTON_A), "A is let go by the pad (the swing holds it in input.c)");
+  polls(60);
+  check(!throw_meter_view().visible, "the bar goes after its linger");
+  polls(700);
+  check(!throw_meter_view().hint, "the hint never comes back once used");
+}
+
+// A Classic Controller has no meter: R is the Classic's own, and nothing shows.
+static void t_meter_classic(void) {
+  start_meter(1);
+  g_attachment[0] = ATTACHMENT_CLASSIC;
+  plug(HANDHELD, HELD), press(HANDHELD, HidNpadButton_R);
+  size_t m = mark();
+  polls(10), press(HANDHELD, 0), polls(2);
+  check(count(m, "swing") == 0 && !throw_meter_view().visible, "no meter with a Classic Controller");
+  check(count(m, "buttons 0 ") >= 1, "buttons still go to the game");
+}
+
+// Not throw = meter (the default): R shakes as before, no swing, no hint.
+static void t_meter_off(void) {
+  size_t m0 = mark();
+  harness_reset();
+  setenv("NX_PLAYERS", "1", 1);
+  for (int i = 0; i < PLAYERS; i++) g_attachment[i] = ATTACHMENT_NUNCHUK;
+  pads_start();
+  check(count(m0, "log controllers: player 1 throws") == 0, "no meter line");
+  plug(HANDHELD, HELD), polls(2), press(HANDHELD, HidNpadButton_R);
+  size_t m = mark();
+  polls(5), press(HANDHELD, 0), polls(2);
+  check(exact(m, "shake 0") == 1 && count(m, "swing") == 0, "R shakes once, no swing");
+  check(!throw_meter_view().hint && !throw_meter_view().visible, "nothing shows");
+}
+
+// A swing still running: holding R again does not start a new meter until it is over.
+static void t_meter_waits_for_swing(void) {
+  start_meter(1);
+  plug(HANDHELD, HELD), polls(2);
+  g_swinging[0] = 1;
+  press(HANDHELD, HidNpadButton_R);
+  size_t m = mark();
+  polls(5);
+  check(!throw_meter_view().visible && !(g_buttons[0] & BUTTON_A), "no meter while the last swing runs");
+  g_swinging[0] = 0;
+  polls(5);
+  check(throw_meter_view().visible && (g_buttons[0] & BUTTON_A), "the meter starts once it is over");
+  press(HANDHELD, 0), poll();
+  check(count(m, "swing 0 ") == 1, "one swing");
+}
+
+// Players 2-4 (NX_PLAYERS > 1): their own meter and swing; leaving while held takes the bar away.
+static void t_meter_players(void) {
+  size_t m0 = mark();
+  start_meter(3);
+  plug(HANDHELD, HELD), plug(0, FULL), plug(1, FULL), polls(3);
+  check(count(m0, "log controllers: player 2 throws with the meter") == 1 && count(m0, "log controllers: player 3 throws with the meter") == 1,
+        "players 2 and 3 get the join line");
+  press(1, HidNpadButton_R);
+  size_t m = mark();
+  polls(8);
+  ThrowMeterView v = throw_meter_view();
+  check(v.visible && v.held && v.player == 2, "P3's bar while P3 holds R");
+  check((g_buttons[2] & BUTTON_A) && !(g_buttons[0] & BUTTON_A) && !(g_buttons[1] & BUTTON_A), "only P3 holds A");
+  press(1, 0), poll();
+  check(count(m, "swing 2 ") == 1 && count(m, "swing 0 ") == 0 && count(m, "swing 1 ") == 0, "P3's swing only");
+  check(count(m, "shake") == 0, "no shake");
+  press(0, HidNpadButton_R), polls(4);
+  check(throw_meter_view().player == 1 && throw_meter_view().held, "P2's held bar covers P3's lingering one");
+  plug(0, 0), polls(10);
+  v = throw_meter_view();
+  check(!(v.visible && v.player == 1), "P2 leaves while holding: P2's bar goes");
+  polls(40);
+  check(!throw_meter_view().visible, "and P3's lingering one ends too");
+  m = mark();
+  plug(0, FULL), polls(3);
+  check(count(m, "swing") == 0, "P2 back: no throw from the old hold");
+}
+
+// A route drives the meter and the pointer's right stick for player 1 ("pad hold r", "pad rstick").
+static void t_meter_route(void) {
+  harness_reset();
+  g_motion.throw_mode = THROW_METER;
+  setenv("NX_PLAYERS", "1", 1);
+  setenv("NX_POINTER", "stick", 1);
+  setenv("NX_WII_INPUT", "0.05:pad rstick 1 0;0.30:pad rstick 0 0;0.40:pad hold r;0.70:pad release r;0.80:pad press right_stick", 1);
+  for (int i = 0; i < PLAYERS; i++) g_attachment[i] = ATTACHMENT_NUNCHUK, g_settings[i].pointer = POINTER_STICK,
+                                  snprintf(g_settings[i].recenter, sizeof g_settings[i].recenter, "right_stick");
+  pads_start();
+  plug(HANDHELD, HELD);
+  size_t m = mark();
+  polls(18);  // 0.29 s
+  check(g_pointer_sent[0] > 0 && g_pointer[0][0] > 0.2f, "the route's right stick moves P1's pointer right");
+  float x = g_pointer[0][0];
+  polls(4);
+  check(g_pointer[0][0] == x || fabsf(g_pointer[0][0] - x) < 0.05f, "stick back to the middle: the pointer stays");
+  polls(10);  // ~0.6 s: R held by the route
+  check(throw_meter_view().held && (g_buttons[0] & BUTTON_A), "the route's held R runs the meter");
+  polls(16);  // ~0.77 s
+  check(count(m, "swing 0 ") == 1, "the route's let-go throws");
+  polls(8);  // ~0.9 s
+  check(fabsf(g_pointer[0][0]) < 1e-3f && fabsf(g_pointer[0][1]) < 1e-3f, "the route's right-stick press recentres");
+  sticks(HANDHELD, 0, 0, -32767, 0), polls(10);
+  check(g_pointer[0][0] < -0.2f, "the route let go of the right stick: the controller's own moves the pointer");
+}
+
+// The hint: up 10 s after the meter is offered, gone after; back 6 s after a press of A (throw_hold) while unused.
+static void t_meter_hint(void) {
+  start_meter(1);
+  plug(HANDHELD, HELD), polls(2);
+  check(throw_meter_view().hint, "the hint is up");
+  polls(560);  // ~9 s
+  check(throw_meter_view().hint, "still up at 9 s");
+  polls(80);  // ~10.3 s
+  check(!throw_meter_view().hint, "gone after 10 s");
+  press(HANDHELD, HidNpadButton_A), poll(), press(HANDHELD, 0), poll();
+  check(throw_meter_view().hint, "back after a press of A");
+  polls(400);  // ~6.4 s
+  check(!throw_meter_view().hint, "gone 6 s later");
+  plug(HANDHELD, 0), polls(3);
+  check(!throw_meter_view().hint, "no controller: no hint");
+}
+
 static const struct { const char *name; void (*run)(void); } kTests[] = {
   {"pointer_off_by_default", t_pointer_off_by_default}, {"pointer_gyro_p1", t_pointer_gyro_p1}, {"pointer_stick_fallback", t_pointer_stick_fallback},
   {"motion_off_players", t_motion_off_players}, {"p2_tilt_pointer_off", t_p2_tilt_pointer_off}, {"pointer_route_other_player", t_pointer_route_other_player}, {"pointer_players", t_pointer_players}, {"pointer_route_wins", t_pointer_route_wins}, {"pointer_words", t_pointer_words},
@@ -526,6 +688,8 @@ static const struct { const char *name; void (*run)(void); } kTests[] = {
   {"p1_disconnect", t_p1_disconnect}, {"auto_split", t_auto_split}, {"applet", t_applet}, {"motion", t_motion}, {"motion_p1_elsewhere", t_motion_p1_elsewhere},
   {"exit_and_home", t_exit_and_home}, {"script_is_p1", t_script_is_p1}, {"stop_on", t_stop_on}, {"stop_off", t_stop_off},
   {"stuck_tilt", x_stuck_tilt}, {"handheld_sensor_for_pro", x_handheld_sensor_for_pro}, {"stop_quiet", t_stop_quiet},
+  {"meter_p1", t_meter_p1}, {"meter_classic", t_meter_classic}, {"meter_off", t_meter_off}, {"meter_waits_for_swing", t_meter_waits_for_swing},
+  {"meter_players", t_meter_players}, {"meter_route", t_meter_route}, {"meter_hint", t_meter_hint},
 };
 
 int main(int argc, char **argv) {

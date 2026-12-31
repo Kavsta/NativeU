@@ -93,12 +93,23 @@ void nx_remote_args(NxRemoteArgs *out) { memset(out, 0, sizeof *out); }
 static double g_mark = -1;
 double nx_remote_mark_seconds(void) { return g_mark; }
 int nx_wii_shot_request(void) { return rec("shot"), 1; }
+// (boomblox-nxmeter-1231) [motion] for the throw meter (nxmeter.h; swing.c is the real one): defaults unless a test
+// sets throw = meter; the made-up swing is recorded, and a test may say a swing is still running.
+static MotionSettings g_motion;
+static int g_swinging[PLAYERS];
+const MotionSettings *controllers_motion(void) { return &g_motion; }
+int input_swinging(int p) { return bad_player(p), g_swinging[p]; }
+void input_swing(int p, const float samples[][3], int count, int release, uint32_t hold) {
+  (void)samples;
+  bad_player(p), rec("swing %d %d %d 0x%x", p, count, release, hold);
+}
 
 // ---- the scripted console ----
 static uint64_t g_ms = 1000;
 static void harness_reset(void) {
   nxfake_reset();
   nxfake.now_ns = g_ms * 1000000ull;
+  motion_defaults(&g_motion);
   memset(&nxfake_sixaxis, 0, sizeof nxfake_sixaxis);
   unsetenv("NX_PLAYERS"), unsetenv("NX_JOY_ROTATE"), unsetenv("NX_JOY_AUTOSPLIT"), unsetenv("NX_P2_SYNTH"), unsetenv("NX_P2_SYNTH_START_S");
   unsetenv("NX_WII_INPUT"), unsetenv("NX_WII_INPUT_FILE"), unsetenv("NX_WII_MOTION"), unsetenv("NX_WII_TILT_INVERT");
