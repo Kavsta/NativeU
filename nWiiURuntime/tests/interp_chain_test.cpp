@@ -131,7 +131,8 @@ void test_same_result_every_rule() {
     test::require(two.chained == 16, "rule 2 chains in the module and across the slot");
     // Without a low import both rules see the module below the first import (the slot).
     const Outcome one_high = run(1, false, 1000);
-    test::require(one_high == off && one_high.chained == 13, "rule 1 chains below the first import and stops there");
+    // 13 steps up to the slot, then the bl at +28; the code behind the slot is above the first import.
+    test::require(one_high == off && one_high.chained == 14, "rule 1 chains below the first import and stops there");
     test::require(run(2, false, 1000) == off && run(2, false, 1000).chained == 16, "rule 2 without a low import");
 }
 
