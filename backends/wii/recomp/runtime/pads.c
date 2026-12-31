@@ -14,6 +14,7 @@
 #include "input.h"
 #include "pad_map.h"
 #include "pads.h"
+#include "swing.h"
 
 enum { PADS = 8, VIRTUAL_PADS = 4, COMMANDS = 64, RUMBLE_REFRESH_MS = 100, RUMBLE_FOR_MS = 250, BATTERY_EVERY_MS = 5000,
        STATS_EVERY_MS = 5000 };
@@ -37,12 +38,16 @@ typedef struct {
   uint8_t lights_shown;
   uint64_t rumble_sent_ms, battery_ms;
   int samples;  // Gyro samples since the last stats line.
+  ThrowMeter meter;  // [motion] throw = meter.
+  float rest[3];     // Gravity for swing_gain, in SDL's axes.
+  int rest_known;
+  uint64_t last_accel_ns;
 } Pad;
 
 static Pad pads[PADS];
 static int started, pad_count;
 static uint64_t last_poll_ns, stats_ms;
-static int stats_on;
+static int stats_on, trace_on;
 
 // Virtual controllers for the control pipe, made through SDL so tests take the real path.
 typedef struct {
@@ -77,6 +82,7 @@ void pads_start(void) {
   fprintf(stderr, "controllers: SDL %d.%d.%d is reading controllers\n", SDL_VERSIONNUM_MAJOR(version), SDL_VERSIONNUM_MINOR(version),
           SDL_VERSIONNUM_MICRO(version));
   stats_on = getenv("WII_RECOMP_INPUT_STATS") != 0;
+  trace_on = getenv("WII_RECOMP_INPUT_TRACE") != 0;
   started = 1;
 }
 
@@ -181,6 +187,20 @@ static void sensor_sample(const SDL_GamepadSensorEvent *event) {
   if (!into) return;
   int gyro = into == pad->gyro;
   for (int i = 0; i < 3; i++) into[i] = gyro ? event->data[i] * (float)(180 / M_PI) : event->data[i] / SDL_STANDARD_GRAVITY;
+  if (into == pad->accel) {
+    float since = pad->last_accel_ns ? (float)(event->sensor_timestamp - pad->last_accel_ns) / 1e9f : 0;
+    pad->last_accel_ns = event->sensor_timestamp;
+    pad_rest_update(pad->rest, &pad->rest_known, pad->accel, since);
+    // Each sample reaches the player, so peak_hold sees them all, not just each poll's newest.
+    if (pad->player >= 0) {
+      const PlayerSettings *settings = controllers_player(pad->player);
+      const MotionSettings *motion = controllers_motion();
+      float remote[3];
+      pad_swing_motion(pad->accel, pad->rest_known ? pad->rest : 0, motion->swing_gain, motion->push,
+                       pad->single_joycon || settings->sideways, remote);
+      input_accel(pad->player, remote);
+    }
+  }
   if (!gyro || pad->player < 0) return;
   // Each gyro sample turns the pointer by the time since the last, by the controller's own clock.
   float seconds = pad->last_gyro_ns ? (float)(event->sensor_timestamp - pad->last_gyro_ns) / 1e9f : 0;
@@ -258,18 +278,47 @@ static void pass_to_player(Pad *pad, float seconds, uint64_t now_ms) {
   state.stick = pad->last_stick = pad_stick_dpad(state.left[0], state.left[1], pad->last_stick);
   uint32_t pressed = state.buttons & ~pad->last_buttons;
   pad->last_buttons = state.buttons;
-  input_pad_buttons(player, pad_wii_buttons_mapped(&state, layout, &settings->buttons));
+  // throw = meter: the throw button runs the meter and is nothing else, and the remote holds
+  // throw_hold while it runs. Letting go swings the remote, which holds throw_hold on until
+  // the swing lets go (input_swing).
+  const MotionSettings *motion = controllers_motion();
+  uint32_t throw_button = motion->throw_mode == THROW_METER && layout != PAD_AS_CLASSIC ? pad_button_named(motion->throw_button) : 0;
+  PadInput mapped_state = state;
+  mapped_state.buttons &= ~throw_button;
+  if (throw_button == PAD_ZL) mapped_state.triggers[0] = 0;
+  if (throw_button == PAD_ZR) mapped_state.triggers[1] = 0;
+  uint32_t wii = pad_wii_buttons_mapped(&mapped_state, layout, &settings->buttons);
+  if (throw_button) {
+    float peak_g;
+    int down = (state.buttons & throw_button) != 0 && (pad->meter.held || !input_swinging(player));
+    if (throw_meter_step(&pad->meter, motion, down, seconds, &peak_g)) {
+      static float swing[SWING_SAMPLES_MOST][3];
+      int release, count = throw_swing(motion, peak_g, swing, SWING_SAMPLES_MOST, &release);
+      input_swing(player, (const float (*)[3])swing, count, release, motion->throw_hold);
+      fprintf(stderr, "controllers: player %d throws with the meter at %.2f, strength %.2f, a %.1f g swing\n", player + 1,
+              pad->meter.position, pad->meter.strength, peak_g);
+    }
+    if (pad->meter.held) wii |= motion->throw_hold;
+    throw_meter_publish(player, &pad->meter, motion->meter_curve);
+  }
+  input_pad_buttons(player, wii);
   if (layout == PAD_AS_CLASSIC) input_classic_sticks(player, state.left, state.right);
   else if (layout == PAD_AS_REMOTE) input_nunchuk_stick(player, state.left[0], state.left[1]);
-  if (pressed & pad_shake_buttons(layout, &settings->buttons)) input_shake(player);  // R upright, or the player's own.
+  // R upright, or the player's own shake buttons, unless one runs the meter.
+  if (pressed & pad_shake_buttons(layout, &settings->buttons) & ~throw_button) input_shake(player);
   uint32_t recenter = pad_button_named(settings->recenter);
   if (recenter && (pressed & recenter)) pad_pointer_centre(&pad->pointer);
   if ((settings->pointer & POINTER_STICK) && layout == PAD_AS_REMOTE) pad_pointer_stick(&pad->pointer, state.right, seconds, settings->gyro_speed);
   if (settings->pointer & (POINTER_GYRO | POINTER_STICK)) input_pointer(player, pad->pointer.x, pad->pointer.y);
   if (pad->has_gyro || SDL_GamepadHasSensor(pad->gamepad, pad->motion_accel)) {
     float remote[3], nunchuk[3], turn[3], turn_remote[3];
-    pad_remote_axes(pad->accel, sideways, remote);
+    pad_swing_motion(pad->accel, pad->rest_known ? pad->rest : 0, motion->swing_gain, motion->push, sideways, remote);
     input_motion(player, remote, pad_roll(&pad->pointer, sideways));
+    if (trace_on) {
+      fprintf(stderr, "trace pad p%d t %llu accel %.3f %.3f %.3f gyro %.1f %.1f %.1f remote %.3f %.3f %.3f buttons %x wii %x\n", player + 1,
+              (unsigned long long)now_ms, pad->accel[0], pad->accel[1], pad->accel[2], pad->gyro[0], pad->gyro[1], pad->gyro[2],
+              remote[0], remote[1], remote[2], state.buttons, wii);
+    }
     // A turn is turned into the remote's axes as motion is, less the gyro's zero, for a MotionPlus.
     for (int i = 0; i < 3; i++) turn[i] = pad->gyro[i] - pad->pointer.bias[i];
     pad_remote_axes(turn, sideways, turn_remote);
@@ -415,6 +464,19 @@ static void run_virtual(const char *line) {
   } else if (sscanf(line, "accel %d %f %f %f", &number, &x, &y, &z) == 4) {
     if (!(pad = virtual_numbered(number))) return;
     pad->accel[0] = x, pad->accel[1] = y, pad->accel[2] = z;
+  } else if (sscanf(line, "swing %d %f", &number, &x) == 2) {
+    // The swing the meter makes, at this peak in g, for the player the controller drives.
+    if (!(pad = virtual_numbered(number))) return;
+    Pad *real = pad_with(pad->id);
+    if (!real || real->player < 0) {
+      fprintf(stderr, "control: virtual controller %d isn't a player's\n", number);
+      return;
+    }
+    const MotionSettings *motion = controllers_motion();
+    static float swing[SWING_SAMPLES_MOST][3];
+    int release, count = throw_swing(motion, x, swing, SWING_SAMPLES_MOST, &release);
+    input_swing(real->player, (const float (*)[3])swing, count, release, motion->throw_hold);
+    fprintf(stderr, "control: player %d swings at %.2f g\n", real->player + 1, x);
   } else if (sscanf(line, "gyro %d %f %f %f", &number, &x, &y, &z) == 4) {
     if (!(pad = virtual_numbered(number))) return;
     pad->gyro[0] = x, pad->gyro[1] = y, pad->gyro[2] = z;

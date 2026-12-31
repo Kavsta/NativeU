@@ -6,6 +6,7 @@
 #include <stddef.h>
 #include "input.h"
 #include "pad_map.h"
+#include "swing.h"
 
 enum { SOURCE_KEYBOARD = 1, SOURCE_MOUSE = 2, SOURCE_PAD = 4 };
 enum { POINTER_MOUSE = 1, POINTER_GYRO = 2, POINTER_STICK = 4 };
@@ -49,6 +50,8 @@ const PlayerSettings *controllers_player(int player);
 int controllers_keyboard_player(void);  // Which player the keyboard drives, or -1.
 int controllers_mouse_player(void);
 int controllers_board(void);  // Whether the simulated board is there, in games made for one.
+// [motion]: swing_gain, peak_hold and the power meter (swing.h).
+const MotionSettings *controllers_motion(void);
 // The controls a key works (GLFW key codes), into `controls`; returns how many.
 int controllers_controls_for(int key, KeyControl controls[], int most);
 const char *controllers_control_name(KeyControl control);

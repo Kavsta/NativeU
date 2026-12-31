@@ -59,6 +59,15 @@ void input_nunchuk(int player, float stick_x, float stick_y, const float accel[3
 void input_nunchuk_stick(int player, float x, float y);
 void input_nunchuk_accel(int player, const float accel[3]);
 void input_shake(int player);  // Shakes the remote for a moment, as a swing or a waggle does.
+// A made-up swing (swing.c makes them): `count` samples of motion, INPUT_SWING_SAMPLE_MS
+// apart in the console's time, added to the remote's own from now. `hold` is held with
+// the player's buttons until the sample `release`, and then let go.
+enum { INPUT_SWING_MOST = 128, INPUT_SWING_SAMPLE_MS = 5 };
+void input_swing(int player, const float samples[][3], int count, int release, uint32_t hold);
+int input_swinging(int player);  // Whether a swing is still under way.
+// Each report takes the sample furthest from 1 g since the last, not the newest, so a
+// short flick between two reports isn't lost. Off at the start.
+void input_peak_hold(int on);
 // Plugs an attachment in, or none, as a player does by hand. The remote tells the game.
 void input_attach(int player, Attachment attachment);
 void input_attach_motionplus(int player, int attached);

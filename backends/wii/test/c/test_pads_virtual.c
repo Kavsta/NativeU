@@ -109,6 +109,39 @@ int main(void) {
   run(0.2f);
   CHECK_EQ(input_buttons(0), 0);
 
+  // [motion] throw = meter: R runs the meter and holds A; letting go swings the remote down,
+  // out of its back, and A lets go where the push ends. R doesn't shake meanwhile.
+  char error[256];
+  CHECK_EQ(controllers_load_text("[motion]\nthrow = meter\n", error, sizeof error), 0);
+  send("pad hold 1 r\n");
+  run(0.3f);
+  CHECK_EQ(input_buttons(0), BUTTON_A);
+  ThrowMeterView view = throw_meter_view();
+  CHECK(view.visible && view.held && view.player == 0 && view.position > -1);
+  CHECK(!input_swinging(0));
+  send("pad release 1 r\n");
+  CHECK(input_swinging(0));
+  CHECK(!throw_meter_view().held);
+  run(0.12f);
+  input_snapshot(0, &state);
+  CHECK(state.accel[2] < -1);  // The push: a chop.
+  CHECK(fabsf(state.accel[1]) < 0.01f);
+  CHECK_EQ(input_buttons(0), BUTTON_A);
+  run(0.4f);
+  CHECK_EQ(input_buttons(0), 0);
+  CHECK(!input_swinging(0));
+  input_snapshot(0, &state);
+  CHECK(fabsf(state.accel[2] - 1) < 0.01f);
+  run(0.6f);
+  CHECK(!throw_meter_view().visible);
+  // A script's swing, at a peak it names.
+  send("pad swing 1 4\n");
+  CHECK(input_swinging(0));
+  run(0.5f);
+  CHECK(!input_swinging(0));
+  send("pad swing 3 4\n");  // No such controller: said so in the log.
+  CHECK_EQ(controllers_load_text("", error, sizeof error), 0);
+
   // The game's rumble and lights reach the controller; the log shows what it was told.
   input_set_outputs(0, 1, 0x2);
   run(0.1f);

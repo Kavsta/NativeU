@@ -182,6 +182,34 @@ void pad_remote_axes_front_left(const float pad[3], int sideways_held, int front
   if (sideways_held && front_left) remote[0] = -remote[0], remote[1] = -remote[1];
 }
 
+void pad_swing_motion(const float accel[3], const float rest[3], float gain, const float push[3], int sideways, float remote[3]) {
+  pad_remote_axes(accel, sideways, remote);
+  float length = sqrtf(push[0] * push[0] + push[1] * push[1] + push[2] * push[2]);
+  int straight = push[0] == 0 && push[2] == 0 && push[1] > 0;
+  if (!rest || (gain == 1 && (straight || !(length > 0)))) return;
+  float difference[3], moved[3], still[3];
+  for (int i = 0; i < 3; i++) difference[i] = accel[i] - rest[i];
+  pad_remote_axes(difference, sideways, moved);
+  pad_remote_axes(rest, sideways, still);
+  if (length > 0) {
+    float towards = moved[1];
+    moved[1] = 0;
+    for (int i = 0; i < 3; i++) moved[i] += towards * push[i] / length;
+  }
+  for (int i = 0; i < 3; i++) remote[i] = still[i] + moved[i] * gain;
+}
+
+void pad_rest_update(float rest[3], int *known, const float accel[3], float seconds) {
+  float size = sqrtf(accel[0] * accel[0] + accel[1] * accel[1] + accel[2] * accel[2]);
+  if (!(size > 0.9f && size < 1.1f) || seconds < 0) return;
+  float weight = *known ? seconds * 1000 / PAD_REST_MS : 1;
+  if (weight > 1) weight = 1;
+  for (int i = 0; i < 3; i++) rest[i] += (accel[i] / size - rest[i]) * weight;
+  float length = sqrtf(rest[0] * rest[0] + rest[1] * rest[1] + rest[2] * rest[2]);
+  for (int i = 0; i < 3; i++) rest[i] /= length;
+  *known = 1;
+}
+
 enum { STILL_SECONDS = 1 };
 static const float STILL_DEGREES = 3, STILL_G = 0.05f, GRAVITY_SECONDS = 0.08f, POINTER_LIMIT = 1.6f;
 static const float VERTICAL_SHARE = 0.75f;  // The Wii's picture is 4:3: up and down is three quarters as far.

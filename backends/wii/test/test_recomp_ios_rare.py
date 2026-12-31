@@ -65,18 +65,22 @@ class RareRequests(unittest.TestCase):
         self.build_and_run([HERE / "c/test_players.c", RUNTIME / "input.c"])
 
     def test_controller_settings(self):
-        sources = [HERE / "c/test_controllers.c"] + [RUNTIME / name for name in ("controllers.c", "settings_file.c", "input.c", "pad_map.c")]
+        sources = [HERE / "c/test_controllers.c"] + [RUNTIME / name for name in ("controllers.c", "settings_file.c", "input.c", "pad_map.c", "swing.c")]
         result = self.build_and_run(sources, self.folder)
         self.assertIn("controllers: wrote", result.stderr)
 
     def test_controller_mapping_and_gyro_pointer(self):
         self.build_and_run([HERE / "c/test_pad_map.c", RUNTIME / "pad_map.c"])
 
+    def test_swings_meter_and_overlay(self):
+        sources = [HERE / "c/test_swing.c"] + [RUNTIME / name for name in ("swing.c", "input.c", "hud.c", "pad_map.c")]
+        self.build_and_run(sources)
+
     def test_controllers_through_sdl(self):
         sys.path.insert(0, str(HERE.parent / "recomp/translate"))
         import build_file
         compile_flags, link_flags = build_file.sdl3_flags()
-        sources = [HERE / "c/test_pads_virtual.c"] + [RUNTIME / name for name in ("pads.c", "pad_map.c", "input.c", "controllers.c", "settings_file.c")]
+        sources = [HERE / "c/test_pads_virtual.c"] + [RUNTIME / name for name in ("pads.c", "pad_map.c", "input.c", "controllers.c", "settings_file.c", "swing.c")]
         program = self.folder / "program"
         subprocess.run(["clang", *map(str, sources), *FLAGS, *compile_flags.split(), *link_flags.split(), "-o", str(program)], check=True)
         result = subprocess.run([str(program)], capture_output=True, text=True, timeout=60, env={**os.environ, "SDL_JOYSTICK_HIDAPI": "0"})
@@ -88,6 +92,9 @@ class RareRequests(unittest.TestCase):
         self.assertIn("control: virtual controller 1 stops rumbling", result.stderr)
         self.assertIn("control: virtual controller 1 shows player light 2", result.stderr)
         self.assertIn("control: there's no virtual controller 1", result.stderr)
+        self.assertIn("controllers: player 1 throws with the meter at", result.stderr)
+        self.assertIn("control: player 1 swings at 4.00 g", result.stderr)
+        self.assertIn("control: there's no virtual controller 3", result.stderr)
 
     def test_motionplus_through_the_chip(self):
         sources = ["bluetooth.c", "bluetooth_channels.c", "wii_remote.c", "wii_motionplus.c", "remote_link.c", "wii_attachment.c",
