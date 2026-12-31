@@ -850,6 +850,13 @@ class SubdivRows(unittest.TestCase):
         mem.put(self.AT, w)
         self.assertIsNone(self.place(w, mem))
 
+    def test_the_recursion_must_be_the_function_itself(self):
+        w = list(self.words)
+        w[128], w[137] = bl(self.AT + 512, self.EV_A), bl(self.AT + 548, self.EV_A)  # both calls elsewhere: they agree, still no row
+        mem = Memory(*[(a, [x]) for a, x in self.mem.words.items()])
+        mem.put(self.AT, w)
+        self.assertIsNone(self.place(w, mem))
+
     def test_callee_words_must_be_calls(self):
         for i in (104, 116, 128):
             w = list(self.words)
@@ -1312,7 +1319,7 @@ class Runtime(unittest.TestCase):
         ("c->r[1] = sp0; c->r[3] = out[0]; c->r[4] = out[1];", "c->r[1] = sp0; c->r[3] = out[0];"),
         # the check word
         ("        nl_sd_all_put(c, &after); nl_sd_copy_in(&m, ga);", "        nl_sd_copy_in(&m, ga);"),
-        ("    if (swhd_polls != polls) { wii_nl_sd_note(5, 0, 0); return; }\n", ""),
+        ("    if (swhd_polls != polls) { wii_nl_sd_note(5, 0, 0); return; }  /* (a poll in the second run", "    if (0) { wii_nl_sd_note(5, 0, 0); return; }  /* (a poll in the second run"),
         ("    int plain = !c->preempt && nl_range_ok", "    int plain = nl_range_ok"),
         ("wii_nl_sd_note(regs ? 1 : mem ? 2 : 0, tg, tr);", "wii_nl_sd_note(regs ? 1 : 0, tg, tr);"),
         ("for (int i = 14; i < 32; i++) { s->f[i - 14] = c->f[i]; s->p[i - 14] = c->p[i]; }", "for (int i = 14; i < 32; i++) { s->f[i - 14] = c->f[i]; }"),

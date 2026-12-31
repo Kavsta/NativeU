@@ -1313,7 +1313,7 @@ static void test_spline(void) {
 #define SD_AB (SD_MEM + 0x6000u)
 #define SD_WTS (SD_MEM + 0x8000u)
 static unsigned long sd_again;  /* calls of the function from the body (the row's wrapper here) */
-typedef struct { uint32_t lr, r1, r3, r4, r5, r6, r27[5]; double f1, f2, f28[4][2]; char which; } SdLog;
+typedef struct { uint32_t lr, r0, r1, r3, r4, r5, r6, r7, r11, r27[5]; double f0, p0, f1, p1, f2, p2, f3, f4, f5, f6, f28[4][2]; char which; } SdLog;
 static SdLog sd_log[2][4096];
 static int sd_n[2], sd_side;
 static void sd_note(Cpu* c, char which) {
@@ -1321,6 +1321,8 @@ static void sd_note(Cpu* c, char which) {
   SdLog* l = &sd_log[sd_side][sd_n[sd_side]++];
   memset(l, 0, sizeof *l);
   l->lr = c->lr; l->r1 = c->r[1]; l->r3 = c->r[3]; l->r4 = c->r[4]; l->r5 = c->r[5]; l->r6 = c->r[6]; l->which = which;
+  l->r0 = c->r[0]; l->r7 = c->r[7]; l->r11 = c->r[11];  // dead in a compiler's callee, but the processor's values
+  l->f0 = c->f[0]; l->p0 = c->p[0]; l->p1 = c->p[1]; l->p2 = c->p[2]; l->f3 = c->f[3]; l->f4 = c->f[4]; l->f5 = c->f[5]; l->f6 = c->f[6];
   for (int i = 0; i < 5; i++) l->r27[i] = c->r[27 + i];
   l->f1 = c->f[1]; l->f2 = c->f[2];
   for (int i = 0; i < 4; i++) { l->f28[i][0] = c->f[28 + i]; l->f28[i][1] = c->p[28 + i]; }

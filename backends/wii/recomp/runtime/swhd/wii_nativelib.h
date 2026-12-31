@@ -2404,6 +2404,9 @@ static inline void nl_bspline2_checked(Cpu* c, const int32_t* k, void (*game)(Cp
  * A, B, the staging slot's two words or the two small-data constants not plain memory. A subtree deeper than
  * NL_SD_DEPTH host frames is called as the function (the row: its own checks). A point buffer or table address
  * that is not plain memory goes through the checked accessors.
+ * Polls: the body makes none of its own; the evaluators it calls through their wrappers poll at entry. With the
+ * spline row on, its body is called directly (no wrapper, no poll): a strand of spline points (up to ~1000 calls,
+ * well under a millisecond) answers interrupts at its end, where the game's code polls at every node.
  * Hosts: AArch64 with plain float evaluation (the reasoning of the spline row's body, which it calls). */
 extern volatile unsigned char wii_nl_sd_check;
 void wii_nl_sd_note(int what, uint64_t game_ticks, uint64_t row_ticks);  /* what: as wii_nl_bs_note's */
@@ -2678,6 +2681,7 @@ static __attribute__((noinline)) void nl_yarn_subdiv_checked(Cpu* c, const NlSdK
         const int took = nl_yarn_subdiv(c, k);
         tr = nl_sd_ticks() - t0;
         if (!took) { game(c); busy = 0; wii_nl_sd_note(3, 0, 0); return; }  /* (a body handing back has stored nothing) */
+        if (swhd_polls != polls) { busy = 0; wii_nl_sd_note(5, 0, 0); return; }  /* a poll answered: the body's run (an exact one) stays, with what the handler did */
         nl_sd_seen(c, &b); nl_sd_copy_out(&m, ha);
         nl_sd_all_put(c, &in); nl_sd_copy_in(&m, before);
         t0 = nl_sd_ticks();
@@ -2688,6 +2692,7 @@ static __attribute__((noinline)) void nl_yarn_subdiv_checked(Cpu* c, const NlSdK
         t0 = nl_sd_ticks();
         game(c);
         tg = nl_sd_ticks() - t0;
+        if (swhd_polls != polls) { busy = 0; wii_nl_sd_note(5, 0, 0); return; }  /* a poll answered: the game's run stays, with what the handler did */
         nl_sd_seen(c, &a); nl_sd_copy_out(&m, ga); nl_sd_all_get(c, &after);
         nl_sd_all_put(c, &in); nl_sd_copy_in(&m, before);
         t0 = nl_sd_ticks();
@@ -2698,7 +2703,7 @@ static __attribute__((noinline)) void nl_yarn_subdiv_checked(Cpu* c, const NlSdK
         if (!took) { busy = 0; wii_nl_sd_note(3, 0, 0); return; }
     }
     busy = 0;
-    if (swhd_polls != polls) { wii_nl_sd_note(5, 0, 0); return; }
+    if (swhd_polls != polls) { wii_nl_sd_note(5, 0, 0); return; }  /* (a poll in the second run: rolled back with it; the first run's state stays) */
     size_t bytes = 0;
     for (int i = 0; i < NL_SD_REGIONS; i++) bytes += m.n[i];
     const int regs = memcmp(&a, &b, sizeof a) != 0, mem = memcmp(ga, ha, bytes) != 0;
