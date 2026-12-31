@@ -192,7 +192,7 @@ class Ubershader(unittest.TestCase):
             folder = Path(folder)
             tool = folder / "texts"
             built = subprocess.run(["clang", "-w", "-O1", f"-I{RUNTIME}", str(switch / "tools/wii_recipe_texts.c"), str(switch / "src/nx_portable.c"),
-                                    *[str(RUNTIME / name) for name in ("gx_tev.c", "gx_transform.c", "gx_light.c", "gx_uber.c")], "-o", str(tool)],
+                                    *[str(RUNTIME / name) for name in ("gx_tev.c", "gx_transform.c", "gx_light.c", "gx_tint.c", "gx_uber.c")], "-o", str(tool)],
                                    capture_output=True, text=True)
             self.assertEqual(built.returncode, 0, built.stderr)
             out = folder / "out"

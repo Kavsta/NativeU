@@ -206,7 +206,7 @@ class ShaderFallback(unittest.TestCase):
             folder = Path(folder)
             tool = folder / "texts"
             built = subprocess.run(["clang", "-w", "-O1", f"-I{RUNTIME}", str(SWITCH / "tools/wii_recipe_texts.c"), str(SWITCH / "src/nx_portable.c"),
-                                    *[str(RUNTIME / name) for name in ("gx_tev.c", "gx_transform.c", "gx_light.c", "gx_uber.c")], "-o", str(tool)],
+                                    *[str(RUNTIME / name) for name in ("gx_tev.c", "gx_transform.c", "gx_light.c", "gx_tint.c", "gx_uber.c")], "-o", str(tool)],
                                    capture_output=True, text=True)
             self.assertEqual(built.returncode, 0, built.stderr)
             sizer = folder / "sizer"
@@ -273,7 +273,7 @@ class ShaderFallback(unittest.TestCase):
         """More different stand-ins than are crossed (256): each is still written."""
         with tempfile.TemporaryDirectory() as folder:
             folder = Path(folder)
-            sources = [str(SWITCH / "src/nx_portable.c"), *[str(RUNTIME / name) for name in ("gx_tev.c", "gx_transform.c", "gx_light.c", "gx_uber.c")]]
+            sources = [str(SWITCH / "src/nx_portable.c"), *[str(RUNTIME / name) for name in ("gx_tev.c", "gx_transform.c", "gx_light.c", "gx_tint.c", "gx_uber.c")]]
             (folder / "maker.c").write_text(
                 "#define main tool_main\n#include \"" + str(SWITCH / "tools/wii_recipe_texts.c") + "\"\n#undef main\n" + """
 int main(int argc, char **argv) {
@@ -327,7 +327,7 @@ int main(int argc, char **argv) {
         with tempfile.TemporaryDirectory() as folder:
             folder = Path(folder)
             (folder / "GLFW").mkdir()
-            sources = [str(SWITCH / "src/nx_portable.c"), *[str(RUNTIME / name) for name in ("gx_tev.c", "gx_transform.c", "gx_light.c", "gx_uber.c")]]
+            sources = [str(SWITCH / "src/nx_portable.c"), *[str(RUNTIME / name) for name in ("gx_tev.c", "gx_transform.c", "gx_light.c", "gx_tint.c", "gx_uber.c")]]
             tool, maker = folder / "texts", folder / "maker"
             built = subprocess.run(["clang", "-w", "-O1", "-fsanitize=address,undefined", f"-I{RUNTIME}", str(SWITCH / "tools/wii_recipe_texts.c"), *sources, "-o", str(tool)],
                                    capture_output=True, text=True)
