@@ -52,6 +52,17 @@ double nwii_swhd_rt_fres(double x);
 double nwii_swhd_rt_frsqrte(double x);
 }
 
+#if !(defined(__APPLE__) && defined(__aarch64__))
+// Other hosts (the Switch build, x86): no tier; the hooks compile to nothing.
+namespace nwii::runtime::swhd {
+inline bool maybe() { return false; }
+inline bool active() { return false; }
+inline bool on(Executor&, GuestMemory&) { return false; }
+inline ExecutionSlice run_slice(Executor&, CPUContext&, uint64_t, uint32_t) { return {}; }
+inline void thread_finished(uint32_t) {}
+inline void reset_all() {}
+}  // namespace nwii::runtime::swhd
+#else
 namespace nwii::runtime::swhd {
 
 // True once a generated module registered itself (the dylib written by tools/swhd_lib.sh, loaded by on()).
@@ -118,3 +129,4 @@ private:
 };
 
 }  // namespace nwii::runtime::swhd
+#endif
