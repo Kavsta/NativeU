@@ -1265,7 +1265,7 @@ void test_pushmo_shader_list() {
     test::require(p.found && p.error.empty(), "pushmo profile parses");
     test::require(has(p.vars, "NWIIU_SHADER_LIST", "1") && has(p.vars, "NWIIU_SHADER_OPT_CACHE", "1") &&
                       has(p.vars, "NWIIU_SHADER_PREWARM", "1") && has(p.vars, "NWIIU_SHADER_PREWARM_THREADS", "auto") &&
-                      has(p.vars, "NWIIU_SHADER_ASYNC_DISK_HIT", "1") &&
+                      has(p.vars, "NWIIU_SHADER_ASYNC_DISK_HIT", "4096") &&
                       has(p.vars, "NWIIU_RASTER_STATE", "1") && has(p.vars, "NWIIU_RT_FORMATS", "1"),
                   "pushmo: list + prewarm rows, with the list's gates on");
     test::require(has(p.vars, "NWIIU_DRC_TV_TOUCH", "1"), "pushmo: TV click is GamePad touch (mirror title)");

@@ -49,7 +49,7 @@ NWIIU_SHADER_PREWARM = "1"
 NWIIU_SHADER_PREWARM_THREADS = "auto"
 # A translation already on disk (the card built it) loads in-line instead of being queued: without
 # this the cold gate still skipped ~3800 draws on first use although nothing compiled.
-NWIIU_SHADER_ASYNC_DISK_HIT = "1"
+NWIIU_SHADER_ASYNC_DISK_HIT = "4096"
 # GamePad mirrors the TV in play (dump compare 12-31): with the GamePad window hidden a click
 # on the TV picture is GamePad touch (menus, Pushmo Studio).
 NWIIU_DRC_TV_TOUCH = "1"
