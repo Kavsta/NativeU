@@ -1,6 +1,6 @@
 # Color Splash EU on Switch 1
 
-[Single-screen player](docs/PLAYER.md) · [Fountain results](docs/FOUNTAIN.md) · [Build instructions](docs/BUILDING-switch-pmcs.md) · [Hardware measurements](docs/PMCS-HANDHELD.md#physical-results) · [Profiles and route](../switch-swhd/tools/swhdbase/pmcs-handheld/) · [Credits](NOTICE.md)
+[Single-screen player](docs/PLAYER.md) · [Fountain results and lab testing](docs/FOUNTAIN-RETEST.md) · [Build instructions](docs/BUILDING-switch-pmcs.md) · [Hardware measurements](docs/PMCS-HANDHELD.md#physical-results) · [Profiles and route](../switch-swhd/tools/swhdbase/pmcs-handheld/) · [Credits](NOTICE.md)
 
 This independent backend runs the opening film with audio and reaches Port Prisma on a physical Switch 1. The original [shared NativeU runtime](../../platform/switch/) remains available. Each backend has its own recompiler output, configuration and shader format.
 
@@ -16,6 +16,10 @@ This independent backend runs the opening film with audio and reaches Port Prism
 The camera and uniform test covered the opening and dialogue. The incoming camera shot averaged **28.21 FPS**, up from 24.62 FPS with the earlier lighting pack on the comparison route. The first 14 frames after the cut averaged 27.92 FPS. A previous full route with the camera pack held 30.00 FPS for 1,800 movement intervals. The original minute of movement has not been repeated with the new uniform setting.
 
 The native preset now keeps changed shader values in separate memory. The [dialogue regression check](docs/PMCS-HANDHELD.md#check-dialogue-and-character-rendering) found no more flashes in the sampled frames. Both hardware repeats showed normal character colours. The earlier white streaks were intermittent, so keep checking them. The source tools reproduce the private packs locally from matching inputs.
+
+## Reproduce the Switch 1 fountain comparison
+
+Add `--fountain` to the lab or player preparation command for the [Ruddy Road and frame pacing fixes](docs/FOUNTAIN-RETEST.md). The fixed 720p lab comparison averaged **23.82 FPS** at the fountain with the pacing change enabled and **17.49 FPS** with it disabled. The updated shared backend averaged **23.15 FPS** at the fountain and **23.62 FPS** with rectangle handling enabled. See the [hardware comparison and test steps](docs/FOUNTAIN-RETEST.md#shared-backend-hardware-comparison).
 
 ## Prepare a local source tree
 
@@ -35,7 +39,7 @@ The script fetches the pinned scbl-nx base and assembles the shared Switch tree 
 
 This ID is for the default lab. Choose [`--variant player`](docs/PLAYER.md) for manual play or [`--variant clock-test`](docs/FOUNTAIN.md) to reproduce the timing experiment. Each variant layer (`variants/<name>/`) applies on the verified shared tree and has its own tree check (player `a1062f8e465ee64191bd918eb4526b41a29e0bf0`, clock-test `2524077d639c44a2b0d6f432442187eca8d79651`). The player excludes the experimental clock. Woolly World uses the unchanged default path.
 
-**Hardware check of this tree (stock 307.2 MHz GPU, automated opening route, A-B-A):** the Color Splash build from this tree held 30.0 FPS (median frame 33.31 ms, render thread 13.16 ms, main thread 10.26 ms), the same as both runs of the previous Color Splash tree (30.0 FPS, 33.31–33.34 ms, 13.33–13.37 ms, 10.25–10.27 ms). No shaders compiled during play. The unhandled command-buffer packets that the previous tree logged during the movie and preload are gone. The only remaining gaps are the clear rectangles at boot, which stay off for Color Splash.
+**Hardware check of this tree (stock 307.2 MHz GPU, automated opening route, A-B-A):** the Color Splash build from this tree held 30.0 FPS (median frame 33.31 ms, render thread 13.16 ms, main thread 10.26 ms), the same as both runs of the previous Color Splash tree (30.0 FPS, 33.31–33.34 ms, 13.33–13.37 ms, 10.25–10.27 ms). No shaders compiled during play. The unhandled command-buffer packets that the previous tree logged during the movie and preload are gone. Rectangle handling stays off by default for Color Splash. A separate fountain run confirmed that enabling it handled the skipped rectangle draws.
 
 The Color Splash movie, audio and renderer units that this backend first shipped as 36 additions and a 23-file patch are now part of [the shared Switch sources](../switch-swhd/source-paths.txt), behind title hooks so a Woolly World build leaves them out. `tools/test_switch_swhd_sync.py` checks that every one of those paths is still carried. The checkout intentionally shows the changes against the detached scbl-nx base. Keep private build outputs outside version control.
 

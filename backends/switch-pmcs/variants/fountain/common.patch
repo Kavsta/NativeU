@@ -1,0 +1,188 @@
+diff --git a/runtime/src/gfx/deko/draw.cpp b/runtime/src/gfx/deko/draw.cpp
+index ff9e2d5..6f93814 100644
+--- a/runtime/src/gfx/deko/draw.cpp
++++ b/runtime/src/gfx/deko/draw.cpp
+@@ -600,6 +600,31 @@ bool prepare_stage(const uint32_t* r, Shader* sh, const std::array<Surface*, 8>&
+                 aliases = true;
+         }
+         if (g_capture) capture_note_texture(s, sh->vertex, unit, words, samplerWords, compare, aliases);
++        // Paint material with a small BC1 input and a replicated BC4
++        // coverage map. Coarser mask levels erase the fill from distant
++        // faces. Retain a quarter-level blend on that input only, leaving
++        // every colour/normal map and the shared descriptor cache intact.
++        if (!sh->vertex && unit == 5 && sh->textureSlot[0] >= 0 && !aliases && !compare &&
++            s && !s->gpuWritten && s->format == 0x34 && s->mipAddr && s->mips > 1 &&
++            s->width == s->height && (s->width & 3) != 0 &&
++            (words[0] & 7) == uint32_t(Latte::E_DIM::DIM_2D) &&
++            (words[4] >> 16) == 0xA00 && ((samplerWords[0] >> 17) & 3) == 2 &&
++            (samplerWords[1] & 0xfff003ffu) == 0 && samplerWords[1] > (16u << 10)) {
++            static const bool preserveMask = [] {
++                const char* p = getenv("YEXP_MASK_DETAIL");
++                return !p || *p != '0';
++            }();
++            Latte::LATTE_SQ_TEX_RESOURCE_WORD0_N a;
++            Latte::LATTE_SQ_TEX_RESOURCE_WORD1_N b;
++            memcpy(static_cast<void*>(&a), r + texbase, 4);
++            memcpy(static_cast<void*>(&b), r + texbase + 1, 4);
++            if (preserveMask && a.get_DIM() == Latte::E_DIM::DIM_2D &&
++                uint32_t(b.get_DATA_FORMAT()) == 0x31 && a.get_WIDTH() == 15 &&
++                a.get_WIDTH() == b.get_HEIGHT() && r[texbase + 2] != 0) {
++                const uint32_t detail[3] = {samplerWords[0], 16u << 10, samplerWords[2]};
++                smp = sampler_id(detail, false, false);
++            }
++        }
+         if (aliases) {  // sampling a bound render target is undefined: a snapshot
+             s = feedback_copy(s, colors.data(), colors.size());
+             view = sampled_view_id(s, words);
+diff --git a/runtime/src/gx2/gx2_core.cpp b/runtime/src/gx2/gx2_core.cpp
+index c9300cd..b0dfb08 100644
+--- a/runtime/src/gx2/gx2_core.cpp
++++ b/runtime/src/gx2/gx2_core.cpp
+@@ -33,6 +33,7 @@
+ #include <vector>
+ 
+ #include "gx2.h"
++#include "swap_receipt.h"
+ #include "gx2_cmd.h"
+ #include "submitted_uniforms.h"
+ #include "../yexp/yexp_so_diag.h"  // (yoshi-exp art)
+@@ -1483,6 +1484,21 @@ using namespace gx2;
+ // vsync_granule_ticks: 4, 2, 1; 6 at 40 fps), and every vsync count below is in ticks, rounded to
+ // granules, so at 30/60 fps (granule 4) the timing is the 59.94 Hz one exactly.
+ static uint64_t g_swap_count = 0, g_flip_count = 0;
++namespace interp { bool has_step_counter(); }
++static SwapReceipt swapReceipt;
++// Select exactly one mechanism. Explicit late-credit mode wins.
++static int late_flip_nowait();
++static bool servicePriorFlip() {
++    static const bool on = [] {
++        const char* s = getenv("YEXP_SERVICE_FLIP");
++        return !late_flip_nowait() && (s ? *s == '1' : !interp::has_step_counter());
++    }();
++    return on;
++}
++static int64_t receiptStamp() {
++    using namespace std::chrono;
++    return duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
++}
+ 
+ namespace gx2 { uint64_t flips_presented() { return __atomic_load_n(&g_flip_count, __ATOMIC_RELAXED); } }  // live fps in the title
+ static uint32 g_swap_interval = 1;  // as set by the game (frame interpolation halves it)
+@@ -2223,7 +2239,14 @@ HLE(gx2, GX2SwapScanBuffers) {
+     else emit_host(OP_SWAP, {ab, hold ? 1u : 0u});
+     {
+         std::lock_guard<std::mutex> lk(g_flip_mutex);
++        const auto oldFlip=g_flip_count;
+         update_flips();
++        if (servicePriorFlip()) {
++            swapReceipt.record(g_swap_count+1, oldFlip, g_flip_count, threads::current_thread(), receiptStamp(),
++                SwapReceipt::realFrame(hold,interp::has_step_counter()) &&
++                !step_slots() && !uncapped_benchmark() && !game_clock::shifted() &&
++                g_swap_interval==2 && vsync_granule()==kTicksPerVsync && interp::effective_swap_interval(g_swap_interval)==2);
++        }
+         g_swap_count++;
+         if (observeSwap && (!observedSwap || observedSwap != g_swap_count))
+             present_observer::fail("diagnostic swap ID ordering/reset mismatch");
+@@ -2366,6 +2389,17 @@ HLE(gx2, GX2WaitForVsync) {
+     const bool pacingWords = late_flip_nowait() || vsync_diag();
+     const auto vdiagT0 = pacingWords ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+     VsyncDiag vdOut;
++    if (servicePriorFlip()) {
++        std::lock_guard<std::mutex> lk(g_flip_mutex);
++        const uint32_t owner=threads::current_thread();
++        const int64_t stamp=receiptStamp();
++        if (swapReceipt.take(g_swap_count,g_flip_count,owner,stamp,2*kVsyncPeriod.count(),
++                g_swap_interval==2 && granule==kTicksPerVsync && !step_slots() && !game_clock::shifted() &&
++                interp::effective_swap_interval(g_swap_interval)==2 && !late_flip_pending())) {
++            swapReceipt.returned(g_swap_count,owner,stamp);
++            return;
++        }
++    }
+     if (wait_for_late_flip(deadline)) {
+         if (pacingWords) {
+             bool log;
+@@ -2406,6 +2440,7 @@ HLE(gx2, GX2WaitForVsync) {
+     {
+         std::lock_guard<std::mutex> lk(g_flip_mutex);
+         update_flips();
++        if (servicePriorFlip()) swapReceipt.returned(g_swap_count,threads::current_thread(),receiptStamp());
+         vdLog = pacingWords && vsync_diag_note(false, true, vdiagT0, &vdOut);
+         static uint64_t calls = 0;
+         if (getenv("WWHD_LOG_VSYNC") && ++calls % 60 == 0)
+diff --git a/runtime/src/gx2/swap_receipt.h b/runtime/src/gx2/swap_receipt.h
+new file mode 100644
+index 0000000..313b39d
+--- /dev/null
++++ b/runtime/src/gx2/swap_receipt.h
+@@ -0,0 +1,29 @@
++#pragma once
++#include <cstdint>
++// Owned by the swap mutex. Timestamp units are monotonic host nanoseconds.
++// Never synthesize a flip: one completed FIFO entry may satisfy just its
++// presenting thread's first wait adjacent to this swap, at native speed only.
++struct SwapReceipt {
++    static constexpr bool realFrame(bool hold, bool tracked) {
++        return !tracked || !hold;
++    }
++    uint64_t swap{}, retired{}, previous{};
++    uint32_t thread{}, lastThread{};
++    int64_t seen{}, last{};
++    bool armed{};
++    void record(uint64_t serial, uint64_t before, uint64_t after, uint32_t owner,
++                int64_t now, bool eligible) {
++        swap=serial; retired=after; thread=owner; seen=now;
++        armed=eligible && owner!=0 && after==before+1 && after<serial;
++    }
++    bool take(uint64_t serial,uint64_t current,uint32_t owner,int64_t now,int64_t step,bool eligible) {
++        const bool found=armed;
++        armed=false;
++        return eligible && found && serial==swap && current==retired && owner==thread &&
++            lastThread==owner && previous+1==serial && last>0 && now>=seen &&
++            now-seen<=1'000'000 && step>0 && now-last>=step && now-last<4*step;
++    }
++    void returned(uint64_t serial,uint32_t owner,int64_t now) {
++        previous=serial; lastThread=owner; last=now;
++    }
++};
+diff --git a/runtime/src/interp.cpp b/runtime/src/interp.cpp
+index 14c4ee7..37fe3f1 100644
+--- a/runtime/src/interp.cpp
++++ b/runtime/src/interp.cpp
+@@ -2485,6 +2485,7 @@ void trace_read(const char* who) {
+ bool hold_pass() { return g_hold; }
+ // full (30 Hz) logic steps so far: test scenarios run on game time, so frame-time hitches (which
+ // slow the frame-locked game down) don't shift the input against the game
++bool has_step_counter() { return true; }
+ uint64_t logic_steps() { return g_logic_steps; }
+ void record_executed_step() { g_executed_steps.fetch_add(1, std::memory_order_relaxed); }
+ uint64_t executed_steps() { return g_executed_steps.load(std::memory_order_relaxed); }
+diff --git a/runtime/src/scbl/stubs.cpp b/runtime/src/scbl/stubs.cpp
+index ff2bada..94f9755 100644
+--- a/runtime/src/scbl/stubs.cpp
++++ b/runtime/src/scbl/stubs.cpp
+@@ -28,6 +28,7 @@
+ // Wind Waker's 60 fps passes: never on
+ namespace interp {
+ const char* phase_name() { return "interp off"; }
++bool has_step_counter() { return false; }
+ uint64_t logic_steps() { return 0; }
+ }  // namespace interp
+ namespace true60 {
+diff --git a/runtime/third_party/deko3d/source/maxwell/gpu_3d_vbo.cpp b/runtime/third_party/deko3d/source/maxwell/gpu_3d_vbo.cpp
+index d95ba5d..a957881 100644
+--- a/runtime/third_party/deko3d/source/maxwell/gpu_3d_vbo.cpp
++++ b/runtime/third_party/deko3d/source/maxwell/gpu_3d_vbo.cpp
+@@ -54,7 +54,12 @@ void dkCmdBufBindVtxBuffers(DkCmdBuf obj, uint32_t firstId, DkBufExtents const b
+ 	DK_DEBUG_BAD_INPUT(firstId > DK_MAX_VERTEX_BUFFERS || numBuffers > DK_MAX_VERTEX_BUFFERS || (firstId+numBuffers) > DK_MAX_VERTEX_BUFFERS);
+ 	DK_DEBUG_NON_NULL_ARRAY(buffers, numBuffers);
+ 	CmdBufWriter w{obj};
+-	w.reserve(5*numBuffers);
++	// Reserve both complete address packets, including both method headers.
++    // The next allocation may start at the immediately adjacent word.
++    constexpr uint32_t wordsPerBuffer =
++        Cmd(3D, VertexArray::Start{0}, Iova(0ull)).getSize() +
++        Cmd(3D, VertexArrayLimit{}, Iova(0ull)).getSize();
++    w.reserve(wordsPerBuffer*numBuffers);
+ 
+ 	for (uint32_t i = 0; i < numBuffers; i ++)
+ 	{

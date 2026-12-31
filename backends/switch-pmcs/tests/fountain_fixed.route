@@ -1,0 +1,12 @@
+mark blue file=Fld_TN_BlueArea_script
+mark port file=Fld_TN_RedArea_script
+300 blue A 48 4
+blue+500 blue+530 LSTICK_DOWN
+blue+531 blue+579 LSTICK_RIGHT
+blue+850 blue+874 LSTICK_RIGHT
+shot blue+468
+shot blue+640
+shot port+375
+port+470 port+541 LSTICK_RIGHT
+shot port+579
+shot port+934

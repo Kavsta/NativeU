@@ -6,6 +6,8 @@ Use this experimental Switch 1 build for manual play with your own EU v0 game. I
 
 ## Build the player
 
+Add `--fountain` to the preparation command to include the verified vertex packet fix, guarded frame pacing and the targeted paint mask workaround. See [source pins and tests](FOUNTAIN-RETEST.md).
+
 Use the [standard dependencies and EU inputs](BUILDING-switch-pmcs.md#inputs). Start at the NativeU root. Choose a new source directory outside the repo. Keep the default lab in its own build directory.
 
 ~~~sh

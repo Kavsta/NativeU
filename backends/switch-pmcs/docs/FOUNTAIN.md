@@ -1,5 +1,7 @@
 # Red District fountain on Switch 1
 
+See the [latest fixed 720p comparison and testing procedure](FOUNTAIN-RETEST.md#shared-backend-hardware-comparison) for the shared backend and the verified pacing fixes. This page records the earlier timestamp and submission tests.
+
 **The fountain averaged 17.50–17.60 FPS at fixed 1280×720.** The [opening route](PMCS-HANDHELD.md#physical-results) reached 30 FPS during a different minute of movement. The new measurements cover a later scene at the drained fountain, after the first battle. The [manual player](PLAYER.md) and the lab have different input and logging paths.
 
 ## Matched hardware results
