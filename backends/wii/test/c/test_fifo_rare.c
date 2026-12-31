@@ -102,5 +102,14 @@ int main(void) {
   CHECK(list_memory(0x90000000u, MEM2_SIZE) == host(0x90000000u));
   CHECK(list_memory(0x90000000u, MEM2_SIZE + 1) == 0);
   CHECK(list_memory(0xfffffff0u, 0x20) == 0);  // Wraps past the top of the address space.
+  // Starting in MEM1 and ending in MEM2: both ends are memory, the space between isn't.
+  CHECK(list_memory(tail, MEM2_START - (MEM1_SIZE - 0x20) + 0x40) == 0);
+  CHECK(list_memory(tail, 0xffffffffu) == 0);
+  CHECK(list_memory(0x80000000u, MEM1_SIZE) == host(0x80000000u));
+  CHECK(list_memory(0x80000000u, 0) == host(0x80000000u));
+  CHECK(list_memory(0xe0000000u, LOCKED_CACHE_SIZE) == host(0xe0000000u));
+  CHECK(list_memory(0xe0000000u, LOCKED_CACHE_SIZE + 1) == 0);
+  CHECK(list_memory(0x93fffff0u, 0x10) == host(0x93fffff0u));
+  CHECK(list_memory(0x93fffff0u, 0x11) == 0);
   return finish();
 }
