@@ -4867,7 +4867,7 @@ private:
                     ++missing;
                     continue;
                 }
-                if (gpu_->prewarm_so_pipeline(gsprep::pipeline_key(row.id), *spirv, gsemu::mode() == 1)) ++made;
+                if (gpu_->prewarm_so_pipeline(gsprep::pipeline_key(row.id), *spirv, gs_own_queue())) ++made;
                 else ++failed;
             }
             std::fprintf(stderr, "GS-PREP-PIPELINES rows=%zu built=%zu missing=%zu failed=%zu ms=%llu\n", rows.size(),
@@ -9637,7 +9637,7 @@ private:
                 gpu_->set_pipe_hint({&pkt2_cur_->p.pipe, &pkt_stats_.pipe, pkt_mode_ == drawpkt::Mode::verify});
             // nxcull NWIIU_NX_DRAW_CULL (draw_cull.h): every target mark above is already done; mode 1
             // skips only the GPU call of a draw proven outside the clip volume.
-            if (cull_mode_ != drawcull::Mode::off &&
+            if (cull_mode_ != drawcull::Mode::off && !gs_gpu_draw_ &&  // gsbatch: no CPU geometry to test
                 cull_draw(state, translated, streams_use, indices_use, raster, pass_output)) {
                 gpu_->skip_draw();
             } else {
@@ -10817,13 +10817,19 @@ private:
     }
     // Returns true when the draw was handled (drawn, or skipped on purpose); false = the old path draws it.
     unsigned long long gs_probe_swap_ = ~0ull;
+    // The device GS kernels run on: NWIIU_GS_EMU=1's own queue, except with NWIIU_GS_GPU_BATCH=1 (the main device:
+    // its batch path encodes them in the render command buffer; the card prewarms them there, and the synchronous
+    // fallback of a full batch uses the same pipelines).
+    bool gs_own_queue() const {
+        return gsemu::mode() == 1 && !(gsemu::gpu_batch() && gpu_ != nullptr && gpu_->gs_gpu_supported());
+    }
     bool gs_draw(const Gx2State& state, SDL_Texture* software_target) {
         ++gs_stats_.draws;
         if (swap_count_ != gs_report_swap_ && swap_count_ % 300 == 0) {
             gs_report_swap_ = swap_count_;
             std::fprintf(stderr,
                          "GS-EMU swap=%llu draws=%llu drawn=%llu skipped=%llu prims=%llu verts=%llu tris=%llu "
-                         "kernels=%llu kernel_ms=%.3f programs=%zu\n",
+                         "kernels=%llu kernel_ms=%.3f programs=%zu batched=%llu batch_ms=%.3f\n",
                          static_cast<unsigned long long>(swap_count_),
                          static_cast<unsigned long long>(gs_stats_.draws),
                          static_cast<unsigned long long>(gs_stats_.drawn),
@@ -10832,7 +10838,8 @@ private:
                          static_cast<unsigned long long>(gs_stats_.verts_out),
                          static_cast<unsigned long long>(gs_stats_.tris),
                          static_cast<unsigned long long>(gs_stats_.kernels), gs_stats_.kernel_ns / 1e6,
-                         gs_programs_.size());
+                         gs_programs_.size(), static_cast<unsigned long long>(gs_stats_.batched),
+                         gs_stats_.batch_ns / 1e6);
         }
         if (!gpu_ || ra_ != nullptr) { gs_note(state, "no GPU or resolve-ahead helper"); return false; }
         if (!gx2_color_writes_enabled(state.cb_color_control) && (!raster_on_ || !gpu_->depth_supported()))
@@ -11063,12 +11070,21 @@ private:
             job.params = {prims, row_vec4, k.vert_dwords, static_cast<uint32_t>(index_base)};
             job.vertices = prims;
             job.vs = state.vertex_shader_address;
+            // macyoshi-gsbatch NWIIU_GS_GPU_BATCH=1: kernel, split and draw in the render batch (no wait)
+            // (a batch at its job cap is flushed first; planes over 64 MB take the synchronous path)
+            if (gsemu::gpu_batch() && gpu_->gs_gpu_supported() &&
+                gsemu::plane_bytes(record_slots, prog.params.size()) <= (64ull << 20)) {
+                if (!gpu_->gs_gpu_room()) gpu_->flush("gsbatch");
+                if (gpu_->gs_gpu_room())
+                    return gs_draw_batched(state, software_target, prog, pass, std::move(job), prims, record_slots,
+                                           static_cast<uint32_t>(index_base), out_dwords);
+            }
             const uint64_t t0 = cpprof::now_ns();
             std::vector<uint32_t> out;
             {
                 cpprof::EventScope cp_so(cpprof::EvSo);
                 out = gpu_->run_stream_out_batch(std::span<const sobatch::Job>(&job, 1), out_dwords,
-                                                 gsemu::mode() == 1);
+                                                 gs_own_queue());
             }
             gs_stats_.kernel_ns += cpprof::now_ns() - t0;
             ++gs_stats_.kernels;
@@ -11130,6 +11146,81 @@ private:
             gs_note(state, std::string("exception: ") + e.what());
             return true;
         }
+    }
+
+    // macyoshi-gsbatch: the rest of gs_draw on the GPU (WiiUGpu::gs_gpu_prepare). The streams are the planes the
+    // GPU split writes (as split_streams would), the indices the kernel's triangle list in place; gs_index_tag_
+    // only carries the count (its values are never read: stream_draw binds the GPU list for this span).
+    std::vector<uint32_t> gs_index_tag_;
+    bool gs_gpu_draw_{};  // gpu_draw_emit: the streams / indices of this draw live on the GPU only
+    bool gs_draw_batched(const Gx2State& state, SDL_Texture* software_target, const GsProgram& prog,
+                         const GsPass& pass, sobatch::Job&& job, uint32_t prims, uint32_t record_slots,
+                         uint32_t index_base, uint32_t out_dwords) {
+        const LatteGsKernel& k = prog.kernel;
+        const LatteTranslation& t = *pass.translated;
+        for (const auto& in : t.vertex_inputs)
+            if (in.semantic >= prog.params.size()) { gs_note(state, "pass-through input"); return true; }
+        const auto copies = gsemu::plane_copies(k.vert_dwords, record_slots, prog.params);
+        std::vector<sobatch::Gather> gathers;
+        gathers.reserve(copies.size());
+        for (const auto& c : copies)
+            gathers.push_back(sobatch::Gather{c.src_dword, c.stride_dw, c.comps, c.count, c.valid, 0u, c.dst_dword,
+                                              c.dst_stride_dw});
+        const uint64_t planes = gsemu::plane_bytes(record_slots, prog.params.size());  // <= 64 MB (caller)
+        const uint32_t index_count = out_dwords - index_base;
+        gs_index_tag_.resize(index_count);
+        const uint64_t t0 = cpprof::now_ns();
+        gpu_->gs_gpu_pipelines(job.key, *job.spirv);  // a compile failure throws here (gs_draw skips the draw)
+        const auto q = gpu_->gs_gpu_prepare(std::move(job), out_dwords, std::move(gathers),
+                                            static_cast<uint32_t>(planes), index_base * 4u, &gs_index_tag_);
+        std::vector<WiiUGpu::VertexStream> streams;
+        streams.reserve(t.vertex_inputs.size());
+        for (const auto& in : t.vertex_inputs) {
+            WiiUGpu::VertexStream st{in.semantic, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 16u, {}};
+            st.gpu_buffer = q.planes.get();
+            st.gpu_offset = in.semantic * record_slots * 16u;
+            st.gpu_hold = q.planes;
+            streams.push_back(std::move(st));
+        }
+        const std::vector<uint32_t> no_source;
+        Resolved R;
+        R.translated = &t;
+        R.shader_hash = pass.hash;
+        R.max_index = record_slots - 1;
+        R.streams = &streams;
+        R.indices = &gs_index_tag_;
+        R.source_indices = &no_source;
+        Gx2State st = state;
+        st.last_draw.mode = 4;  // triangle list
+        st.last_draw.indexed = 0;
+        st.last_draw.count = index_count;
+        st.last_draw.offset = 0;
+        st.last_draw.instances = 1;
+        st.last_draw.base_instance = 0;
+        pkt2_cur_ = nullptr;
+        cpprof::DrawScope cp_draw;
+        const uint64_t saved_hash = current_shader_hash_;
+        current_shader_hash_ = pass.hash;
+        gs_gpu_draw_ = true;
+        bool ok = false;
+        try {
+            ok = gpu_draw_emit(st, R, software_target, cp_draw);
+        } catch (...) {
+            gs_gpu_draw_ = false;
+            current_shader_hash_ = saved_hash;
+            gpu_->gs_gpu_finish();
+            throw;
+        }
+        gs_gpu_draw_ = false;
+        current_shader_hash_ = saved_hash;
+        const bool recorded = gpu_->gs_gpu_finish();
+        gs_stats_.batch_ns += cpprof::now_ns() - t0;  // CPU cost of queue + record (no GPU wait)
+        ++gs_stats_.kernels;
+        gs_stats_.batched += recorded;
+        gs_stats_.prims += prims;
+        ++gs_stats_.drawn;
+        if (!ok) gs_note(state, "emit fell back");
+        return true;
     }
 
     bool run_stream_out(const Gx2State& state, bool hoisting = false) {

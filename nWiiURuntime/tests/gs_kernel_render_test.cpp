@@ -29,9 +29,23 @@ uint32_t u(float v) { return std::bit_cast<uint32_t>(v); }
 struct Run {
     std::vector<uint32_t> out;
     uint32_t slots{}, index_base{};
+    float base{};  // added to attribute x of every input vertex (jobs of one batch get different inputs)
 };
 
-Run run(WiiUGpu& gpu, const LatteGsKernel& k, uint32_t prims, float es_value, float gs_value, uint64_t key) {
+sobatch::Job make_job(const LatteGsKernel& k, uint32_t prims, float es_value, float gs_value, uint64_t key, Run& r,
+                      uint32_t& out_dwords);
+Run run(WiiUGpu& gpu, const LatteGsKernel& k, uint32_t prims, float es_value, float gs_value, uint64_t key,
+        float base = 0.0f) {
+    Run r;
+    r.base = base;
+    uint32_t out_dwords = 0;
+    sobatch::Job job = make_job(k, prims, es_value, gs_value, key, r, out_dwords);
+    r.out = gpu.run_stream_out_batch(std::span<const sobatch::Job>(&job, 1), out_dwords, false);
+    test::require(r.out.size() == out_dwords, "output size");
+    return r;
+}
+sobatch::Job make_job(const LatteGsKernel& k, uint32_t prims, float es_value, float gs_value, uint64_t key, Run& r,
+                      uint32_t& out_dwords) {
     // inputs: prims x 3 rows of (attribute, vertex id); vertex i = (i, 10 + i, 20 + i, 0)
     const uint32_t row = 2;
     sobatch::Job job;
@@ -39,7 +53,7 @@ Run run(WiiUGpu& gpu, const LatteGsKernel& k, uint32_t prims, float es_value, fl
     for (uint32_t p = 0; p < prims; ++p)
         for (uint32_t v = 0; v < 3; ++v) {
             const uint32_t id = p * 3 + v;
-            const float a[4] = {float(id), 10.0f + id, 20.0f + id, 0.0f};
+            const float a[4] = {r.base + float(id), 10.0f + id, 20.0f + id, 0.0f};
             uint8_t* r = job.input.data() + (size_t{p} * 3 + v) * row * 16;
             std::memcpy(r, a, 16);
             std::memcpy(r + 16, &id, 4);
@@ -48,18 +62,15 @@ Run run(WiiUGpu& gpu, const LatteGsKernel& k, uint32_t prims, float es_value, fl
     std::vector<uint32_t> uni(2 * 4 * 257, 0);
     uni[1024] = u(es_value);
     uni[4 * 257 + 1024] = u(gs_value);
-    Run r;
     r.slots = 1 + prims * k.max_verts;
     r.index_base = r.slots * k.vert_dwords;
-    const uint32_t out_dwords = r.index_base + prims * k.index_slots;
+    out_dwords = r.index_base + prims * k.index_slots;
     job.key = key;
     job.spirv = &k.spirv;
     job.uniforms = std::move(uni);
     job.params = {prims, row, k.vert_dwords, r.index_base};
     job.vertices = prims;
-    r.out = gpu.run_stream_out_batch(std::span<const sobatch::Job>(&job, 1), out_dwords, false);
-    test::require(r.out.size() == out_dwords, "output size");
-    return r;
+    return job;
 }
 
 void check_records(const Run& r, const LatteGsKernel& k, uint32_t prims, float es_value, float gs_value);
@@ -89,7 +100,7 @@ void check_records(const Run& r, const LatteGsKernel& k, uint32_t prims, float e
             const uint32_t id = p * 3 + order[n];
             char what[96];
             std::snprintf(what, sizeof(what), "prim %u vertex %u: ES output through the ring", p, n);
-            test::require(f(rec[0]) == float(id) && f(rec[1]) == 10.0f + id && f(rec[2]) == 20.0f + id &&
+            test::require(f(rec[0]) == r.base + float(id) && f(rec[1]) == 10.0f + id && f(rec[2]) == 20.0f + id &&
                               f(rec[3]) == es_value,
                           what);
             std::snprintf(what, sizeof(what), "prim %u vertex %u: GS block value in dword 4, rest 0", p, n);
@@ -139,6 +150,75 @@ void check_loop(const Run& r, const LatteGsKernel& k, uint32_t prims, float es_v
             }
         }
     }
+}
+
+// macyoshi-gsbatch NWIIU_GS_GPU_BATCH: the batch path (gs_gpu_prepare -> encode_gs_gpu: kernel + GPU split in one
+// command buffer, no wait) against the synchronous path. Batch 1 holds two jobs (two slots; the second one smaller, so
+// sharing a slot would not hide behind a grow), batch 2 reuses slot 0 with more primitives (its buffers grow). Records + triangle list = the synchronous run's on
+// every word the kernel writes; the planes = split_streams of the batch's own records, word for word (params in the
+// record, one ending past it, one wholly past it).
+void batch_matches_sync(WiiUGpu& gpu, const LatteGsKernel& k) {
+    const std::vector<gsemu::CopyParam> params{{0, 1, 60}, {16, 2, 0}, {28, 2, 1}, {40, 2, 2}};
+    struct Case { uint32_t prims; float es, gs, base; };
+    const std::vector<std::vector<Case>> batches{{{130, -2.5f, 0.125f, 0.0f}, {5, 7.0f, 9.0f, 1000.0f}},
+                                                 {{200, 1.5f, -4.0f, 2000.0f}}};
+    std::vector<uint32_t> tag(1);
+    for (const auto& batch : batches) {
+        std::vector<WiiUGpu::GsGpuRead> reads;
+        std::vector<Run> shapes, syncs;
+        for (const auto& c : batch) {
+            Run r;
+            r.base = c.base;
+            uint32_t out_dwords = 0;
+            sobatch::Job job = make_job(k, c.prims, c.es, c.gs, 0x6753000000000001ull, r, out_dwords);
+            syncs.push_back(run(gpu, k, c.prims, c.es, c.gs, 0x6753000000000001ull, c.base));
+            std::vector<sobatch::Gather> g;
+            for (const auto& p : gsemu::plane_copies(k.vert_dwords, r.slots, params))
+                g.push_back(sobatch::Gather{p.src_dword, p.stride_dw, p.comps, p.count, p.valid, 0u, p.dst_dword,
+                                            p.dst_stride_dw});
+            const uint32_t plane_dwords = static_cast<uint32_t>(gsemu::plane_bytes(r.slots, params.size()) / 4u);
+            test::require(gpu.gs_gpu_room(), "batch has room");
+            const auto q = gpu.gs_gpu_prepare(std::move(job), out_dwords, std::move(g), plane_dwords * 4u,
+                                              r.index_base * 4u, &tag);
+            test::require(!gpu.gs_gpu_room(), "one pending job at a time");
+            gpu.gs_gpu_commit_for_test();
+            reads.push_back({q, out_dwords, plane_dwords});
+            shapes.push_back(r);
+        }
+        if (batch.size() == 2) test::require(reads[0].q.out != reads[1].q.out, "two jobs of a batch: two slots");
+        const auto res = gpu.gs_gpu_run_for_test(reads);
+        for (size_t i = 0; i < batch.size(); ++i) {
+            Run b = shapes[i];
+            b.out = res[i].first;
+            check_strip(b, k, batch[i].prims, batch[i].es, batch[i].gs, false);
+            const Run& s = syncs[i];
+            for (size_t w = b.index_base; w < b.out.size(); ++w)
+                test::require(b.out[w] == s.out[w], "batched triangle list = synchronous");
+            for (uint32_t slot = 0; slot < b.slots; ++slot) {
+                const bool written = slot == 0 || (slot - 1) % k.max_verts < 4;
+                for (uint32_t d = 0; written && d < k.vert_dwords; ++d)
+                    test::require(b.out[size_t{slot} * k.vert_dwords + d] == s.out[size_t{slot} * k.vert_dwords + d],
+                                  "batched record = synchronous");
+            }
+            std::vector<std::vector<uint8_t>> planes;
+            gsemu::split_streams(std::span<const uint32_t>(b.out.data(), b.index_base), k.vert_dwords, b.slots,
+                                 params, planes);
+            for (size_t p = 0; p < params.size(); ++p)
+                test::require(std::memcmp(res[i].second.data() + p * b.slots * 4, planes[p].data(),
+                                          planes[p].size()) == 0,
+                              "GPU split plane " + std::to_string(p) + " = split_streams");
+        }
+    }
+    const auto st = gpu.gs_gpu_stats();
+    test::require(st.encoded == 3 && st.flushes == 2 && st.max_jobs == 2 && st.dropped == 0, "batch counters");
+    // a prepared job whose draw is never recorded is dropped, not encoded
+    Run r;
+    uint32_t od = 0;
+    sobatch::Job job = make_job(k, 2, 1.0f, 1.0f, 0x6753000000000001ull, r, od);
+    (void)gpu.gs_gpu_prepare(std::move(job), od, {}, 16u, r.index_base * 4u, &tag);
+    test::require(!gpu.gs_gpu_finish(), "unrecorded job reported");
+    test::require(gpu.gs_gpu_room() && gpu.gs_gpu_stats().dropped == 1, "unrecorded job dropped");
+    std::puts("gs batch: batched kernel + GPU split = synchronous path");
 }
 
 // gsfur, opt-in (NWIIU_GS_COMPARE_DIR=<dir of *.bfsha>, the player's own files; nothing is written): every GS
@@ -285,6 +365,7 @@ int main() {
         }
         const auto r2 = run(gpu, k, 3, -2.5f, 0.125f, 0x6753000000000001ull);  // new uniforms, same pipeline
         check_strip(r2, k, 3, -2.5f, 0.125f, false);
+        batch_matches_sync(gpu, k);
         const auto kc = translate_gs_expand(gstest::es_program(), gstest::es_regs(), gstest::es_inputs(),
                                             gstest::gs_program(2), shape, true);
         const auto r3 = run(gpu, kc, 4, 7.0f, 9.0f, 0x6753000000000002ull);

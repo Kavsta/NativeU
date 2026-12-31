@@ -164,6 +164,59 @@ void streams_split() {
     test::require(w == 0, "slots past the records read 0");
 }
 
+// macyoshi-gsbatch: the GPU split (gather dispatches) must give split_streams' planes word for word, writing every
+// word of every plane (the planes buffer is reused, so a word left alone would be stale data).
+void plane_copies_match_split() {
+    test::require(!g::parse_gpu_batch(nullptr) && !g::parse_gpu_batch("") && !g::parse_gpu_batch("0") &&
+                      !g::parse_gpu_batch("2") && !g::parse_gpu_batch("10"),
+                  "gpu batch word: off forms");
+    test::require(g::parse_gpu_batch("1"), "gpu batch word: on");
+    g::set_gpu_batch_for_test(1);
+    test::require(g::gpu_batch(), "gpu batch override on");
+    g::set_gpu_batch_for_test(0);
+    test::require(!g::gpu_batch(), "gpu batch override off");
+    g::set_gpu_batch_for_test(-1);
+    uint32_t seed = 12345;
+    const auto rnd = [&seed](uint32_t n) { seed = seed * 1103515245u + 12345u; return (seed >> 8) % n; };
+    for (int round = 0; round < 400; ++round) {
+        const uint32_t vert_dwords = 4 + rnd(29);
+        const uint32_t slots = 1 + rnd(40);
+        const uint32_t n = 1 + rnd(9);
+        std::vector<g::CopyParam> params;
+        for (uint32_t i = 0; i < n; ++i) {
+            // mostly in the record, some ending past it, some wholly past it, some unaligned
+            uint32_t off = rnd(4) == 0 ? rnd(vert_dwords * 4 + 24) : 4 * rnd(vert_dwords);
+            params.push_back({off, 2, i});
+        }
+        std::vector<uint32_t> rec(size_t{slots} * vert_dwords);
+        for (auto& w : rec) w = 0x10000u + rnd(0xFFFFu);
+        std::vector<std::vector<uint8_t>> cpu;
+        g::split_streams(rec, vert_dwords, slots, params, cpu);
+        const auto copies = g::plane_copies(vert_dwords, slots, params);
+        std::vector<uint32_t> gpu(g::plane_bytes(slots, params.size()) / 4, 0xDEADBEEFu);
+        g::apply_plane_copies(rec, copies, gpu);
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint8_t* plane = reinterpret_cast<const uint8_t*>(gpu.data() + size_t{i} * slots * 4);
+            test::require(cpu[i].size() == size_t{slots} * 16 && std::memcmp(plane, cpu[i].data(), cpu[i].size()) == 0,
+                          "round " + std::to_string(round) + " param " + std::to_string(i) + ": GPU split == split_streams");
+        }
+        // reads never leave the record of their slot
+        for (const auto& c : copies) {
+            if (c.valid == 0) continue;
+            test::require(c.comps >= 1 && c.src_dword + c.comps <= vert_dwords && c.stride_dw == vert_dwords,
+                          "copy reads inside the record");
+            test::require(c.count == slots && c.valid == slots && c.dst_stride_dw == 4, "one float4 per slot");
+        }
+    }
+    // the common case is one dispatch per param
+    const std::vector<g::CopyParam> yarn{{0, 1, 60}, {16, 2, 0}, {32, 2, 1}, {48, 2, 2}};
+    test::require(g::plane_copies(28, 70, yarn).size() == 4, "in-record params: one copy each");
+    test::require(g::plane_copies(28, 70, std::vector<g::CopyParam>{{96, 2, 0}}).size() == 1,
+                  "a param ending exactly at the record end: one copy");
+    test::require(g::plane_copies(28, 70, std::vector<g::CopyParam>{{104, 2, 0}}).size() == 4,
+                  "a param ending past the record: per component");
+}
+
 void uniform_rename() {
     const std::string in = "R[1].x = b[0].x + c[3].y + fb0[2].z + gfb0[1].x + execStack[0] + ab[1] + b[2];";
     const std::string out = latte_gs_uniform_rename_for_test(in);
@@ -338,6 +391,7 @@ int main() {
     copy_parse();
     passthrough_translates();
     streams_split();
+    plane_copies_match_split();
     uniform_rename();
     kernel_text();
     ring_off_is_unchanged();

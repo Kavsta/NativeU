@@ -313,9 +313,69 @@ inline void split_streams(std::span<const uint32_t> records, uint32_t vert_dword
     }
 }
 
+// ---- macyoshi-gsbatch NWIIU_GS_GPU_BATCH (default off) ----
+// "1": a GS draw's kernel, the split below (on the GPU) and the draw all go into the render batch's command buffer:
+// no fence wait, no readback, no CPU split, no re-upload. The triangle list is bound in place as the index buffer.
+// Needs NWIIU_GPU_BATCH=2 (the recorded stream); otherwise, and when the per-batch job cap is hit, the draw takes
+// the synchronous path. Lost on this path (by design): the CPU index range check (the kernel only names slots
+// < 1 + prims * MAX_VERTS, latte_shader.cpp) and the skip of a draw whose triangles are all (0, 0, 0) (a zero-area
+// triangle rasterises nothing, but the draw still marks its target written); the GS-EMU line's tris / verts stay 0
+// for batched draws, their CPU cost is batch_ms (kernel_ms = synchronous round trips only).
+inline bool parse_gpu_batch(const char* v) { return v != nullptr && v[0] == '1' && v[1] == '\0'; }
+inline std::atomic<int>& gpu_batch_override() {
+    static std::atomic<int> value{-1};
+    return value;
+}
+inline void set_gpu_batch_for_test(int value) { gpu_batch_override().store(value); }
+inline bool gpu_batch() {
+    const int o = gpu_batch_override().load();
+    if (o >= 0) return o != 0;
+    static const bool on = parse_gpu_batch(std::getenv("NWIIU_GS_GPU_BATCH"));
+    return on;
+}
+
+// One dispatch of the stream-out gather kernel (latte_so_gather.cpp; endian 0 = host words): for v < count and
+// c < comps, dst[dst_dword + v * dst_stride_dw + c] = v < valid ? src[src_dword + v * stride_dw + c] : 0.
+struct PlaneCopy {
+    uint32_t src_dword{}, stride_dw{}, comps{}, count{}, valid{}, dst_dword{}, dst_stride_dw{};
+    bool operator==(const PlaneCopy&) const = default;
+};
+// The GPU form of split_streams: plane i (float4 per slot) at dword i * slots * 4 of the destination. A param
+// whose float4 ends past the record gets one copy per component, the ones past the record zero (valid 0), as
+// split_streams fills them; the components never overlap, so dispatch order does not matter.
+inline std::vector<PlaneCopy> plane_copies(uint32_t vert_dwords, uint32_t slots, std::span<const CopyParam> params) {
+    std::vector<PlaneCopy> out;
+    for (size_t i = 0; i < params.size(); ++i) {
+        const uint32_t dw = params[i].offset / 4u;
+        const uint32_t base = static_cast<uint32_t>(i) * slots * 4u;
+        if (uint64_t{dw} + 4u <= vert_dwords) {
+            out.push_back({dw, vert_dwords, 4u, slots, slots, base, 4u});
+            continue;
+        }
+        for (uint32_t c = 0; c < 4; ++c) {
+            const bool in = uint64_t{dw} + c < vert_dwords;
+            out.push_back({in ? dw + c : 0u, vert_dwords, 1u, slots, in ? slots : 0u, base + c, 4u});
+        }
+    }
+    return out;
+}
+inline uint64_t plane_bytes(uint32_t slots, size_t params) { return uint64_t{slots} * 16u * params; }
+// CPU model of the gather kernel over plane_copies (tests): host words in, host words out.
+inline void apply_plane_copies(std::span<const uint32_t> src, std::span<const PlaneCopy> copies,
+                               std::vector<uint32_t>& dst) {
+    for (const auto& g : copies)
+        for (uint32_t v = 0; v < g.count; ++v)
+            for (uint32_t c = 0; c < g.comps; ++c) {
+                const size_t at = size_t{g.dst_dword} + size_t{v} * (g.dst_stride_dw == 0 ? g.comps : g.dst_stride_dw) + c;
+                if (at >= dst.size()) continue;
+                const size_t from = size_t{g.src_dword} + size_t{v} * g.stride_dw + c;
+                dst[at] = v < g.valid && from < src.size() ? src[from] : 0u;
+            }
+}
+
 // Counters (GS-EMU line).
 struct Stats {
-    uint64_t draws{}, drawn{}, skipped{}, prims{}, verts_out{}, tris{}, kernel_ns{}, kernels{};
+    uint64_t draws{}, drawn{}, skipped{}, prims{}, verts_out{}, tris{}, kernel_ns{}, kernels{}, batched{}, batch_ns{};
 };
 
 }  // namespace nwii::runtime::gsemu
