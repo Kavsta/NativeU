@@ -241,17 +241,24 @@ public:
             ++count_;  // unknown while waiting: the clock runs (the hold ends), but no call without a view
         }
         f.count = count_;
-        if (count_ == 0) return f;
+        if (spec_.ride != 0) {
+            bool riding = true;  // unreadable: as if transformed (the leash keeps it near)
+            try {
+                riding = memory.read32(body + spec_.ride, 0) != 0;
+            } catch (const GuestFault&) {
+            }
+            if (riding) return f;  // transformed: no bubble, the leash is the fallback
+        }
+        // on screen the leash waits (USER 12-31: a leash pull on screen kept
+        // the third Yoshi from ever leaving, so it never floated as an egg);
+        // an unknown view with nothing counted leaves the leash on
+        if (count_ == 0) {
+            f.hold_leash = f.screen == Screen::on;
+            return f;
+        }
         // waiting to be bubbled: the leash waits too, until the fallback time
         f.hold_leash = count_ < static_cast<uint64_t>(spec_.out) + spec_.grace;
         if (f.screen != Screen::off || count_ < spec_.out || wait_ > 0 || ctrl == 0 || act >= 256) return f;
-        if (spec_.ride != 0) {
-            try {
-                if (memory.read32(body + spec_.ride, 0) != 0) return f;  // transformed: leash fallback
-            } catch (const GuestFault&) {
-                return f;
-            }
-        }
         uint32_t fn = 0;
         try {
             const uint32_t vtable = memory.read32(ctrl + spec_.vt, 0);

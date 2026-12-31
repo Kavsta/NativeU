@@ -324,6 +324,17 @@ NWIIU_VSYNC_GRACE_RECOVER_US = "1000"
 # 2-player game (colour1 / colour2 not given = left to the game), P3 light blue (colour3=3). Later, a decorative Yoshi
 # per player: the ids are the game's design ids, so a per-player choice only has to end up in colour1..colour3.
 NWIIU_SHADOW_PLAYER_SPEC = "stage=102A7714,count=F4,objmgr=102B473C,list=90,number=56C,device=574,input=4E0,input_dev=394,spawn=02119998,expect=915E00F4,expect_at=80,source=1,channel=1,delay=30,partner=9A0,place=13C,vtable=8,pos=A0,activate=0280E398,area=D8,leash=24,start_delay=360,colour_fn=028F2DDC,colour_at=570,colour3=3"
+# yoshi3p-laneB 2026-12-31 (USER: P3 off screen / dead comes back in the egg like P2, the egg floats like P2's):
+# runtime/shadow_bubble.h. The game's camera checks only its 2 players (020292F8 -> 02028550 loops 2 numbers) and
+# bubbles one the frame it is pushed past the screen edge (box8 lbb1: P2 act 0x26 revive_select on the first frame
+# off screen, no timer). For the shadow: the body is tested against the game camera's 6 clip planes
+# ([[[102A7714]+E4]+1D0]+3D8, the test of 020219A0/02BB5800) and after out= frames off screen the game's own
+# start-bubble virtual (act ctrl vtable +0x4B4 = 02873EEC(ctrl, 1)) is called once; the game then floats the egg
+# (P2 vs P3 tracks match in lbb1) and pops it on input. Death needs nothing: the dead act (0x6B, 028CDF50) already
+# bubbles a body of number 1 next to a living player. The leash (leash=24 above) waits while the shadow is on screen,
+# in calm acts (bubble / revive / dead) and while counting; it acts only when transformed (ride +0x564), with no
+# camera, after out + grace frames, or after calm_cap frames stuck in a calm act. NWIIU_SHADOW_BUBBLE=0 = off.
+NWIIU_SHADOW_BUBBLE_SPEC = "actobj=4FC,actctrl=28,act=1D4,vt=20,bubble=4B4,bubble_arg=1,calm=26+27+28+6A+6B,skip=1D+1F+20+21+22+23+24+2B+2C+5B+6C,ride=564,view=102A7714,view1=E4,view2=1D0,planes=3D8,nplanes=6,margin=0,pos=AC,out=30,grace=120,retry=60,calm_cap=1800"
 # yoshi3p-ui 2026-12-31 (USER: "update the add player screen to support a third player by shrinking the other two and
 # make the panel green ... only shown when we have 3 controllers connected"): runtime/extra_panel.h. The co-op
 # Controller Settings screen (task EnvPlayStyle, two EnvPlayStyleInfo panels, all children of the EnvManager task at

@@ -183,7 +183,31 @@ void test_timeout_then_bubble() {
     r.act(0x14);  // popped out, falls back on screen
     r.pos(0, 0);
     const auto h = b.step(r.mem, kBody);
-    test::require(h.call_fn == 0 && !h.hold_leash && h.count == 0, "back on screen: the leash is free again");
+    test::require(h.call_fn == 0 && h.hold_leash && h.count == 0 && h.screen == sb::Screen::on,
+                  "back on screen: the leash still waits (no pull on screen)");
+}
+
+void test_on_screen_holds() {
+    Rig r;
+    sb::Bubble b(sb::parse_spec(kSpec));
+    r.pos(0, 0);
+    for (int i = 0; i < 500; ++i) {
+        const auto f = b.step(r.mem, kBody);
+        test::require(f.hold_leash && f.call_fn == 0 && f.screen == sb::Screen::on, "on screen: leash held, no call");
+    }
+    r.mem.write32(0x10016000 + 0x1D0, 0, 0);  // no camera, nothing counted: the leash is free
+    const auto u = b.step(r.mem, kBody);
+    test::require(!u.hold_leash && u.screen == sb::Screen::unknown, "unknown view, count 0: leash free");
+    r.mem.write32(0x10016000 + 0x1D0, kCam, 0);
+    r.mem.write32(kBody + 0x564, 6, 0);  // transformed on screen
+    test::require(!b.step(r.mem, kBody).hold_leash, "transformed on screen: leash free");
+    r.mem.write32(kBody + 0x564, 0, 0);
+    test::require(b.step(r.mem, kBody).hold_leash, "normal again: held");
+    sb::Bubble n(sb::parse_spec("actobj=4FC,actctrl=28,act=1D4,bubble=4B4,view=10000000,view1=E4,view2=1D0,planes=3D8,out=90"));
+    test::require(n.step(r.mem, kBody).hold_leash, "no ride key: on screen held");
+    // the ride word unreadable (body + ride wraps to an unmapped address): as if transformed
+    sb::Bubble u2(sb::parse_spec(std::string(kSpec) + ",ride=F0000000"));
+    test::require(!u2.step(r.mem, kBody).hold_leash, "unreadable ride word: leash free");
 }
 
 void test_back_on_screen_resets() {
@@ -240,8 +264,10 @@ void test_ride_blocks() {
     sb::Bubble b(sb::parse_spec(kSpec));
     r.mem.write32(kBody + 0x564, 6, 0);  // transformed
     r.pos(80, 0);
-    for (int i = 0; i < 300; ++i) test::require(b.step(r.mem, kBody).call_fn == 0, "transformed: no bubble");
-    test::require(!b.step(r.mem, kBody).hold_leash, "transformed: the leash is the fallback");
+    for (int i = 0; i < 300; ++i) {
+        const auto f = b.step(r.mem, kBody);
+        test::require(f.call_fn == 0 && !f.hold_leash, "transformed: no bubble, the leash is the fallback");
+    }
     r.mem.write32(kBody + 0x564, 0, 0);
     test::require(b.step(r.mem, kBody).call_fn == kFn, "back to normal: bubble at once (count kept)");
 }
@@ -368,6 +394,7 @@ int main() {
     test_ride_blocks();
     test_unreadable();
     test_unknown_while_waiting();
+    test_on_screen_holds();
     test_release_frame_pinned();
     test_calm_cap();
     test_not_taken();
