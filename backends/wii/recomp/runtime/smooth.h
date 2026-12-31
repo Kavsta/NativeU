@@ -3,6 +3,8 @@
 //   SMOOTH=1|2            leave late pictures' draw pass out (smooth_logic.h modes); needs a title translated with a
 //                         `skip ADDR draw_pass` profile line (translate/entryhooks.py)
 //   SMOOTH_MAX_SKIP=1..3  most draws left out in a row (default 1: never under half the picture rate)
+//   SMOOTH_HOLD=1         with SMOOTH=1: far over budget (mode 1 would draw under 38 pictures a second) draw every
+//                         other step exactly, an even half rate, until 2 s under budget (smooth_logic.h, default off)
 //   SMOOTH_LOG=1          one line a second: steps, draws, game speed, the gaps between drawn pictures, costs
 //   CPU_BOOST=stage|load|either   ask the platform for its boost clock in the profile's `boost_stages`, under
 //                         sustained load, or both (the Switch: nx_clocks.c, CPU 1224 MHz; elsewhere logged only)

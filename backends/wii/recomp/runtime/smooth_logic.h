@@ -15,6 +15,16 @@
 //   2  the same, and while the drawn step costs more than a step for LOCK_AFTER drawn steps in a row it draws every
 //      other step (an even half rate at full speed, where one draw and two steps fit in two steps); back to mode 1's
 //      rule after UNLOCK_AFTER steps in a row whose drawn-step cost is under UNLOCK_BELOW of a step.
+// The hold (mode 1 only, smooth_hold; word SMOOTH_HOLD=1, lastround K3 12-31): mode 1 far over budget mixes 16.7 and
+//   33.3 ms gaps (a drawn step now and then follows another when the debt dipped). The hold draws every other step
+//   exactly (never two drawn in a row; with max_skip 1, the default, never two left out in a row either; a larger
+//   max_skip may still leave out more in a row where mode 1's debt rule would). It starts once LOCK_AFTER drawn steps
+//   in a row ran over budget AND, for HOLD_ENTER_AFTER steps in a row, mode 1's own picture rate as the running costs
+//   give it (smooth_free_rate) was under HOLD_RATE: a scene a little over budget keeps mode 1's ~40-59 pictures
+//   (mode 2's lock halves those). It ends after HOLD_LEAVE_AFTER steps in a row that were under budget (drawn step
+//   under HOLD_LEAVE_BELOW of a step) or whose free rate was HOLD_LEAVE_RATE or more (2 s). Not a counted second of
+//   pictures: that is noisy (one slow second would start a hold) and, once held, says nothing about the free rate.
+//   It never leaves out fewer draws than mode 1 would, so the game is never slower for it.
 // The second half is the CPU boost (SmoothBoost): when to ask the platform for its higher official CPU clock.
 // No console, no clock, no game in this file: host-tested (test/c/test_smooth_logic.c).
 #pragma once
@@ -27,11 +37,17 @@
 #define SMOOTH_UNLOCK_AFTER 120   // steps under UNLOCK_BELOW in a row: unlock
 #define SMOOTH_UNLOCK_BELOW 0.85  // of a step
 #define SMOOTH_MAX_SKIP 3
+#define SMOOTH_HOLD_RATE 38.0        // pictures a second mode 1 would draw: under this (and over budget) the hold may start
+#define SMOOTH_HOLD_ENTER_AFTER 60   // steps in a row under HOLD_RATE
+#define SMOOTH_HOLD_LEAVE_RATE 42.0  // free rate at or over this counts towards the end
+#define SMOOTH_HOLD_LEAVE_AFTER 120  // steps in a row under budget or at LEAVE_RATE: the hold ends
+#define SMOOTH_HOLD_LEAVE_BELOW 1.0  // of a step (under budget)
 
 typedef struct {
   int mode;      // 0: measure only (never skips), 1, 2
   int max_skip;  // 1..SMOOTH_MAX_SKIP
   double step;   // seconds a logic step stands for (1/60)
+  int hold;      // the hold (mode 1): smooth_hold
 } SmoothConfig;
 
 typedef struct {
@@ -43,6 +59,10 @@ typedef struct {
   double draw_cost;  // running thread seconds of a step that drew (its draw + the next logic pass), 0: no sample yet
   double step_cost;  // running thread seconds of a step that did not draw
   uint64_t steps, draws, skips, lost, locks;  // lost: times the debt was cut at its most (real slow-down)
+  int held;                  // the hold is on
+  int hold_want_run;         // steps in a row whose free rate was under HOLD_RATE
+  int hold_leave_run;        // steps in a row under budget or at HOLD_LEAVE_RATE
+  uint64_t holds;            // times the hold started
 } Smooth;
 
 // mode outside 0..2 or max_skip outside 1..SMOOTH_MAX_SKIP or step <= 0: 0 (refused, *s is mode 0).
@@ -51,6 +71,13 @@ int smooth_init(Smooth *s, int mode, int max_skip, double step);
 // used (waits left out), or a negative number where the system can't say (then wall stands in, which counts the
 // game's own waits as work: smooth.c refuses modes 1 and 2 there). -> 1: leave this draw out.
 int smooth_step(Smooth *s, double wall, double work);
+// The hold on (1) or off (0), after smooth_init. Only mode 1 holds: 0 (refused, nothing changed) for another mode or
+// a value other than 0 / 1; 1 when taken.
+int smooth_hold(Smooth *s, int on);
+// Pictures a second mode 1 would draw at the running costs: the share f of steps drawn where the debt balances,
+// f (draw_cost - step) = (1 - f) (step - step_cost), kept within 1 / (max_skip + 1) .. 1; over 1 / step. -1 while
+// either cost has no sample (nothing left out yet: under budget, or just started).
+double smooth_free_rate(const Smooth *s);
 
 // ---- the title's profile lines this module reads (the rest are other modules') ----
 typedef struct {
