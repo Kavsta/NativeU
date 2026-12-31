@@ -211,6 +211,8 @@ void plane_copies_match_split() {
     // the common case is one dispatch per param
     const std::vector<g::CopyParam> yarn{{0, 1, 60}, {16, 2, 0}, {32, 2, 1}, {48, 2, 2}};
     test::require(g::plane_copies(28, 70, yarn).size() == 4, "in-record params: one copy each");
+    test::require(g::plane_copies(28, 70, std::vector<g::CopyParam>{{96, 2, 0}}).size() == 1,
+                  "a param ending exactly at the record end: one copy");
     test::require(g::plane_copies(28, 70, std::vector<g::CopyParam>{{104, 2, 0}}).size() == 4,
                   "a param ending past the record: per component");
 }
