@@ -7,7 +7,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 namespace nwii::runtime {
@@ -148,8 +150,10 @@ void verify_companion_block(const CPUContext& cpu, GuestMemory& memory, const ui
 namespace {
 std::atomic<Executor*> g_lockstep_executor{nullptr};
 struct LockstepCounters {
-    std::atomic<uint64_t> blocks{}, mismatches{}, bails{}, left{}, unbounded{};
+    std::atomic<uint64_t> blocks{}, mismatches{}, bails{}, left{}, unbounded{}, distinct{};
 } g_lockstep;
+std::mutex g_lockstep_seen_mutex;
+std::unordered_set<uint32_t> g_lockstep_seen;  // block addresses compared at least once
 
 struct StoredBytes {
     uint8_t* at;
@@ -278,9 +282,14 @@ void lockstep_block(Executor& executor, CPUContext& cpu, GuestMemory& memory, co
         g_lockstep.bails.fetch_add(1, std::memory_order_relaxed);
     } else {
         const uint64_t compared = g_lockstep.blocks.fetch_add(1, std::memory_order_relaxed) + 1;
+        {
+            const std::lock_guard lock(g_lockstep_seen_mutex);
+            if (g_lockstep_seen.insert(start).second) g_lockstep.distinct.fetch_add(1, std::memory_order_relaxed);
+        }
         if ((compared & ((uint64_t{1} << 22) - 1)) == 0) {  // progress: a killed run has no exit line
-            std::fprintf(stderr, "COMPANION-LOCKSTEP progress blocks=%llu mismatches=%llu bails=%llu left=%llu unbounded=%llu\n",
+            std::fprintf(stderr, "COMPANION-LOCKSTEP progress blocks=%llu distinct=%llu mismatches=%llu bails=%llu left=%llu unbounded=%llu\n",
                          static_cast<unsigned long long>(compared),
+                         static_cast<unsigned long long>(g_lockstep.distinct.load()),
                          static_cast<unsigned long long>(g_lockstep.mismatches.load()),
                          static_cast<unsigned long long>(g_lockstep.bails.load()),
                          static_cast<unsigned long long>(g_lockstep.left.load()),
@@ -355,7 +364,7 @@ void set_companion_lockstep(Executor* executor) {
 
 CompanionLockstep companion_lockstep_counts() {
     return {g_lockstep.blocks.load(), g_lockstep.mismatches.load(), g_lockstep.bails.load(),
-            g_lockstep.left.load(), g_lockstep.unbounded.load()};
+            g_lockstep.left.load(), g_lockstep.unbounded.load(), g_lockstep.distinct.load()};
 }
 
 void run_companion_checked(CPUContext& cpu, GuestMemory& memory, const uint8_t* bytes, uint32_t count,

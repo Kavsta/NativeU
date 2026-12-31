@@ -81,6 +81,7 @@ struct CompanionLockstep {
     uint64_t bails{};       // the block handed back to the interpreter mid-way: not compared
     uint64_t left{};        // the interpreter left the block early (exception / fault): not compared
     uint64_t unbounded{};   // interpreted only
+    uint64_t distinct{};    // different blocks compared at least once (coverage of the catalog)
 };
 void set_companion_lockstep(Executor* executor);  // null = off
 CompanionLockstep companion_lockstep_counts();

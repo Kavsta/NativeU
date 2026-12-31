@@ -196,8 +196,9 @@ Machine::Machine(ExecutionImage& image, std::filesystem::path title_root,
             set_companion_lockstep(&executor_);
             std::atexit([] {
                 const auto counts = companion_lockstep_counts();
-                std::fprintf(stderr, "COMPANION-LOCKSTEP blocks=%llu mismatches=%llu bails=%llu left=%llu unbounded=%llu\n",
+                std::fprintf(stderr, "COMPANION-LOCKSTEP blocks=%llu distinct=%llu mismatches=%llu bails=%llu left=%llu unbounded=%llu\n",
                              static_cast<unsigned long long>(counts.blocks),
+                             static_cast<unsigned long long>(counts.distinct),
                              static_cast<unsigned long long>(counts.mismatches),
                              static_cast<unsigned long long>(counts.bails),
                              static_cast<unsigned long long>(counts.left),

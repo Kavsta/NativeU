@@ -334,6 +334,7 @@ void test_lockstep() {
         set_companion_lockstep(nullptr);
         const auto after = companion_lockstep_counts();
         test::require(after.blocks - before.blocks == 7 + 9 /* the loop block 10 times */ + 0 &&
+                      after.distinct - before.distinct == 7 &&
                       after.mismatches == before.mismatches && after.unbounded == before.unbounded,
                       "every generated block entry agrees with the interpreter");
         test::require(cpu.gpr == reference.cpu.gpr && cpu.instruction_count == reference.cpu.instruction_count &&
