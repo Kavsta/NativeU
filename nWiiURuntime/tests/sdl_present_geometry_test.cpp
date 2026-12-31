@@ -122,10 +122,10 @@ static void test_split_layouts() {
     require_rect(st.tv, {0, (1440 - 720 - 1280 * 480.0f / 854) / 2, 1280, 720}, "stacked TV fills the width");
     test::require(near(st.pad.y, st.tv.y + st.tv.h) && near(st.pad.w, 1280) &&
                       near(st.pad.h, 1280 * 480.0f / 854), "stacked GamePad sits under the TV at the same width");
-    // A wide 3840x1080 window: side by side, height-bound.
-    const auto sd = split(false, 3840, 1080, 854, 480);
+    // A wide 3900x1080 window (wider than the 16:9 + 854:480 pair): side by side, height-bound.
+    const auto sd = split(false, 3900, 1080, 854, 480);
     test::require(near(sd.tv.h, 1080) && near(sd.pad.h, 1080) && near(sd.tv.w, 1920) &&
-                      near(sd.pad.x, sd.tv.x + sd.tv.w) && sd.pad.x + sd.pad.w <= 3840.01f &&
+                      near(sd.pad.x, sd.tv.x + sd.tv.w) && near(sd.tv.x, 3900 - sd.pad.x - sd.pad.w) &&
                       sd.tv.x >= 0, "side by side: one height, GamePad right of the TV, centred");
     // A wide window for stacked: height-bound, horizontally centred.
     const auto sw = split(true, 3000, 1000, 854, 480);
