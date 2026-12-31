@@ -73,6 +73,17 @@ A title's profile can carry default settings (`configs/<title>/env.txt`, built i
 | `NX_WII_MIX_WORKER=1` | The AX sound mix runs on a worker thread (core `NX_WII_MIX_CORE`, default 0) beside the game | `NX_WII_MIX_WORKER=0` |
 | `NX_WII_AX_FX_FAST=1` | The AX reverb's samples in single precision | `NX_WII_AX_FX_FAST=0` |
 
+### Smoother boss stages
+
+Two settings that the hardware tests ran with, off unless `env.txt` sets them. Both need the game's code translated with the title's entry hooks: add `--entry-hooks "$ROOT/configs/wii-epic-yarn/goto.txt"` to the `swhd_wii.py` line (without them the runtime logs a refusal and plays as before).
+
+| Setting | Effect |
+| --- | --- |
+| `NX_WII_SMOOTH=1` | When a step of the game's fixed-step loop runs late, the next draw pass is left out (at most a few in a row), so the game keeps full speed instead of slowing down; `NX_WII_SMOOTH_MAX_SKIP=1`..`3` sets how many in a row (default 1) |
+| `NX_WII_CPU_BOOST=stage` | The CPU runs at 1224 MHz in the stages the title profile lists as `boost_stages` (for Kirby's Epic Yarn the boss stages, `configs/wii-epic-yarn/goto.txt`) and at the clock it had otherwise (stock 1020 MHz, or `NX_WII_CPU_MHZ`); the clocks are put back when the program leaves or crashes |
+
+The native-function profile (`configs/wii-epic-yarn/native.txt`) also turns on `batch spline1`: the yarn's spline point as native code.
+
 ## Controls and motion
 
 The title's controller preset plays the Wii Remote held sideways on any controller: the D-pad and left stick turn a quarter, Y and A are the remote's 1 and 2. `controllers.ini` on the card is read after the preset (see the main README for its format).

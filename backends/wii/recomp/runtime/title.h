@@ -52,6 +52,9 @@ extern const Title *title;  // The running title.
 // clear message if not.
 void title_load(const char *path);
 
+// A symbol the running title's library exports, or 0.
+void *title_symbol(const char *name);
+
 // The same, for a library used beside the running title, such as a disc's apploader.
 const Title *title_open(const char *path);
 

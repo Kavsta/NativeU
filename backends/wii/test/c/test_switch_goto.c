@@ -53,6 +53,10 @@ int main(void) {
   CHECK(!nx_goto_profile_parse("hook 80058428 enter_code\nhook 80000000 enter_code\nstage_table 8 0 3 16 0 4\n", &p, why, sizeof why) && strstr(why, "twice"));
   CHECK(!nx_goto_profile_parse("hook 80058428 enter_code extra\nstage_table 8 0 3 16 0 4\n", &p, why, sizeof why));
   CHECK(!nx_goto_profile_parse("hook 00000000 enter_code\nstage_table 8 0 3 16 0 4\n", &p, why, sizeof why));
+  // (kirbysmooth) the smoothing module's lines of the same profile are let by, each by its own name; nothing else is.
+  CHECK(nx_goto_profile_parse("hook 80058428 enter_code\nstage_table 8 0 3 16 0 4\nskip 80646850 draw_pass 0\n", &p, why, sizeof why) && p.enter_code == 0x80058428);
+  CHECK(nx_goto_profile_parse("hook 80058428 enter_code\nstage_table 8 0 3 16 0 4\nboost_stages 301 307\n", &p, why, sizeof why));
+  CHECK(!nx_goto_profile_parse("hook 80058428 enter_code\nstage_table 8 0 3 16 0 4\nskipx 80646850 draw_pass\n", &p, why, sizeof why) && strstr(why, "not understood"));
   CHECK(!nx_goto_profile_parse(0, &p, why, sizeof why) && strstr(why, "no profile"));
   CHECK(!nx_goto_profile_parse("stage_table 8 0 3 16 0 4\n", &p, why, sizeof why) && strstr(why, "no enter_code"));
   CHECK(!nx_goto_profile_parse("hook 80058428 enter_code\n", &p, why, sizeof why) && strstr(why, "no stage_table"));

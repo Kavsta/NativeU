@@ -55,6 +55,7 @@ static const char *const wii_nl_rows[] = {
     "ps_mtx_scale_apply",
     "ps_mtx_concat_v",
     "gx_set_dirty_state_v",
+    "bspline2_eval",
 };
 #define WII_NL_NUM_ROWS ((int)(sizeof wii_nl_rows / sizeof wii_nl_rows[0]))
 
@@ -69,6 +70,7 @@ static const struct { const char *name; int first, count; } wii_nl_batches[] = {
     {"nw4r1", 47, 2},
     {"sdk1", 39, 6},
     {"sdk2", 45, 2},
+    {"spline1", 49, 1},
 };
 #define WII_NL_NUM_BATCHES ((int)(sizeof wii_nl_batches / sizeof wii_nl_batches[0]))
 
@@ -84,4 +86,5 @@ int wii_nl_row_id(const char *name, size_t n);
 int wii_nl_decide(unsigned char *state, const char *all_word, const char *off_word, const char *(*row_word)(int row));
 // WII_NATIVE_COUNT=1: the calls / fallbacks line (atexit, and console_power_off, which ends with _exit).
 void wii_nl_report(void);
+void wii_nl_bs_report(void);
 void wii_nl_fx_report(void);  // The WII_RECOMP_AX_FX_FAST=2 check's totals (power-off and exit).

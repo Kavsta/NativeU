@@ -607,6 +607,162 @@ class Nw4rRows(unittest.TestCase):
         self.assertRegex(text, r"(?m)^batch nw4r1 off")
 
 
+class SplineRows(unittest.TestCase):
+    """batch spline1 (kirbyyarnnative): bspline2_eval as defined, its shape and its parts' swapped for made-up code of
+    the same lengths: the calls at the row's words, each basis function's small-data loads at the listed words"""
+    AT, SAVE, REST, COLD = 0x80050000, 0x80058000, 0x80058100, 0x80058200
+    BASIS = [0x80051000, 0x80052000, 0x80053000, 0x80054000]
+    VEC = {"vec2_scale": 0x80055000, "vec2_add": 0x80055100, "vec2_copy": 0x80055200}
+    UNPACK = 0x80056000
+    Z, O = -0x7FCC, -0x7FD8
+    UM, UA, UB = -0x7F70, -0x7EF4, -0x7EF0  # the unpacker's 2^52 double and two scales
+
+    def setUp(self):
+        self.row = r = nl.BY_NAME["bspline2_eval"]
+        parts = [nl.PARTS["bspline_basis%d" % k] for k in range(4)] + [nl.PARTS[n] for n in self.VEC] + [nl.PARTS["bspline_unpack"]]
+        self.saved = [(x, x.crc, getattr(x, "exact", None)) for x in [r] + parts]
+        self.mem = Memory((self.SAVE, [stw(k, 11, -4 * (32 - k)) for k in range(25, 32)] + [BLR]),
+                          (self.REST, [lwz(k, 11, -4 * (32 - k)) for k in range(25, 32)] + [BLR]))
+        self.basis = []
+        for k in range(4):
+            part = nl.PARTS["bspline_basis%d" % k]
+            w = [0xFC000000 | (k << 21) | (i << 6) for i in range(part.words - 1)] + [BLR]  # made-up float forms
+            for i in nl._BS_ZERO[k]:
+                w[i] = lfs(1, 2, self.Z)
+            for i in nl._BS_ONE[k]:
+                w[i] = lfs(2, 2, self.O)
+            part.crc = nl.shape(w, self.BASIS[k])[1]
+            self.basis.append(w)
+            self.mem.put(self.BASIS[k], w)
+        for name, at in self.VEC.items():
+            part = nl.PARTS[name]
+            w = [0xC0030000 | i for i in range(part.words - 1)] + [BLR]
+            part.crc, part.exact = nl.shape(w, at)[1], nl.raw_crc(w)
+            self.mem.put(at, w)
+        part = nl.PARTS["bspline_unpack"]  # made-up words with the five small-data loads where the row's params look
+        w = [0xD0040000 | i for i in range(part.words - 1)] + [BLR]
+        for i, d in ((6, self.UM), (8, self.UA), (12, self.UB), (14, self.O), (19, self.Z)):
+            w[i] = lfs(3, 2, d)
+        part.crc, part.exact = nl.shape(w, self.UNPACK)[1], nl.raw_crc(w)
+        self.unpack = w
+        self.mem.put(self.UNPACK, w)
+        w = [ADD] * (r.words - 1) + [BLR]
+        for i, name in r.calls.items():
+            to = self.BASIS[int(name[-1])] if name.startswith("bspline_basis") else self.UNPACK if name == "bspline_unpack" else self.VEC[name]
+            w[i] = bl(self.AT + 4 * i, to)
+        w[6], w[97] = bl(self.AT + 24, self.SAVE), bl(self.AT + 4 * 97, self.REST)
+        for i in r.cold:
+            w[i] = bl(self.AT + 4 * i, self.COLD)  # the packer of an unfilled weights word: nobody checks it (nothing there)
+        r.crc = nl.shape(w, self.AT)[1]
+        self.words = w
+        self.mem.put(self.AT, w)
+        nl.configure(frozenset({"spline1"}), {})
+
+    def tearDown(self):
+        for x, crc, exact in self.saved:
+            x.crc = crc
+            if isinstance(x, nl.Part):
+                x.exact = exact
+        nl.configure(False, {})
+
+    def place(self, mem=None):
+        return nl.transform(text_of(self.AT, self.words), mem or self.mem)
+
+    def test_row_and_batch(self):
+        r = self.row
+        self.assertEqual([x.name for x in nl.ROWS if x.batch == "spline1"], ["bspline2_eval"])
+        self.assertEqual(nl.ROWS[-1].name, "bspline2_eval")  # appended: the ids before it stay
+        self.assertEqual(sorted(r.calls), [25, 30, 35, 40, 45, 60, 66, 72, 78, 82, 86, 90, 93])
+        self.assertEqual(r.calls[25], "bspline_unpack")
+        self.assertEqual(r.cold, (53,))
+        self.assertGreaterEqual(r.words, nl.MIN_WORDS)
+        self.assertNotIn("bspline2_eval", nl.configure(True, {}))  # off without its batch
+        self.assertIn("bspline2_eval", nl.configure(True, {"WII_RECOMP_NATIVELIB_BATCH": "spline1"}))
+        self.assertNotIn("bspline2_eval", nl.configure(frozenset({"spline1"}), {"WII_RECOMP_NATIVELIB_OFF": "bspline2_eval"}))
+        for k in range(4):  # every basis function: 14 loads of 0.0, the 1.0 loads beside them, no word twice
+            self.assertEqual(len(nl._BS_ZERO[k]), 14)
+            self.assertFalse(set(nl._BS_ZERO[k]) & set(nl._BS_ONE[k]))
+            self.assertLess(max(nl._BS_ZERO[k] + nl._BS_ONE[k]), nl.PARTS["bspline_basis%d" % k].words)
+        self.assertEqual([len(x) for x in nl._BS_ONE], [1, 3, 3, 1])  # the level-0 values that are 1.0: C(3, k)
+        text = (WII.parents[1] / "configs/wii-epic-yarn/native.txt").read_text()
+        self.assertRegex(text, r"(?m)^batch spline1 on$")  # default on since the HW A/B (12-30)
+        self.assertRegex(text, r"(?m)^80013E7C bspline2_eval")
+
+    def test_placed_with_its_constants_and_the_check_word(self):
+        new = self.place()
+        self.assertIsNotNone(new)
+        args = ", ".join(["%d, %d" % (self.Z, self.O)] * 4)
+        self.assertIn("if (__builtin_expect(!nl_bspline2_eval(c, %s, k + 8), 0)) {\n        NL_FALLBACK(%d); s_%08X_game(c); return;"
+                      % (args, nl.ROW_ID["bspline2_eval"], self.AT), new)
+        self.assertIn("static const int32_t k[13] = {%s, %d, %d, %d, %d, %d};\n    if (__builtin_expect(wii_nl_bs_check, 0)) { nl_bspline2_checked(c, k, s_%08X_game); return; }"
+                      % (args, self.UM, self.UA, self.UB, self.O, self.Z, self.AT), new)
+        self.assertLess(new.index("wii_nl_state[%d]" % nl.ROW_ID["bspline2_eval"]), new.index("wii_nl_bs_check"))  # the row's word first
+
+    def test_each_basis_function_passes_its_own_constants(self):
+        # another displacement in one function: the body gets it (and hands every call back: its own guard)
+        w = list(self.basis[2])
+        for i in nl._BS_ONE[2]:
+            w[i] = lfs(2, 2, self.O - 4)
+        self.mem.put(self.BASIS[2], w)
+        new = self.place()
+        self.assertIn("nl_bspline2_eval(c, %d, %d, %d, %d, %d, %d, %d, %d, k + 8)" % (self.Z, self.O, self.Z, self.O, self.Z, self.O - 4, self.Z, self.O), new)
+        self.assertIn("k[13] = {%d, %d, %d, %d, %d, %d, %d, %d, " % (self.Z, self.O, self.Z, self.O, self.Z, self.O - 4, self.Z, self.O), new)  # the check word's too
+
+    def test_the_unpacker_passes_its_own_constants_and_must_be_the_part(self):
+        w = list(self.unpack)
+        w[8] = lfs(3, 2, self.UA - 8)  # another scale place: other words, so the exact part does not match
+        mem = Memory(*[(a, [x]) for a, x in self.mem.words.items()])
+        mem.put(self.UNPACK, w)
+        self.assertIsNone(self.place(mem))
+        part = nl.PARTS["bspline_unpack"]
+        part.exact = nl.raw_crc(w)  # that build's part: its place is passed
+        new = self.place(mem)
+        self.assertIn("%d, %d, %d, %d, %d};" % (self.UM, self.UA - 8, self.UB, self.O, self.Z), new)
+        mem = Memory(*[(a, [x]) for a, x in self.mem.words.items()])
+        other = list(self.words)
+        other[25] = bl(self.AT + 100, self.COLD)  # the unpacker's call to somewhere else
+        mem.put(self.AT, other)
+        self.assertIsNone(nl.transform(text_of(self.AT, other), mem))
+
+    def test_loads_that_disagree_inside_a_function_are_not_placed(self):
+        for k, lists in ((0, nl._BS_ZERO), (1, nl._BS_ONE), (3, nl._BS_ZERO)):
+            w = list(self.basis[k])
+            w[lists[k][-1]] = (w[lists[k][-1]] & 0xFFFF0000) | ((self.Z - 8) & 0xFFFF)  # one load from elsewhere: same shape, not the same constant
+            mem = Memory(*[(a, [x]) for a, x in self.mem.words.items()])
+            mem.put(self.BASIS[k], w)
+            self.assertTrue(nl.matches(self.row, mem, self.AT), k)
+            self.assertIsNone(self.place(mem), k)
+
+    def test_near_misses_stay(self):
+        w = self.words
+        for i in (0, 50, 101):  # the function's own words
+            mem = Memory(*[(a, [x]) for a, x in self.mem.words.items()])
+            mem.put(self.AT + 4 * i, [w[i] ^ 0x800])
+            self.assertIsNone(nl.transform(text_of(self.AT, w[:i] + [w[i] ^ 0x800] + w[i + 1:]), mem), i)
+        for at in self.BASIS + list(self.VEC.values()):  # a callee's word: a register (the basis), any bit (the short ones)
+            mem = Memory(*[(a, [x]) for a, x in self.mem.words.items()])
+            mem.put(at + 8, [self.mem.words[at + 8] ^ (1 << 21)])
+            self.assertIsNone(self.place(mem), "%08X" % at)
+        for i in (30, 45, 60, 93):  # a named call to somewhere else / a jump
+            mem = Memory(*[(a, [x]) for a, x in self.mem.words.items()])
+            other = w[:i] + [bl(self.AT + 4 * i, self.COLD)] + w[i + 1:]
+            mem.put(self.AT, other)
+            self.assertIsNone(nl.transform(text_of(self.AT, other), mem), i)
+        mem = Memory(*[(a, [x]) for a, x in self.mem.words.items()])
+        swapped = list(w)
+        swapped[30], swapped[35] = bl(self.AT + 120, self.BASIS[1]), bl(self.AT + 140, self.BASIS[0])  # two basis calls swapped
+        mem.put(self.AT, swapped)
+        self.assertIsNone(nl.transform(text_of(self.AT, swapped), mem))
+        self.assertIsNone(nl.transform(text_of(self.AT, w)))  # no reader: the callees cannot be checked
+        mem = Memory(*[(a, [x]) for a, x in self.mem.words.items()])
+        mem.put(self.SAVE, [stw(26, 11, -24)])  # the unnamed call is not the register helper
+        self.assertIsNone(self.place(mem))
+
+    def test_off_with_the_batch_off(self):
+        nl.configure(True, {})
+        self.assertIsNone(self.place())
+
+
 class PipeCapture(unittest.TestCase):
     """the check tool on a made-up function that packs a register and sends it: r3 into the state's word 0x10"""
     AT = 0x80010000
@@ -878,6 +1034,121 @@ class Runtime(unittest.TestCase):
             with tempfile.TemporaryDirectory() as d:
                 (Path(d) / "swhd").mkdir()
                 (Path(d) / "swhd/wii_nativelib.h").write_text(text.replace(old, new, 1).replace(
+                    '#include "swhd_ppc.h"', f'#include "{RUNTIME / "swhd/swhd_ppc.h"}"'))
+                r = self.run_c(d)
+                self.assertNotEqual(r.returncode, 0, "mutant went unnoticed: %s" % old)
+
+    # batch spline1 (kirbyyarnnative): bspline2_eval's body, its guards and the check word; test_spline must catch each
+    # (the exactness against a game's translated code, dead frame and all: check_wii_nativelib.py's SPLINE_MUTANTS)
+    SPLINE_MUTANTS = [
+        ("return (float)(-((double)den * (double)sq - (double)two));", "return e;"),
+        ("return (float)((double)num * (double)recip + (double)acc);", "return num * recip + acc;"),
+        ("if (value == 0.0f || d == 0.0f) return acc;", "if (value == 0.0f || d == 0.0f) return 0.0f;"),
+        ("l1 = tf - km1,", "l1 = tf - k0,"),
+        ("r3 = k3 - tf;", "r3 = k2 - tf;"),
+        ("q2m1 = nl_bs_recip(k2 - km1)", "q2m1 = nl_bs_recip(k2 - k0)"),
+        ("const float n2c = nl_bs_term(zero, n1b, l0, q20);", "const float n2c = nl_bs_term(zero, n1b, l0, q10);"),
+        ("    w0 = nl_bs_term(zero, n2a, r1, q1m2);", "    w0 = nl_bs_term(zero, n2a, r2d, q1m2);"),
+        # a filled weights word
+        ("const uint32_t ia = word >> 22,", "const uint32_t ia = word >> 21,"),
+        ("ib = (word >> 11) & 0x7ffu,", "ib = (word >> 10) & 0x7ffu,"),
+        ("ic = word & 0x7ffu;", "ic = word & 0x3ffu;"),
+        ("w1 = kb * (float)ib;", "w1 = ka * (float)ib;"),
+        ("w0 = ka * (float)ia;", "w0 = kb * (float)ia;"),
+        ("const float sum = w2 + (w0 + w1);", "const float sum = (w2 + w0) + w1;"),
+        ("        w3 = one - sum;", "        w3 = sum - one;"),
+        ("        if (w3 < zero) w3 = zero;\n", ""),
+        ("        if (word == 0xFFFFFFFFu) return 0; ", "        "),
+        ("if (nl_rd32(B, km) != 0x43300000u || nl_rd32(B, km + 4) != 0) return 0;", "if (nl_rd32(B, km) != 0x43300000u) return 0;"),
+        ("if (nl_rd32(B, km) != 0x43300000u || nl_rd32(B, km + 4) != 0) return 0;", "if (nl_rd32(B, km + 4) != 0) return 0;"),
+        ("        if (u[3] != o0 || u[4] != z0) return 0;", "        if (u[4] != z0) return 0;"),
+        ("        if (u[3] != o0 || u[4] != z0) return 0;", "        if (u[3] != o0) return 0;"),
+        ("if (!nl_range_ok(lo, 0xA8) || !nl_range_ok(wp, 4) || ", "if (!nl_range_ok(lo, 0xA8) || "),
+        ("if (!nl_apart(lo, 0xA8, wp, 4) || ", "if (!nl_apart(fr, 0x88, wp, 4) || "),
+        ("if (!nl_apart(lo, 0xA8, wp, 4) || ", "if (!nl_apart(lo, 0xA4, wp, 4) || "),
+        ("!nl_apart(lo, 0xA8, km, 8) || ", "!nl_apart(lo, 0xA8, km, 4) || "),
+        ("!nl_apart(lo, 0xA8, kaa, 4) || ", ""),
+        (" || !nl_apart(lo, 0xA8, kba, 4)) return 0;", ") return 0;"),
+        ("if (!nl_apart(lo, 0x20, curve + 4, 8) || ", "if ("),
+        ("!nl_apart(lo, 0x20, out, 8) || ", ""),
+        ("!nl_apart(lo, 0x20, NL_BS_SDA(z0), 4) ||\n            !nl_apart(lo, 0x20, NL_BS_SDA(o0), 4)) return 0;", "!nl_apart(lo, 0x20, NL_BS_SDA(o0), 4)) return 0;"),
+        (" ||\n            !nl_apart(lo, 0x20, NL_BS_SDA(o0), 4)) return 0;", ") return 0;"),
+        ("    if (wp && !nl_apart(fr - 0x20u, 0x20, cp, 68)) return 0;\n", ""),
+        ("    if (wp && !nl_apart(fr - 0x20u, 0x20, cp, 68)) return 0;\n", "    if (wp && !nl_apart(fr - 0x20u, 0x20, cp, 64)) return 0;\n"),
+        ("        nl_bs_st(pf - 0x20, fr);\n", ""),
+        ("nl_bs_st(pf - 0x14, ia);", "nl_bs_st(pf - 0x14, ib);"),
+        ("nl_bs_st(pf - 0x08, 0x43300000u); nl_bs_st(pf - 0x04, ic);", "nl_bs_st(pf - 0x04, ic);"),
+        ("const float s3x = s2x + a3x,", "const float s3x = s1x + (a2x + a3x),"),
+        ("nl_bs_ld(pc + 64) * w3;", "nl_bs_ld(pc + 68) * w3;"),
+        ("(span - 3u) * 20u;", "(span - 3u) * 16u;"),
+        ("((span - 2u) << 2);", "((span - 1u) << 2);"),
+        ("f64_as_u64((double)tf) != f64_as_u64(t) || ", ""),
+        ("span - 3u > 0x00FFFFFFu || ", ""),
+        ("span - 3u > 0x00FFFFFFu || ", "span - 3u > 0x00FFFFFEu || "),
+        (" || !nl_gqr0_floats(c)) return 0;", ") return 0;"),
+        ("if (!nl_range_ok(fr, 0x88) || ", "if ("),
+        ("!nl_range_ok(curve + 4, 8) || ", ""),
+        ("!nl_range_ok(out, 8) || ", ""),
+        ("!nl_range_ok(NL_BS_SDA(z0), 4) ||\n        !nl_range_ok(NL_BS_SDA(o0), 4)) return 0;", "0) return 0;"),
+        ("if (!nl_range_ok(cp, 68) || ", "if ("),
+        ("!nl_range_ok(kn, 24) || ", ""),
+        ("if (!nl_apart(fr, 0x88, curve + 4, 8) || ", "if ("),
+        ("if (!nl_apart(fr, 0x88, curve + 4, 8) || ", "if (!nl_apart(fr, 0x88, curve + 8, 4) || "),
+        ("!nl_apart(fr, 0x88, out, 8) || ", "!nl_apart(fr, 0x84, out, 8) || "),
+        ("!nl_apart(fr, 0x88, out, 8) || ", "!nl_apart(fr + 4, 0x84, out, 8) || "),
+        ("!nl_apart(fr, 0x88, cp, 68)", "!nl_apart(fr, 0x88, cp, 64)"),
+        ("!nl_apart(fr, 0x88, cp, 68)", "!nl_apart(fr, 0x88, cp + 4, 64)"),
+        ("!nl_apart(fr, 0x88, kn, 24)", "!nl_apart(fr, 0x88, kn + 4, 20)"),
+        ("!nl_apart(fr, 0x88, kn, 24)", "!nl_apart(fr, 0x88, kn, 20)"),
+        ("!nl_apart(fr, 0x88, NL_BS_SDA(z0), 4) ||", "0 ||"),
+        (" ||\n        !nl_apart(fr, 0x88, NL_BS_SDA(o0), 4)) return 0;", ") return 0;"),
+        ("nl_rd32(B, NL_BS_SDA(z0)) != 0 || ", ""),
+        (" || nl_rd32(B, NL_BS_SDA(o0)) != 0x3F800000u) return 0;", ") return 0;"),
+        ("if (z0 != z1 || z0 != z2 || z0 != z3 || o0 != o1 || o0 != o2 || o0 != o3 || z0 == o0) return 0;", "if (z0 != z1 || z0 != z2 || z0 != z3 || o0 != o1 || o0 != o2 || z0 == o0) return 0;"),
+        ("if (z0 != z1 || z0 != z2 || z0 != z3 || o0", "if (z0 != z2 || z0 != z3 || o0"),
+        ("if (z0 != z1 || z0 != z2 || z0 != z3 || o0", "if (z0 != z1 || z0 != z3 || o0"),
+        ("if (z0 != z1 || z0 != z2 || z0 != z3 || o0", "if (z0 != z1 || z0 != z2 || o0"),
+        ("|| o0 != o1 || o0 != o2 || o0 != o3 || z0 == o0) return 0;", "|| o0 != o2 || o0 != o3 || z0 == o0) return 0;"),
+        ("|| o0 != o1 || o0 != o2 || o0 != o3 || z0 == o0) return 0;", "|| o0 != o1 || o0 != o3 || z0 == o0) return 0;"),
+        # (z0 == o0 dropped is no mutant: one place cannot hold both 0.0 and 1.0, the constants' own check refuses)
+        ("    if (!nl_bs_nearest()) return 0;\n", ""),
+        ("const int took = nl_bspline2_eval(c, k[0], k[1], k[2], k[3], k[4], k[5], k[6], k[7], k + 8);\n        tr = nl_bs_ticks() - at;\n        if (!took) { game(c);", "const int took = nl_bspline2_eval(c, k[0], k[1], k[0], k[1], k[0], k[1], k[0], k[1], k + 8);\n        tr = nl_bs_ticks() - at;\n        if (!took) { game(c);"),
+        ("if (__builtin_expect(nl_bs_bad(s3x) | nl_bs_bad(s3y), 0)) return 0;", "if (__builtin_expect(nl_bs_bad(s3x), 0)) return 0;"),
+        ("    NL_BSPLINE_HIT();\n", ""),
+        ("nl_bs_st(pf + 0x84, c->lr);", "nl_bs_st(pf + 0x80, c->lr);"),
+        ("nl_bs_st(pf + 0x78, double_to_single_flushed(c->f[31]));", "nl_bs_st(pf + 0x78, double_to_single(c->f[31]));"),
+        ("nl_bs_stf(pf + 0x14, w0); nl_bs_stf(pf + 0x10, w1);", "nl_bs_stf(pf + 0x10, w0); nl_bs_stf(pf + 0x14, w1);"),
+        ("nl_bs_stf(pf + 0x40, s2x);", "nl_bs_stf(pf + 0x40, s1x);"),
+        ("c->r[3] = out; c->r[4] = fr + 0x48u;", "c->r[3] = out; c->r[4] = fr + 0x40u;"),
+        ("c->f[1] = x; c->p[1] = x; c->f[2] = x; c->p[2] = x;", "c->f[1] = x; c->p[1] = x; c->f[2] = x;"),
+        ("c->p[31] = single_to_double(f31b);", ""),
+        ("c->r[11] = fr + 0x70u;", "c->r[11] = fr + 0x74u;"),
+        # the check word
+        ("    if (c->preempt || !nl_range_ok(fr, 0xA8) || !nl_range_ok(out, 8)) { game(c);", "    if (!nl_range_ok(fr, 0xA8) || !nl_range_ok(out, 8)) { game(c);"),
+        ("        nl_bs_put(c, &after); memcpy(pf, f1, 0xA8); memcpy(po, o1, 8);", "        memcpy(pf, f1, 0xA8); memcpy(po, o1, 8);"),
+        ("        nl_bs_put(c, &after); memcpy(pf, f1, 0xA8); memcpy(po, o1, 8);", "        nl_bs_put(c, &after); memcpy(pf, f1, 0xA8);"),
+        ("        nl_bs_put(c, &in); memcpy(po, o0, 8); memcpy(pf, f0, 0xA8);\n        at = nl_bs_ticks();\n        game(c);", "        memcpy(po, o0, 8); memcpy(pf, f0, 0xA8);\n        at = nl_bs_ticks();\n        game(c);"),
+        ("    memcpy(s->mem, pf, 0xA8); memcpy(s->mem + 0xA8, po, 8);", "    memcpy(s->mem, pf, 0xA8);"),
+        ("    memcpy(s->mem, pf, 0xA8); memcpy(s->mem + 0xA8, po, 8);", "    memcpy(s->mem, pf + 0x30, 0x78); memcpy(s->mem + 0xA8, po, 8);"),
+        ("    memcpy(s->mem, pf, 0xA8); memcpy(s->mem + 0xA8, po, 8);", "    memcpy(s->mem, pf + 0x20, 0x88); memcpy(s->mem + 0xA8, po, 8);"),
+        ("s->f[0] = c->f[1]; s->p[0] = c->p[1]; s->f[1] = c->f[2]; s->p[1] = c->p[2];", "s->f[0] = c->f[1]; s->p[0] = c->p[1]; s->f[1] = c->f[2];"),
+        ("for (int i = 0; i < 19; i++) s->r[4 + i] = c->r[13 + i];", "for (int i = 0; i < 18; i++) s->r[4 + i] = c->r[13 + i];"),
+        ("wii_nl_bs_note(regs ? 1 : bytes ? 2 : 0, tg, tr, span, t);", "wii_nl_bs_note(0, tg, tr, span, t);"),
+        ("    if (wp && !filled) { game(c); wii_nl_bs_note(3, 0, 0, span, t); return; }\n", ""),
+        ("static inline int nl_bs_polled(unsigned long before) { return swhd_polls != before; }", "static inline int nl_bs_polled(unsigned long before) { (void)before; return 0; }"),
+    ]
+
+    def test_spline_mutants(self):
+        import platform
+        if platform.machine() not in ("arm64", "aarch64"):
+            self.skipTest("bspline2_eval's body is built on AArch64 hosts")
+        text = (RUNTIME / "swhd/wii_nativelib.h").read_text()
+        at = text.index("batch spline1 (kirbyyarnnative)")
+        for old, new in self.SPLINE_MUTANTS:
+            self.assertEqual(text.count(old, at), 1, old)
+            with tempfile.TemporaryDirectory() as d:
+                (Path(d) / "swhd").mkdir()
+                (Path(d) / "swhd/wii_nativelib.h").write_text((text[:at] + text[at:].replace(old, new, 1)).replace(
                     '#include "swhd_ppc.h"', f'#include "{RUNTIME / "swhd/swhd_ppc.h"}"'))
                 r = self.run_c(d)
                 self.assertNotEqual(r.returncode, 0, "mutant went unnoticed: %s" % old)

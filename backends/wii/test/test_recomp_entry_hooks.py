@@ -114,6 +114,7 @@ class EntryHooks(unittest.TestCase):
             source.write_text("#include <stdint.h>\n#include <stdio.h>\ntypedef struct { uint32_t r[32]; } Cpu;\n%s\n"
                               "#define PPC_ENTER(a) ((void)0)\n%s\n"
                               "void (*volatile wii_entry_hook)(Cpu* c, uint32_t address);\n"
+                              "void (*volatile wii_entry_watch)(Cpu* c, uint32_t address);\n"
                               "static uint32_t seen;\nstatic void h(Cpu* c, uint32_t a) { seen = a; c->r[3] = 7; }\n"
                               "int main(void) { Cpu c = {{0}}; c.r[3] = 5; s_80001000(&c);\n"
                               "  if (c.r[3] != 5 || seen) return 1;\n"
