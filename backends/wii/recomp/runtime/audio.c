@@ -138,8 +138,7 @@ void audio_pull(int16_t *output, uint32_t samples) {
     // larger one: a short gap now to fill up, rather than a run of them later.
     if (waiting > next) {
       position += waiting - next;
-      waiting = next;
-      atomic_store_explicit(&played, position, memory_order_release);
+      waiting = next;  // Enough to play, so the new place is stored below.
     } else if (next > target) {
       refilling = 1;
     }

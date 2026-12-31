@@ -186,6 +186,12 @@ static void test_cushion(void) {
   audio_set_cushion_ms(0);
   audio_pull(out, 100);
   CHECK_EQ(target, 2400);  // The speakers are as they were.
+  audio_set_cushion_ms(100);
+  audio_pull(out, 100);
+  CHECK_EQ(target, 4000);  // And the outside link remembers.
+  audio_set_cushion_ms(0);
+  audio_pull(out, 100);
+  CHECK_EQ(target, 2400);
   fill_ring(2400);
   audio_pull(out, 100);
   audio_pull(out, 4096);
