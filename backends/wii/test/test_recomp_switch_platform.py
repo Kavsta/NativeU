@@ -446,7 +446,10 @@ class RemoteRuns(unittest.TestCase):
         self.assertLess(flusher.index("nx_census_start()"), flusher.index("gx_recipes_write_waiting();"))
         self.assertLess(main.index("gx_recipes_later_pump = 1;"), main.index("gx_recipes_later_on()"))
         self.assertLess(main.index("nx_wii_load_env(env_file)"), main.index("gx_recipes_later_on()"))
-        self.assertIn("nx_remote_before_end = write_recipes_waiting;", main)
+        self.assertIn("nx_remote_before_end = gx_recipes_write_last;", main)
+        console = (RUNTIME / "console.c").read_text()
+        self.assertIn("gx_recipes_write_last();", console[console.index("void console_power_off("):])
+        self.assertIn("atexit(gx_recipes_write_last);", (RUNTIME / "gx_recipes.c").read_text())
         remote = (PLATFORM / "nx_remote_nx.c").read_text()
         exit_body = body(remote, "void do_exit(")
         self.assertLess(exit_body.index('record_folder("end"'), exit_body.index("before_end(end_kind);"))
@@ -456,8 +459,6 @@ class RemoteRuns(unittest.TestCase):
             self.assertIn("end != " + kind, guard)
         leave = remote[remote.index("void nx_remote_leave("):remote.index("void __wrap___libnx_exit(int rc) {")]
         self.assertLess(leave.index('record_folder("end", status, nx_remote_exit_code'), leave.index("before_end(end);"))
-        quit_body = remote[remote.index("void __wrap___libnx_exit(int rc) {"):]
-        self.assertLess(quit_body.index("if (!remote) before_end(NX_END_QUIT);"), quit_body.index("end_process("))
 
     def test_chord_and_route_in_the_pads(self):
         pads = (PLATFORM / "nx_pads.c").read_text()

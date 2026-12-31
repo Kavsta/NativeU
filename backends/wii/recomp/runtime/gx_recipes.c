@@ -126,6 +126,7 @@ void gx_recipes_start(void) {
   int from_disc = carried ? keep_all(carried, carried_bytes) : -1;
   free(carried);
   file = own >= 0 && from_disc <= 0 ? fopen(path, "ab") : write_fresh(path);
+  if (file) atexit(gx_recipes_write_last);
   if (!recipe_count) return;
   double start = seconds_now();
   gx_shader_prepare(recipes, recipe_count);
@@ -147,11 +148,12 @@ int gx_recipes_later_pump;
 static int later = -1;
 static GxRecipe waiting[WAITING_MOST], writing[WAITING_MOST];
 static unsigned waiting_count;
+static int closed;  // gx_recipes_write_last ran: the program is ending, nothing more is written (no torn record).
 static pthread_mutex_t waiting_lock = PTHREAD_MUTEX_INITIALIZER, write_lock = PTHREAD_MUTEX_INITIALIZER;
 
 // Under write_lock: the records at the file's end, one push, then each to the harvest hook.
 static void write_records(const GxRecipe *list, unsigned count) {
-  if (!count) return;
+  if (!count || closed) return;
   fwrite(list, sizeof *list, count, file);
   fflush(file);
   if (!gx_recipe_harvest_hook) return;
@@ -192,4 +194,13 @@ unsigned gx_recipes_write_waiting(void) {
   if (file) write_records(writing, count);
   pthread_mutex_unlock(&write_lock);
   return count;
+}
+
+// At the program's end (atexit, console_power_off, the Switch's exits): what waits, then nothing more. The drawing
+// thread still runs while the process ends; a record it (or a later push) began then was cut part way (rig 12-31).
+void gx_recipes_write_last(void) {
+  gx_recipes_write_waiting();
+  pthread_mutex_lock(&write_lock);
+  closed = 1;
+  pthread_mutex_unlock(&write_lock);
 }

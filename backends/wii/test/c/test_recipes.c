@@ -105,6 +105,16 @@ static int later_stage(const char *stage) {
   CHECK_EQ(gx_recipes_write_waiting(), deferred ? 1u : 0u);
   CHECK_EQ(file_bytes(), HELD(3));
   CHECK_EQ(harvested, 3u);
+  // The end: what waits is written, then nothing more (a drawing thread still running can't start a record).
+  draw_with(4, 0);
+  gx_recipes_write_last();
+  CHECK_EQ(file_bytes(), HELD(4));
+  CHECK_EQ(harvested, 4u);
+  draw_with(5, 0);
+  gx_recipes_write_waiting();
+  gx_recipes_write_last();
+  CHECK_EQ(file_bytes(), HELD(4));
+  CHECK_EQ(harvested, 4u);
   return finish();
 }
 
