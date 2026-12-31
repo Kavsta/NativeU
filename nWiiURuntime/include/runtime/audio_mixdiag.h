@@ -7,8 +7,11 @@
 //
 // NWIIU_AUDIO_MIX_TRACE=1: the mix as the game set it, to compare dialog and music levels with what reaches the
 // host. One `AX-MIX` line per ~1 s of AX frames: RMS in dBFS of every TV channel (L R Ls Rs C Sub), both DRC
-// (GamePad) devices (4 channels each) and the three aux sends, plus the host output L/R. One `AX-VOICE` line
-// whenever a playing voice's routing changes (volume, TV / DRC main-bus gains, aux sends; at most kMaxVoiceLines).
+// (GamePad) devices (4 channels each) and the three TV aux sends (each = the sum of its 6 channels), plus the host
+// output L/R. Mix columns are pre-clamp bus values (can read above 0 dB); the window is counted in host frames, so
+// mix and host columns cover about the same span. One `AX-VOICE` line
+// whenever a playing voice's routing changes (volume, TV / DRC main-bus gains, aux sends); a voice slot that stops
+// is forgotten, so the next sound in it prints again. At most kMaxVoiceLines lines per process (the cap never resets).
 #pragma once
 
 #include <array>

@@ -30,6 +30,7 @@
 #include <iostream>
 #include <fstream>
 #include <chrono>
+#include <mutex>
 #include <span>
 #include <stdexcept>
 #include <exception>
@@ -206,6 +207,11 @@ audiodiag::MixEnergy& ax_mix_energy() {
 audiodiag::VoiceLog<96>& ax_voice_log() {
     static audiodiag::VoiceLog<96> log;
     return log;
+}
+// Mix (begin stage) and capture (final stage) may run on different guest workers: the trace state has its own lock.
+std::mutex& ax_mix_trace_mutex() {
+    static std::mutex m;
+    return m;
 }
 uint32_t ax_relative_offset(uint32_t address, uint32_t offset,
                             uint32_t reference, uint16_t format) {
@@ -2620,6 +2626,10 @@ void CafeRuntime::mix_audio_frame() {
     for (uint32_t index = 0; index < ax_voices_.size(); ++index) {
         auto& voice = ax_voices_[index];
         if (!voice.acquired || !voice.playing) {
+            if (ax_mix_trace_on()) {
+                const std::lock_guard lock(ax_mix_trace_mutex());
+                ax_voice_log().forget(index);  // a new sound in this slot prints its route again
+            }
             continue;
         }
         if (audio_capture_ && audio_capture_->active) {
@@ -2630,6 +2640,7 @@ void CafeRuntime::mix_audio_frame() {
         ++active_voices;
         ++playing_voices;
         if (ax_mix_trace_on()) {
+            const std::lock_guard lock(ax_mix_trace_mutex());
             audiodiag::VoiceRoute route;
             route.volume = voice.volume;
             for (uint32_t ch = 0; ch < 6; ++ch) {
@@ -2713,6 +2724,7 @@ void CafeRuntime::mix_audio_frame() {
         image_.memory.write32(address + 0x40, ax_relative_offset(voice.sample_data, voice.current_offset, voice.data, voice.format), 0);
     }
     if (ax_mix_trace_on()) {
+        const std::lock_guard lock(ax_mix_trace_mutex());
         auto& energy = ax_mix_energy();
         for (uint32_t i = 0; i < audio_renderer_samples_; ++i) {
             for (uint32_t ch = 0; ch < 6; ++ch) energy.add(audiodiag::MixEnergy::kTv + ch, double(buses[0][0][ch][i]));
@@ -3557,6 +3569,13 @@ void CafeRuntime::capture_audio_frame(uint32_t data) {
                 std::chrono::steady_clock::now().time_since_epoch()).count()));
         }
         if (ax_mix_trace_on()) {
+            const std::lock_guard lock(ax_mix_trace_mutex());
+            static const bool offload_note = [this] {  // the offload mixer has no trace hooks: say so once
+                if (ax_off_) std::fprintf(stderr, "AX-MIX note: NWIIU_AUDIO_OFFLOAD is on, mix columns stay -99 "
+                                                  "(only out_db is measured)\n");
+                return true;
+            }();
+            (void)offload_note;
             auto& energy = ax_mix_energy();
             const auto& out = audio_frames_[(audio_write_ + audio_frames_.size() - 1) % audio_frames_.size()];
             for (uint32_t index = 0; index < kAxSamples; ++index) {
