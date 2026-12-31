@@ -95,6 +95,12 @@ def main():
         subprocess.run([sys.executable, os.path.join(HERE, "swhd_glue.py"), d, out], check=True)
         with open(out) as f:
             check(f.read() == ht, "CLI reads funcs.h hooks")
+    # negative displacement: high half rounded up (0xC1010000 - 0x8000 = page 8)
+    rows8 = rows + [(0xC0000040, 0xC1008000, "coreinit", "_iob", 0, None)]
+    out, n = swhd_glue.rewrite_data_addresses("r3 = 0u + 0xC1010000u; r3 = r3 + 0xFFFF8000u;", rows8)
+    check(n == 1 and out.endswith("r3 = r3 + 0x%08Xu;" % ((0xC0000040 - 0xC1010000) & 0xFFFFFFFF)), "negative displacement: %r" % out)
+    out, n = swhd_glue.rewrite_data_addresses("r3 = r11 + 0xC1010000u; r3 = r3 + 0xFFFF8000u;", rows8)
+    check(n == 1 and out.startswith("r3 = r11 + 0xC1010000u;"), "addis form: %r" % out)
     # the CLI writes the file and leaves an identical one untouched
     with tempfile.TemporaryDirectory() as d:
         with open(os.path.join(d, "table.c"), "w") as f:

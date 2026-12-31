@@ -97,15 +97,17 @@ def rewrite_data_addresses(text, rows):
     data = {addr: slot for slot, addr, _lib, _name, is_func, _fn in rows if not is_func and slot != addr}
     for addr, slot in data.items():
         # not a high half (`rN = 0u + 0xC1000000u;` is page 0's address and the base of the others: split pass)
-        pat = re.compile(r"(?<!= 0u \+ )\b0x%08Xu\b" % addr)
+        pat = re.compile(r"(?<!= 0u \+ )(?<! = r\d \+ )(?<! = r\d\d \+ )\b0x%08Xu\b" % addr)
         text, k = pat.subn("0x%08Xu" % slot, text)
         n += k
     # Split form (lis + d(rN)): `rN = 0u + 0xHHHH0000u;` then `rN + 0x0000LLLLu` until rN is assigned again. The
     # displacement becomes slot - high half (uint32 arithmetic wraps).
-    highs = sorted({a & 0xFFFF0000 for a in data})
+    # lis/addis pairs with a negative displacement (lo >= 0x8000) carry the high half rounded up
+    highs = sorted({a & 0xFFFF0000 for a in data} | {(a + 0x8000) & 0xFFFF0000 for a in data})
     for hi in highs:
         edits = {}  # start -> (end, replacement): the sites are independent (two registers can be live at once)
-        for m in re.finditer(r"\b(r\d+) = 0u \+ 0x%08Xu;" % hi, text):
+        # lis rN, hi (`0u + hi`) or addis rN, rM, hi (an indexed address: &_iob[i])
+        for m in re.finditer(r"\b(r\d+) = (?:0u|r\d+) \+ 0x%08Xu;" % hi, text):
             reg = m.group(1)
             nxt = re.compile(r"\b%s = (?!=)" % reg).search(text, m.end())
             # the reassignment's own right-hand side still reads the old value (`r12 = ld32(r12 + 0x1000u);`)
