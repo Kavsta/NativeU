@@ -3,6 +3,7 @@
 #include "runtime/code_patch.h"
 #include "runtime/frame_timeline.h"
 #include "runtime/machine.h"
+#include "runtime/os_context_publish.h"
 #include "runtime/companion_blocks.h"
 #include "runtime/audio_pace.h"  // nxaudiodirect: adapt_stats (skipped_cb)
 #include "runtime/slice_inline.h"
@@ -98,6 +99,7 @@ Machine::Machine(ExecutionImage& image, std::filesystem::path title_root,
     current_ = nullptr;
     slice_start_instruction_count_ = 0;
     current_core_ = 0;
+    os_context_publish_ = oscontext::enabled_from_env();  // asa-gcctx
     // multicore: NWIIU_GUEST_CORES=1 (default, cooperative reference) | 2 | 3 host threads for the Cafe cores;
     // the legacy NWIIU_HOST_THREADS (1 = 3 threads, 2/3, 0) only when GUEST_CORES is unset (guest_cores.h).
     // maccores NWIIU_WORKER_THREAD (guest_cores_policy.h, default off): that guest thread on its own host worker;
@@ -715,6 +717,13 @@ Machine::Thread* Machine::select_ready(uint32_t excluded_thread) {
         }
     }
     return nullptr;
+}
+
+// asa-gcctx: Cafe OS saves a thread's registers into its OSContext at every switch; guest code (Mono's GC) reads
+// a stopped thread's registers and stack pointer from there.
+void Machine::publish_os_context(const Thread& t) {
+    if (!os_context_publish_ || t.state == ThreadState::moribund) return;
+    oscontext::publish(image_.memory, t.address, t.cpu);
 }
 
 void Machine::enqueue(Thread& candidate) {
@@ -1692,6 +1701,7 @@ ExecutionStop Machine::run(uint64_t global_instruction_budget,
             slice.terminal->instruction_count = executed;
             return *slice.terminal;
         }
+        publish_os_context(*current_);  // asa-gcctx: the slice is over, the thread stops running here
         if (current_->state == ThreadState::running) {
             enqueue(*current_);
         }
