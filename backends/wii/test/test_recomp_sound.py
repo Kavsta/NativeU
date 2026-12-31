@@ -237,6 +237,17 @@ class SoundRecordings(unittest.TestCase):
         self.assertEqual((result["first_mails"], result["mail_steps_differ"]), ("differ", "1"))
 
 
+    def test_output_route(self):
+        """HDMI-class outputs hold more sound, and a change of output is followed."""
+        program = Path(self.folder.name) / "audio_route"
+        frameworks = ["-framework", "AudioToolbox", "-framework", "CoreAudio", "-framework", "CoreFoundation"]
+        subprocess.run(["clang", str(HERE / "c/test_audio_route.c"), *FLAGS,
+                        *(frameworks if sys.platform == "darwin" else []), "-o", str(program)],
+                       check=True, capture_output=True, text=True)
+        run = subprocess.run([str(program)], capture_output=True, text=True, timeout=60)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertTrue(run.stdout.endswith("ok\n"), run.stdout[-500:])
+
     def test_muting_keeps_timing(self):
         """The same interrupts and mails at the same times, muted or not: only the output
         device is left out."""
