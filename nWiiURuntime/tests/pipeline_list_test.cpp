@@ -1681,6 +1681,24 @@ void test_translate_only_prewarm() {
         cache.set_prewarm_priority({});
         unsetenv("NWIIU_PREWARM_LIST");
     }
+    {  // translate-only records lead the tail: a tail cut short (fresh cache: the pipeline tail outlasts the deadline)
+       // still has them done. Tail records take 600 ms each (test aid), tail cap 1 s after tier 1.
+        std::vector<PipelineRecord> list{listed, rec(60, 1, 0, 0, 90), rec(61, 1, 0, 0, 91), rec(62, 1, 0, 0, 92)};
+        test::require(plist::write_list(list_file, list, {}) &&
+                          plist::write_translate_only(plist::translate_only_path(list_file), {t_ok}),
+                      "list + sidecar for the tail order");
+        setenv("NWIIU_PREWARM_LIST", list_file.c_str(), 1);
+        setenv("NWIIU_PREWARM_TAIL_SLOW_MS", "600", 1);
+        setenv("NWIIU_PREWARM_TAIL_MAX_S", "1", 1);
+        cache.set_prewarm_priority({plist::record_identity(listed)});
+        const auto cut = cache.prewarm([](const PipelineRecord&, const LatteTranslation&) { return true; }, 1);
+        cache.set_prewarm_priority({});
+        unsetenv("NWIIU_PREWARM_TAIL_SLOW_MS");
+        unsetenv("NWIIU_PREWARM_TAIL_MAX_S");
+        unsetenv("NWIIU_PREWARM_LIST");
+        test::require(cut.deadline_skipped >= 1 && cut.translate_only_ready == 1 && cut.translate_only_cut == 0,
+                      "the tail cap cuts pipeline records, not the translate-only ones at its head");
+    }
     {  // a sidecar alone (empty journals, empty list) still runs
         test::require(plist::write_list(list_file, {}, {}), "empty list");
         test::require(plist::write_translate_only(plist::translate_only_path(list_file), {t_ok}), "sidecar");

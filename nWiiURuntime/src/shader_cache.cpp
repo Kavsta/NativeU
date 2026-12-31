@@ -2037,21 +2037,28 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
     if (!prio_ids_.empty()) {
         n_prio = partition_priority(records, prio_ids_, plist::record_identity);
     }
-    // macyoshi-livecomp: translate-only records go after every pipeline record (tail), outside merge():
-    // their identity is the stage pair, which merge() does not see (it would fold them all into one).
+    // macyoshi-livecomp: translate-only records go right after tier 1 (the head of the tail; the head of the list
+    // without tiers), outside merge(): their identity is the stage pair, which merge() does not see (it would fold
+    // them all into one). They are cheap (stages only, no pipeline build), while a fresh cache's pipeline tail
+    // outlasts the prewarm deadline (box8/laptop: ~25 min for 14k records vs the 180 s default): at the end of the
+    // list they were never reached on a first launch.
     const size_t n_pipelines = records.size();
+    const size_t tr_begin = n_prio;
     std::string tr_status;
     if (const auto tr = translate_only_records(&tr_status); !tr.empty()) {
         std::set<std::tuple<ShaderKey, ShaderKey, uint32_t>> have;
         for (const auto& r : records) {
             if (!(r.vs_id == ShaderKey{}) && !(r.ps_full == ShaderKey{})) have.insert({r.vs_id, r.ps_full, r.ps_cube});
         }
+        std::vector<PipelineRecord> fresh;
         for (const auto& t : tr) {  // a pair a pipeline record (or an earlier entry) has is translated there already
-            if (have.insert({t.vs_id, t.ps_full, t.ps_cube}).second) records.push_back(t);
+            if (have.insert({t.vs_id, t.ps_full, t.ps_cube}).second) fresh.push_back(t);
         }
+        records.insert(records.begin() + static_cast<std::ptrdiff_t>(tr_begin), fresh.begin(), fresh.end());
         result.translate_only = records.size() - n_pipelines;
     }
-    // everything is tier 1: no boundary (translate-only records, appended after it, stay in the background tail)
+    const size_t tr_end = tr_begin + static_cast<size_t>(result.translate_only);
+    // everything is tier 1: no boundary (translate-only records after it stay in the background tail)
     if (n_prio == records.size()) n_prio = 0;
     if (tr_status != "no list" && tr_status != "no sidecar" && !tr_status.empty()) {
         std::fprintf(stderr, "SHADER-PREWARM-TRANSLATE-ONLY %s active=%llu\n", tr_status.c_str(),
@@ -2139,7 +2146,7 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
                 return;
             }
             const auto& r = records[i];
-            const bool tr_only = i >= n_pipelines;  // translate-only record: stages, no pipeline
+            const bool tr_only = i >= tr_begin && i < tr_end;  // translate-only record: stages, no pipeline
             if (tail_slow_ms != 0 && n_prio != 0 && i >= n_prio) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(tail_slow_ms));
             }
