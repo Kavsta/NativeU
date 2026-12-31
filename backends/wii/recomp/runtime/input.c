@@ -149,7 +149,12 @@ int input_attachment_named(const char *name, Attachment *out) {
 // Controller. Called with the lock held.
 static Attachment attachment_of(Player *p) { return p->attachment_chosen ? p->attachment : ATTACHMENT_CLASSIC; }
 
-void input_snapshot(int player, PlayerState *out) {
+static void snapshot(int player, PlayerState *out, int report);
+void input_snapshot(int player, PlayerState *out) { snapshot(player, out, 0); }
+void input_report_snapshot(int player, PlayerState *out) { snapshot(player, out, 1); }
+
+// A report takes peak_hold's sample and starts the next; other readers see the newest.
+static void snapshot(int player, PlayerState *out, int report) {
   memset(out, 0, sizeof *out);
   if (!valid(player)) return;
   pthread_mutex_lock(&lock);
@@ -160,12 +165,15 @@ void input_snapshot(int player, PlayerState *out) {
   out->pointer_y = p->pointer_y;
   out->roll = p->roll;
   memcpy(out->sticks, p->sticks, sizeof out->sticks);
-  memcpy(out->accel, p->has_peak ? p->accel_peak : p->accel, sizeof out->accel);
-  p->has_peak = 0;
+  memcpy(out->accel, report && p->has_peak ? p->accel_peak : p->accel, sizeof out->accel);
+  if (report) p->has_peak = 0;
   if (p->swing_count && now >= p->swing_start) {
     uint64_t sample = (now - p->swing_start) / (uint64_t)(INPUT_SWING_SAMPLE_MS * TICKS_PER_MS);
     if (sample < (uint64_t)p->swing_count) {
-      for (int i = 0; i < 3; i++) out->accel[i] += p->swing[sample][i];
+      // Over a remote held flat and still, so the controller's own tilt and the hand letting
+      // go of the button don't change how strong the game finds it.
+      static const float flat[3] = AT_REST;
+      for (int i = 0; i < 3; i++) out->accel[i] = flat[i] + p->swing[sample][i];
     } else {
       p->swing_count = 0;  // Over, its buttons let go with it.
     }

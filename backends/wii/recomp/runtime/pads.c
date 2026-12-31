@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include "controllers.h"
+#include "cpu.h"
 #include "input.h"
 #include "pad_map.h"
 #include "pads.h"
@@ -175,6 +176,8 @@ static void pad_removed(SDL_JoystickID id) {
   if (player < 0) return;
   // The player's remote lets go of everything, and leaves unless a keyboard or mouse keeps it.
   input_pad_buttons(player, 0);
+  pad->meter = (ThrowMeter){0};
+  throw_meter_publish(player, &pad->meter, 1);
   if (!(controllers_player(player)->sources & (SOURCE_KEYBOARD | SOURCE_MOUSE))) input_connect(player, 0);
   fprintf(stderr, "controllers: player %d's %s disconnected\n", player + 1, pad->name);
 }
@@ -300,6 +303,9 @@ static void pass_to_player(Pad *pad, float seconds, uint64_t now_ms) {
     }
     if (pad->meter.held) wii |= motion->throw_hold;
     throw_meter_publish(player, &pad->meter, motion->meter_curve);
+  } else if (pad->meter.held || pad->meter.shown_for > 0) {
+    pad->meter = (ThrowMeter){0};  // No meter any more, as with a Classic Controller plugged in: none shows.
+    throw_meter_publish(player, &pad->meter, motion->meter_curve);
   }
   input_pad_buttons(player, wii);
   if (layout == PAD_AS_CLASSIC) input_classic_sticks(player, state.left, state.right);
@@ -316,7 +322,7 @@ static void pass_to_player(Pad *pad, float seconds, uint64_t now_ms) {
     input_motion(player, remote, pad_roll(&pad->pointer, sideways));
     if (trace_on) {
       fprintf(stderr, "trace pad p%d t %llu accel %.3f %.3f %.3f gyro %.1f %.1f %.1f remote %.3f %.3f %.3f buttons %x wii %x\n", player + 1,
-              (unsigned long long)now_ms, pad->accel[0], pad->accel[1], pad->accel[2], pad->gyro[0], pad->gyro[1], pad->gyro[2],
+              (unsigned long long)(time_base() / 60750), pad->accel[0], pad->accel[1], pad->accel[2], pad->gyro[0], pad->gyro[1], pad->gyro[2],
               remote[0], remote[1], remote[2], state.buttons, wii);
     }
     // A turn is turned into the remote's axes as motion is, less the gyro's zero, for a MotionPlus.

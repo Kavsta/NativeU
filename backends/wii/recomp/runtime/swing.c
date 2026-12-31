@@ -106,7 +106,8 @@ void throw_meter_publish(int player, const ThrowMeter *meter, float curve) {
   int visible = meter->held || meter->shown_for > 0;
   pthread_mutex_lock(&view_lock);
   // A player's meter that isn't showing only clears the view if the view is theirs.
-  if (visible) view = (ThrowMeterView){1, player, meter->held, meter->position, meter->strength, curve};
+  int covers = !view.visible || view.player == player || meter->held || !view.held;
+  if (visible && covers) view = (ThrowMeterView){1, player, meter->held, meter->position, meter->strength, curve};
   else if (view.player == player) view.visible = 0;
   pthread_mutex_unlock(&view_lock);
 }

@@ -304,7 +304,7 @@ void wii_remote_simulated_update(int device, uint64_t now) {
   remotes[device].next_report = now + REPORT_TICKS;
   uint8_t report[REPORT_BYTES] = {mode->mode};
   PlayerState player = {0};
-  if (!is_board(device)) input_snapshot(device, &player);
+  if (!is_board(device)) input_report_snapshot(device, &player);
   put_buttons(player.buttons, report + 1);
   if (mode->motion) wii_remote_accel_bytes(player.accel, report + 1, report + 3);
   // WII_RECOMP_INPUT_TRACE: what each report carries, beside pads.c's controller samples.

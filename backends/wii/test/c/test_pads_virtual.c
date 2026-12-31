@@ -140,6 +140,24 @@ int main(void) {
   run(0.5f);
   CHECK(!input_swinging(0));
   send("pad swing 3 4\n");  // No such controller: said so in the log.
+  // A Classic Controller plugged in mid-hold: no meter, and none showing.
+  send("pad hold 1 r\n");
+  run(0.1f);
+  CHECK(throw_meter_view().visible);
+  input_attach(0, ATTACHMENT_CLASSIC);
+  run(0.05f);
+  CHECK(!throw_meter_view().visible);
+  send("pad release 1 r\n");
+  input_attach(0, ATTACHMENT_NUNCHUK);
+  run(0.05f);
+  // The controller going mid-hold takes its meter with it.
+  input_attach(1, ATTACHMENT_NUNCHUK);
+  send("pad add pro\n");
+  send("pad hold 2 r\n");
+  run(0.1f);
+  CHECK(throw_meter_view().visible && throw_meter_view().player == 1);
+  send("pad remove 2\n");
+  CHECK(!throw_meter_view().visible);
   CHECK_EQ(controllers_load_text("", error, sizeof error), 0);
 
   // The game's rumble and lights reach the controller; the log shows what it was told.

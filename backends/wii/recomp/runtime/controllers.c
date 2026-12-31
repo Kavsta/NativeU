@@ -2,6 +2,7 @@
 // writes from them, reading it back, and setting the players up.
 #include <GLFW/glfw3.h>
 #include <errno.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -258,7 +259,8 @@ static int motion_key(MotionSettings *motion, const char *key, const char *value
   if (!strcmp(key, "swing_direction") || !strcmp(key, "push_direction")) {
     float way[3];
     char end;
-    if (sscanf(value, "%f %f %f %c", &way[0], &way[1], &way[2], &end) != 3 || (way[0] == 0 && way[1] == 0 && way[2] == 0)) {
+    if (sscanf(value, "%f %f %f %c", &way[0], &way[1], &way[2], &end) != 3 || (way[0] == 0 && way[1] == 0 && way[2] == 0) ||
+        !isfinite(way[0]) || !isfinite(way[1]) || !isfinite(way[2])) {
       snprintf(why, why_bytes, "%s is three numbers, x y z in the remote's axes, not all 0: 0 1 0 is towards the screen", key);
       return 0;
     }

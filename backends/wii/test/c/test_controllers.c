@@ -124,6 +124,8 @@ int main(int count, char **arguments) {
   CHECK_EQ(line_of("[motion]\nstrong_g = 6.5\n"), 2);
   CHECK_EQ(line_of("[motion]\nmedium_g = -1\n"), 2);
   CHECK_EQ(line_of("[motion]\npush_direction = 0 0 0\n"), 2);
+  CHECK_EQ(line_of("[motion]\npush_direction = 0 nan 1\n"), 2);
+  CHECK_EQ(line_of("[motion]\nswing_direction = inf 0 0\n"), 2);
   CHECK_EQ(line_of("[motion]\nswing_seconds = 1\n"), 2);
   CHECK_EQ(line_of("[motion]\nswing_direction = 0 1\n"), 2);
   CHECK_EQ(line_of("[motion]\nswing_direction = 0 0 0\n"), 2);

@@ -42,7 +42,7 @@ static void fill_common(uint32_t out, int channel, uint32_t buttons) {
 
 static void fill_remote(uint32_t out, int channel) {
   PlayerState player;
-  input_snapshot(channel, &player);
+  input_report_snapshot(channel, &player);
   fill_common(out, channel, player.buttons);
   write_float(out + ACCELERATION + 4, -1);  // Held still, pointing at the screen.
   write_float(out + ACCELERATION_SIZE, 1);

@@ -14,8 +14,9 @@
 #include <stdint.h>
 
 enum { THROW_MOTION, THROW_METER };
-enum { SWING_SAMPLES_MOST = 128 };  // At 5 ms each: swings up to 0.64 s.
-static const float SWING_SAMPLE_SECONDS = 0.005f;
+#include "input.h"
+enum { SWING_SAMPLES_MOST = INPUT_SWING_MOST };  // At 5 ms each: swings up to 0.64 s.
+static const float SWING_SAMPLE_SECONDS = INPUT_SWING_SAMPLE_MS / 1000.0f;
 
 typedef struct {
   float swing_gain;      // How much bigger the controller's own motion is made, around gravity. 1 leaves it.
@@ -62,7 +63,8 @@ static const float THROW_METER_LINGER = 0.6f;
 // was let go, with the swing's peak in *peak_g.
 int throw_meter_step(ThrowMeter *meter, const MotionSettings *settings, int button_down, float seconds, float *peak_g);
 
-// What the screen shows: one meter at a time, the newest. Any thread.
+// What the screen shows: one meter at a time, the last published, though a lingering
+// meter never covers one being held. Any thread.
 typedef struct {
   int visible, player, held;
   float position, strength;
