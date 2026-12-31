@@ -8,6 +8,7 @@
 #include "runtime/pm4_shader.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <optional>
 #include <set>
@@ -373,7 +374,8 @@ std::string Report::line() const {
 }
 
 std::vector<gsprep::Row> derive_rows(const std::vector<Archive>& archives, const std::vector<Shape>& shapes,
-                                     const std::vector<std::string>& model_prefixes, Report& rep, bool check_build) {
+                                     const std::vector<std::string>& model_prefixes, Report& rep, bool check_build,
+                                     std::vector<std::string>* log) {
     std::vector<gsprep::Row> rows;
     std::set<std::pair<const gsprep::Group*, std::vector<uint32_t>>> done;  // (group, prim + layout) tried
     std::map<const gsprep::Group*, uint32_t> ring_verts;
@@ -420,16 +422,28 @@ std::vector<gsprep::Row> derive_rows(const std::vector<Archive>& archives, const
             const auto& g = ar->groups[gi];
             uint32_t prim = ring_of(g);
             size_t* counter = &rep.prim_from_gs;
+            const char* source = "gs";
             if (prim == 0 && model_prim != 0) {
                 prim = model_prim;
                 counter = &rep.prim_from_model;
+                source = "model";
             }
             if (prim == 0) {
                 prim = gsemu::prim_vertices(s.primitive);
                 counter = &rep.prim_from_mesh;
+                source = "mesh";
             }
             if (prim == 0) continue;
-            for (const auto& l : layouts) {
+            for (size_t li = 0; li < layouts.size(); ++li) {
+                const auto& l = layouts[li];
+                const auto note = [&](const std::string& head) {
+                    if (log == nullptr) return;
+                    char rec[16];
+                    std::snprintf(rec, sizeof rec, "%x", g.record);
+                    log->push_back(head + " " + ar->name + " " + s.shading_model + " gs@" + rec + " " +
+                                   (li == 0 ? "direct" : "converted") + " prim=" + std::to_string(prim) + "(" +
+                                   source + ") shape=" + s.model + "/" + s.shape);
+                };
                 std::vector<uint32_t> key{prim};
                 for (const auto& st : l)
                     for (const uint32_t w : {st.location, st.buffer, st.offset, st.format, st.mask, st.endian})
@@ -437,6 +451,7 @@ std::vector<gsprep::Row> derive_rows(const std::vector<Archive>& archives, const
                 if (!done.emplace(&g, key).second) continue;
                 ++rep.pairs;
                 auto d = derive(g, l, prim, check_build);
+                note(d.error.empty() ? "ROW " + d.row.id.hex() : "SKIP \"" + d.error + "\"");
                 if (!d.error.empty()) {
                     if (d.error.rfind("no ES input", 0) == 0) {
                         ++rep.empty;

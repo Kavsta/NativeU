@@ -10,7 +10,8 @@
 //   --check         every row of this file must be derived (exit 3 when one is not): the proof against
 //                   rows the runtime journalled from real draws
 //   --no-build      skip the kernel translation check (faster; rows the translator refuses are kept)
-//   --list-groups   one line per GS group: archive, record, ES semantics, ring vertices
+//   --list-groups   one line per GS group: archive, model, record, ES semantics, ring vertices
+//   --verbose       one line per tried (group, layout): ROW <id> / SKIP <why>, with model, record, layout, prim
 // Reads only; numbers-only output (no shader code), see gs_prep.h.
 #include "runtime/gs_rows.h"
 
@@ -41,7 +42,7 @@ bool read_file(const fs::path& p, std::vector<uint8_t>& out) {
 int usage() {
     std::fprintf(stderr,
                  "usage: nwiiu_gs_rows --content DIR [--model-prefix P] [--merge F] [--out F] [--check F] "
-                 "[--no-build] [--list-groups]\n");
+                 "[--no-build] [--list-groups] [--verbose]\n");
     return 2;
 }
 
@@ -51,7 +52,7 @@ int main(int argc, char** argv) {
     std::vector<fs::path> roots;
     std::vector<std::string> prefixes;
     fs::path merge, out, check;
-    bool build = true, list = false;
+    bool build = true, list = false, verbose = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         const auto next = [&]() -> std::string {
@@ -66,6 +67,7 @@ int main(int argc, char** argv) {
             else if (a == "--check") check = next();
             else if (a == "--no-build") build = false;
             else if (a == "--list-groups") list = true;
+            else if (a == "--verbose") verbose = true;
             else return usage();
         } catch (const std::exception& e) {
             std::fprintf(stderr, "%s\n", e.what());
@@ -138,7 +140,9 @@ int main(int argc, char** argv) {
             }
         }
     }
-    auto rows = gsrows::derive_rows(archives, shapes, prefixes, rep, build);
+    std::vector<std::string> log;
+    auto rows = gsrows::derive_rows(archives, shapes, prefixes, rep, build, verbose ? &log : nullptr);
+    for (const auto& l : log) std::printf("%s\n", l.c_str());
     std::printf("%s\n", rep.line().c_str());
     for (const auto& e : rep.errors) std::printf("  error: %s\n", e.c_str());
 

@@ -122,6 +122,8 @@ struct Archive {
 // Deduplicated, sorted (serialize_rows order).
 std::vector<gsprep::Row> derive_rows(const std::vector<Archive>& archives, const std::vector<Shape>& shapes,
                                      const std::vector<std::string>& model_prefixes, Report& rep,
-                                     bool check_build = true);
+                                     bool check_build = true, std::vector<std::string>* log = nullptr);
+// `log`: one line per tried (group, layout): "ROW <id> ..." or "SKIP <why> ..." with archive, model, record,
+// layout kind, input primitive and its source, and the first shape that asked for it.
 
 }  // namespace nwii::runtime::gsrows

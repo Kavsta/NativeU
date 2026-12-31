@@ -475,7 +475,14 @@ void derive_all() {
                           make_fres("Other", "GsModel", {{"_p0", "_p0"}}, kYarnAttrs, 4)})  // ES takes 15 only
         for (auto& s : gr::fres_shapes(f)) shapes.push_back(std::move(s));
     gr::Report rep;
-    const auto rows = gr::derive_rows({a, other}, shapes, {}, rep);
+    std::vector<std::string> log;
+    const auto rows = gr::derive_rows({a, other}, shapes, {}, rep, true, &log);
+    test::require(log.size() == 4 && log[0].rfind("ROW ", 0) == 0 && log[1].rfind("ROW ", 0) == 0,
+                  "log: one line per tried pair");
+    test::require(log[1].find(" converted prim=3(gs) shape=M/shape0") != std::string::npos &&
+                      log[0].find("Arch GsModel gs@118 direct") != std::string::npos &&
+                      log[2].rfind("SKIP \"no ES input", 0) == 0,
+                  "log fields");
     test::require(rep.shapes == 6 && rep.gs_shapes == 3 && rep.no_model == 1, "GS-model filter from the archive");
     test::require(rows.size() == 2 && rep.rows == 2, "direct + converted rows, duplicates folded");
     test::require(rep.empty == 2 && rep.refused == 0 && rep.prim_from_gs == 2 && rep.prim_from_model == 0 &&
