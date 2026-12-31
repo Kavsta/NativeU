@@ -12,7 +12,8 @@
 // NX_WII_PROF_S / _AFTER / _CORE, NX_WII_FILE_LOG, NX_WII_LOG_LINES, NX_WII_CENSUS, NX_WII_SHOTS,
 // NX_WII_DUMP_GLSL, NX_WII_DEKO_TRACE / _DRAW_LOG / _UPLOAD / _TILES / _ONE_STAGE, NX_WII_GPU_KICK,
 // NX_WII_ZCULL, NX_WII_FRONT, NX_WII_WATCHDOG_S (and YEXP_WATCHDOG_S), NX_WII_GPU_HANG_S, NX_WII_MARK_FILE,
-// WII_NATIVE_COUNT, WII_RECOMP_AX_FX_FAST=2. None costs anything unless set; a player's env.txt simply leaves them out.
+// WII_NATIVE_COUNT, WII_NATIVE_BSPLINE_CHECK, NX_WII_SMOOTH_LOG, WII_RECOMP_AX_FX_FAST=2. None costs anything unless set;
+// a player's env.txt simply leaves them out.
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
