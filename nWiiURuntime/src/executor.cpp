@@ -720,7 +720,7 @@ void Executor::step(CPUContext& cpu) {
         }
         break;
     case 31:
-        switch (apply_overflow_enable(cpu, instruction, xo)) {
+        switch (xo) {
         case 0:
         case 4:
         case 23:
@@ -1140,7 +1140,7 @@ void Executor::step(CPUContext& cpu) {
                       instruction.uimm() << 16);
         return;
     case 31:
-        switch (xo) {
+        switch (apply_overflow_enable(cpu, instruction, xo)) {
         case 0:
             ppc::cmp(cpu, instruction.bf(), instruction.ra(),
                      instruction.rb());
