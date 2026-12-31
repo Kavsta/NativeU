@@ -10,7 +10,7 @@
 //              then an exit import. The scheduler injects a callback into A whenever A was preempted (as
 //              Machine::begin_callback does). Thread B spins in a call-free loop (only loop yields end its
 //              slices), is finished from outside once (Machine::finish_thread) and restarted.
-//              Every register result must equal the arithmetic; slices of both kinds must have happened.
+//              Every register result must equal the arithmetic (injected callbacks leave no trace); slices of both kinds must have happened.
 //   word off   test_force_on(false): run_slice is the block path (interpreter here).
 #undef NDEBUG
 #define NWIIU_SWHD 1
@@ -204,7 +204,7 @@ void test_convert() {
 struct World {
     ExecutionImage image;
     std::optional<Executor> executor;
-    uint32_t leaf_calls{}, retries{}, sync_cbs{}, injected{}, exits{};
+    uint32_t leaf_calls{}, retries{}, sync_cbs{}, injected{}, inj_done{}, exits{};
     std::vector<CPUContext> sync_saved;
     std::optional<CPUContext> inj_saved;
 
@@ -249,11 +249,12 @@ struct World {
             cpu.fpr[14][0] = f14;
             return HleAction::resume;
         });
+        // An injected callback is invisible to the thread (Machine restores the whole saved context): count its
+        // runs here (r7 of the callback ran +1 on the saved value).
         e.register_hle(kInjRet, [this](CPUContext& cpu, GuestMemory&) {
-            const uint32_t r7 = cpu.gpr[7];
+            if (cpu.gpr[7] == inj_saved->gpr[7] + 1) ++inj_done;
             cpu = *inj_saved;
             inj_saved.reset();
-            cpu.gpr[7] = r7;
             return HleAction::resume;
         });
         e.register_hle(kExit, [this](CPUContext&, GuestMemory&) {
@@ -345,7 +346,8 @@ void test_threads() {
     test::require(a.gpr[5] == static_cast<uint32_t>(2 * sum), "A: direct + indirect call results (r5)");
     test::require(a.gpr[6] == static_cast<uint32_t>(sum), "A: indirect import results (r6)");
     test::require(a.gpr[8] == kRounds, "A: interpreted code (r8)");
-    test::require(a.gpr[7] == w.sync_cbs + w.injected, "A: every callback ran once (r7)");
+    test::require(a.gpr[7] == w.sync_cbs, "A: every synchronous callback ran once (r7)");
+    test::require(w.inj_done == w.injected, "A: every injected callback ran once, invisibly");
     double f14;
     std::memcpy(&f14, &a.fpr[14][0], 8);
     test::require(f14 == f14_0 + kRounds * 0.5, "A: FPR local kept across calls and yields");
