@@ -65,7 +65,7 @@ namespace {
 // (and sticky SO) is set from the operands, so a record form copies the new SO into CR0.
 // Returns the base extended opcode, or `xo` unchanged for forms handled elsewhere
 // (addze/addme/subfze/subfme/divw carry their own OE argument).
-uint32_t apply_overflow_enable(CPUContext& cpu, const PpcInstruction& instruction, uint32_t xo) {
+uint32_t apply_overflow_enable(CPUContext& cpu, const nwiiu::analyzer::PpcInstruction& instruction, uint32_t xo) {
     if ((xo & 0x200) == 0) return xo;
     const uint32_t base = xo & 0x1FF;
     const uint32_t a = cpu.gpr[instruction.ra()];
