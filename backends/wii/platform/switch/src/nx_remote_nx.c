@@ -69,8 +69,11 @@ static int file_log;
 
 static double seconds_since(uint64_t tick) { return (double)(armGetSystemTick() - tick) / (double)armGetSystemTickFreq(); }
 
-// A line into the log without stdio's lock (the crashed thread may hold it): what stdio still
-// keeps is pushed out first only if its lock is free.
+static long fd_write(int fd, const void *data, size_t n) { return (long)write(fd, data, n); }
+static void sleep_ms(unsigned ms) { svcSleepThread((int64_t)ms * 1000000ll); }
+
+// A line into the log, straight to the file: under stdio's lock, waited for up to 250 ms (the log writer's push takes
+// it), else without it (a crashed thread may hold it). nx_wii_log_direct (kirbyhitch-1231: never beside the push).
 static void say(const char *format, ...) {
   char line[400];
   va_list list;
@@ -80,15 +83,9 @@ static void say(const char *format, ...) {
   if (n < 0) return;
   if (n > (int)sizeof line - 2) n = sizeof line - 2;
   line[n++] = '\n';
-  if (!ftrylockfile(stderr)) {
-    fflush(stderr);
-    funlockfile(stderr);
-  }
-  int fd = fileno(stderr);
-  if (fd >= 0) {
-    (void)!write(fd, line, (size_t)n);
-    fsync(fd);
-  }
+  static int fd = -2;  // fileno waits for stdio's lock: taken at the first line (the start record), never on an exit.
+  if (fd == -2) fd = fileno(stderr);
+  if (nx_wii_log_direct(stderr, fd, line, (size_t)n, 250, fd_write, sleep_ms) >= 0) fsync(fd);
 }
 
 static int write_file(const char *path, const char *text, int append) {

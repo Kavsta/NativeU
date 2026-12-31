@@ -1,4 +1,8 @@
 #include <stdarg.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <time.h>
+#include <unistd.h>
 // The Switch platform's libnx-free parts (platform/switch/src/nx_portable.c) and the guest
 // window's Horizon branch (guest_memory.h with __SWITCH__), on synthetic data.
 #include <stdint.h>
@@ -437,6 +441,92 @@ static void log_soon(const char *folder) {
   }
 }
 
+// HW 711 (kirbyhitch-1231): the exit's direct line went out while the log writer's push held stdio's lock, and on the
+// Switch the two writes took the same offset. A pusher thread holds the lock as the writer does; a direct write made
+// while it holds it is an overlap. wait 0 (the old say) overlaps; with a wait it never does, and the order is kept.
+static atomic_int pushing, overlaps;
+static FILE *direct_stream;
+static void pause_ms(unsigned ms) {
+  struct timespec t = {0, (long)ms * 1000000L};
+  nanosleep(&t, 0);
+}
+static atomic_int unlocked_writes;
+static FILE *probe_stream;
+static void *probe_lock(void *result) {  // Another thread: can it take the stream's lock now?
+  *(int *)result = !ftrylockfile(probe_stream);
+  if (*(int *)result) funlockfile(probe_stream);
+  return 0;
+}
+static long counted_write(int fd, const void *data, size_t n) {
+  if (atomic_load(&pushing)) atomic_fetch_add(&overlaps, 1);
+  if (probe_stream) {  // The line goes out while the caller holds the lock (else a push could start beside it).
+    int free_now = 0;
+    pthread_t probe;
+    pthread_create(&probe, 0, probe_lock, &free_now);
+    pthread_join(probe, 0);
+    if (free_now) atomic_fetch_add(&unlocked_writes, 1);
+  }
+  return (long)write(fd, data, n);
+}
+static void *pusher(void *unused) {
+  (void)unused;
+  flockfile(direct_stream);
+  atomic_store(&pushing, 1);
+  fputs("pushed\n", direct_stream);
+  pause_ms(60);
+  fflush(direct_stream);
+  atomic_store(&pushing, 0);
+  funlockfile(direct_stream);
+  return 0;
+}
+
+static int direct_round(const char *folder, unsigned wait_ms, char *text, size_t size) {
+  char path[1024];
+  snprintf(path, sizeof path, "%s/direct_%u.txt", folder, wait_ms);
+  direct_stream = fopen(path, "w+");
+  if (!direct_stream) return -9;
+  static char buffer[4096];
+  setvbuf(direct_stream, buffer, _IOFBF, sizeof buffer);
+  fputs("buffered\n", direct_stream);  // Held by stdio: written before the direct line once the lock is had.
+  atomic_store(&overlaps, 0);
+  int fd = fileno(direct_stream);  // Before the pusher: fileno waits for the lock.
+  probe_stream = wait_ms ? direct_stream : 0;
+  pthread_t thread;
+  pthread_create(&thread, 0, pusher, 0);
+  while (!atomic_load(&pushing)) pause_ms(1);
+  int result = nx_wii_log_direct(direct_stream, fd, "said\n", 5, wait_ms, counted_write, pause_ms);
+  pthread_join(thread, 0);
+  fflush(direct_stream);
+  rewind(direct_stream);
+  size_t n = fread(text, 1, size - 1, direct_stream);
+  text[n] = 0;
+  fclose(direct_stream);
+  return result;
+}
+
+static void direct_lines(const char *folder) {
+  char text[128];
+  CHECK(direct_round(folder, 0, text, sizeof text) == 1);  // The old way: straight out while the push holds the lock.
+  CHECK(atomic_load(&overlaps) == 1);
+  atomic_store(&unlocked_writes, 0);
+  CHECK(direct_round(folder, 500, text, sizeof text) == 0);
+  CHECK(atomic_load(&overlaps) == 0);
+  CHECK(atomic_load(&unlocked_writes) == 0);
+  CHECK(!strcmp(text, "buffered\npushed\nsaid\n"));
+  FILE *closed = tmpfile();
+  CHECK(closed != 0);
+  if (closed) {  // Free lock: stdio's text first, then the line, at once.
+    fputs("kept\n", closed);
+    CHECK(nx_wii_log_direct(closed, fileno(closed), "now\n", 4, 0, counted_write, pause_ms) == 0);
+    rewind(closed);
+    size_t n = fread(text, 1, sizeof text - 1, closed);
+    text[n] = 0;
+    CHECK(!strcmp(text, "kept\nnow\n"));
+    fclose(closed);
+  }
+  CHECK(nx_wii_log_direct(stdout, -1, "x", 1, 0, counted_write, pause_ms) == -1);
+}
+
 static void shot_chord_and_harvest(const char *folder) {
   enum { MINUS = 1 << 9, DOWN = 1 << 15, A = 1 };
   int held = 0;
@@ -517,6 +607,7 @@ int main(int count, char **arguments) {
   window();
   shot_chord_and_harvest(count > 1 ? arguments[1] : ".");
   log_soon(count > 1 ? arguments[1] : ".");
+  direct_lines(count > 1 ? arguments[1] : ".");
   if (!failures) printf("switch platform: all passed\n");
   return failures != 0;
 }
