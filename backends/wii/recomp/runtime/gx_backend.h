@@ -189,6 +189,7 @@ void gx_recipes_start(void);
 extern int gx_recipes_later_pump;
 int gx_recipes_later_on(void);
 unsigned gx_recipes_write_waiting(void);
+void gx_recipes_write_last(void);  // the end: what waits, then no more writes
 // Called with each recipe new to shaders.bin, and the file's header, as it is written (null: nothing). The
 // Switch sets it in nxremote runs so the agent can fetch what a session drew (nx_wii_recipe_harvest).
 extern void (*gx_recipe_harvest_hook)(const void *header, size_t header_bytes, const void *record, size_t record_bytes);

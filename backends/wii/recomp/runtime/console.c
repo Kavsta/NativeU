@@ -170,6 +170,7 @@ void console_power_off(const char *how) {
   ax_worker_stop();  // No mix writes guest memory from here on.
   files_save_all();
   profile_save();
+  gx_recipes_write_last();
   gap_flush();
   dsp_record_end();
   net_stop_local_server();

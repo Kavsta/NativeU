@@ -117,8 +117,6 @@ static void load_next(void) {
 // The SWHD glue's (recomp/runtime/swhd/swhd_glue_title.h), in builds whose game code SWHD translated.
 __attribute__((weak)) void wii_swhd_ticker_start(void);
 
-static void write_recipes_waiting(void) { gx_recipes_write_waiting(); }
-
 static void harvest_recipe(const void *header, size_t header_bytes, const void *record, size_t record_bytes) {
   static int failed;
   if (nx_wii_recipe_harvest(nx_wii_out_dir, NX_WII_ROOT, header, header_bytes, record, record_bytes) && !failed++)
@@ -186,7 +184,7 @@ int main(int count, char **arguments) {
   if (launch.remote_home) gx_recipe_harvest_hook = harvest_recipe;
   // kirbyhitch-1231: the log writer below writes them each second, and the exit before its records.
   gx_recipes_later_pump = 1;
-  nx_remote_before_end = write_recipes_waiting;
+  nx_remote_before_end = gx_recipes_write_last;  // (a player's quit: atexit / console_power_off)
   if (gx_recipes_later_on()) nx_wii_log("shader recipes: new ones written by the log writer, not at the draw (WII_RECOMP_RECIPES_LATER=1)");
   if (!nx_remote_fresh_home()) return 1;
   set_defaults();
