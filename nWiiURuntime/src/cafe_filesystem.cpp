@@ -2391,6 +2391,65 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
         }
         return success(client);
     });
+    // pushmo 12-31: FSRemove(client, block, path, mask) and
+    // FSRename(client, block, from, to, mask) on /vol/save paths (the same
+    // resolution as FSMakeDir: slot 0, never the slot root); anything else is
+    // read-only (permission error).
+    const auto save_path = [this](uint32_t address, uint32_t pc, bool create,
+                                  int32_t& detail) -> std::optional<std::filesystem::path> {
+        const auto path = guest_string(address, kPathLimit, pc);
+        if (!path) {
+            detail = kErrorInvalidPath;
+            return std::nullopt;
+        }
+        constexpr std::string_view save_prefix = "/vol/save";
+        if (path->compare(0, save_prefix.size(), save_prefix) != 0 ||
+            (path->size() > save_prefix.size() && (*path)[save_prefix.size()] != '/')) {
+            detail = kErrorPermission;
+            return std::nullopt;
+        }
+        std::string relative = path->substr(save_prefix.size());
+        while (!relative.empty() && relative.front() == '/') relative.erase(relative.begin());
+        const auto resolved = resolve_save(0, relative, create, detail);
+        if (!resolved) return std::nullopt;
+        std::error_code error;
+        const auto root = save_slot(0, detail).value_or(std::filesystem::path{});
+        if (root.empty() || std::filesystem::equivalent(resolved->path, root, error)) {
+            detail = kErrorPermission;  // never the slot root
+            return std::nullopt;
+        }
+        return resolved->path;
+    };
+    bind("coreinit", "FSRemove", [this, save_path](CPUContext& cpu) {
+        const auto client = cpu.gpr[3], mask = cpu.gpr[6];
+        if (const auto failure = command_failure(client, cpu.gpr[4], mask)) return *failure;
+        int32_t detail{};
+        const auto target = save_path(cpu.gpr[5], cpu.pc, false, detail);
+        if (!target) return finish(client, detail, mask);
+        std::error_code error;
+        const bool removed = std::filesystem::remove(*target, error);
+        if (error) return finish(client, error_from_code(error), mask);
+        return removed ? success(client) : finish(client, kErrorNotFound, mask);
+    });
+    bind("coreinit", "FSRename", [this, save_path](CPUContext& cpu) {
+        const auto client = cpu.gpr[3], mask = cpu.gpr[7];
+        if (const auto failure = command_failure(client, cpu.gpr[4], mask)) return *failure;
+        int32_t detail{};
+        const auto from = save_path(cpu.gpr[5], cpu.pc, false, detail);
+        if (!from) return finish(client, detail, mask);
+        const auto to = save_path(cpu.gpr[6], cpu.pc, true, detail);
+        if (!to) return finish(client, detail, mask);
+        std::error_code error;
+        if (!std::filesystem::exists(*from, error)) return finish(client, kErrorNotFound, mask);
+        if (std::filesystem::exists(*to, error)) return finish(client, kErrorExists, mask);
+        std::filesystem::rename(*from, *to, error);
+        if (error) return finish(client, error_from_code(error), mask);
+        return success(client);
+    });
+    // FSCancelAllCommands(client): commands complete synchronously (see
+    // FSCancelCommand), so there is never anything left to cancel.
+    runtime.register_handler("coreinit", "FSCancelAllCommands",
+                             [](CPUContext&, GuestMemory&) { return HleAction::return_to_lr; });
     // No removable volumes are exposed to the guest. Keep the existing
     // content and save roots private even if a title asks to mount an SD card.
     bind("coreinit", "FSGetMountSource", [this](CPUContext& cpu) {

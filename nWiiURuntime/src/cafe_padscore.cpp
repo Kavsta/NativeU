@@ -105,13 +105,14 @@ void CafePadscore::register_handlers(CafeRuntime& runtime) {
             return HleAction::return_to_lr;
         });
     // pushmo 12-31 (Pushmo World): WPADInit() starts the library (Cemu: no-op);
-    // WPADGetStatus() = 3, the "initialised" status Cemu returns;
+    // WPADGetStatus() = 1 (WPAD_STATUS_INITIALIZED: Pushmo spins after WPADInit until
+    // it reads 1; 3 was a wrong guess and hung boot);
     // WPADSetConnectCallback(chan, cb) records cb and returns the previous one
     // (channels >= 4: nothing recorded, returns 0). No Wii Remote connects.
     runtime.register_handler("padscore", "WPADInit",
                              [](CPUContext&, GuestMemory&) { return HleAction::return_to_lr; });
     runtime.register_handler("padscore", "WPADGetStatus", [](CPUContext& cpu, GuestMemory&) {
-        cpu.gpr[3] = 3;
+        cpu.gpr[3] = 1;
         return HleAction::return_to_lr;
     });
     runtime.register_handler(

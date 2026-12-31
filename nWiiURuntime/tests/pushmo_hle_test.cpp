@@ -150,6 +150,7 @@ const Names kPushmoNew = {
     {"coreinit", "__ghs_ftrylock_file"}, {"coreinit", "FSSetUserData"},
     {"coreinit", "FSGetUserData"}, {"coreinit", "FSGetFreeSpaceSize"},
     {"coreinit", "FSTimeToCalendarTime"}, {"zlib125", "compress"}, {"zlib125", "uncompress"},
+    {"coreinit", "FSRemove"}, {"coreinit", "FSRename"}, {"coreinit", "FSCancelAllCommands"},
 };
 
 void test_every_new_import_is_bound() {
@@ -165,7 +166,7 @@ void test_padscore_wpad() {
              {"padscore", "WPADSetConnectCallback"}});
     rig.call("WPADInit");
     rig.call("WPADGetStatus");
-    test::require(rig.r3() == 3, "WPADGetStatus reports initialised (3)");
+    test::require(rig.r3() == 1, "WPADGetStatus reports initialised (1): titles spin until they read 1");
     rig.call("WPADSetConnectCallback", {1, 0x02001234});
     test::require(rig.r3() == 0, "first WPAD connect callback: previous is 0");
     rig.call("WPADSetConnectCallback", {1, 0x02005678});
@@ -298,6 +299,47 @@ void test_fs_user_data_free_space_calendar() {
                   "FSTime 0 is Tuesday 1980-01-01");
 }
 
+void test_fs_remove_rename() {
+    Dirs dirs;
+    Rig rig({{"coreinit", "FSInit"}, {"coreinit", "FSAddClient"}, {"coreinit", "FSInitCmdBlock"},
+             {"coreinit", "FSMakeDir"}, {"coreinit", "FSRemove"}, {"coreinit", "FSRename"},
+             {"coreinit", "FSCancelAllCommands"}},
+            dirs.title, dirs.save);
+    constexpr uint32_t client = kData + 0x10000, block = kData + 0x12000;
+    constexpr uint32_t a = kData + 0x14000, b = kData + 0x14100, c = kData + 0x14200,
+                       ro = kData + 0x14300, root = kData + 0x14400;
+    rig.call("FSInit");
+    rig.call("FSAddClient", {client, 0});
+    rig.call("FSInitCmdBlock", {block});
+    rig.str(a, "/vol/save/dirA");
+    rig.str(b, "/vol/save/dirB");
+    rig.str(c, "/vol/save/dirC");
+    rig.str(ro, "/vol/content/data.bin");
+    rig.str(root, "/vol/save");
+    rig.call("FSMakeDir", {client, block, a, 0xFFFFFFFF});
+    rig.call("FSMakeDir", {client, block, c, 0xFFFFFFFF});
+    test::require(rig.r3() == 0, "setup: two save dirs");
+    rig.call("FSRename", {client, block, a, b, 0xFFFFFFFF});
+    test::require(rig.r3() == 0, "FSRename in the save volume: OK");
+    rig.call("FSRename", {client, block, a, b, 0xFFFFFFFF});
+    test::require(static_cast<int32_t>(rig.r3()) < 0, "FSRename of a missing source fails");
+    rig.call("FSRename", {client, block, b, c, 0xFFFFFFFF});
+    test::require(static_cast<int32_t>(rig.r3()) < 0, "FSRename onto an existing entry fails");
+    rig.call("FSRemove", {client, block, b, 0xFFFFFFFF});
+    test::require(rig.r3() == 0, "FSRemove of the renamed dir: OK (so the rename really moved it)");
+    rig.call("FSRemove", {client, block, b, 0xFFFFFFFF});
+    test::require(static_cast<int32_t>(rig.r3()) < 0, "FSRemove of a missing entry fails");
+    rig.call("FSRemove", {client, block, ro, 0xFFFFFFFF});
+    test::require(static_cast<int32_t>(rig.r3()) < 0 &&
+                      std::filesystem::exists(dirs.title / "content" / "data.bin"),
+                  "content is read-only: FSRemove fails and the file stays");
+    rig.call("FSRemove", {client, block, root, 0xFFFFFFFF});
+    test::require(static_cast<int32_t>(rig.r3()) < 0 && std::filesystem::exists(dirs.save),
+                  "the save root itself is never removed");
+    const auto stop = rig.call("FSCancelAllCommands", {client});
+    test::require(stop.category != StopCategory::missing_hle, "FSCancelAllCommands bound");
+}
+
 void test_zlib_one_shot() {
     Rig rig({{"zlib125", "compress"}, {"zlib125", "uncompress"}});
     constexpr uint32_t src = kData + 0x2000, packed = kData + 0x3000, len = kData + 0x4000,
@@ -334,6 +376,7 @@ int main() {
     test_ghs_ftrylock();
     test_ghs_ftrylock_contended();
     test_fs_user_data_free_space_calendar();
+    test_fs_remove_rename();
     test_zlib_one_shot();
     std::puts("pushmo_hle_test ok");
     return 0;
