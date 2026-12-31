@@ -93,6 +93,7 @@ void f_main(Cpu* c) {
             c->pc = t;
             c->r[3] = r3;
             PPC_ICALL(c, t);
+            if (c->lr != kMain + 0x1C) c->r[11] += 1;  // lr after an indirect call = its return address
         }
         {
             uint32_t t = kInterp;
@@ -346,6 +347,7 @@ void test_threads() {
     test::require(a.gpr[5] == static_cast<uint32_t>(2 * sum), "A: direct + indirect call results (r5)");
     test::require(a.gpr[6] == static_cast<uint32_t>(sum), "A: indirect import results (r6)");
     test::require(a.gpr[8] == kRounds, "A: interpreted code (r8)");
+    test::require(a.gpr[11] == 0, "A: lr after an indirect import call (r11)");
     test::require(a.gpr[7] == w.sync_cbs, "A: every synchronous callback ran once (r7)");
     test::require(w.inj_done == w.injected, "A: every injected callback ran once, invisibly");
     double f14;
