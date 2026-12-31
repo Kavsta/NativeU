@@ -321,6 +321,15 @@ void test_fetch_duplicate_semantic_last_wins() {
     const auto rates = nwii::runtime::latte_fetch_rates(bytes);
     test::require(rates.size() == 2 && rates[1].semantic == 11 && rates[1].instance,
                   "the rate of the semantic is the last fetch's too");
+    // the failure the dedupe fixes: the GLSL declared the same attribute twice and did not compile
+    const auto vs = vertex_program();
+    const auto ps = pixel_program();
+    const std::array<uint32_t, 1> no_registers{};
+    const auto glsl = nwii::runtime::translate_latte(nwii::runtime::LatteShaderInput{
+                          no_registers, vs, no_registers, ps, bytes}).vertex_glsl;
+    const auto first = glsl.find(" a11;");
+    test::require(first != std::string::npos && glsl.find(" a11;", first + 1) == std::string::npos,
+                  "a repeated semantic is declared once");
 }
 
 void test_fetch_clauses_gate() {

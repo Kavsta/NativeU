@@ -1259,10 +1259,12 @@ void C2b_fsha_gx2_container() {
     check(!rep.refused && rep.failures.empty() && rep.archives_failed == 0, "C2b scan succeeds");
     check(rep.gfd_files == 2 && rep.unique_vs == 1 && rep.unique_ps == 1, "C2b one VS from bfsha, one PS from bfres");
     check(cat.by_id.count(shcache::ps_stage_id(pp)) == 1, "C2b the PS lands in the catalog");
+    write_bytes(tmp.path() / "content/copy.bfres", bfres);
     o.profile.containers = {"gfd"};
     o.cache_dir = tmp.path() / "c2";
     const auto off = run_scan(o);
-    check(off.unique_vs == 0 && off.unique_ps == 0, "C2b other containers do not read bfsha / bfres");
+    check(off.unique_vs == 0 && off.unique_ps == 0 && off.archives_duplicate == 0,
+          "C2b other containers do not read bfsha / bfres");
     o.profile.containers = {"fsha_gx2"};
     o.profile.compression = {"lz11_wrapped"};
     o.cache_dir = tmp.path() / "c3";

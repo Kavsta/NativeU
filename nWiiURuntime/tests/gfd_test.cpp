@@ -122,6 +122,18 @@ void fsha_structs() {
     for (size_t cut = 0; cut < fsha.size(); cut += 4) {
         check(one({fsha.begin(), fsha.begin() + static_cast<std::ptrdiff_t>(cut)}).empty(), "FS3 truncated");
     }
+    // archives whose declared size matches a cut file reach the struct scan: the program must be inside
+    for (size_t cut = 0x40; cut < 0x208; cut += 4) {
+        std::vector<uint8_t> v(fsha.begin(), fsha.begin() + static_cast<std::ptrdiff_t>(cut));
+        v[14] = static_cast<uint8_t>(cut >> 8);
+        v[15] = static_cast<uint8_t>(cut);
+        check(one(v).empty(), "FS4 a program past the archive end is rejected");
+    }
+    for (const uint32_t ptr : {0x80000000u, 0x7fffff00u, 0xffffff00u - 0xe8u}) {
+        auto v = fsha;
+        rpx_fx::set32(v, 0x40 + 42 * 4, ptr);
+        check(one(v).empty(), "FS4 a negative or out-of-range program pointer is rejected");
+    }
 }
 
 // rpx_gfd: static GX2 shader structs in an RPX's data sections.
