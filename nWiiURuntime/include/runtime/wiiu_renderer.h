@@ -829,6 +829,11 @@ public:
             }
         }
         apply_menu_controls();
+        // asa-look: the GamePad panel pop-up (NWIIU_PAD_POPUP's hold, counted by VPADRead on the guest thread)
+        if (const uint64_t toggles = cafe_.pad_popup_toggles(); toggles != pad_popup_seen_) {
+            if ((toggles - pad_popup_seen_) & 1) gamepad_display_.toggle_popped();
+            pad_popup_seen_ = toggles;
+        }
         if (NWII_CACHED_GETENV("NWIIU_FRAME_TIMES") != nullptr ||
             NWII_CACHED_GETENV("NWIIU_CAPTURE_EXPERIMENT_FILE") != nullptr ||
             NWII_CACHED_GETENV("NWIIU_AUDIO_EXPERIMENT_FILE") != nullptr) {
@@ -877,6 +882,49 @@ private:
                          SDL_PointInRectFloat(&point, &rect));
         }
         if (SDL_PointInRectFloat(&point, &rect) && !toggle_audio_mute()) fail("SDL audio mute");
+    }
+
+    // asa-look: the pop-up's hint, bottom left of the window: what the held button does, for the first 12 s of game
+    // pictures until the first toggle; while the button is held, how far the hold is.
+    bool draw_pad_popup_hint() {
+        const char* button = cafe_.pad_popup_button();
+        if (button == nullptr || !gamepad_display_.visible()) return true;
+        const uint64_t now = SDL_GetTicksNS();
+        if (pad_popup_hint_since_ == 0) pad_popup_hint_since_ = now;
+        const float progress = cafe_.pad_popup_progress();
+        const bool intro = pad_popup_seen_ == 0 && now - pad_popup_hint_since_ < 12'000'000'000ull;
+        if (!intro && progress <= 0.0f) return true;
+        char text[96];
+        if (progress > 0.0f) {
+            std::snprintf(text, sizeof text, "%s GamePad panel %3.0f%%",
+                          gamepad_display_.popped() ? "Smaller" : "Bigger", double(progress) * 100.0);
+        } else {
+            std::snprintf(text, sizeof text, "Hold %s 2 s: big GamePad panel (again: back)", button);
+        }
+        int width = 0, height = 0, output_width = 0, output_height = 0;
+        if (!SDL_GetWindowSize(window_, &width, &height) || width <= 0 || height <= 0 ||
+            !SDL_GetCurrentRenderOutputSize(renderer_, &output_width, &output_height)) return false;
+        float old_x = 1, old_y = 1;
+        SDL_GetRenderScale(renderer_, &old_x, &old_y);
+        Uint8 r = 0, g = 0, b = 0, a = 0;
+        SDL_GetRenderDrawColor(renderer_, &r, &g, &b, &a);
+        // 8x8 debug font at 2x window points: the text box in points, the render scale maps points to pixels
+        const float scale = 2.0f;
+        const float tw = float(std::strlen(text)) * 8.0f, th = 8.0f;
+        const float x = 8.0f, y = float(height) / scale - th - 10.0f;
+        const SDL_FRect box{x - 4.0f, y - 4.0f, tw + 8.0f, th + 8.0f};
+        const SDL_BlendMode old_blend = [&] { SDL_BlendMode m{}; SDL_GetRenderDrawBlendMode(renderer_, &m); return m; }();
+        const bool ok = SDL_SetRenderScale(renderer_, scale * float(output_width) / width,
+                                           scale * float(output_height) / height) &&
+            SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_BLEND) &&
+            SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 160) &&
+            SDL_RenderFillRect(renderer_, &box) &&
+            SDL_SetRenderDrawColor(renderer_, 255, 255, 255, 255) &&
+            SDL_RenderDebugText(renderer_, x, y, text);
+        SDL_SetRenderDrawBlendMode(renderer_, old_blend);
+        SDL_SetRenderScale(renderer_, old_x, old_y);
+        SDL_SetRenderDrawColor(renderer_, r, g, b, a);
+        return ok;
     }
 
     bool draw_audio_button() {
@@ -13193,6 +13241,7 @@ private:
             fail("SDL GX2 present");
         }
         if (!draw_audio_button()) fail("SDL audio button");
+        if (!load_view.show && !draw_pad_popup_hint()) fail("SDL pad pop-up hint");
         if (dump_dir != nullptr) present_dump(dump_dir);
         {
             CostScope cost(scan_timing_ ? &scan_cost_.present_ns : nullptr);
@@ -14268,6 +14317,8 @@ private:
     enum class CaptureExperiment { baseline, measure, shader_reuse, vertex_reuse, profile, uniform_reserve, stage_reuse, stage_profile, resident_geometry };
     CaptureExperiment capture_experiment_{CaptureExperiment::baseline};
     int capture_focus_last_{-1};
+    uint64_t pad_popup_seen_{};        // asa-look: pop-up toggles applied (cafe_.pad_popup_toggles)
+    uint64_t pad_popup_hint_since_{};  // the first frame the hint could show (SDL ticks ns)
     uint64_t capture_experiment_swap_{~uint64_t{0}}, traffic_draws_{}, capture_mode_start_{};
     uint32_t traffic_samples_{};
     SnapshotTraffic::Totals traffic_totals_;

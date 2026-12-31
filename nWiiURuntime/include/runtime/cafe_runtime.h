@@ -10,6 +10,7 @@
 #include "runtime/cafe_act.h"
 #include "runtime/gx2_runtime.h"
 #include "runtime/pad_latch.h"
+#include "runtime/pad_popup.h"
 #include "runtime/stick_dpad.h"
 #include "runtime/vpad_input.h"
 #include "runtime/ax_offload.h"
@@ -168,6 +169,14 @@ public:
     void set_fast_pad_down_counts(std::atomic<uint8_t>* counts) { fast_pad_down_counts_ = counts; }
     // The host pad as the guest sees it now (main sample merged with the fast one).
     VpadInput host_pad_sample() const;
+    // asa-look NWIIU_PAD_POPUP=<Wii U button>[:<ms>] (a title profile row; ASA X:2000): a hold of that GamePad button
+    // toggles the GamePad panel pop-up (the renderer polls pad_popup_toggles()); the game gets the button only as a
+    // short press after its release (pad_popup.h). Applied to the buttons VPADRead reports (host pad + pad script).
+    uint32_t apply_pad_popup(uint32_t held, uint64_t now_ns);
+    uint64_t pad_popup_toggles() const { return pad_popup_toggles_.load(std::memory_order_acquire); }
+    float pad_popup_progress() const { return pad_popup_progress_.load(std::memory_order_relaxed); }
+    // The word's button name ("X"), nullptr when off.
+    const char* pad_popup_button() const;
     // nu-pad: stick -> hold bits for one VPADRead (VPAD_STICK_{L,R}_EMULATION_*
     // always; the d-pad bits when NWIIU_STICK_DPAD names the GamePad).
     uint32_t stick_hold_bits(float lx, float ly, float rx, float ry);
@@ -308,6 +317,10 @@ private:
     std::atomic<uint8_t>* fast_pad_down_counts_{};  // nxlatch: pad-thread press counts per button
     FrameLatch frame_latch_;                   // nxlatch: NWIIU_PAD_LATCH_FRAMES (guest thread)
     PressStretch press_stretch_;               // nxinput: NWIIU_PAD_MIN_READS (guest thread)
+    std::mutex pad_popup_mutex_;               // asa-look: VPADRead may run on several guest cores
+    padpopup::Hold pad_popup_hold_;
+    std::atomic<uint64_t> pad_popup_toggles_{0};
+    std::atomic<float> pad_popup_progress_{0.0f};
     stick_dpad::Pair stick_state_;
     stick_dpad::State kpad_pro_dpad_state_;
     stick_dpad::Modes stick_modes_;

@@ -1553,6 +1553,10 @@ target_include_directories(mem_budget_test PRIVATE include)
 add_test(NAME mem_budget_test COMMAND mem_budget_test)
 
 # nu-pad: stick -> four directions, and the lock-free pad thread / latch
+# asa-look: NWIIU_PAD_POPUP hold toggle + pop-up rectangle (pad_popup.h; same file as the SWHD fork's test)
+add_executable(pad_popup_test tests/pad_popup_test.cpp)
+target_include_directories(pad_popup_test PRIVATE include)
+add_test(NAME pad_popup_test COMMAND pad_popup_test)
 add_executable(stick_dpad_test tests/stick_dpad_test.cpp)
 target_include_directories(stick_dpad_test PRIVATE include ../nWiiUAnalyzer/tests)
 target_link_libraries(stick_dpad_test PRIVATE ZLIB::ZLIB)

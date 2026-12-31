@@ -2,6 +2,7 @@
 
 #include "runtime/cafe_runtime.h"
 #include "runtime/env_cache.h"
+#include "runtime/pad_popup.h"
 #include "runtime/pad_script.h"
 #include "runtime/sdl_present_geometry.h"
 
@@ -74,6 +75,26 @@ public:
 
     GamePadLayout layout() const { return layout_; }
 
+    // asa-look: the GamePad panel popped up (NWIIU_PAD_POPUP's hold, cafe_runtime): the GamePad picture centred over
+    // the TV picture at 80 % of the window; the TV picture takes the whole window meanwhile. Any layout pops up (the
+    // separate window and hidden ones through the in-window picture); the next toggle restores the layout it had.
+    void toggle_popped() {
+        if (!popped_) {
+            restore_layout_ = layout_;
+            if (!in_window()) set_layout(GamePadLayout::corner);
+            cancel_touch();
+            popped_ = true;
+        } else {
+            popped_ = false;
+            cancel_touch();
+            if (restore_layout_ != layout_) set_layout(restore_layout_);
+        }
+        if (NWII_CACHED_GETENV("NWIIU_DRC_TOUCH_TRACE") || NWII_CACHED_GETENV("NWIIU_PAD_POPUP_TRACE")) {
+            std::fprintf(stderr, "DRC-POPPED %d layout=%s\n", int(popped_), layout_name());
+        }
+    }
+    bool popped() const { return popped_; }
+
     bool focused() const {
         const auto focused = SDL_GetKeyboardFocus();
         return focused && (focused == tv_ || focused == popup_);
@@ -90,6 +111,7 @@ public:
     // Where the TV picture goes in the TV window: the whole 16:9 fit, or the
     // TV half of a stacked / side split (sized for the last GamePad scan).
     SDL_FRect tv_rect(int output_width, int output_height) const {
+        if (popped_) return present_geometry::tv(output_width, output_height);
         if (layout_ == GamePadLayout::stacked || layout_ == GamePadLayout::side) {
             return present_geometry::split(layout_ == GamePadLayout::stacked, output_width,
                                            output_height, pad_width_, pad_height_).tv;
@@ -149,10 +171,15 @@ public:
             pad_width_ = width;
             pad_height_ = height;
         }
-        const SDL_FRect rect = layout_ == GamePadLayout::corner
+        SDL_FRect rect = layout_ == GamePadLayout::corner
             ? present_geometry::gamepad_inset(tv_rect, width, height)
             : present_geometry::split(layout_ == GamePadLayout::stacked, output_width,
                                       output_height, width, height).pad;
+        if (popped_) {
+            const padpopup::Rect r = padpopup::popped_rect(width, height, float(output_width),
+                                                           float(output_height));
+            rect = {r.x, r.y, r.w, r.h};
+        }
         if (rect.w <= 0 || rect.h <= 0) return true;
         if (!SDL_RenderTexture(tv_renderer_, scan, nullptr, &rect)) {
             return false;
@@ -209,6 +236,7 @@ public:
 
 private:
     void set_layout(GamePadLayout layout) {
+        popped_ = false;  // a layout chosen (menu, F1, the restore) is shown as it is
         cancel_touch();
         visible_window_ = nullptr;
         close_popup();
@@ -353,6 +381,8 @@ private:
     uint64_t uploaded_revision_{};
     bool popup_dirty_{};
     GamePadLayout layout_{GamePadLayout::hidden};
+    bool popped_{};                                         // asa-look: toggle_popped
+    GamePadLayout restore_layout_{GamePadLayout::hidden};   // the layout before the pop-up
     uint32_t pad_width_{}, pad_height_{};  // last GamePad scan drawn in the window
     SDL_Window* visible_window_{};
     SDL_FRect visible_rect_{};

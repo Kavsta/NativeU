@@ -320,6 +320,48 @@ VpadInput CafeRuntime::host_pad_sample() const {
 // nu-pad: the console fills the stick-emulation hold bits from the stick; the
 // title may read them instead of the analog value. Also the opt-in GamePad
 // d-pad mirror (NWIIU_STICK_DPAD=gamepad). Called once per VPADRead (guest thread).
+namespace {
+struct PadPopupWord {
+    padpopup::Config config;
+    char name[16]{};
+};
+const PadPopupWord& pad_popup_word() {
+    static const PadPopupWord word = [] {
+        PadPopupWord w;
+        const char* v = NWII_CACHED_GETENV("NWIIU_PAD_POPUP");
+        if (padpopup::parse(v, w.config)) {
+            for (size_t n = 0; v[n] && v[n] != ':' && n + 1 < sizeof w.name; ++n) w.name[n] = v[n];
+            std::fprintf(stderr, "PAD-POPUP hold %s %llu ms toggles the GamePad panel\n", w.name,
+                         static_cast<unsigned long long>(w.config.hold_ns / 1000000ull));
+        } else if (v != nullptr && *v != '\0' && !(v[0] == '0' && v[1] == '\0')) {
+            std::fprintf(stderr, "PAD-POPUP word \"%s\" not understood (<button>[:<300..10000 ms>]): off\n", v);
+        }
+        return w;
+    }();
+    return word;
+}
+} // namespace
+
+const char* CafeRuntime::pad_popup_button() const {
+    const auto& w = pad_popup_word();
+    return w.config.mask ? w.name : nullptr;
+}
+
+uint32_t CafeRuntime::apply_pad_popup(uint32_t held, uint64_t now_ns) {
+    const auto& w = pad_popup_word();
+    if (!w.config.mask) return held;
+    std::lock_guard lock(pad_popup_mutex_);
+    bool toggled = false;
+    const uint32_t out = pad_popup_hold_.apply(w.config, held, now_ns, toggled);
+    if (toggled) {
+        pad_popup_toggles_.fetch_add(1, std::memory_order_release);
+        std::fprintf(stderr, "PAD-POPUP toggle swap=%llu\n",
+                     static_cast<unsigned long long>(gx2_.state().swap_count));
+    }
+    pad_popup_progress_.store(pad_popup_hold_.progress(w.config, now_ns), std::memory_order_relaxed);
+    return out;
+}
+
 uint32_t CafeRuntime::stick_hold_bits(float lx, float ly, float rx, float ry) {
     uint32_t bits = 0;
     if (stick_emulation_) {
@@ -1491,6 +1533,10 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                                 pro_only ? 0u : press_stretch_.apply(host.buttons, downs, min_reads);
                         }
                         uint32_t held = host_buttons | scripted;
+                        // asa-look: the GamePad panel pop-up's held button (NWIIU_PAD_POPUP; off: unchanged)
+                        held = apply_pad_popup(held, static_cast<uint64_t>(
+                            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now().time_since_epoch()).count()));
                         {
                             // VPADStatus lStick +0x0C/+0x10, rStick +0x14/+0x18 (floats)
                             float lx = host.sticks[0];

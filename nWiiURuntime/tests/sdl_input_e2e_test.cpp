@@ -20,6 +20,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <string>
 #include <utility>
 
 using namespace nwii::runtime;
@@ -191,6 +192,60 @@ void touch_case(int win_w, int win_h) {
     test::require(!pad.handle(button(window, true, at_st(0.5f, 0).x, tv_mid_y)), "the TV half is not touch");
     pad.select_layout(GamePadLayout::side);
     test::require(pad.draw_corner(scan, 854, 480, pad.tv_rect(out_w, out_h), out_w, out_h), "side drawn");
+    // asa-look: the pop-up. From side: the TV takes the whole window, the GamePad sits centred at 80 % and takes
+    // touch there (not on the TV picture around it); the second toggle restores side. From hidden: through the corner.
+    pad.toggle_popped();
+    test::require(pad.popped() && pad.layout() == GamePadLayout::side && pad.in_window(), "side popped up");
+    const SDL_FRect tv_pop = pad.tv_rect(out_w, out_h), tv_full = present_geometry::tv(out_w, out_h);
+    test::require(near(tv_pop.x, tv_full.x) && near(tv_pop.w, tv_full.w) && near(tv_pop.h, tv_full.h),
+                  "popped: the TV picture fills the window again");
+    test::require(pad.draw_corner(scan, 854, 480, tv_pop, out_w, out_h), "popped GamePad drawn");
+    const padpopup::Rect pr = padpopup::popped_rect(854, 480, float(out_w), float(out_h));
+    test::require(near(pr.w, std::min(out_w * 0.8f, out_h * 0.8f * 854 / 480)) &&
+                      near(pr.x + pr.w / 2, out_w / 2) && near(pr.y + pr.h / 2, out_h / 2),
+                  "popped rectangle: 80 %, centred");
+    const auto at_pop = [&](float fx, float fy) {
+        return SDL_FPoint{(pr.x + fx * pr.w) / out_w * pt_w, (pr.y + fy * pr.h) / out_h * pt_h};
+    };
+    p = at_pop(0.75f, 0.25f);
+    test::require(pad.handle(button(window, true, p.x, p.y)), "press in the popped GamePad is touch");
+    s = guest.read();
+    test::require(s.down && near(s.x, raw_x(0.75f)) && near(s.y, raw_y(0.25f)), "popped touch maps to raw");
+    pad.handle(button(window, false, p.x, p.y));
+    test::require(!pad.handle(button(window, true, at_pop(-0.05f, 0.5f).x, at_pop(-0.05f, 0.5f).y)),
+                  "the TV picture left of the popped GamePad is not touch");
+    pad.toggle_popped();
+    test::require(!pad.popped() && pad.layout() == GamePadLayout::side, "toggled back: side again");
+    test::require(near(pad.tv_rect(out_w, out_h).w, present_geometry::split(false, out_w, out_h, 854, 480).tv.w),
+                  "side's TV half again");
+    pad.select_layout(GamePadLayout::hidden);
+    pad.toggle_popped();
+    test::require(pad.popped() && pad.visible() && pad.layout() == GamePadLayout::corner, "hidden pops up via corner");
+    pad.select_layout(GamePadLayout::stacked);
+    test::require(!pad.popped(), "a layout chosen from the menu ends the pop-up");
+    pad.select_layout(GamePadLayout::hidden);
+    pad.toggle_popped();
+    pad.toggle_popped();
+    test::require(!pad.popped() && pad.layout() == GamePadLayout::hidden, "hidden restored");
+    // the hold reaches the renderer through VPADRead's apply_pad_popup (NWIIU_PAD_POPUP=X:2000, set in main)
+    {
+        static uint64_t base = 0;  // monotonic across the three window cases (one hold state per process)
+        base += 100000000000ull;
+        const uint64_t ms = 1000000ull, t0 = guest.cafe->pad_popup_toggles();
+        test::require(guest.cafe->pad_popup_button() != nullptr && std::string(guest.cafe->pad_popup_button()) == "X",
+                      "the word's button");
+        test::require(guest.cafe->apply_pad_popup(vpad_button::x | vpad_button::a, base + 1000 * ms) == vpad_button::a,
+                      "X held: withheld, A passes");
+        test::require(guest.cafe->apply_pad_popup(vpad_button::x, base + 3000 * ms) == 0 &&
+                          guest.cafe->pad_popup_toggles() == t0 + 1,
+                      "2 s: one toggle");
+        test::require(guest.cafe->apply_pad_popup(0, base + 3100 * ms) == 0, "release after the toggle: no X");
+        test::require(guest.cafe->apply_pad_popup(vpad_button::x, base + 4000 * ms) == 0 &&
+                          guest.cafe->apply_pad_popup(0, base + 4100 * ms) == vpad_button::x &&
+                          guest.cafe->pad_popup_toggles() == t0 + 1,
+                      "a short X reaches the game after its release");
+        guest.cafe->apply_pad_popup(0, base + 9000 * ms);
+    }
     test::require(gamepad_layout_from_env(nullptr, "stacked") == GamePadLayout::hidden &&
                       gamepad_layout_from_env("0", nullptr) == GamePadLayout::hidden &&
                       gamepad_layout_from_env("1", nullptr) == GamePadLayout::corner &&
@@ -266,6 +321,7 @@ void controller_case() {
 }  // namespace
 
 int main() {
+    setenv("NWIIU_PAD_POPUP", "X:2000", 1);  // asa-look: before the word is first read (cached)
     SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "dummy");  // windows + software renderer, no display
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
