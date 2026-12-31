@@ -148,10 +148,15 @@ static void signal_add(int finish, uint32_t token) {
   signals_lock();
   if (signal_count == SIGNALS) {
     signals_merged++;
-    for (unsigned i = signal_count; i-- > 0;) {
-      Signal *last = &signals[(signal_first + i) % SIGNALS];
-      if (last->finish == finish) { last->token = token; break; }
+    unsigned i = signal_count;
+    while (i-- > 0 && signals[(signal_first + i) % SIGNALS].finish != finish) {}
+    if (i == (unsigned)-1) {  // All of the other kind: the newest becomes this one, so it isn't lost.
+      i = signal_count - 1;
+      atomic_fetch_sub(finish ? &tokens_waiting : &finishes_waiting, 1);
+      atomic_fetch_add(finish ? &finishes_waiting : &tokens_waiting, 1);
+      signals[(signal_first + i) % SIGNALS].finish = finish;
     }
+    signals[(signal_first + i) % SIGNALS].token = token;
   } else {
     signals[(signal_first + signal_count++) % SIGNALS] = (Signal){due, token, finish};
     atomic_fetch_add(finish ? &finishes_waiting : &tokens_waiting, 1);
@@ -168,8 +173,7 @@ static int signal_take(uint64_t now, Signal *taken) {
   if (got) {
     *taken = signals[signal_first];
     signal_first = (signal_first + 1) % SIGNALS;
-    signal_count--;
-    atomic_fetch_sub(taken->finish ? &finishes_waiting : &tokens_waiting, 1);
+    signal_count--;  // The caller lowers the waiting count once the signal is raised.
     atomic_store(&signal_next_due, signal_count ? signals[signal_first].due : 0);
   }
   signals_unlock();
@@ -1531,11 +1535,15 @@ void graphics_update(void) {
   if (pe_status & (PE_TOKEN_DONE | PE_FINISH_DONE)) return;
   Signal signal;
   if (!signal_take(time_base(), &signal)) return;
+  // The waiting count stays up until the status shows it, so a token written meanwhile
+  // can't take the value this one's handler is about to read.
   if (signal.finish) {
     raise_pe(PE_FINISH_DONE, 2, IRQ_PE_FINISH);
+    atomic_fetch_sub(&finishes_waiting, 1);
   } else {
     pe_token = signal.token;
     raise_pe(PE_TOKEN_DONE, 1, IRQ_PE_TOKEN);
+    atomic_fetch_sub(&tokens_waiting, 1);
   }
 }
 
