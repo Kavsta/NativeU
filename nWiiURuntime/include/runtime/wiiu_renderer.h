@@ -10999,6 +10999,10 @@ private:
             if (gimage.size() > gs_words) { gs_note(state, "GS uniform image too large"); return true; }
             gimage.resize(gs_words, 0u);
             uniforms.insert(uniforms.end(), gimage.begin(), gimage.end());
+            if (uniforms.size() * 4u > 32768u) {  // SDL_GPU uniform buffer size
+                gs_note(state, "uniform images over 32 KiB");
+                return true;
+            }
             const uint32_t record_slots = 1u + prims * k.max_verts;
             const uint64_t index_base = uint64_t{record_slots} * k.vert_dwords;
             const uint64_t out_dwords64 = index_base + uint64_t{prims} * k.index_slots;
