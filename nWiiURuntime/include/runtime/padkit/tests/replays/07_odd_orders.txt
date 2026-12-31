@@ -9,9 +9,9 @@ at 500 buttons=A
 at 600 gyro=0.02,0
 at 700 buttons=A+B
 run 750
-expect popped=0 toggles=2 touch=0 buttons=none touches=1
+expect popped=0 toggles=2 touch=0 buttons=none touches=1 never=A+B
 at 800 buttons=A
-expect buttons=none
+expect buttons=none never=A
 at 900 buttons=none
 at 1000 buttons=A gyro=0,0
 expect buttons=A touch=0
@@ -63,8 +63,38 @@ at 4900 buttons=none
 at 5000 buttons=A
 expect touch=1 touches=8
 at 5100 blocked=1
-expect touch=0 cursor=0 buttons=none
+expect touch=0 cursor=0 buttons=none never=A
 at 5200 blocked=0
-expect touch=0 cursor=1
+expect touch=0 cursor=1 never=A touched=0
 at 5300 buttons=none
-expect touch=0 touches=8
+expect touch=0 touches=8 touched=0
+# 7. a menu opens in the middle of the pop-up button's hold: X reaches nobody, during or after; no toggle
+at 5400 buttons=X
+at 5500 blocked=1
+at 5900 blocked=0
+run 6300
+expect toggles=5 popped=1 never=X
+at 6400 buttons=none
+run 6700
+expect toggles=5 popped=1 never=X
+# 8. a finger held across a menu is not a new touch when the menu closes
+at 6800 screen_touch=640,360
+expect touch=1 touches=9
+at 6900 blocked=1
+at 7000 blocked=0
+run 7300
+expect touch=0 touches=9
+at 7400 screen_touch=up
+at 7500 screen_touch=640,360
+expect touch=1 touches=10
+at 7600 screen_touch=up
+# 9. the finger lifts and A is pressed in the same poll: an up between the two touches
+at 7700 screen_touch=200,200
+expect touch=1 from_cursor=0
+at 7800 screen_touch=up buttons=A
+expect touch=0
+run 7850
+expect touch=1 from_cursor=1 touches=12
+at 7900 buttons=none
+run 8000
+expect touch=0 touches=12

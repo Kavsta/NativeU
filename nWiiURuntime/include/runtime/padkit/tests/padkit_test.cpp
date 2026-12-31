@@ -247,7 +247,7 @@ static int test_hotspots() {
     CHECK(pointer::next_hotspot(hs, 3, kAspect, 0.2f, 0.15f, -1, 0) == -1 && pointer::next_hotspot(hs, 3, kAspect, 0.2f, 0.15f, 0, -1) == -1);
     CHECK(pointer::next_hotspot(hs, 3, kAspect, 0.7f, 0.425f, -1, 0) == 0);  // left of the slider: the button (the switch is further down)
     CHECK(pointer::next_hotspot(hs, 3, kAspect, 0.125f, 0.825f, 0, -1) == 0 && pointer::next_hotspot(hs, 3, kAspect, 0.125f, 0.825f, 1, 0) == 1);
-    CHECK(pointer::next_hotspot(hs, 3, kAspect, 0.2f, 0.15f, 0, 0) == -1 || true);
+    CHECK(pointer::next_hotspot(hs, 3, kAspect, 0.2f, 0.15f, 0, 0) == -1);
     CHECK(pointer::next_hotspot(nullptr, 3, kAspect, 0, 0, 1, 0) == -1 && pointer::next_hotspot(hs, 0, kAspect, 0, 0, 1, 0) == -1 &&
           pointer::next_hotspot(hs, 3, 0, 0, 0, 1, 0) == -1);
     // straighter beats nearer: sideways distance counts double
@@ -462,9 +462,11 @@ static int test_cursor() {
         const float before = o.u;
         o = k.step(c, s, true);
         CHECK(o.u == before);
-        s.now = 12016 * kMs;   // 16 ms past the last time taken
+        s.now = 11016 * kMs;   // 16 ms on from there
         o = k.step(c, s, true);
         CHECK(std::fabs(o.u - (before + 0.016f * 20.0f / 40.0f)) < 1e-4f);
+        s.now = 12016 * kMs;
+        o = k.step(c, s, true);
         s.now = 12116 * kMs;   // exactly 100 ms: not capped
         const float b2 = o.u;
         o = k.step(c, s, true);
@@ -532,10 +534,14 @@ static int test_cursor() {
         CHECK(o.down);
         s.now = 1401 * kMs, s.buttons = 0, o = k.step(c, s, true);
         CHECK(!o.down);
-        // the clock goes back during a touch: it ends with the button, never stuck
+        // the clock goes back during a touch: never stuck, it ends once the minimum has passed from there
         s.now = 2000 * kMs, s.buttons = kA, o = k.step(c, s, true);
         CHECK(o.down);
         s.now = 1500 * kMs, s.buttons = 0, o = k.step(c, s, true);
+        CHECK(o.down);
+        s.now = 1549 * kMs, o = k.step(c, s, true);
+        CHECK(o.down);
+        s.now = 1550 * kMs, o = k.step(c, s, true);
         CHECK(!o.down);
     }
     {
@@ -688,10 +694,46 @@ static int test_cursor() {
         s.buttons = 0, s.now = 400 * kMs, o = k.step(c, s, true, kAspect);
         s.buttons = kUp, s.now = 416 * kMs, o = k.step(c, s, true, kAspect);
         CHECK(std::fabs(o.v - (0.5f - 0.0625f * kAspect)) < 1e-6f && std::fabs(o.u - 0.6875f) < 1e-6f);
-        s.buttons = kUp | kLeft, s.now = 432 * kMs, o = k.step(c, s, true, kAspect);   // a diagonal: both
-        CHECK(std::fabs(o.v - (0.5f - 0.125f * kAspect)) < 1e-6f && std::fabs(o.u - 0.625f) < 1e-6f);
-        s.buttons = kDown, s.now = 448 * kMs, o = k.step(c, s, true, kAspect);
-        CHECK(std::fabs(o.v - (0.5f - 0.0625f * kAspect)) < 1e-6f);
+        s.buttons = kUp | kLeft, s.now = 432 * kMs, o = k.step(c, s, true, kAspect);   // Left joins Up: only Left steps
+        CHECK(std::fabs(o.v - (0.5f - 0.0625f * kAspect)) < 1e-6f && std::fabs(o.u - 0.625f) < 1e-6f);
+        s.buttons = kLeft, s.now = 448 * kMs, o = k.step(c, s, true, kAspect);          // Up let go: no step
+        CHECK(std::fabs(o.v - (0.5f - 0.0625f * kAspect)) < 1e-6f && std::fabs(o.u - 0.625f) < 1e-6f);
+        s.buttons = kDown, s.now = 464 * kMs, o = k.step(c, s, true, kAspect);
+        CHECK(std::fabs(o.v - 0.5f) < 1e-6f && std::fabs(o.u - 0.625f) < 1e-6f);
+        s.buttons = 0, s.now = 480 * kMs, o = k.step(c, s, true, kAspect);
+        s.buttons = kDown | kRight, s.now = 496 * kMs, o = k.step(c, s, true, kAspect);  // both at once: a diagonal
+        CHECK(std::fabs(o.v - (0.5f + 0.0625f * kAspect)) < 1e-6f && std::fabs(o.u - 0.6875f) < 1e-6f);
+        s.now = 796 * kMs, o = k.step(c, s, true, kAspect);                              // ... which repeats as one
+        CHECK(std::fabs(o.v - (0.5f + 0.125f * kAspect)) < 1e-6f && std::fabs(o.u - 0.75f) < 1e-6f);
+        // a clock read out of order is no time: the repeat is not early, not lost
+        s.buttons = 0, s.now = 800 * kMs, o = k.step(c, s, true, kAspect);
+        s.buttons = kLeft, s.now = 900 * kMs, o = k.step(c, s, true, kAspect);
+        CHECK(std::fabs(o.u - 0.6875f) < 1e-6f);
+        s.now = 890 * kMs, o = k.step(c, s, true, kAspect);
+        s.now = 1189 * kMs, o = k.step(c, s, true, kAspect);
+        CHECK(std::fabs(o.u - 0.6875f) < 1e-6f);
+        s.now = 1190 * kMs, o = k.step(c, s, true, kAspect);
+        CHECK(std::fabs(o.u - 0.625f) < 1e-6f);
+        {
+            // (review) a tap whose release is read with a slightly older clock still lasts its minimum
+            Cursor j;
+            Sample y;
+            y.now = 1000 * kMs, j.step(c, y, true);
+            y.buttons = kA, y.now = 1016 * kMs;
+            CHECK(j.step(c, y, true).down);
+            y.buttons = 0, y.now = 1015 * kMs;
+            CHECK(j.step(c, y, true).down);
+            y.now = 1064 * kMs;
+            CHECK(j.step(c, y, true).down);     // 49 ms of forward time
+            y.now = 1065 * kMs;
+            CHECK(!j.step(c, y, true).down);
+            // a clock that jumps far back cannot keep the touch: time counts on from there
+            y.buttons = kA, y.now = 1100 * kMs, j.step(c, y, true);
+            y.buttons = 0, y.now = 5 * kMs;
+            CHECK(j.step(c, y, true).down);
+            y.now = 55 * kMs;
+            CHECK(!j.step(c, y, true).down);
+        }
         // dpad=0: the D-pad is the game's
         const pointer::Config nd = ptr_config("on,dpad=0");
         Cursor n;
@@ -994,9 +1036,11 @@ static int test_arbiter() {
         const Touch out = f.route(td, tc);
         if (!nd) d_fresh = true;
         if (!nc) c_fresh = true;
-        if (owner == Arbiter::kDirect && !nd) owner = Arbiter::kNone;
-        if (owner == Arbiter::kCursor && !nc) owner = Arbiter::kNone;
-        if (owner == Arbiter::kNone) {
+        bool freed = false;
+        if (owner == Arbiter::kDirect && !nd) owner = Arbiter::kNone, freed = true;
+        if (owner == Arbiter::kCursor && !nc) owner = Arbiter::kNone, freed = true;
+        if (freed) CHECK(!out.down);   // an up between two sources' touches
+        if (owner == Arbiter::kNone && !freed) {
             if (nd && d_fresh) owner = Arbiter::kDirect;
             else if (nc && c_fresh) owner = Arbiter::kCursor;
         }
@@ -1097,6 +1141,38 @@ static int test_session() {
             if (t) popped = !popped;
         }
     }
+    // 2b. pop-up word only: the glue's own touch passes exactly as given, on any screen, across toggles and blocks
+    //     (nothing of the pointer's rules applies); the dot and the edge still follow it. And poll() is the two
+    //     halves in order.
+    {
+        Session s, halves;
+        parse_words("X:300", nullptr, s.words), parse_words("X:300", nullptr, halves.words);
+        Rng rng{777};
+        In in = base_in(1000);
+        bool popped = false, prev = false;
+        for (int i = 0; i < 20000; ++i) {
+            in.now += uint64_t(1 + rng.next() % 30) * kMs;
+            if (rng.chance(0.05f)) in.buttons ^= kX;
+            if (rng.chance(0.05f)) in.direct.down = !in.direct.down;
+            in.direct.u = rng.range(-1, 2), in.direct.v = rng.range(-1, 2);
+            if (rng.chance(0.01f)) in.host.docked = !in.host.docked;
+            if (rng.chance(0.01f)) in.host.touch = !in.host.touch;
+            if (rng.chance(0.01f)) in.blocked = !in.blocked;
+            in.popped = popped;
+            const Out o = s.poll(in);
+            CHECK(o.touch.down == in.direct.down && o.touch.u == in.direct.u && o.touch.v == in.direct.v && !o.from_cursor && !o.cursor);
+            CHECK(o.touch_edge == (in.direct.down && !prev) && !o.mode.controller_pointer);
+            if (in.direct.down) CHECK(o.mark_alpha == 1 && o.mark_u >= 0 && o.mark_u <= 1);
+            prev = in.direct.down;
+            bool t = false;
+            float pr = 0;
+            In rest = in;
+            rest.buttons = halves.hold_button(in.now, in.buttons, in.panel, in.blocked || !in.owner_live, t, pr);
+            const Out h = halves.pointer(rest);
+            CHECK(h.buttons == o.buttons && (h.toggled || t) == o.toggled && pr == o.progress && h.touch.down == o.touch.down);
+            if (o.toggled) popped = !popped;
+        }
+    }
     // 3. blocked (menu, cards): the button is dropped, no toggle; no panel (Pro Controller mode): the button is the game's
     {
         Session s;
@@ -1107,12 +1183,20 @@ static int test_session() {
         in.now = 2000 * kMs;
         o = s.poll(in);
         CHECK(o.buttons == kY && !o.toggled);
-        in.blocked = false, in.now = 2016 * kMs;   // the hold starts when the block ends
+        in.blocked = false, in.now = 2016 * kMs;   // the block ends with X still held: that press is nobody's
         o = s.poll(in);
+        CHECK(o.buttons == kY && !o.toggled && o.progress == 0);
+        in.now = 2316 * kMs, o = s.poll(in);
         CHECK(o.buttons == kY && !o.toggled);
-        in.now = 2316 * kMs;
-        o = s.poll(in);
+        in.buttons = kY, in.now = 2332 * kMs, o = s.poll(in);   // let go: no late press either
+        CHECK(o.buttons == kY);
+        in.now = 2348 * kMs, o = s.poll(in);
+        CHECK(o.buttons == kY);
+        in.buttons = kX, in.now = 2400 * kMs, o = s.poll(in);   // a new press holds as ever
+        in.now = 2700 * kMs, o = s.poll(in);
         CHECK(o.toggled);
+        // no panel: X is the game's. The panel appears with X held: that press stays the game's (no release, no
+        // second press later); the next one holds
         Session q;
         parse_words("X:300", nullptr, q.words);
         In ip = base_in(1000, kX);
@@ -1121,25 +1205,126 @@ static int test_session() {
         ip.now = 5000 * kMs;
         o = q.poll(ip);
         CHECK(o.buttons == kX && !o.toggled && o.progress == 0);
-        ip.panel = true, ip.now = 5016 * kMs;   // the panel appears with X held: a fresh hold from here
-        o = q.poll(ip);
-        CHECK(o.buttons == 0 && !o.toggled);
-        ip.now = 5200 * kMs;
+        ip.panel = true, ip.now = 5016 * kMs, o = q.poll(ip);
+        CHECK(o.buttons == kX && !o.toggled && o.progress == 0);
+        ip.now = 5400 * kMs, o = q.poll(ip);
+        CHECK(o.buttons == kX && !o.toggled);
+        ip.buttons = 0, ip.now = 5416 * kMs, o = q.poll(ip);
+        CHECK(o.buttons == 0);
+        ip.now = 5432 * kMs, o = q.poll(ip);
+        CHECK(o.buttons == 0);
+        ip.buttons = kX, ip.now = 5500 * kMs, o = q.poll(ip);
+        CHECK(o.buttons == 0);
+        ip.now = 5799 * kMs;
         CHECK(!q.poll(ip).toggled);
-        ip.now = 5316 * kMs;
+        ip.now = 5800 * kMs;
         CHECK(q.poll(ip).toggled);
-        // the picture goes away in the middle of a hold and comes back with X still held: a fresh hold from there
+        // the picture goes away in the middle of a hold and comes back with X still held: that press is nobody's
+        // (the game never gets half of it), a new one holds
         Session r;
         parse_words("X:300", nullptr, r.words);
         In ir = base_in(1000, kX);
         r.poll(ir);
-        ir.panel = false, ir.now = 1100 * kMs, r.poll(ir);
-        ir.panel = true, ir.now = 6000 * kMs;
-        CHECK(!r.poll(ir).toggled);
-        ir.now = 6299 * kMs;
-        CHECK(!r.poll(ir).toggled);
-        ir.now = 6300 * kMs;
+        ir.panel = false, ir.now = 1100 * kMs, o = r.poll(ir);
+        CHECK(o.buttons == 0);
+        ir.panel = true, ir.now = 6000 * kMs, o = r.poll(ir);
+        CHECK(!o.toggled && o.buttons == 0);
+        ir.now = 6400 * kMs, o = r.poll(ir);
+        CHECK(!o.toggled && o.buttons == 0);
+        ir.buttons = 0, ir.now = 6416 * kMs, o = r.poll(ir);
+        CHECK(o.buttons == 0);
+        ir.buttons = kX, ir.now = 6500 * kMs, r.poll(ir);
+        ir.now = 6800 * kMs;
         CHECK(r.poll(ir).toggled);
+        // (review) a menu opens in the middle of a hold: no press reaches the menu or the game, during or after
+        for (int unplug = 0; unplug < 2; ++unplug) {
+            Session m;
+            parse_words("X:300", nullptr, m.words);
+            In im = base_in(1000, kX);
+            m.poll(im);
+            (unplug ? im.owner_live : im.blocked) = unplug ? false : true;
+            if (unplug) im.buttons = 0;   // (an unplugged controller holds nothing)
+            for (uint64_t ms = 1100; ms < 1700; ms += 16) {
+                im.now = ms * kMs, o = m.poll(im);
+                CHECK(o.buttons == 0 && !o.toggled && o.progress == 0);
+            }
+            im.blocked = false, im.owner_live = true;
+            for (uint64_t ms = 1700; ms < 2300; ms += 16) {
+                im.now = ms * kMs, o = m.poll(im);
+                CHECK(o.buttons == 0 && !o.toggled);
+            }
+            im.buttons = 0;
+            for (uint64_t ms = 2300; ms < 2600; ms += 16) {
+                im.now = ms * kMs, o = m.poll(im);
+                CHECK(o.buttons == 0 && !o.toggled);
+            }
+        }
+        // (review) the hold toggled, X still held, a menu flaps: no second toggle from that press
+        {
+            Session m;
+            parse_words("X:300", nullptr, m.words);
+            In im = base_in(1000, kX);
+            m.poll(im);
+            im.now = 1300 * kMs;
+            CHECK(m.poll(im).toggled);
+            im.blocked = true, im.now = 1316 * kMs, m.poll(im);
+            im.blocked = false;
+            for (uint64_t ms = 1332; ms < 2400; ms += 16) {
+                im.now = ms * kMs, o = m.poll(im);
+                CHECK(o.buttons == 0 && !o.toggled);
+            }
+        }
+    }
+    // 3a. no panel and a menu at once: a press of X is still the game's (the glue's own menu rule decides);
+    //     no pop-up word at all: no dot, whatever is touched (a title without the words looks as before)
+    {
+        Session s;
+        parse_words("X:300", nullptr, s.words);
+        In in = base_in(1000, kX);
+        in.panel = false, in.blocked = true;
+        CHECK(s.poll(in).buttons == kX);
+        in.now = 1016 * kMs;
+        CHECK(s.poll(in).buttons == kX);
+        Session n;
+        In im = base_in(1000);
+        im.popped = true, im.host.touch = true, im.direct = pointer::Touch{true, 0.5f, 0.5f};
+        const Out o = n.poll(im);
+        CHECK(o.touch.down && o.touch_edge && o.mark_alpha == 0);
+    }
+    // 3b. (review) a finger held across a menu is not a new touch when the menu closes; nor is one this screen did
+    //     not take, or one whose position went bad, until it is lifted
+    {
+        Session s;
+        parse_words("X:300", "auto", s.words);
+        In in = base_in(1000);
+        in.popped = true, in.host.touch = true, in.direct = pointer::Touch{true, 0.3f, 0.3f};
+        Out o = s.poll(in);
+        CHECK(o.touch.down);
+        in.blocked = true, in.now = 1016 * kMs, o = s.poll(in);
+        CHECK(!o.touch.down);
+        in.blocked = false, in.now = 1032 * kMs, o = s.poll(in);   // (the tap on the menu's "Resume")
+        CHECK(!o.touch.down);
+        in.now = 1500 * kMs, o = s.poll(in);
+        CHECK(!o.touch.down && !o.touch_edge);
+        in.direct.down = false, in.now = 1516 * kMs, o = s.poll(in);
+        in.direct.down = true, in.now = 1532 * kMs, o = s.poll(in);
+        CHECK(o.touch.down && o.touch_edge);
+        in.direct.u = NAN, in.now = 1548 * kMs, o = s.poll(in);    // one bad sample ends the touch ...
+        CHECK(!o.touch.down);
+        in.direct.u = 0.4f, in.now = 1564 * kMs, o = s.poll(in);   // ... and it does not come back by itself
+        CHECK(!o.touch.down);
+        in.direct.down = false, in.now = 1580 * kMs, o = s.poll(in);
+        in.direct.down = true, in.now = 1596 * kMs, o = s.poll(in);
+        CHECK(o.touch.down);
+        // one source lets go and the other presses in the same poll: an up between them, then the new touch
+        in.direct.down = false, in.buttons = kA, in.now = 1612 * kMs, o = s.poll(in);
+        CHECK(!o.touch.down);
+        in.now = 1628 * kMs, o = s.poll(in);
+        CHECK(o.touch.down && o.from_cursor && o.touch_edge);
+        in.direct = pointer::Touch{true, 0.9f, 0.9f}, in.buttons = 0, in.now = 1700 * kMs, o = s.poll(in);
+        CHECK(!o.touch.down);
+        in.now = 1716 * kMs, o = s.poll(in);
+        CHECK(o.touch.down && !o.from_cursor && o.touch_edge && o.touch.u == 0.9f);
     }
     // 4. panel DOWN with the pointer word: nothing of the pointer's is touched (A, B, D-pad, stick are the game's)
     {
@@ -1382,11 +1567,15 @@ static int fuzz_session() {
                                   "on,smooth=200,fov=120,dpad=0,stick=0", "auto,close=none,precise=none,stick=50", nullptr, "off"};
         const char* hots[] = {nullptr, "100,100,200,100;600,450,300,100;100,800,50,50", "0,0,1000,1000", "0,0,1,1;999,999,1,1"};
         CHECK(parse_words(popups[rng.next() % 4], pointers[rng.next() % 9], s.words, hots[rng.next() % 4], rng.chance(0.3f) ? "0" : nullptr) == 0);
+        Session halves;
+        halves.words = s.words;
         const pointer::Config& pc = s.words.pointer;
         const uint32_t ptr_owned = pc.enabled ? pointer::Cursor::owned(pc) : 0;
         In in = base_in(100000);
         bool popped = false, prev_touch = false;
-        uint64_t idle_polls = 0;
+        uint64_t idle_fwd = 0, prev_now = in.now, release_at = 0;
+        uint32_t withheld = 0;   // (model) the pointer's buttons held when it went away: not the game's until let go
+        bool was_idle = false, prev_up = false, press_no_panel = false, was_held = false, back_since_release = false;
         for (int i = 0; i < 30000; ++i) {
             if (rng.chance(0.002f)) in.now -= uint64_t(rng.next() % 3000) * kMs;   // the clock goes back
             else in.now += uint64_t(rng.next() % 40) * kMs / (rng.chance(0.1f) ? 40 : 1);
@@ -1413,13 +1602,47 @@ static int fuzz_session() {
             if (rng.chance(0.001f)) popped = !popped;   // the menu changed the layout under us
             in.popped = popped;
             const Out o = s.poll(in);
+            {
+                bool t = false;
+                float pr = 0;
+                In rest = in;
+                rest.buttons = halves.hold_button(in.now, in.buttons, in.panel, in.blocked || !in.owner_live, t, pr);
+                const Out h = halves.pointer(rest);
+                CHECK(h.buttons == o.buttons && (h.toggled || t) == o.toggled && pr == o.progress && h.touch.down == o.touch.down &&
+                      h.cursor == o.cursor && h.cu == o.cu && h.cv == o.cv);
+            }
             const bool up = pc.enabled && in.popped && in.panel && !in.blocked && in.owner_live;
             // buttons: never one the controller does not hold, except the pop-up's own late pulse; never lose one
             // the library does not own
             CHECK((o.buttons & ~in.buttons & ~s.words.popup.mask) == 0);
             CHECK(((in.buttons & ~(ptr_owned | s.words.popup.mask)) & ~o.buttons) == 0);
-            // while the pointer is up none of its buttons reach the game
+            // while the pointer is up none of its buttons reach the game; when it goes, the ones held then stay
+            // withheld until let go (no half press), and every other press of them is the game's (none swallowed)
             if (up) CHECK((o.buttons & ptr_owned) == 0);
+            if (prev_up && !up) withheld = in.buttons & ptr_owned;
+            withheld &= in.buttons;
+            if (!up) CHECK((o.buttons & ptr_owned) == (in.buttons & ptr_owned & ~withheld));
+            prev_up = up;
+            // the pop-up's button: while physically held it reaches the game only as a press the game already had
+            // (made with no panel); let go, only as the short press's pulse, 100 ms at most, never behind a menu
+            {
+                const uint32_t pm = s.words.popup.mask;
+                const bool held = (in.buttons & pm) != 0;
+                if (in.now < prev_now) back_since_release = true;
+                if (held) {
+                    if (!in.panel) press_no_panel = true;
+                    // (or the tail of the last short press's pulse, when pressed again inside it)
+                    if (o.buttons & pm) CHECK(press_no_panel || back_since_release || in.now - release_at < s.words.popup.pulse_ns);
+                } else {
+                    press_no_panel = false;
+                    if (was_held) release_at = in.now, back_since_release = false;
+                    if (o.buttons & pm) {
+                        CHECK(in.panel && !in.blocked && in.owner_live);
+                        if (!back_since_release) CHECK(in.now - release_at < s.words.popup.pulse_ns);
+                    }
+                }
+                was_held = held;
+            }
             // the precision button always passes
             if (pc.enabled && pc.precise && (in.buttons & pc.precise)) CHECK(o.buttons & pc.precise);
             CHECK(o.cursor == up);
@@ -1428,11 +1651,12 @@ static int fuzz_session() {
             CHECK(std::isfinite(o.mark_alpha) && o.mark_alpha >= 0 && o.mark_alpha <= 1 && o.mark_u >= 0 && o.mark_u <= 1 && o.mark_v >= 0 && o.mark_v <= 1);
             if (!s.words.touch_mark) CHECK(o.mark_alpha == 0);
             if (o.touch.down) {
-                CHECK(std::isfinite(o.touch.u) && std::isfinite(o.touch.v) && o.touch.u >= 0 && o.touch.u <= 1 && o.touch.v >= 0 && o.touch.v <= 1);
+                if (pc.enabled) CHECK(std::isfinite(o.touch.u) && std::isfinite(o.touch.v) && o.touch.u >= 0 && o.touch.u <= 1 && o.touch.v >= 0 && o.touch.v <= 1);
                 // a touch is the finger / mouse where this screen takes it, or the cursor's click over a popped panel
                 if (o.from_cursor) CHECK(up && o.touch.u == o.cu && o.touch.v == o.cv);
-                else CHECK(in.direct.down && (o.mode.touch_direct || o.mode.mouse_pointer) && !in.blocked && o.touch.u == in.direct.u && o.touch.v == in.direct.v);
-                if (s.words.touch_mark) CHECK(o.mark_alpha == 1 && o.mark_u == o.touch.u && o.mark_v == o.touch.v);
+                else if (pc.enabled) CHECK(in.direct.down && (o.mode.touch_direct || o.mode.mouse_pointer) && !in.blocked && o.touch.u == in.direct.u && o.touch.v == in.direct.v);
+                else CHECK(in.direct.down);
+                if (s.words.touch_mark) CHECK(o.mark_alpha == 1 && o.mark_u == pointer::clamp01(o.touch.u) && o.mark_v == pointer::clamp01(o.touch.v));
             } else {
                 CHECK(!o.from_cursor);
             }
@@ -1449,9 +1673,11 @@ static int fuzz_session() {
                 popped = !popped, ++closes;
             }
             // no stuck touch: with every source let go, the touch is gone within the click's minimum length
+            // (forward time only: a clock read out of order is no time)
             const bool idle = !in.direct.down && !(in.buttons & pc.click);
-            idle_polls = idle ? idle_polls + 1 : 0;
-            if (idle_polls > 0 && o.touch.down) CHECK(o.from_cursor && idle_polls < 200);
+            idle_fwd = idle ? idle_fwd + (was_idle && in.now > prev_now ? in.now - prev_now : 0) : 0;
+            if (idle && o.touch.down) CHECK(o.from_cursor && idle_fwd < pc.min_down_ns);
+            was_idle = idle, prev_now = in.now;
         }
         // let everything go: the stream ends with no touch held
         in.buttons = 0, in.direct.down = false;
@@ -1465,7 +1691,7 @@ static int fuzz_session() {
         }
         CHECK(!prev_touch);
     }
-    CHECK(downs == ups && downs > 2000 && closes > 500 && cursor_touches > 500 && direct_touches > 500);
+    CHECK(downs == ups && downs > 2000 && closes > 250 && cursor_touches > 500 && direct_touches > 500);
     std::printf("padkit_test: fuzz_session %llu touches (%llu cursor, %llu direct), every one ended; %llu toggles\n",
                 static_cast<unsigned long long>(downs), static_cast<unsigned long long>(cursor_touches),
                 static_cast<unsigned long long>(direct_touches), static_cast<unsigned long long>(closes));

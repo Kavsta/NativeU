@@ -32,7 +32,15 @@ int main(int argc, char** argv) {
         CHECK(!play("words popup=X:300\nat 0 colour=red\nexpect toggles=0\n").ok());           // unknown input
         CHECK(!play("words popup=X:300\nat 0\nexpect height=3\n").ok());                       // unknown expectation
         CHECK(!play("expect toggles=0\n").ok());                                               // expect before any poll
-        CHECK(!play("at 0\nwords popup=X:300\nexpect toggles=0\n").ok() || true);
+        CHECK(!play("words popup=X:300\nat 0\nexpect\n").ok());                              // nothing to check
+        CHECK(!play("words popup=X:300\nat 0\nexpect touch=yes\n").ok() && !play("words popup=X:300\nat 0\nexpect toggles=\n").ok());
+        // an `at` between two polls is seen by the next poll, and the expect after it checks that one
+        CHECK(play("words popup=- pointer=-\nat 0\nat 50 buttons=A\nexpect buttons=A\n").ok());
+        // never= / touched=: every poll since the last expect, not only the last
+        CHECK(play("words popup=X:300\nat 0 buttons=X\nat 100 buttons=none\nrun 300\nexpect buttons=none never=A\n").ok());
+        CHECK(!play("words popup=X:300\nat 0 buttons=X\nat 100 buttons=none\nrun 300\nexpect buttons=none never=X\n").ok());
+        CHECK(play("words popup=X:300\nat 0 buttons=X\nat 100 buttons=none\nrun 300\nexpect buttons=none\nrun 400\nexpect never=X\n").ok());
+        CHECK(!play("words popup=X:300\nat 0\nexpect never=Q\n").ok());
         CHECK(!play("at 0\nrun 100\nwords popup=X:300\nexpect toggles=0\n").ok());             // words after polls
         CHECK(!play("at 0\nrun 100\nrate 30\nexpect toggles=0\n").ok());
         CHECK(!play("rate 0\nat 0\nexpect toggles=0\n").ok() && !play("window 0 720\nat 0\nexpect toggles=0\n").ok());
@@ -42,6 +50,8 @@ int main(int argc, char** argv) {
         CHECK(play(base + "expect touch=1 u=0.5 v=0.5 gx=2048 gy=2048\n").ok());
         CHECK(!play(base + "expect touch=1 u=0.52\n").ok() && play(base + "expect touch=1 u=0.52 tol=0.05\n").ok());
         CHECK(!play(base + "expect gx=2050\n").ok() && play(base + "expect gx=2049\n").ok());
+        CHECK(play(base + "expect touch=1\nat 600 screen_touch=up\nrun 700\nexpect touch=0 touched=1\nrun 800\nexpect touched=0\n").ok());
+        CHECK(!play(base + "expect touch=1\nat 600 screen_touch=up\nrun 700\nexpect touch=0 touched=0\n").ok());
         // the poll rate is the stream's: 30 Hz polls land on 0, 33.3, 66.7 ms
         r = play("words popup=X:300\nrate 30\nat 0\nrun 100\nexpect toggles=0\n");
         CHECK(r.ok() && r.last.polls == 4);

@@ -103,34 +103,83 @@ struct Session {
     marker::Marker mark;
     bool was_popped = false;
     bool started = false;       // (the first poll has no "before": nothing moved)
+    bool hold_cancel = false;   // this press of the pop-up button is nobody's until let go
+    bool hold_pass = false;     // this press of the pop-up button is the game's until let go
+    bool direct_gate = false;   // this finger / mouse press is nobody's until lifted
 
+    // The glue may run the two halves apart (the Switch reads the touch screen between them): hold_button() where
+    // the controller's buttons are read, pointer() once the direct touch is known. poll() = both, in that order.
     Out poll(const In& in) {
         Out o;
-        o.buttons = in.buttons;
-        // 1. the pop-up's held button (off / no panel: the button is the game's as it is)
-        if (words.popup.mask) {
-            if (!in.panel) {
+        o.buttons = hold_button(in.now, in.buttons, in.panel, in.blocked || !in.owner_live, o.toggled, o.progress);
+        In rest = in;
+        rest.buttons = o.buttons;
+        const bool toggled = o.toggled;
+        const float progress = o.progress;
+        o = pointer(rest);
+        o.toggled = o.toggled || toggled, o.progress = progress;
+        return o;
+    }
+
+    // 1. the pop-up's held button (off: the button is the game's as it is). Returns the buttons after it.
+    // `blocked`: a menu / card is up, or the owner's controller is gone. One press has one fate: a press the game
+    // already had (made with no panel) stays the game's until let go; a press withheld for the hold, or made behind
+    // a menu, is nobody's until let go once the panel goes or a menu comes (no pulse, no second toggle).
+    uint32_t hold_button(uint64_t now, uint32_t buttons, bool panel, bool blocked, bool& toggled, float& progress) {
+        toggled = false, progress = 0;
+        const uint32_t m = words.popup.mask;
+        if (!m) return buttons;
+        if (!(buttons & m)) {
+            hold_cancel = hold_pass = false;
+            if (!panel || blocked) {
                 hold = padpopup::Hold{};
-            } else {
-                const uint32_t held = in.blocked ? in.buttons & ~words.popup.mask : in.buttons;
-                o.buttons = hold.apply(words.popup, held, in.now, o.toggled);
-                o.progress = hold.progress(words.popup, in.now);
+                return buttons;
             }
+        } else if (hold_cancel) {
+            return buttons & ~m;
+        } else if (hold_pass) {
+            return buttons;
+        } else if (!panel || blocked) {
+            const bool withheld = hold.down || (panel && blocked);
+            hold = padpopup::Hold{};
+            if (withheld) return hold_cancel = true, buttons & ~m;
+            return hold_pass = true, buttons;
         }
+        const uint32_t out = hold.apply(words.popup, buttons, now, toggled);
+        progress = hold.progress(words.popup, now);
+        return out;
+    }
+
+    // 2-4. the screen, the pointer and the touch; in.buttons = what hold_button() returned. Out.toggled is the
+    // pointer's close button only, Out.progress is not set.
+    Out pointer(const In& in) {
+        Out o;
+        o.buttons = in.buttons;
         // 2. this screen
         bool mode_changed = false;
         o.mode = screen.update(screen::decide(words.pointer.policy, in.host), in.now, mode_changed);
-        if (!words.pointer.enabled) o.mode.controller_pointer = false;
-        // 3. one touch at a time: the finger / mouse where this screen takes it, or the cursor's click
         if (started && (in.popped != was_popped || mode_changed)) arbiter.drop();
         was_popped = in.popped, started = true;
+        if (!words.pointer.enabled) {
+            // no pointer word: the touch is the glue's own, exactly as it gave it (the builds before the pointer);
+            // only the dot and the log line look at it
+            o.mode.controller_pointer = false;
+            o.touch = in.direct;
+            mark_touch(o, in);
+            return o;
+        }
+        // 3. one touch at a time: the finger / mouse where this screen takes it, or the cursor's click. A press
+        // this screen does not take, held behind a menu or with a bad position is nobody's until lifted.
         pointer::Touch direct = in.direct;
-        if (!(o.mode.touch_direct || o.mode.mouse_pointer) || in.blocked) direct.down = false;
-        if (direct.down && !(pointer::finite01(direct.u) && pointer::finite01(direct.v))) direct.down = false;
+        if (!in.direct.down) direct_gate = false;
+        else if (!(o.mode.touch_direct || o.mode.mouse_pointer) || in.blocked ||
+                 !(pointer::finite01(direct.u) && pointer::finite01(direct.v)))
+            direct_gate = true;
+        if (direct_gate) direct.down = false;
         // 4. the pointer: over a popped-up panel, with the owner's controller; the gyro where the screen wants it
         const bool on = words.pointer.enabled && in.popped && in.panel && !in.blocked && in.owner_live;
         pointer::Sample s;
-        s.now = in.now, s.buttons = o.buttons, s.yaw = in.yaw, s.pitch = in.pitch, s.sx = in.sx, s.sy = in.sy;
+        s.now = in.now, s.buttons = in.buttons, s.yaw = in.yaw, s.pitch = in.pitch, s.sx = in.sx, s.sy = in.sy;
         s.gyro = in.gyro && o.mode.controller_pointer;
         // (the finger / mouse is the last thing used: the cursor is under it)
         if (direct.down && arbiter.owner != pointer::Arbiter::kCursor && !arbiter.direct_stale)
@@ -141,9 +190,14 @@ struct Session {
         if (p.close) o.toggled = true;
         o.touch = arbiter.route(direct, pointer::Touch{p.down, p.u, p.v});
         o.from_cursor = o.touch.down && arbiter.owner == pointer::Arbiter::kCursor;
-        o.touch_edge = mark.update(o.touch, in.now);
-        if (words.touch_mark) o.mark_alpha = mark.alpha(in.now), o.mark_u = mark.u, o.mark_v = mark.v;
+        mark_touch(o, in);
         return o;
+    }
+
+    // the dot where the guest got the touch (titles with the pop-up word only; the glue draws it on the panel)
+    void mark_touch(Out& o, const In& in) {
+        o.touch_edge = mark.update(o.touch, in.now);
+        if (words.touch_mark && words.popup.mask) o.mark_alpha = mark.alpha(in.now), o.mark_u = mark.u, o.mark_v = mark.v;
     }
 };
 

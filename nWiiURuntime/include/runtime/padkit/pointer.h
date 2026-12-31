@@ -267,9 +267,10 @@ struct Cursor {
     float u = 0.5f, v = 0.5f;
     float fy = 0, fp = 0;       // filtered yaw / pitch, turns/s
     uint64_t last = 0;
-    uint64_t down_since = 0;
-    uint64_t freeze_until = 0;
-    uint64_t dpad_next = 0;     // when a held D-pad direction repeats
+    // timers count the clock's forward steps only (a clock read out of order is no time, never a stuck timer)
+    uint64_t down_for = 0;      // how long the panel has been pressed (up to min_down)
+    uint64_t freeze_left = 0;   // the gyro stays still this long after a press
+    uint64_t dpad_wait = 0;     // until a held D-pad direction repeats
     uint32_t dpad_dir = 0;
 
     static uint32_t owned(const Config& c) { return c.click | c.close | c.recentre | (c.dpad ? kDpad : 0); }
@@ -303,12 +304,12 @@ struct Cursor {
         prev = s.buttons;
         o.buttons = s.buttons & ~take;
         // time step: never backwards, never a jump (a stalled poll must not throw the cursor across the panel)
-        float dt = 0.0f;
-        if (s.now > last) {
-            const uint64_t d = s.now - last;
-            dt = d > 100'000'000ull ? 0.1f : float(double(d) * 1e-9);
-            last = s.now;
-        }
+        const uint64_t el = s.now > last ? s.now - last : 0;
+        last = s.now;
+        const float dt = el > 100'000'000ull ? 0.1f : float(double(el) * 1e-9);
+        if (down && down_for < c.min_down_ns) down_for += el > c.min_down_ns ? c.min_down_ns : el;
+        freeze_left = freeze_left > el ? freeze_left - el : 0;
+        dpad_wait = dpad_wait > el ? dpad_wait - el : 0;
         if (!(aspect > 0.0f) || !std::isfinite(aspect)) aspect = 854.0f / 480.0f;
         if (c.close && (pressed & c.close)) o.close = true;
         if (c.recentre && (pressed & c.recentre)) u = v = 0.5f, fy = fp = 0.0f;
@@ -328,7 +329,7 @@ struct Cursor {
             const float a = tau > 0.0f ? 1.0f - std::exp(-dt / tau) : 1.0f;
             fy += (yaw - fy) * a;
             fp += (pitch - fp) * a;
-            if (s.now >= freeze_until) {
+            if (!freeze_left) {
                 u += fy * 360.0f * dt / c.fov_deg;
                 v += fp * 360.0f * dt / c.fov_deg * aspect;
             }
@@ -354,18 +355,18 @@ struct Cursor {
         // D-pad: a step on the press, repeating while held; with hotspots, a jump to the next control that way
         if (c.dpad) {
             const uint32_t dir = held & kDpad;
-            bool fire = false;
+            uint32_t go = 0;
             if (dir != dpad_dir) {
+                go = dir & ~dpad_dir;  // only a direction newly pressed steps (letting one of two go is no step)
                 dpad_dir = dir;
-                fire = dir != 0;
-                dpad_next = s.now + kDpadDelayNs;
-            } else if (dir && s.now >= dpad_next) {
-                fire = true;
-                dpad_next = s.now + kDpadRepeatNs;
+                dpad_wait = kDpadDelayNs;
+            } else if (dir && !dpad_wait) {
+                go = dir;
+                dpad_wait = kDpadRepeatNs;
             }
-            if (fire) {
-                const int dx = (dir & kDpadRight ? 1 : 0) - (dir & kDpadLeft ? 1 : 0);
-                const int dy = (dir & kDpadDown ? 1 : 0) - (dir & kDpadUp ? 1 : 0);
+            if (go) {
+                const int dx = (go & kDpadRight ? 1 : 0) - (go & kDpadLeft ? 1 : 0);
+                const int dy = (go & kDpadDown ? 1 : 0) - (go & kDpadUp ? 1 : 0);
                 if (nhs > 0) {
                     const int jump = (dx != 0) != (dy != 0) ? next_hotspot(hs, nhs, aspect, u, v, dx, dy) : -1;
                     if (jump >= 0) u = hs[jump].x + hs[jump].w * 0.5f, v = hs[jump].y + hs[jump].h * 0.5f, o.hotspot = jump;
@@ -380,10 +381,10 @@ struct Cursor {
         const bool ck = (held & c.click) != 0;
         if (ck && !click_held && !down) {
             if (nhs > 0) o.hotspot = snap_point(hs, nhs, c.snap, aspect, u, v);
-            down = true, down_since = s.now, freeze_until = s.now + c.freeze_ns;
+            down = true, down_for = 0, freeze_left = c.freeze_ns;
         }
         click_held = ck;
-        if (down && !click_held && (s.now < down_since || s.now - down_since >= c.min_down_ns)) down = false;
+        if (down && !click_held && down_for >= c.min_down_ns) down = false;
         o.down = down, o.u = u, o.v = v, o.cursor = true;
         return o;
     }
@@ -427,9 +428,11 @@ struct Arbiter {
     Touch route(const Touch& direct, const Touch& cursor) {
         if (!direct.down) direct_stale = false;
         if (!cursor.down) cursor_stale = false;
-        if (owner == kDirect && !direct.down) owner = kNone;
-        if (owner == kCursor && !cursor.down) owner = kNone;
-        if (owner == kNone) {
+        // (the poll an owner lets go is a poll with no touch: the guest sees an up between two sources' touches)
+        bool freed = false;
+        if (owner == kDirect && !direct.down) owner = kNone, freed = true;
+        if (owner == kCursor && !cursor.down) owner = kNone, freed = true;
+        if (owner == kNone && !freed) {
             if (direct.down && !direct_stale) owner = kDirect;  // (both in one poll: the finger / mouse wins)
             else if (cursor.down && !cursor_stale) owner = kCursor;
         }

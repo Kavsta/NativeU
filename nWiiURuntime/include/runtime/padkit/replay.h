@@ -140,6 +140,7 @@ private:
                 in_.direct = pointer::Touch{hit, u, v};
             }
             const Out o = session_.poll(in_);
+            dirty_ = false, seen_buttons_ |= o.buttons, seen_touch_ = seen_touch_ || o.touch.down;
             if (o.toggled) ++state_.toggles;
             if (o.touch.down && !state_.out.touch.down) ++state_.touches;
             if (auto_popped_) {
@@ -180,6 +181,7 @@ private:
             return true;
         }
         if (op == "screen") {
+            dirty_ = true;
             for (size_t i = 1; i < tok.size(); ++i) {
                 bool ok = kv(tok[i], k, v);
                 if (ok && k == "touch") ok = flag(v, in_.host.touch);
@@ -208,7 +210,7 @@ private:
             if (op == "run" && tok.size() != 2) return bad(err, "run takes a time only");
             // (at: polls strictly before <ms> use the old inputs; the poll at <ms>, if one lands there, the new ones)
             poll_until(op == "at" ? ms - 1e-6 : ms);
-            last_ms_ = ms, timed_ = true;
+            last_ms_ = ms, timed_ = true, dirty_ = dirty_ || tok.size() > 2;
             for (size_t i = 2; i < tok.size(); ++i) {
                 bool ok = kv(tok[i], k, v);
                 if (ok && k == "buttons") ok = buttons_from(v, in_.buttons);
@@ -234,7 +236,10 @@ private:
         }
         if (op == "expect") {
             if (!timed_) return bad(err, "expect before any `at` / `run`");
+            if (tok.size() < 2) return bad(err, "expect: nothing to check");
             poll_until(last_ms_);
+            // (an `at` between two polls: the next poll is the first to see its inputs)
+            if (dirty_) poll_until(next_ms_);
             float tol = 0.01f;
             for (size_t i = 1; i < tok.size(); ++i)
                 if (kv(tok[i], k, v) && k == "tol") tol = std::strtof(v.c_str(), nullptr);
@@ -248,9 +253,21 @@ private:
             };
             for (size_t i = 1; i < tok.size(); ++i) {
                 if (!kv(tok[i], k, v)) return bad(err, "expect: " + tok[i]);
-                const double want = std::strtod(v.c_str(), nullptr);
+                char* end = nullptr;
+                const double want = std::strtod(v.c_str(), &end);
+                if (k != "buttons" && k != "never" && (v.empty() || *end)) return bad(err, "expect: not a number: " + tok[i]);
                 const Out& o = state_.out;
-                if (k == "buttons") {
+                if (k == "never") {
+                    // none of these buttons reached the game in ANY poll since the last expect (a one-poll leak)
+                    uint32_t b = 0;
+                    if (!buttons_from(v, b)) return bad(err, "expect: " + tok[i]);
+                    if (b & seen_buttons_) {
+                        char t[64];
+                        std::snprintf(t, sizeof t, " never=%#x (seen %#x)", unsigned(b), unsigned(seen_buttons_));
+                        wrong += t;
+                    }
+                } else if (k == "touched") num("touched", seen_touch_, want, 0);  // any poll with a touch since
+                else if (k == "buttons") {
                     uint32_t b = 0;
                     if (!buttons_from(v, b)) return bad(err, "expect: " + tok[i]);
                     if (b != o.buttons) {
@@ -280,6 +297,7 @@ private:
                 else return bad(err, "expect: unknown " + k);
             }
             ++r.checks;
+            seen_buttons_ = 0, seen_touch_ = false;
             if (!wrong.empty()) {
                 char t[48];
                 std::snprintf(t, sizeof t, "at %g ms:", last_ms_);
@@ -301,6 +319,9 @@ private:
     double last_ms_ = 0.0;
     bool auto_popped_ = true;
     bool timed_ = false;
+    bool dirty_ = false;         // inputs changed since the last poll
+    uint32_t seen_buttons_ = 0;  // every button the game got since the last expect
+    bool seen_touch_ = false;    // a touch in any poll since the last expect
     float win_w_ = 1280, win_h_ = 720;
     uint32_t pic_w_ = 854, pic_h_ = 480;
     bool screen_down_ = false, screen_drag_ = false;
