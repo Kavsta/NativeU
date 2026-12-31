@@ -698,6 +698,7 @@ class NativeBuildTest(unittest.TestCase):
         self.file("game/configs/tphd-eu-v81/test.nwpl", b"list metadata")
         self.file("game/configs/tphd-eu-v81/test.nwsg", b"signature metadata")
         self.file("game/configs/tphd-eu-v81/test.nwvr", b"variant metadata")
+        self.file("game/configs/tphd-eu-v81/test.nwtr", b"translate-only metadata")
         self.file("game/configs/tphd-eu-v81/live-allow.tsv", b"allow metadata")
         return us, eu, digest
 
@@ -858,6 +859,8 @@ class NativeBuildTest(unittest.TestCase):
                              b"signature metadata")
             self.assertEqual((resources / "configs/tphd-eu-v81/test.nwvr").read_bytes(),
                              b"variant metadata")
+            self.assertEqual((resources / "configs/tphd-eu-v81/test.nwtr").read_bytes(),
+                             b"translate-only metadata")
             self.assertEqual((resources / "configs/tphd-eu-v81/live-allow.tsv").read_bytes(),
                              b"allow metadata")
             moved_app = self.root / "moved" / app.name

@@ -1562,6 +1562,16 @@ void test_translate_only_format() {
                   "a record the parser would refuse is not written");
     test::require(!plist::read_translate_only(tmp.path() / "missing.nwtr", back).empty(), "missing file says why");
     test::require(plist::translate_only_path("/a/b/l.nwpl") == "/a/b/l.nwtr", "sidecar path");
+    std::string why;
+    test::require(plist::translate_only_file(nullptr, "/a/l.nwpl", &why) == "/a/l.nwtr" &&
+                      plist::translate_only_file("1", "/a/l.nwpl", &why) == "/a/l.nwtr" &&
+                      plist::translate_only_file("", "/a/l.nwpl", &why) == "/a/l.nwtr",
+                  "unset / 1 / empty: the list's sidecar");
+    test::require(plist::translate_only_file("/x/o.nwtr", "", &why) == "/x/o.nwtr", "a path overrides, even without a list");
+    test::require(plist::translate_only_file("0", "/a/l.nwpl", &why).empty() && why == "off", "0 = off");
+    test::require(plist::translate_only_file(nullptr, "", &why).empty() && why == "no list" &&
+                      plist::translate_only_file(nullptr, "0", &why).empty(),
+                  "no list, no sidecar");
     const auto p = plist::as_prewarm_record(b);
     test::require(p.key == b.key && p.vs_id == b.vs_id && p.ps_id == b.ps_id && p.ps_full == b.ps_full &&
                       p.ps_cube == 5 && p.pipeline_hash == 0 && p.streams.empty() && p.blend_word == 0,
@@ -1633,6 +1643,15 @@ void test_translate_only_prewarm() {
     test::require(cache.translate_only_records(&status).empty() && status == "off", "=0 turns it off");
     res = run();
     test::require(res.entries == 1 && res.translate_only == 0, "off: the list only");
+    unsetenv("NWIIU_PREWARM_TRANSLATE_ONLY");
+    {  // a cancelled prewarm: translate-only cuts are counted apart, so they never hold back complete() (the marker)
+        std::atomic<bool> stop{true};
+        const auto cut = cache.prewarm([](const PipelineRecord&, const LatteTranslation&) { return true; }, 1, 0, &stop);
+        test::require(cut.cancelled == 1 && cut.translate_only_cut == 2 && cut.skipped == 3,
+                      "cancel: the pipeline record is cancelled, the translate-only ones are cut");
+        stop = false;
+    }
+    setenv("NWIIU_PREWARM_TRANSLATE_ONLY", "0", 1);
     const auto alt = listdir.path() / "alt.nwtr";
     test::require(plist::write_translate_only(alt, {t_ok}), "explicit file");
     setenv("NWIIU_PREWARM_TRANSLATE_ONLY", alt.c_str(), 1);

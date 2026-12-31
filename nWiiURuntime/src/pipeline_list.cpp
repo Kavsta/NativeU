@@ -1100,6 +1100,17 @@ std::filesystem::path translate_only_path(const std::filesystem::path& list) {
     return p;
 }
 
+std::filesystem::path translate_only_file(const char* opt, const std::filesystem::path& list, std::string* why) {
+    const auto say = [&](const char* w) {
+        if (why != nullptr) *why = w;
+        return std::filesystem::path();
+    };
+    if (opt != nullptr && std::string_view(opt) == "0") return say("off");
+    if (opt != nullptr && opt[0] != '\0' && std::string_view(opt) != "1") return opt;
+    if (list.empty() || list == "0") return say("no list");
+    return translate_only_path(list);
+}
+
 PipelineRecord as_prewarm_record(const TranslateRecord& t) {
     PipelineRecord r;
     r.key = t.key;

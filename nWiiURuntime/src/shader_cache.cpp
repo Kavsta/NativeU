@@ -1972,26 +1972,18 @@ std::vector<PipelineRecord> ShaderCache::translate_only_records(std::string* sta
     const auto say = [&](std::string why) {
         if (status != nullptr) *status = std::move(why);
     };
-    const char* opt = std::getenv("NWIIU_PREWARM_TRANSLATE_ONLY");
-    if (opt != nullptr && opt[0] == '0' && opt[1] == '\0') {
-        say("off");
+    const char* lp = std::getenv("NWIIU_PREWARM_LIST");
+    std::string why;
+    const auto file = plist::translate_only_file(std::getenv("NWIIU_PREWARM_TRANSLATE_ONLY"),
+                                                 lp != nullptr ? lp : "", &why);
+    if (file.empty()) {
+        say(why);
         return {};
     }
-    std::filesystem::path file;
-    if (opt != nullptr && opt[0] != '\0' && !(opt[0] == '1' && opt[1] == '\0')) {
-        file = opt;
-    } else {
-        const char* lp = std::getenv("NWIIU_PREWARM_LIST");
-        if (lp == nullptr || lp[0] == '\0' || (lp[0] == '0' && lp[1] == '\0')) {
-            say("no list");
-            return {};
-        }
-        file = plist::translate_only_path(lp);
-        std::error_code ec;
-        if (!std::filesystem::exists(file, ec)) {
-            say("no sidecar");
-            return {};
-        }
+    std::error_code ec;
+    if (!std::filesystem::exists(file, ec)) {
+        say("no sidecar");
+        return {};
     }
     std::vector<plist::TranslateRecord> tr;
     if (auto why = plist::read_translate_only(file, tr); !why.empty()) {
@@ -2044,7 +2036,6 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
     prio_finished_.store(false, std::memory_order_release);
     if (!prio_ids_.empty()) {
         n_prio = partition_priority(records, prio_ids_, plist::record_identity);
-        if (n_prio == records.size()) n_prio = 0;  // everything is tier 1: no boundary
     }
     // macyoshi-livecomp: translate-only records go after every pipeline record (tail), outside merge():
     // their identity is the stage pair, which merge() does not see (it would fold them all into one).
@@ -2060,7 +2051,9 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
         }
         result.translate_only = records.size() - n_pipelines;
     }
-    if (tr_status != "no list" && !tr_status.empty()) {
+    // everything is tier 1: no boundary (translate-only records, appended after it, stay in the background tail)
+    if (n_prio == records.size()) n_prio = 0;
+    if (tr_status != "no list" && tr_status != "no sidecar" && !tr_status.empty()) {
         std::fprintf(stderr, "SHADER-PREWARM-TRANSLATE-ONLY %s active=%llu\n", tr_status.c_str(),
                      static_cast<unsigned long long>(result.translate_only));
     }
@@ -2068,7 +2061,7 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
     if (records.empty()) {
         return result;
     }
-    std::atomic<uint64_t> tr_ready{0};
+    std::atomic<uint64_t> tr_ready{0}, tr_cut{0};  // tr_cut: never looked at (deadline / cancel)
     prio_total_.store(n_prio, std::memory_order_relaxed);
     c.replay_bg.store(false, std::memory_order_relaxed);
     c.replay_total.fetch_add(n_prio != 0 ? n_prio : records.size(), std::memory_order_relaxed);
@@ -2154,7 +2147,7 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
             uint64_t rec_load_us = 0, rec_build_us = 0;
             if (cancel != nullptr && cancel->load(std::memory_order_acquire)) {
                 skipped.fetch_add(1);
-                cancelled.fetch_add(1);
+                (tr_only ? tr_cut : cancelled).fetch_add(1);
             } else if ([&] {
                            const uint64_t now = progress::now_ms() - start;
                            const uint64_t t1 = tier1_end_ms.load(std::memory_order_acquire);
@@ -2166,7 +2159,7 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
                            return deadline_ms != 0 && now > deadline_ms;
                        }()) {
                 skipped.fetch_add(1);
-                deadline_skipped.fetch_add(1);
+                (tr_only ? tr_cut : deadline_skipped).fetch_add(1);
             } else {
                 try {
                     LatteTranslation t;
@@ -2455,10 +2448,12 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
     result.us_build = us_build;
     result.us_staged = us_staged;
     result.translate_only_ready = tr_ready;
+    result.translate_only_cut = tr_cut;
     if (result.translate_only != 0) {
-        std::fprintf(stderr, "SHADER-PREWARM-TRANSLATE-ONLY entries=%llu ready=%llu\n",
+        std::fprintf(stderr, "SHADER-PREWARM-TRANSLATE-ONLY entries=%llu ready=%llu cut=%llu\n",
                      static_cast<unsigned long long>(result.translate_only),
-                     static_cast<unsigned long long>(result.translate_only_ready));
+                     static_cast<unsigned long long>(result.translate_only_ready),
+                     static_cast<unsigned long long>(result.translate_only_cut));
     }
     if (index_dirty && !read_only_) {
         stage_index.save(plist::StageIndex::path(disk_.dir()), stamp_);
