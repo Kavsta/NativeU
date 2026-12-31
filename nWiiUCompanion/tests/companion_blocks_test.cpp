@@ -6,6 +6,7 @@
 #include "runtime/companion_blocks.h"
 #include "runtime/exec_counters.h"
 #include "runtime/executor.h"
+#include "runtime/patch_guard.h"
 #include "runtime/ppc_semantics.h"
 #include "test_support.h"
 
@@ -235,6 +236,45 @@ void test_install_refusals() {
         executor.register_patch(kText + 0x44, native_exit);
         const auto r = install_companion_blocks(executor, image, catalog, false);
         test::require(r.installed == 6 && r.blocked == 1, "a patched address blocks its block");
+    }
+    {   // a code patch (patch guard) in the range, with no executor hook
+        const uint32_t patched[] = {kText + 0x48};
+        set_patched_addresses(patched, 1);
+        auto image = make_image();
+        Executor executor(image);
+        const auto r = install_companion_blocks(executor, image, catalog, false);
+        set_patched_addresses(nullptr, 0);
+        test::require(r.installed == 6 && r.blocked == 1, "a guarded code patch blocks its block");
+    }
+    {   // 64 instructions at most, also when the code is there and matches
+        ExecutionImage image;
+        std::vector<uint8_t> nops;
+        for (int i = 0; i < 80; ++i) nops.insert(nops.end(), {0x60, 0, 0, 0});
+        image.memory.map(kText, 0x10000, {true, false, true}, nops);
+        Executor executor(image);
+        const CompanionBlock rows[] = {{kText, kCompanionMaxInstructions + 1, nops.data(), native_exit, native_exit},
+                                       {kText + 0x200, 0, nops.data(), native_exit, native_exit}};
+        const auto over = install_companion_blocks(executor, image, rows, false);
+        test::require(over.installed == 0 && over.blocked == 2, "65 matching instructions are still refused");
+        const CompanionBlock fits[] = {{kText, kCompanionMaxInstructions, nops.data(), native_exit, native_exit}};
+        test::require(install_companion_blocks(executor, image, fits, false).installed == 1, "64 install");
+    }
+    {   // the verifying install registers the verifying entry, the plain one the plain entry
+        for (const bool verify : {false, true}) {
+            static int plain_runs, verify_runs;
+            plain_runs = verify_runs = 0;
+            const NativeThunk plain = [](CPUContext& cpu, GuestMemory& memory) { ++plain_runs; native_exit(cpu, memory); };
+            const NativeThunk checked = [](CPUContext& cpu, GuestMemory& memory) { ++verify_runs; native_exit(cpu, memory); };
+            auto image = make_image();
+            Executor executor(image);
+            const CompanionBlock row[] = {{kText + 0x54, 1, companion_catalog()[6].bytes, plain, checked}};
+            test::require(install_companion_blocks(executor, image, row, verify).installed == 1, "the row installs");
+            CPUContext cpu;
+            cpu.pc = kText + 0x54;
+            static_cast<void>(executor.run_slice(cpu, 10));
+            test::require(plain_runs == (verify ? 0 : 1) && verify_runs == (verify ? 1 : 0),
+                          "verify picks the checked entry");
+        }
     }
     {   // malformed rows
         static const uint8_t code[4] = {0x60, 0, 0, 0};
