@@ -196,6 +196,9 @@ std::vector<Case> cases() {
     mem("stbux", x_form(3, 20, 21, 247));
     mem("sthx", x_form(3, 20, 21, 407));
     mem("sthux", x_form(3, 20, 21, 439));
+    // pushmo 12-31: written out (no ppc:: helper), so --lean-pc2 keeps --lean-pc's treatment.
+    c.push_back({"lhbrx", x_form(3, 20, 21, 790), false, true, false});
+    c.push_back({"sthbrx", x_form(3, 20, 21, 918), false, true, false});
     mem("dcbz", x_form(0, 20, 21, 1014));
     mem("lswi", x_form(5, 20, 7, 597));
     mem("stswi", x_form(5, 20, 6, 725));

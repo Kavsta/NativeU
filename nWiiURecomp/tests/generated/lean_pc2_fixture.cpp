@@ -9612,7 +9612,7 @@ extern "C" void pc2_pin_98(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_98_p, cpu, memory);
 }
-// case 99: dcbz
+// case 99: lhbrx
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -9622,9 +9622,8 @@ extern "C" void pc2_batched_99(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x024018C0: 0x7C14AFEC
-    cpu.pc = 0x024018C0;
-    nwii::runtime::ppc::dcbz(cpu, memory, 20, 21);
+    // 0x024018C0: 0x7C74AE2C
+    cpu.gpr[3] = static_cast<uint16_t>(__builtin_bswap16(memory.read16(cpu.gpr[20] + cpu.gpr[21], 0x024018C0)));
     // 0x024018C4: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x024018C4);
     // 0x024018C8: 0x48000019
@@ -9651,8 +9650,8 @@ extern "C" void pc2_lean_99(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x024018C0: 0x7C14AFEC
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x024018C0}; nwii::runtime::ppc::nopc::dcbz(nwii_v, memory, 20, 21); }
+    // 0x024018C0: 0x7C74AE2C
+    cpu.gpr[3] = static_cast<uint16_t>(__builtin_bswap16(memory.read16(cpu.gpr[20] + cpu.gpr[21], 0x024018C0)));
     // 0x024018C4: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x024018C4);
     // 0x024018C8: 0x48000019
@@ -9683,8 +9682,8 @@ extern "C" NWII_PIN_CC void pc2_pin_99_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x024018C0: 0x7C14AFEC
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x024018C0}; nwii::runtime::pin::ppc::nopc::dcbz(nwii_v, memory, 20, 21); }
+    // 0x024018C0: 0x7C74AE2C
+    cpu.gpr[3] = static_cast<uint16_t>(__builtin_bswap16(memory.read16(cpu.gpr[20] + cpu.gpr[21], 0x024018C0)));
     // 0x024018C4: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x024018C4);
     // 0x024018C8: 0x48000019
@@ -9709,7 +9708,7 @@ extern "C" void pc2_pin_99(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_99_p, cpu, memory);
 }
-// case 100: lswi
+// case 100: sthbrx
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -9719,9 +9718,8 @@ extern "C" void pc2_batched_100(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x02401900: 0x7CB43CAA
-    cpu.pc = 0x02401900;
-    nwii::runtime::ppc::lswi(cpu, memory, 5, 20, 7);
+    // 0x02401900: 0x7C74AF2C
+    memory.write16(cpu.gpr[20] + cpu.gpr[21], static_cast<uint16_t>(__builtin_bswap16(static_cast<uint16_t>(cpu.gpr[3]))), 0x02401900);
     // 0x02401904: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401904);
     // 0x02401908: 0x48000019
@@ -9748,8 +9746,8 @@ extern "C" void pc2_lean_100(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02401900: 0x7CB43CAA
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02401900}; nwii::runtime::ppc::nopc::lswi(nwii_v, memory, 5, 20, 7); }
+    // 0x02401900: 0x7C74AF2C
+    memory.write16(cpu.gpr[20] + cpu.gpr[21], static_cast<uint16_t>(__builtin_bswap16(static_cast<uint16_t>(cpu.gpr[3]))), 0x02401900);
     // 0x02401904: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401904);
     // 0x02401908: 0x48000019
@@ -9774,37 +9772,39 @@ extern "C" void pc2_lean_100(nwii::runtime::CPUContext& cpu,
 #include "runtime/batch_accounting.h"
 
 extern "C" NWII_PIN_CC void pc2_pin_100_p(NWII_PIN_PARAMS) {
-    nwii::runtime::CPUContext& cpu = nwii_pin_cpu;
-    nwii::runtime::GuestMemory& memory = nwii::runtime::pin::memory_object();
-    nwii::runtime::pin::spill(cpu, nwii_pin_budget, nwii_pin_g0, nwii_pin_g1,
-                              nwii_pin_g2, nwii_pin_g3, nwii_pin_g4);
+    nwii::runtime::pin::CPUContextView cpu{nwii_pin_cpu, nwii_pin_budget,
+        nwii_pin_g0, nwii_pin_g1, nwii_pin_g2, nwii_pin_g3, nwii_pin_g4};
+    nwii::runtime::pin::GuestMemoryView memory{nwii_pin_attr, nwii_pin_base};
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02401900: 0x7CB43CAA
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02401900}; nwii::runtime::ppc::nopc::lswi(nwii_v, memory, 5, 20, 7); }
+    // 0x02401900: 0x7C74AF2C
+    memory.write16(cpu.gpr[20] + cpu.gpr[21], static_cast<uint16_t>(__builtin_bswap16(static_cast<uint16_t>(cpu.gpr[3]))), 0x02401900);
     // 0x02401904: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401904);
     // 0x02401908: 0x48000019
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02401908}; nwii::runtime::ppc::nopc::b(nwii_v, 0x02401920, true); nwii_next = nwii_v.pc; }
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02401908}; nwii::runtime::pin::ppc::nopc::b(nwii_v, 0x02401920, true); nwii_next = nwii_v.pc; }
     } catch (const nwii::runtime::GuestFault& fault) {
+        cpu.flush_fault();
         cpu.pc = fault.pc;
-        nwii::runtime::batch_fault(cpu, 0x02401900);
+        nwii::runtime::batch_fault(cpu.real, 0x02401900);
         throw;
     } catch (...) {
         cpu.pc = 0x02401900;
-        nwii::runtime::batch_fault(cpu, 0x02401900);
+        cpu.flush_fault();
+        nwii::runtime::batch_fault(cpu.real, 0x02401900);
         throw;
     }
-    cpu.instruction_count += 3;
+    cpu.account(3);
     cpu.pc = nwii_next;
+    cpu.flush_exit(3);
 }
 
 extern "C" void pc2_pin_100(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_100_p, cpu, memory);
 }
-// case 101: stswi
+// case 101: dcbz
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -9814,9 +9814,9 @@ extern "C" void pc2_batched_101(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x02401940: 0x7CB435AA
+    // 0x02401940: 0x7C14AFEC
     cpu.pc = 0x02401940;
-    nwii::runtime::ppc::stswi(cpu, memory, 5, 20, 6);
+    nwii::runtime::ppc::dcbz(cpu, memory, 20, 21);
     // 0x02401944: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401944);
     // 0x02401948: 0x48000019
@@ -9843,8 +9843,8 @@ extern "C" void pc2_lean_101(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02401940: 0x7CB435AA
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02401940}; nwii::runtime::ppc::nopc::stswi(nwii_v, memory, 5, 20, 6); }
+    // 0x02401940: 0x7C14AFEC
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02401940}; nwii::runtime::ppc::nopc::dcbz(nwii_v, memory, 20, 21); }
     // 0x02401944: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401944);
     // 0x02401948: 0x48000019
@@ -9869,37 +9869,39 @@ extern "C" void pc2_lean_101(nwii::runtime::CPUContext& cpu,
 #include "runtime/batch_accounting.h"
 
 extern "C" NWII_PIN_CC void pc2_pin_101_p(NWII_PIN_PARAMS) {
-    nwii::runtime::CPUContext& cpu = nwii_pin_cpu;
-    nwii::runtime::GuestMemory& memory = nwii::runtime::pin::memory_object();
-    nwii::runtime::pin::spill(cpu, nwii_pin_budget, nwii_pin_g0, nwii_pin_g1,
-                              nwii_pin_g2, nwii_pin_g3, nwii_pin_g4);
+    nwii::runtime::pin::CPUContextView cpu{nwii_pin_cpu, nwii_pin_budget,
+        nwii_pin_g0, nwii_pin_g1, nwii_pin_g2, nwii_pin_g3, nwii_pin_g4};
+    nwii::runtime::pin::GuestMemoryView memory{nwii_pin_attr, nwii_pin_base};
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02401940: 0x7CB435AA
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02401940}; nwii::runtime::ppc::nopc::stswi(nwii_v, memory, 5, 20, 6); }
+    // 0x02401940: 0x7C14AFEC
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02401940}; nwii::runtime::pin::ppc::nopc::dcbz(nwii_v, memory, 20, 21); }
     // 0x02401944: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401944);
     // 0x02401948: 0x48000019
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02401948}; nwii::runtime::ppc::nopc::b(nwii_v, 0x02401960, true); nwii_next = nwii_v.pc; }
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02401948}; nwii::runtime::pin::ppc::nopc::b(nwii_v, 0x02401960, true); nwii_next = nwii_v.pc; }
     } catch (const nwii::runtime::GuestFault& fault) {
+        cpu.flush_fault();
         cpu.pc = fault.pc;
-        nwii::runtime::batch_fault(cpu, 0x02401940);
+        nwii::runtime::batch_fault(cpu.real, 0x02401940);
         throw;
     } catch (...) {
         cpu.pc = 0x02401940;
-        nwii::runtime::batch_fault(cpu, 0x02401940);
+        cpu.flush_fault();
+        nwii::runtime::batch_fault(cpu.real, 0x02401940);
         throw;
     }
-    cpu.instruction_count += 3;
+    cpu.account(3);
     cpu.pc = nwii_next;
+    cpu.flush_exit(3);
 }
 
 extern "C" void pc2_pin_101(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_101_p, cpu, memory);
 }
-// case 102: stfiwx
+// case 102: lswi
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -9909,9 +9911,9 @@ extern "C" void pc2_batched_102(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x02401980: 0x7C54AFAE
+    // 0x02401980: 0x7CB43CAA
     cpu.pc = 0x02401980;
-    nwii::runtime::ppc::stfiwx(cpu, memory, 2, 20, 21);
+    nwii::runtime::ppc::lswi(cpu, memory, 5, 20, 7);
     // 0x02401984: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401984);
     // 0x02401988: 0x48000019
@@ -9938,8 +9940,8 @@ extern "C" void pc2_lean_102(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02401980: 0x7C54AFAE
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02401980}; nwii::runtime::ppc::nopc::stfiwx(nwii_v, memory, 2, 20, 21); }
+    // 0x02401980: 0x7CB43CAA
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02401980}; nwii::runtime::ppc::nopc::lswi(nwii_v, memory, 5, 20, 7); }
     // 0x02401984: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401984);
     // 0x02401988: 0x48000019
@@ -9964,39 +9966,37 @@ extern "C" void pc2_lean_102(nwii::runtime::CPUContext& cpu,
 #include "runtime/batch_accounting.h"
 
 extern "C" NWII_PIN_CC void pc2_pin_102_p(NWII_PIN_PARAMS) {
-    nwii::runtime::pin::CPUContextView cpu{nwii_pin_cpu, nwii_pin_budget,
-        nwii_pin_g0, nwii_pin_g1, nwii_pin_g2, nwii_pin_g3, nwii_pin_g4};
-    nwii::runtime::pin::GuestMemoryView memory{nwii_pin_attr, nwii_pin_base};
+    nwii::runtime::CPUContext& cpu = nwii_pin_cpu;
+    nwii::runtime::GuestMemory& memory = nwii::runtime::pin::memory_object();
+    nwii::runtime::pin::spill(cpu, nwii_pin_budget, nwii_pin_g0, nwii_pin_g1,
+                              nwii_pin_g2, nwii_pin_g3, nwii_pin_g4);
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02401980: 0x7C54AFAE
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02401980}; nwii::runtime::pin::ppc::nopc::stfiwx(nwii_v, memory, 2, 20, 21); }
+    // 0x02401980: 0x7CB43CAA
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02401980}; nwii::runtime::ppc::nopc::lswi(nwii_v, memory, 5, 20, 7); }
     // 0x02401984: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401984);
     // 0x02401988: 0x48000019
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02401988}; nwii::runtime::pin::ppc::nopc::b(nwii_v, 0x024019A0, true); nwii_next = nwii_v.pc; }
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02401988}; nwii::runtime::ppc::nopc::b(nwii_v, 0x024019A0, true); nwii_next = nwii_v.pc; }
     } catch (const nwii::runtime::GuestFault& fault) {
-        cpu.flush_fault();
         cpu.pc = fault.pc;
-        nwii::runtime::batch_fault(cpu.real, 0x02401980);
+        nwii::runtime::batch_fault(cpu, 0x02401980);
         throw;
     } catch (...) {
         cpu.pc = 0x02401980;
-        cpu.flush_fault();
-        nwii::runtime::batch_fault(cpu.real, 0x02401980);
+        nwii::runtime::batch_fault(cpu, 0x02401980);
         throw;
     }
-    cpu.account(3);
+    cpu.instruction_count += 3;
     cpu.pc = nwii_next;
-    cpu.flush_exit(3);
 }
 
 extern "C" void pc2_pin_102(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_102_p, cpu, memory);
 }
-// case 103: stfsx
+// case 103: stswi
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -10006,9 +10006,9 @@ extern "C" void pc2_batched_103(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x024019C0: 0x7C54AD2E
+    // 0x024019C0: 0x7CB435AA
     cpu.pc = 0x024019C0;
-    nwii::runtime::ppc::stfsx(cpu, memory, 2, 20, 21);
+    nwii::runtime::ppc::stswi(cpu, memory, 5, 20, 6);
     // 0x024019C4: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x024019C4);
     // 0x024019C8: 0x48000019
@@ -10035,8 +10035,8 @@ extern "C" void pc2_lean_103(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x024019C0: 0x7C54AD2E
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x024019C0}; nwii::runtime::ppc::nopc::stfsx(nwii_v, memory, 2, 20, 21); }
+    // 0x024019C0: 0x7CB435AA
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x024019C0}; nwii::runtime::ppc::nopc::stswi(nwii_v, memory, 5, 20, 6); }
     // 0x024019C4: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x024019C4);
     // 0x024019C8: 0x48000019
@@ -10061,39 +10061,37 @@ extern "C" void pc2_lean_103(nwii::runtime::CPUContext& cpu,
 #include "runtime/batch_accounting.h"
 
 extern "C" NWII_PIN_CC void pc2_pin_103_p(NWII_PIN_PARAMS) {
-    nwii::runtime::pin::CPUContextView cpu{nwii_pin_cpu, nwii_pin_budget,
-        nwii_pin_g0, nwii_pin_g1, nwii_pin_g2, nwii_pin_g3, nwii_pin_g4};
-    nwii::runtime::pin::GuestMemoryView memory{nwii_pin_attr, nwii_pin_base};
+    nwii::runtime::CPUContext& cpu = nwii_pin_cpu;
+    nwii::runtime::GuestMemory& memory = nwii::runtime::pin::memory_object();
+    nwii::runtime::pin::spill(cpu, nwii_pin_budget, nwii_pin_g0, nwii_pin_g1,
+                              nwii_pin_g2, nwii_pin_g3, nwii_pin_g4);
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x024019C0: 0x7C54AD2E
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x024019C0}; nwii::runtime::pin::ppc::nopc::stfsx(nwii_v, memory, 2, 20, 21); }
+    // 0x024019C0: 0x7CB435AA
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x024019C0}; nwii::runtime::ppc::nopc::stswi(nwii_v, memory, 5, 20, 6); }
     // 0x024019C4: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x024019C4);
     // 0x024019C8: 0x48000019
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x024019C8}; nwii::runtime::pin::ppc::nopc::b(nwii_v, 0x024019E0, true); nwii_next = nwii_v.pc; }
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x024019C8}; nwii::runtime::ppc::nopc::b(nwii_v, 0x024019E0, true); nwii_next = nwii_v.pc; }
     } catch (const nwii::runtime::GuestFault& fault) {
-        cpu.flush_fault();
         cpu.pc = fault.pc;
-        nwii::runtime::batch_fault(cpu.real, 0x024019C0);
+        nwii::runtime::batch_fault(cpu, 0x024019C0);
         throw;
     } catch (...) {
         cpu.pc = 0x024019C0;
-        cpu.flush_fault();
-        nwii::runtime::batch_fault(cpu.real, 0x024019C0);
+        nwii::runtime::batch_fault(cpu, 0x024019C0);
         throw;
     }
-    cpu.account(3);
+    cpu.instruction_count += 3;
     cpu.pc = nwii_next;
-    cpu.flush_exit(3);
 }
 
 extern "C" void pc2_pin_103(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_103_p, cpu, memory);
 }
-// case 104: stfsux
+// case 104: stfiwx
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -10103,9 +10101,9 @@ extern "C" void pc2_batched_104(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x02401A00: 0x7C54AD6E
+    // 0x02401A00: 0x7C54AFAE
     cpu.pc = 0x02401A00;
-    nwii::runtime::ppc::stfsux(cpu, memory, 2, 20, 21);
+    nwii::runtime::ppc::stfiwx(cpu, memory, 2, 20, 21);
     // 0x02401A04: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401A04);
     // 0x02401A08: 0x48000019
@@ -10132,8 +10130,8 @@ extern "C" void pc2_lean_104(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02401A00: 0x7C54AD6E
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02401A00}; nwii::runtime::ppc::nopc::stfsux(nwii_v, memory, 2, 20, 21); }
+    // 0x02401A00: 0x7C54AFAE
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02401A00}; nwii::runtime::ppc::nopc::stfiwx(nwii_v, memory, 2, 20, 21); }
     // 0x02401A04: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401A04);
     // 0x02401A08: 0x48000019
@@ -10164,8 +10162,8 @@ extern "C" NWII_PIN_CC void pc2_pin_104_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02401A00: 0x7C54AD6E
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02401A00}; nwii::runtime::pin::ppc::nopc::stfsux(nwii_v, memory, 2, 20, 21); }
+    // 0x02401A00: 0x7C54AFAE
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02401A00}; nwii::runtime::pin::ppc::nopc::stfiwx(nwii_v, memory, 2, 20, 21); }
     // 0x02401A04: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401A04);
     // 0x02401A08: 0x48000019
@@ -10190,7 +10188,7 @@ extern "C" void pc2_pin_104(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_104_p, cpu, memory);
 }
-// case 105: lfsx
+// case 105: stfsx
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -10200,9 +10198,9 @@ extern "C" void pc2_batched_105(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x02401A40: 0x7C34AC2E
+    // 0x02401A40: 0x7C54AD2E
     cpu.pc = 0x02401A40;
-    nwii::runtime::ppc::lfsx(cpu, memory, 1, 20, 21);
+    nwii::runtime::ppc::stfsx(cpu, memory, 2, 20, 21);
     // 0x02401A44: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401A44);
     // 0x02401A48: 0x48000019
@@ -10229,8 +10227,8 @@ extern "C" void pc2_lean_105(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02401A40: 0x7C34AC2E
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02401A40}; nwii::runtime::ppc::nopc::lfsx(nwii_v, memory, 1, 20, 21); }
+    // 0x02401A40: 0x7C54AD2E
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02401A40}; nwii::runtime::ppc::nopc::stfsx(nwii_v, memory, 2, 20, 21); }
     // 0x02401A44: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401A44);
     // 0x02401A48: 0x48000019
@@ -10261,8 +10259,8 @@ extern "C" NWII_PIN_CC void pc2_pin_105_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02401A40: 0x7C34AC2E
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02401A40}; nwii::runtime::pin::ppc::nopc::lfsx(nwii_v, memory, 1, 20, 21); }
+    // 0x02401A40: 0x7C54AD2E
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02401A40}; nwii::runtime::pin::ppc::nopc::stfsx(nwii_v, memory, 2, 20, 21); }
     // 0x02401A44: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401A44);
     // 0x02401A48: 0x48000019
@@ -10287,7 +10285,7 @@ extern "C" void pc2_pin_105(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_105_p, cpu, memory);
 }
-// case 106: lfsux
+// case 106: stfsux
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -10297,9 +10295,9 @@ extern "C" void pc2_batched_106(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x02401A80: 0x7C34AC6E
+    // 0x02401A80: 0x7C54AD6E
     cpu.pc = 0x02401A80;
-    nwii::runtime::ppc::lfsux(cpu, memory, 1, 20, 21);
+    nwii::runtime::ppc::stfsux(cpu, memory, 2, 20, 21);
     // 0x02401A84: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401A84);
     // 0x02401A88: 0x48000019
@@ -10326,8 +10324,8 @@ extern "C" void pc2_lean_106(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02401A80: 0x7C34AC6E
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02401A80}; nwii::runtime::ppc::nopc::lfsux(nwii_v, memory, 1, 20, 21); }
+    // 0x02401A80: 0x7C54AD6E
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02401A80}; nwii::runtime::ppc::nopc::stfsux(nwii_v, memory, 2, 20, 21); }
     // 0x02401A84: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401A84);
     // 0x02401A88: 0x48000019
@@ -10358,8 +10356,8 @@ extern "C" NWII_PIN_CC void pc2_pin_106_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02401A80: 0x7C34AC6E
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02401A80}; nwii::runtime::pin::ppc::nopc::lfsux(nwii_v, memory, 1, 20, 21); }
+    // 0x02401A80: 0x7C54AD6E
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02401A80}; nwii::runtime::pin::ppc::nopc::stfsux(nwii_v, memory, 2, 20, 21); }
     // 0x02401A84: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401A84);
     // 0x02401A88: 0x48000019
@@ -10384,7 +10382,7 @@ extern "C" void pc2_pin_106(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_106_p, cpu, memory);
 }
-// case 107: lfdx
+// case 107: lfsx
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -10394,9 +10392,9 @@ extern "C" void pc2_batched_107(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x02401AC0: 0x7C34ACAE
+    // 0x02401AC0: 0x7C34AC2E
     cpu.pc = 0x02401AC0;
-    nwii::runtime::ppc::lfdx(cpu, memory, 1, 20, 21);
+    nwii::runtime::ppc::lfsx(cpu, memory, 1, 20, 21);
     // 0x02401AC4: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401AC4);
     // 0x02401AC8: 0x48000019
@@ -10423,8 +10421,8 @@ extern "C" void pc2_lean_107(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02401AC0: 0x7C34ACAE
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02401AC0}; nwii::runtime::ppc::nopc::lfdx(nwii_v, memory, 1, 20, 21); }
+    // 0x02401AC0: 0x7C34AC2E
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02401AC0}; nwii::runtime::ppc::nopc::lfsx(nwii_v, memory, 1, 20, 21); }
     // 0x02401AC4: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401AC4);
     // 0x02401AC8: 0x48000019
@@ -10455,8 +10453,8 @@ extern "C" NWII_PIN_CC void pc2_pin_107_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02401AC0: 0x7C34ACAE
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02401AC0}; nwii::runtime::pin::ppc::nopc::lfdx(nwii_v, memory, 1, 20, 21); }
+    // 0x02401AC0: 0x7C34AC2E
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02401AC0}; nwii::runtime::pin::ppc::nopc::lfsx(nwii_v, memory, 1, 20, 21); }
     // 0x02401AC4: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401AC4);
     // 0x02401AC8: 0x48000019
@@ -10481,7 +10479,7 @@ extern "C" void pc2_pin_107(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_107_p, cpu, memory);
 }
-// case 108: lfdux
+// case 108: lfsux
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -10491,9 +10489,9 @@ extern "C" void pc2_batched_108(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x02401B00: 0x7C34ACEE
+    // 0x02401B00: 0x7C34AC6E
     cpu.pc = 0x02401B00;
-    nwii::runtime::ppc::lfdux(cpu, memory, 1, 20, 21);
+    nwii::runtime::ppc::lfsux(cpu, memory, 1, 20, 21);
     // 0x02401B04: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401B04);
     // 0x02401B08: 0x48000019
@@ -10520,8 +10518,8 @@ extern "C" void pc2_lean_108(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02401B00: 0x7C34ACEE
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02401B00}; nwii::runtime::ppc::nopc::lfdux(nwii_v, memory, 1, 20, 21); }
+    // 0x02401B00: 0x7C34AC6E
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02401B00}; nwii::runtime::ppc::nopc::lfsux(nwii_v, memory, 1, 20, 21); }
     // 0x02401B04: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401B04);
     // 0x02401B08: 0x48000019
@@ -10552,8 +10550,8 @@ extern "C" NWII_PIN_CC void pc2_pin_108_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02401B00: 0x7C34ACEE
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02401B00}; nwii::runtime::pin::ppc::nopc::lfdux(nwii_v, memory, 1, 20, 21); }
+    // 0x02401B00: 0x7C34AC6E
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02401B00}; nwii::runtime::pin::ppc::nopc::lfsux(nwii_v, memory, 1, 20, 21); }
     // 0x02401B04: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401B04);
     // 0x02401B08: 0x48000019
@@ -10578,7 +10576,7 @@ extern "C" void pc2_pin_108(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_108_p, cpu, memory);
 }
-// case 109: stfdx
+// case 109: lfdx
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -10588,9 +10586,9 @@ extern "C" void pc2_batched_109(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x02401B40: 0x7C54ADAE
+    // 0x02401B40: 0x7C34ACAE
     cpu.pc = 0x02401B40;
-    nwii::runtime::ppc::stfdx(cpu, memory, 2, 20, 21);
+    nwii::runtime::ppc::lfdx(cpu, memory, 1, 20, 21);
     // 0x02401B44: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401B44);
     // 0x02401B48: 0x48000019
@@ -10617,8 +10615,8 @@ extern "C" void pc2_lean_109(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02401B40: 0x7C54ADAE
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02401B40}; nwii::runtime::ppc::nopc::stfdx(nwii_v, memory, 2, 20, 21); }
+    // 0x02401B40: 0x7C34ACAE
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02401B40}; nwii::runtime::ppc::nopc::lfdx(nwii_v, memory, 1, 20, 21); }
     // 0x02401B44: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401B44);
     // 0x02401B48: 0x48000019
@@ -10649,8 +10647,8 @@ extern "C" NWII_PIN_CC void pc2_pin_109_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02401B40: 0x7C54ADAE
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02401B40}; nwii::runtime::pin::ppc::nopc::stfdx(nwii_v, memory, 2, 20, 21); }
+    // 0x02401B40: 0x7C34ACAE
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02401B40}; nwii::runtime::pin::ppc::nopc::lfdx(nwii_v, memory, 1, 20, 21); }
     // 0x02401B44: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401B44);
     // 0x02401B48: 0x48000019
@@ -10675,7 +10673,7 @@ extern "C" void pc2_pin_109(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_109_p, cpu, memory);
 }
-// case 110: stfdux
+// case 110: lfdux
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -10685,9 +10683,9 @@ extern "C" void pc2_batched_110(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x02401B80: 0x7C54ADEE
+    // 0x02401B80: 0x7C34ACEE
     cpu.pc = 0x02401B80;
-    nwii::runtime::ppc::stfdux(cpu, memory, 2, 20, 21);
+    nwii::runtime::ppc::lfdux(cpu, memory, 1, 20, 21);
     // 0x02401B84: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401B84);
     // 0x02401B88: 0x48000019
@@ -10714,8 +10712,8 @@ extern "C" void pc2_lean_110(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02401B80: 0x7C54ADEE
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02401B80}; nwii::runtime::ppc::nopc::stfdux(nwii_v, memory, 2, 20, 21); }
+    // 0x02401B80: 0x7C34ACEE
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02401B80}; nwii::runtime::ppc::nopc::lfdux(nwii_v, memory, 1, 20, 21); }
     // 0x02401B84: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401B84);
     // 0x02401B88: 0x48000019
@@ -10746,8 +10744,8 @@ extern "C" NWII_PIN_CC void pc2_pin_110_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02401B80: 0x7C54ADEE
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02401B80}; nwii::runtime::pin::ppc::nopc::stfdux(nwii_v, memory, 2, 20, 21); }
+    // 0x02401B80: 0x7C34ACEE
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02401B80}; nwii::runtime::pin::ppc::nopc::lfdux(nwii_v, memory, 1, 20, 21); }
     // 0x02401B84: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401B84);
     // 0x02401B88: 0x48000019
@@ -10772,7 +10770,7 @@ extern "C" void pc2_pin_110(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_110_p, cpu, memory);
 }
-// case 111: fdivs
+// case 111: stfdx
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -10782,9 +10780,9 @@ extern "C" void pc2_batched_111(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x02401BC0: 0xEC221824
+    // 0x02401BC0: 0x7C54ADAE
     cpu.pc = 0x02401BC0;
-    nwii::runtime::ppc::fdivs(cpu, 1, 2, 3);
+    nwii::runtime::ppc::stfdx(cpu, memory, 2, 20, 21);
     // 0x02401BC4: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401BC4);
     // 0x02401BC8: 0x48000019
@@ -10811,8 +10809,8 @@ extern "C" void pc2_lean_111(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02401BC0: 0xEC221824
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02401BC0}; nwii::runtime::ppc::nopc::fdivs(nwii_v, 1, 2, 3); }
+    // 0x02401BC0: 0x7C54ADAE
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02401BC0}; nwii::runtime::ppc::nopc::stfdx(nwii_v, memory, 2, 20, 21); }
     // 0x02401BC4: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401BC4);
     // 0x02401BC8: 0x48000019
@@ -10843,8 +10841,8 @@ extern "C" NWII_PIN_CC void pc2_pin_111_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02401BC0: 0xEC221824
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02401BC0}; nwii::runtime::pin::ppc::nopc::fdivs(nwii_v, 1, 2, 3); }
+    // 0x02401BC0: 0x7C54ADAE
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02401BC0}; nwii::runtime::pin::ppc::nopc::stfdx(nwii_v, memory, 2, 20, 21); }
     // 0x02401BC4: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401BC4);
     // 0x02401BC8: 0x48000019
@@ -10869,7 +10867,7 @@ extern "C" void pc2_pin_111(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_111_p, cpu, memory);
 }
-// case 112: fsubs
+// case 112: stfdux
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -10879,9 +10877,9 @@ extern "C" void pc2_batched_112(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x02401C00: 0xEC221828
+    // 0x02401C00: 0x7C54ADEE
     cpu.pc = 0x02401C00;
-    nwii::runtime::ppc::fsubs(cpu, 1, 2, 3);
+    nwii::runtime::ppc::stfdux(cpu, memory, 2, 20, 21);
     // 0x02401C04: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401C04);
     // 0x02401C08: 0x48000019
@@ -10908,8 +10906,8 @@ extern "C" void pc2_lean_112(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02401C00: 0xEC221828
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02401C00}; nwii::runtime::ppc::nopc::fsubs(nwii_v, 1, 2, 3); }
+    // 0x02401C00: 0x7C54ADEE
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02401C00}; nwii::runtime::ppc::nopc::stfdux(nwii_v, memory, 2, 20, 21); }
     // 0x02401C04: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401C04);
     // 0x02401C08: 0x48000019
@@ -10940,8 +10938,8 @@ extern "C" NWII_PIN_CC void pc2_pin_112_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02401C00: 0xEC221828
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02401C00}; nwii::runtime::pin::ppc::nopc::fsubs(nwii_v, 1, 2, 3); }
+    // 0x02401C00: 0x7C54ADEE
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02401C00}; nwii::runtime::pin::ppc::nopc::stfdux(nwii_v, memory, 2, 20, 21); }
     // 0x02401C04: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401C04);
     // 0x02401C08: 0x48000019
@@ -10966,7 +10964,7 @@ extern "C" void pc2_pin_112(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_112_p, cpu, memory);
 }
-// case 113: fadds
+// case 113: fdivs
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -10976,9 +10974,9 @@ extern "C" void pc2_batched_113(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x02401C40: 0xEC22182A
+    // 0x02401C40: 0xEC221824
     cpu.pc = 0x02401C40;
-    nwii::runtime::ppc::fadds(cpu, 1, 2, 3);
+    nwii::runtime::ppc::fdivs(cpu, 1, 2, 3);
     // 0x02401C44: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401C44);
     // 0x02401C48: 0x48000019
@@ -11005,8 +11003,8 @@ extern "C" void pc2_lean_113(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02401C40: 0xEC22182A
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02401C40}; nwii::runtime::ppc::nopc::fadds(nwii_v, 1, 2, 3); }
+    // 0x02401C40: 0xEC221824
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02401C40}; nwii::runtime::ppc::nopc::fdivs(nwii_v, 1, 2, 3); }
     // 0x02401C44: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401C44);
     // 0x02401C48: 0x48000019
@@ -11037,8 +11035,8 @@ extern "C" NWII_PIN_CC void pc2_pin_113_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02401C40: 0xEC22182A
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02401C40}; nwii::runtime::pin::ppc::nopc::fadds(nwii_v, 1, 2, 3); }
+    // 0x02401C40: 0xEC221824
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02401C40}; nwii::runtime::pin::ppc::nopc::fdivs(nwii_v, 1, 2, 3); }
     // 0x02401C44: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401C44);
     // 0x02401C48: 0x48000019
@@ -11063,7 +11061,7 @@ extern "C" void pc2_pin_113(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_113_p, cpu, memory);
 }
-// case 114: fmuls
+// case 114: fsubs
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -11073,9 +11071,9 @@ extern "C" void pc2_batched_114(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x02401C80: 0xEC220132
+    // 0x02401C80: 0xEC221828
     cpu.pc = 0x02401C80;
-    nwii::runtime::ppc::fmuls(cpu, 1, 2, 4);
+    nwii::runtime::ppc::fsubs(cpu, 1, 2, 3);
     // 0x02401C84: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401C84);
     // 0x02401C88: 0x48000019
@@ -11102,8 +11100,8 @@ extern "C" void pc2_lean_114(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02401C80: 0xEC220132
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02401C80}; nwii::runtime::ppc::nopc::fmuls(nwii_v, 1, 2, 4); }
+    // 0x02401C80: 0xEC221828
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02401C80}; nwii::runtime::ppc::nopc::fsubs(nwii_v, 1, 2, 3); }
     // 0x02401C84: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401C84);
     // 0x02401C88: 0x48000019
@@ -11134,8 +11132,8 @@ extern "C" NWII_PIN_CC void pc2_pin_114_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02401C80: 0xEC220132
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02401C80}; nwii::runtime::pin::ppc::nopc::fmuls(nwii_v, 1, 2, 4); }
+    // 0x02401C80: 0xEC221828
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02401C80}; nwii::runtime::pin::ppc::nopc::fsubs(nwii_v, 1, 2, 3); }
     // 0x02401C84: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401C84);
     // 0x02401C88: 0x48000019
@@ -11160,7 +11158,7 @@ extern "C" void pc2_pin_114(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_114_p, cpu, memory);
 }
-// case 115: fmsubs
+// case 115: fadds
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -11170,9 +11168,9 @@ extern "C" void pc2_batched_115(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x02401CC0: 0xEC221938
+    // 0x02401CC0: 0xEC22182A
     cpu.pc = 0x02401CC0;
-    nwii::runtime::ppc::fmsubs(cpu, 1, 2, 3, 4);
+    nwii::runtime::ppc::fadds(cpu, 1, 2, 3);
     // 0x02401CC4: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401CC4);
     // 0x02401CC8: 0x48000019
@@ -11199,8 +11197,8 @@ extern "C" void pc2_lean_115(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02401CC0: 0xEC221938
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02401CC0}; nwii::runtime::ppc::nopc::fmsubs(nwii_v, 1, 2, 3, 4); }
+    // 0x02401CC0: 0xEC22182A
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02401CC0}; nwii::runtime::ppc::nopc::fadds(nwii_v, 1, 2, 3); }
     // 0x02401CC4: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401CC4);
     // 0x02401CC8: 0x48000019
@@ -11231,8 +11229,8 @@ extern "C" NWII_PIN_CC void pc2_pin_115_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02401CC0: 0xEC221938
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02401CC0}; nwii::runtime::pin::ppc::nopc::fmsubs(nwii_v, 1, 2, 3, 4); }
+    // 0x02401CC0: 0xEC22182A
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02401CC0}; nwii::runtime::pin::ppc::nopc::fadds(nwii_v, 1, 2, 3); }
     // 0x02401CC4: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401CC4);
     // 0x02401CC8: 0x48000019
@@ -11257,7 +11255,7 @@ extern "C" void pc2_pin_115(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_115_p, cpu, memory);
 }
-// case 116: fmadds
+// case 116: fmuls
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -11267,9 +11265,9 @@ extern "C" void pc2_batched_116(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x02401D00: 0xEC22193A
+    // 0x02401D00: 0xEC220132
     cpu.pc = 0x02401D00;
-    nwii::runtime::ppc::fmadds(cpu, 1, 2, 3, 4);
+    nwii::runtime::ppc::fmuls(cpu, 1, 2, 4);
     // 0x02401D04: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401D04);
     // 0x02401D08: 0x48000019
@@ -11296,8 +11294,8 @@ extern "C" void pc2_lean_116(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02401D00: 0xEC22193A
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02401D00}; nwii::runtime::ppc::nopc::fmadds(nwii_v, 1, 2, 3, 4); }
+    // 0x02401D00: 0xEC220132
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02401D00}; nwii::runtime::ppc::nopc::fmuls(nwii_v, 1, 2, 4); }
     // 0x02401D04: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401D04);
     // 0x02401D08: 0x48000019
@@ -11328,8 +11326,8 @@ extern "C" NWII_PIN_CC void pc2_pin_116_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02401D00: 0xEC22193A
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02401D00}; nwii::runtime::pin::ppc::nopc::fmadds(nwii_v, 1, 2, 3, 4); }
+    // 0x02401D00: 0xEC220132
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02401D00}; nwii::runtime::pin::ppc::nopc::fmuls(nwii_v, 1, 2, 4); }
     // 0x02401D04: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401D04);
     // 0x02401D08: 0x48000019
@@ -11354,7 +11352,7 @@ extern "C" void pc2_pin_116(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_116_p, cpu, memory);
 }
-// case 117: fnmsubs
+// case 117: fmsubs
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -11364,9 +11362,9 @@ extern "C" void pc2_batched_117(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x02401D40: 0xEC22193C
+    // 0x02401D40: 0xEC221938
     cpu.pc = 0x02401D40;
-    nwii::runtime::ppc::fnmsubs(cpu, 1, 2, 3, 4);
+    nwii::runtime::ppc::fmsubs(cpu, 1, 2, 3, 4);
     // 0x02401D44: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401D44);
     // 0x02401D48: 0x48000019
@@ -11393,8 +11391,8 @@ extern "C" void pc2_lean_117(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02401D40: 0xEC22193C
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02401D40}; nwii::runtime::ppc::nopc::fnmsubs(nwii_v, 1, 2, 3, 4); }
+    // 0x02401D40: 0xEC221938
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02401D40}; nwii::runtime::ppc::nopc::fmsubs(nwii_v, 1, 2, 3, 4); }
     // 0x02401D44: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401D44);
     // 0x02401D48: 0x48000019
@@ -11425,8 +11423,8 @@ extern "C" NWII_PIN_CC void pc2_pin_117_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02401D40: 0xEC22193C
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02401D40}; nwii::runtime::pin::ppc::nopc::fnmsubs(nwii_v, 1, 2, 3, 4); }
+    // 0x02401D40: 0xEC221938
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02401D40}; nwii::runtime::pin::ppc::nopc::fmsubs(nwii_v, 1, 2, 3, 4); }
     // 0x02401D44: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401D44);
     // 0x02401D48: 0x48000019
@@ -11451,7 +11449,7 @@ extern "C" void pc2_pin_117(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_117_p, cpu, memory);
 }
-// case 118: fres
+// case 118: fmadds
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -11461,9 +11459,9 @@ extern "C" void pc2_batched_118(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x02401D80: 0xEC201830
+    // 0x02401D80: 0xEC22193A
     cpu.pc = 0x02401D80;
-    nwii::runtime::ppc::fres(cpu, 1, 3);
+    nwii::runtime::ppc::fmadds(cpu, 1, 2, 3, 4);
     // 0x02401D84: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401D84);
     // 0x02401D88: 0x48000019
@@ -11490,8 +11488,8 @@ extern "C" void pc2_lean_118(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02401D80: 0xEC201830
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02401D80}; nwii::runtime::ppc::nopc::fres(nwii_v, 1, 3); }
+    // 0x02401D80: 0xEC22193A
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02401D80}; nwii::runtime::ppc::nopc::fmadds(nwii_v, 1, 2, 3, 4); }
     // 0x02401D84: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401D84);
     // 0x02401D88: 0x48000019
@@ -11522,8 +11520,8 @@ extern "C" NWII_PIN_CC void pc2_pin_118_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02401D80: 0xEC201830
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02401D80}; nwii::runtime::pin::ppc::nopc::fres(nwii_v, 1, 3); }
+    // 0x02401D80: 0xEC22193A
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02401D80}; nwii::runtime::pin::ppc::nopc::fmadds(nwii_v, 1, 2, 3, 4); }
     // 0x02401D84: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401D84);
     // 0x02401D88: 0x48000019
@@ -11548,7 +11546,7 @@ extern "C" void pc2_pin_118(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_118_p, cpu, memory);
 }
-// case 119: fdiv
+// case 119: fnmsubs
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -11558,9 +11556,9 @@ extern "C" void pc2_batched_119(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x02401DC0: 0xFC221824
+    // 0x02401DC0: 0xEC22193C
     cpu.pc = 0x02401DC0;
-    nwii::runtime::ppc::fdiv(cpu, 1, 2, 3);
+    nwii::runtime::ppc::fnmsubs(cpu, 1, 2, 3, 4);
     // 0x02401DC4: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401DC4);
     // 0x02401DC8: 0x48000019
@@ -11587,8 +11585,8 @@ extern "C" void pc2_lean_119(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02401DC0: 0xFC221824
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02401DC0}; nwii::runtime::ppc::nopc::fdiv(nwii_v, 1, 2, 3); }
+    // 0x02401DC0: 0xEC22193C
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02401DC0}; nwii::runtime::ppc::nopc::fnmsubs(nwii_v, 1, 2, 3, 4); }
     // 0x02401DC4: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401DC4);
     // 0x02401DC8: 0x48000019
@@ -11619,8 +11617,8 @@ extern "C" NWII_PIN_CC void pc2_pin_119_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02401DC0: 0xFC221824
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02401DC0}; nwii::runtime::pin::ppc::nopc::fdiv(nwii_v, 1, 2, 3); }
+    // 0x02401DC0: 0xEC22193C
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02401DC0}; nwii::runtime::pin::ppc::nopc::fnmsubs(nwii_v, 1, 2, 3, 4); }
     // 0x02401DC4: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401DC4);
     // 0x02401DC8: 0x48000019
@@ -11645,7 +11643,7 @@ extern "C" void pc2_pin_119(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_119_p, cpu, memory);
 }
-// case 120: fsub
+// case 120: fres
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -11655,9 +11653,9 @@ extern "C" void pc2_batched_120(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x02401E00: 0xFC221828
+    // 0x02401E00: 0xEC201830
     cpu.pc = 0x02401E00;
-    nwii::runtime::ppc::fsub(cpu, 1, 2, 3);
+    nwii::runtime::ppc::fres(cpu, 1, 3);
     // 0x02401E04: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401E04);
     // 0x02401E08: 0x48000019
@@ -11684,8 +11682,8 @@ extern "C" void pc2_lean_120(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02401E00: 0xFC221828
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02401E00}; nwii::runtime::ppc::nopc::fsub(nwii_v, 1, 2, 3); }
+    // 0x02401E00: 0xEC201830
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02401E00}; nwii::runtime::ppc::nopc::fres(nwii_v, 1, 3); }
     // 0x02401E04: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401E04);
     // 0x02401E08: 0x48000019
@@ -11716,8 +11714,8 @@ extern "C" NWII_PIN_CC void pc2_pin_120_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02401E00: 0xFC221828
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02401E00}; nwii::runtime::pin::ppc::nopc::fsub(nwii_v, 1, 2, 3); }
+    // 0x02401E00: 0xEC201830
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02401E00}; nwii::runtime::pin::ppc::nopc::fres(nwii_v, 1, 3); }
     // 0x02401E04: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401E04);
     // 0x02401E08: 0x48000019
@@ -11742,7 +11740,7 @@ extern "C" void pc2_pin_120(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_120_p, cpu, memory);
 }
-// case 121: fadd
+// case 121: fdiv
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -11752,9 +11750,9 @@ extern "C" void pc2_batched_121(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x02401E40: 0xFC22182A
+    // 0x02401E40: 0xFC221824
     cpu.pc = 0x02401E40;
-    nwii::runtime::ppc::fadd(cpu, 1, 2, 3);
+    nwii::runtime::ppc::fdiv(cpu, 1, 2, 3);
     // 0x02401E44: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401E44);
     // 0x02401E48: 0x48000019
@@ -11781,8 +11779,8 @@ extern "C" void pc2_lean_121(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02401E40: 0xFC22182A
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02401E40}; nwii::runtime::ppc::nopc::fadd(nwii_v, 1, 2, 3); }
+    // 0x02401E40: 0xFC221824
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02401E40}; nwii::runtime::ppc::nopc::fdiv(nwii_v, 1, 2, 3); }
     // 0x02401E44: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401E44);
     // 0x02401E48: 0x48000019
@@ -11813,8 +11811,8 @@ extern "C" NWII_PIN_CC void pc2_pin_121_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02401E40: 0xFC22182A
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02401E40}; nwii::runtime::pin::ppc::nopc::fadd(nwii_v, 1, 2, 3); }
+    // 0x02401E40: 0xFC221824
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02401E40}; nwii::runtime::pin::ppc::nopc::fdiv(nwii_v, 1, 2, 3); }
     // 0x02401E44: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401E44);
     // 0x02401E48: 0x48000019
@@ -11839,7 +11837,7 @@ extern "C" void pc2_pin_121(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_121_p, cpu, memory);
 }
-// case 122: fmul
+// case 122: fsub
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -11849,9 +11847,9 @@ extern "C" void pc2_batched_122(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x02401E80: 0xFC220132
+    // 0x02401E80: 0xFC221828
     cpu.pc = 0x02401E80;
-    nwii::runtime::ppc::fmul(cpu, 1, 2, 4);
+    nwii::runtime::ppc::fsub(cpu, 1, 2, 3);
     // 0x02401E84: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401E84);
     // 0x02401E88: 0x48000019
@@ -11878,8 +11876,8 @@ extern "C" void pc2_lean_122(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02401E80: 0xFC220132
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02401E80}; nwii::runtime::ppc::nopc::fmul(nwii_v, 1, 2, 4); }
+    // 0x02401E80: 0xFC221828
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02401E80}; nwii::runtime::ppc::nopc::fsub(nwii_v, 1, 2, 3); }
     // 0x02401E84: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401E84);
     // 0x02401E88: 0x48000019
@@ -11910,8 +11908,8 @@ extern "C" NWII_PIN_CC void pc2_pin_122_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02401E80: 0xFC220132
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02401E80}; nwii::runtime::pin::ppc::nopc::fmul(nwii_v, 1, 2, 4); }
+    // 0x02401E80: 0xFC221828
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02401E80}; nwii::runtime::pin::ppc::nopc::fsub(nwii_v, 1, 2, 3); }
     // 0x02401E84: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401E84);
     // 0x02401E88: 0x48000019
@@ -11936,7 +11934,7 @@ extern "C" void pc2_pin_122(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_122_p, cpu, memory);
 }
-// case 123: fmsub
+// case 123: fadd
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -11946,9 +11944,9 @@ extern "C" void pc2_batched_123(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x02401EC0: 0xFC221938
+    // 0x02401EC0: 0xFC22182A
     cpu.pc = 0x02401EC0;
-    nwii::runtime::ppc::fmsub(cpu, 1, 2, 3, 4);
+    nwii::runtime::ppc::fadd(cpu, 1, 2, 3);
     // 0x02401EC4: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401EC4);
     // 0x02401EC8: 0x48000019
@@ -11975,8 +11973,8 @@ extern "C" void pc2_lean_123(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02401EC0: 0xFC221938
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02401EC0}; nwii::runtime::ppc::nopc::fmsub(nwii_v, 1, 2, 3, 4); }
+    // 0x02401EC0: 0xFC22182A
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02401EC0}; nwii::runtime::ppc::nopc::fadd(nwii_v, 1, 2, 3); }
     // 0x02401EC4: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401EC4);
     // 0x02401EC8: 0x48000019
@@ -12007,8 +12005,8 @@ extern "C" NWII_PIN_CC void pc2_pin_123_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02401EC0: 0xFC221938
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02401EC0}; nwii::runtime::pin::ppc::nopc::fmsub(nwii_v, 1, 2, 3, 4); }
+    // 0x02401EC0: 0xFC22182A
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02401EC0}; nwii::runtime::pin::ppc::nopc::fadd(nwii_v, 1, 2, 3); }
     // 0x02401EC4: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401EC4);
     // 0x02401EC8: 0x48000019
@@ -12033,7 +12031,7 @@ extern "C" void pc2_pin_123(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_123_p, cpu, memory);
 }
-// case 124: fmadd
+// case 124: fmul
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -12043,9 +12041,9 @@ extern "C" void pc2_batched_124(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x02401F00: 0xFC22193A
+    // 0x02401F00: 0xFC220132
     cpu.pc = 0x02401F00;
-    nwii::runtime::ppc::fmadd(cpu, 1, 2, 3, 4);
+    nwii::runtime::ppc::fmul(cpu, 1, 2, 4);
     // 0x02401F04: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401F04);
     // 0x02401F08: 0x48000019
@@ -12072,8 +12070,8 @@ extern "C" void pc2_lean_124(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02401F00: 0xFC22193A
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02401F00}; nwii::runtime::ppc::nopc::fmadd(nwii_v, 1, 2, 3, 4); }
+    // 0x02401F00: 0xFC220132
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02401F00}; nwii::runtime::ppc::nopc::fmul(nwii_v, 1, 2, 4); }
     // 0x02401F04: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401F04);
     // 0x02401F08: 0x48000019
@@ -12104,8 +12102,8 @@ extern "C" NWII_PIN_CC void pc2_pin_124_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02401F00: 0xFC22193A
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02401F00}; nwii::runtime::pin::ppc::nopc::fmadd(nwii_v, 1, 2, 3, 4); }
+    // 0x02401F00: 0xFC220132
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02401F00}; nwii::runtime::pin::ppc::nopc::fmul(nwii_v, 1, 2, 4); }
     // 0x02401F04: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401F04);
     // 0x02401F08: 0x48000019
@@ -12130,7 +12128,7 @@ extern "C" void pc2_pin_124(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_124_p, cpu, memory);
 }
-// case 125: fnmsub
+// case 125: fmsub
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -12140,9 +12138,9 @@ extern "C" void pc2_batched_125(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x02401F40: 0xFC22193C
+    // 0x02401F40: 0xFC221938
     cpu.pc = 0x02401F40;
-    nwii::runtime::ppc::fnmsub(cpu, 1, 2, 3, 4);
+    nwii::runtime::ppc::fmsub(cpu, 1, 2, 3, 4);
     // 0x02401F44: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401F44);
     // 0x02401F48: 0x48000019
@@ -12169,8 +12167,8 @@ extern "C" void pc2_lean_125(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02401F40: 0xFC22193C
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02401F40}; nwii::runtime::ppc::nopc::fnmsub(nwii_v, 1, 2, 3, 4); }
+    // 0x02401F40: 0xFC221938
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02401F40}; nwii::runtime::ppc::nopc::fmsub(nwii_v, 1, 2, 3, 4); }
     // 0x02401F44: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401F44);
     // 0x02401F48: 0x48000019
@@ -12201,8 +12199,8 @@ extern "C" NWII_PIN_CC void pc2_pin_125_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02401F40: 0xFC22193C
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02401F40}; nwii::runtime::pin::ppc::nopc::fnmsub(nwii_v, 1, 2, 3, 4); }
+    // 0x02401F40: 0xFC221938
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02401F40}; nwii::runtime::pin::ppc::nopc::fmsub(nwii_v, 1, 2, 3, 4); }
     // 0x02401F44: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401F44);
     // 0x02401F48: 0x48000019
@@ -12227,7 +12225,7 @@ extern "C" void pc2_pin_125(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_125_p, cpu, memory);
 }
-// case 126: fsel
+// case 126: fmadd
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -12237,9 +12235,9 @@ extern "C" void pc2_batched_126(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x02401F80: 0xFC22192E
+    // 0x02401F80: 0xFC22193A
     cpu.pc = 0x02401F80;
-    nwii::runtime::ppc::fsel(cpu, 1, 2, 4, 3);
+    nwii::runtime::ppc::fmadd(cpu, 1, 2, 3, 4);
     // 0x02401F84: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401F84);
     // 0x02401F88: 0x48000019
@@ -12266,8 +12264,8 @@ extern "C" void pc2_lean_126(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02401F80: 0xFC22192E
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02401F80}; nwii::runtime::ppc::nopc::fsel(nwii_v, 1, 2, 4, 3); }
+    // 0x02401F80: 0xFC22193A
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02401F80}; nwii::runtime::ppc::nopc::fmadd(nwii_v, 1, 2, 3, 4); }
     // 0x02401F84: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401F84);
     // 0x02401F88: 0x48000019
@@ -12298,8 +12296,8 @@ extern "C" NWII_PIN_CC void pc2_pin_126_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02401F80: 0xFC22192E
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02401F80}; nwii::runtime::pin::ppc::nopc::fsel(nwii_v, 1, 2, 4, 3); }
+    // 0x02401F80: 0xFC22193A
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02401F80}; nwii::runtime::pin::ppc::nopc::fmadd(nwii_v, 1, 2, 3, 4); }
     // 0x02401F84: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401F84);
     // 0x02401F88: 0x48000019
@@ -12324,7 +12322,7 @@ extern "C" void pc2_pin_126(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_126_p, cpu, memory);
 }
-// case 127: fcmpu
+// case 127: fnmsub
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -12334,9 +12332,9 @@ extern "C" void pc2_batched_127(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x02401FC0: 0xFE821800
+    // 0x02401FC0: 0xFC22193C
     cpu.pc = 0x02401FC0;
-    nwii::runtime::ppc::fcmpu(cpu, 5, 2, 3);
+    nwii::runtime::ppc::fnmsub(cpu, 1, 2, 3, 4);
     // 0x02401FC4: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401FC4);
     // 0x02401FC8: 0x48000019
@@ -12363,8 +12361,8 @@ extern "C" void pc2_lean_127(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02401FC0: 0xFE821800
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02401FC0}; nwii::runtime::ppc::nopc::fcmpu(nwii_v, 5, 2, 3); }
+    // 0x02401FC0: 0xFC22193C
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02401FC0}; nwii::runtime::ppc::nopc::fnmsub(nwii_v, 1, 2, 3, 4); }
     // 0x02401FC4: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401FC4);
     // 0x02401FC8: 0x48000019
@@ -12395,8 +12393,8 @@ extern "C" NWII_PIN_CC void pc2_pin_127_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02401FC0: 0xFE821800
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02401FC0}; nwii::runtime::pin::ppc::nopc::fcmpu(nwii_v, 5, 2, 3); }
+    // 0x02401FC0: 0xFC22193C
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02401FC0}; nwii::runtime::pin::ppc::nopc::fnmsub(nwii_v, 1, 2, 3, 4); }
     // 0x02401FC4: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02401FC4);
     // 0x02401FC8: 0x48000019
@@ -12421,7 +12419,7 @@ extern "C" void pc2_pin_127(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_127_p, cpu, memory);
 }
-// case 128: frsp
+// case 128: fsel
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -12431,9 +12429,9 @@ extern "C" void pc2_batched_128(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x02402000: 0xFC201818
+    // 0x02402000: 0xFC22192E
     cpu.pc = 0x02402000;
-    nwii::runtime::ppc::frsp(cpu, 1, 3);
+    nwii::runtime::ppc::fsel(cpu, 1, 2, 4, 3);
     // 0x02402004: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402004);
     // 0x02402008: 0x48000019
@@ -12460,8 +12458,8 @@ extern "C" void pc2_lean_128(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402000: 0xFC201818
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402000}; nwii::runtime::ppc::nopc::frsp(nwii_v, 1, 3); }
+    // 0x02402000: 0xFC22192E
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402000}; nwii::runtime::ppc::nopc::fsel(nwii_v, 1, 2, 4, 3); }
     // 0x02402004: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402004);
     // 0x02402008: 0x48000019
@@ -12492,8 +12490,8 @@ extern "C" NWII_PIN_CC void pc2_pin_128_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402000: 0xFC201818
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402000}; nwii::runtime::pin::ppc::nopc::frsp(nwii_v, 1, 3); }
+    // 0x02402000: 0xFC22192E
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402000}; nwii::runtime::pin::ppc::nopc::fsel(nwii_v, 1, 2, 4, 3); }
     // 0x02402004: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402004);
     // 0x02402008: 0x48000019
@@ -12518,7 +12516,7 @@ extern "C" void pc2_pin_128(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_128_p, cpu, memory);
 }
-// case 129: fctiw
+// case 129: fcmpu
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -12528,9 +12526,9 @@ extern "C" void pc2_batched_129(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x02402040: 0xFC20181C
+    // 0x02402040: 0xFE821800
     cpu.pc = 0x02402040;
-    nwii::runtime::ppc::fctiw(cpu, 1, 3);
+    nwii::runtime::ppc::fcmpu(cpu, 5, 2, 3);
     // 0x02402044: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402044);
     // 0x02402048: 0x48000019
@@ -12557,8 +12555,8 @@ extern "C" void pc2_lean_129(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402040: 0xFC20181C
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402040}; nwii::runtime::ppc::nopc::fctiw(nwii_v, 1, 3); }
+    // 0x02402040: 0xFE821800
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402040}; nwii::runtime::ppc::nopc::fcmpu(nwii_v, 5, 2, 3); }
     // 0x02402044: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402044);
     // 0x02402048: 0x48000019
@@ -12589,8 +12587,8 @@ extern "C" NWII_PIN_CC void pc2_pin_129_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402040: 0xFC20181C
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402040}; nwii::runtime::pin::ppc::nopc::fctiw(nwii_v, 1, 3); }
+    // 0x02402040: 0xFE821800
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402040}; nwii::runtime::pin::ppc::nopc::fcmpu(nwii_v, 5, 2, 3); }
     // 0x02402044: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402044);
     // 0x02402048: 0x48000019
@@ -12615,7 +12613,7 @@ extern "C" void pc2_pin_129(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_129_p, cpu, memory);
 }
-// case 130: fctiwz
+// case 130: frsp
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -12625,9 +12623,9 @@ extern "C" void pc2_batched_130(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x02402080: 0xFC20181E
+    // 0x02402080: 0xFC201818
     cpu.pc = 0x02402080;
-    nwii::runtime::ppc::fctiwz(cpu, 1, 3);
+    nwii::runtime::ppc::frsp(cpu, 1, 3);
     // 0x02402084: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402084);
     // 0x02402088: 0x48000019
@@ -12654,8 +12652,8 @@ extern "C" void pc2_lean_130(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402080: 0xFC20181E
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402080}; nwii::runtime::ppc::nopc::fctiwz(nwii_v, 1, 3); }
+    // 0x02402080: 0xFC201818
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402080}; nwii::runtime::ppc::nopc::frsp(nwii_v, 1, 3); }
     // 0x02402084: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402084);
     // 0x02402088: 0x48000019
@@ -12686,8 +12684,8 @@ extern "C" NWII_PIN_CC void pc2_pin_130_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402080: 0xFC20181E
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402080}; nwii::runtime::pin::ppc::nopc::fctiwz(nwii_v, 1, 3); }
+    // 0x02402080: 0xFC201818
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402080}; nwii::runtime::pin::ppc::nopc::frsp(nwii_v, 1, 3); }
     // 0x02402084: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402084);
     // 0x02402088: 0x48000019
@@ -12712,7 +12710,7 @@ extern "C" void pc2_pin_130(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_130_p, cpu, memory);
 }
-// case 131: frsqrte
+// case 131: fctiw
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -12722,9 +12720,9 @@ extern "C" void pc2_batched_131(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x024020C0: 0xFC201834
+    // 0x024020C0: 0xFC20181C
     cpu.pc = 0x024020C0;
-    nwii::runtime::ppc::frsqrte(cpu, 1, 3);
+    nwii::runtime::ppc::fctiw(cpu, 1, 3);
     // 0x024020C4: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x024020C4);
     // 0x024020C8: 0x48000019
@@ -12751,8 +12749,8 @@ extern "C" void pc2_lean_131(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x024020C0: 0xFC201834
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x024020C0}; nwii::runtime::ppc::nopc::frsqrte(nwii_v, 1, 3); }
+    // 0x024020C0: 0xFC20181C
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x024020C0}; nwii::runtime::ppc::nopc::fctiw(nwii_v, 1, 3); }
     // 0x024020C4: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x024020C4);
     // 0x024020C8: 0x48000019
@@ -12783,8 +12781,8 @@ extern "C" NWII_PIN_CC void pc2_pin_131_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x024020C0: 0xFC201834
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x024020C0}; nwii::runtime::pin::ppc::nopc::frsqrte(nwii_v, 1, 3); }
+    // 0x024020C0: 0xFC20181C
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x024020C0}; nwii::runtime::pin::ppc::nopc::fctiw(nwii_v, 1, 3); }
     // 0x024020C4: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x024020C4);
     // 0x024020C8: 0x48000019
@@ -12809,7 +12807,7 @@ extern "C" void pc2_pin_131(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_131_p, cpu, memory);
 }
-// case 132: fneg
+// case 132: fctiwz
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -12819,9 +12817,9 @@ extern "C" void pc2_batched_132(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x02402100: 0xFC201850
+    // 0x02402100: 0xFC20181E
     cpu.pc = 0x02402100;
-    nwii::runtime::ppc::fneg(cpu, 1, 3);
+    nwii::runtime::ppc::fctiwz(cpu, 1, 3);
     // 0x02402104: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402104);
     // 0x02402108: 0x48000019
@@ -12848,8 +12846,8 @@ extern "C" void pc2_lean_132(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402100: 0xFC201850
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402100}; nwii::runtime::ppc::nopc::fneg(nwii_v, 1, 3); }
+    // 0x02402100: 0xFC20181E
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402100}; nwii::runtime::ppc::nopc::fctiwz(nwii_v, 1, 3); }
     // 0x02402104: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402104);
     // 0x02402108: 0x48000019
@@ -12880,8 +12878,8 @@ extern "C" NWII_PIN_CC void pc2_pin_132_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402100: 0xFC201850
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402100}; nwii::runtime::pin::ppc::nopc::fneg(nwii_v, 1, 3); }
+    // 0x02402100: 0xFC20181E
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402100}; nwii::runtime::pin::ppc::nopc::fctiwz(nwii_v, 1, 3); }
     // 0x02402104: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402104);
     // 0x02402108: 0x48000019
@@ -12906,7 +12904,7 @@ extern "C" void pc2_pin_132(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_132_p, cpu, memory);
 }
-// case 133: fmr
+// case 133: frsqrte
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -12916,9 +12914,9 @@ extern "C" void pc2_batched_133(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x02402140: 0xFC201890
+    // 0x02402140: 0xFC201834
     cpu.pc = 0x02402140;
-    nwii::runtime::ppc::fmr(cpu, 1, 3);
+    nwii::runtime::ppc::frsqrte(cpu, 1, 3);
     // 0x02402144: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402144);
     // 0x02402148: 0x48000019
@@ -12945,8 +12943,8 @@ extern "C" void pc2_lean_133(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402140: 0xFC201890
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402140}; nwii::runtime::ppc::nopc::fmr(nwii_v, 1, 3); }
+    // 0x02402140: 0xFC201834
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402140}; nwii::runtime::ppc::nopc::frsqrte(nwii_v, 1, 3); }
     // 0x02402144: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402144);
     // 0x02402148: 0x48000019
@@ -12977,8 +12975,8 @@ extern "C" NWII_PIN_CC void pc2_pin_133_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402140: 0xFC201890
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402140}; nwii::runtime::pin::ppc::nopc::fmr(nwii_v, 1, 3); }
+    // 0x02402140: 0xFC201834
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402140}; nwii::runtime::pin::ppc::nopc::frsqrte(nwii_v, 1, 3); }
     // 0x02402144: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402144);
     // 0x02402148: 0x48000019
@@ -13003,7 +13001,7 @@ extern "C" void pc2_pin_133(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_133_p, cpu, memory);
 }
-// case 134: fnabs
+// case 134: fneg
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -13013,9 +13011,9 @@ extern "C" void pc2_batched_134(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x02402180: 0xFC201910
+    // 0x02402180: 0xFC201850
     cpu.pc = 0x02402180;
-    nwii::runtime::ppc::fnabs(cpu, 1, 3);
+    nwii::runtime::ppc::fneg(cpu, 1, 3);
     // 0x02402184: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402184);
     // 0x02402188: 0x48000019
@@ -13042,8 +13040,8 @@ extern "C" void pc2_lean_134(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402180: 0xFC201910
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402180}; nwii::runtime::ppc::nopc::fnabs(nwii_v, 1, 3); }
+    // 0x02402180: 0xFC201850
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402180}; nwii::runtime::ppc::nopc::fneg(nwii_v, 1, 3); }
     // 0x02402184: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402184);
     // 0x02402188: 0x48000019
@@ -13074,8 +13072,8 @@ extern "C" NWII_PIN_CC void pc2_pin_134_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402180: 0xFC201910
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402180}; nwii::runtime::pin::ppc::nopc::fnabs(nwii_v, 1, 3); }
+    // 0x02402180: 0xFC201850
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402180}; nwii::runtime::pin::ppc::nopc::fneg(nwii_v, 1, 3); }
     // 0x02402184: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402184);
     // 0x02402188: 0x48000019
@@ -13100,7 +13098,7 @@ extern "C" void pc2_pin_134(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_134_p, cpu, memory);
 }
-// case 135: fabs
+// case 135: fmr
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -13110,9 +13108,9 @@ extern "C" void pc2_batched_135(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x024021C0: 0xFC201A10
+    // 0x024021C0: 0xFC201890
     cpu.pc = 0x024021C0;
-    nwii::runtime::ppc::fabs(cpu, 1, 3);
+    nwii::runtime::ppc::fmr(cpu, 1, 3);
     // 0x024021C4: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x024021C4);
     // 0x024021C8: 0x48000019
@@ -13139,8 +13137,8 @@ extern "C" void pc2_lean_135(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x024021C0: 0xFC201A10
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x024021C0}; nwii::runtime::ppc::nopc::fabs(nwii_v, 1, 3); }
+    // 0x024021C0: 0xFC201890
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x024021C0}; nwii::runtime::ppc::nopc::fmr(nwii_v, 1, 3); }
     // 0x024021C4: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x024021C4);
     // 0x024021C8: 0x48000019
@@ -13171,8 +13169,8 @@ extern "C" NWII_PIN_CC void pc2_pin_135_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x024021C0: 0xFC201A10
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x024021C0}; nwii::runtime::pin::ppc::nopc::fabs(nwii_v, 1, 3); }
+    // 0x024021C0: 0xFC201890
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x024021C0}; nwii::runtime::pin::ppc::nopc::fmr(nwii_v, 1, 3); }
     // 0x024021C4: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x024021C4);
     // 0x024021C8: 0x48000019
@@ -13197,7 +13195,7 @@ extern "C" void pc2_pin_135(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_135_p, cpu, memory);
 }
-// case 136: ps_merge00
+// case 136: fnabs
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -13207,9 +13205,9 @@ extern "C" void pc2_batched_136(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x02402200: 0x10221C20
+    // 0x02402200: 0xFC201910
     cpu.pc = 0x02402200;
-    nwii::runtime::ppc::ps_merge00(cpu, 1, 2, 3);
+    nwii::runtime::ppc::fnabs(cpu, 1, 3);
     // 0x02402204: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402204);
     // 0x02402208: 0x48000019
@@ -13236,8 +13234,8 @@ extern "C" void pc2_lean_136(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402200: 0x10221C20
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402200}; nwii::runtime::ppc::nopc::ps_merge00(nwii_v, 1, 2, 3); }
+    // 0x02402200: 0xFC201910
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402200}; nwii::runtime::ppc::nopc::fnabs(nwii_v, 1, 3); }
     // 0x02402204: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402204);
     // 0x02402208: 0x48000019
@@ -13268,8 +13266,8 @@ extern "C" NWII_PIN_CC void pc2_pin_136_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402200: 0x10221C20
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402200}; nwii::runtime::pin::ppc::nopc::ps_merge00(nwii_v, 1, 2, 3); }
+    // 0x02402200: 0xFC201910
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402200}; nwii::runtime::pin::ppc::nopc::fnabs(nwii_v, 1, 3); }
     // 0x02402204: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402204);
     // 0x02402208: 0x48000019
@@ -13294,7 +13292,7 @@ extern "C" void pc2_pin_136(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_136_p, cpu, memory);
 }
-// case 137: ps_merge01
+// case 137: fabs
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -13304,9 +13302,9 @@ extern "C" void pc2_batched_137(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x02402240: 0x10221C60
+    // 0x02402240: 0xFC201A10
     cpu.pc = 0x02402240;
-    nwii::runtime::ppc::ps_merge01(cpu, 1, 2, 3);
+    nwii::runtime::ppc::fabs(cpu, 1, 3);
     // 0x02402244: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402244);
     // 0x02402248: 0x48000019
@@ -13333,8 +13331,8 @@ extern "C" void pc2_lean_137(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402240: 0x10221C60
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402240}; nwii::runtime::ppc::nopc::ps_merge01(nwii_v, 1, 2, 3); }
+    // 0x02402240: 0xFC201A10
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402240}; nwii::runtime::ppc::nopc::fabs(nwii_v, 1, 3); }
     // 0x02402244: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402244);
     // 0x02402248: 0x48000019
@@ -13365,8 +13363,8 @@ extern "C" NWII_PIN_CC void pc2_pin_137_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402240: 0x10221C60
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402240}; nwii::runtime::pin::ppc::nopc::ps_merge01(nwii_v, 1, 2, 3); }
+    // 0x02402240: 0xFC201A10
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402240}; nwii::runtime::pin::ppc::nopc::fabs(nwii_v, 1, 3); }
     // 0x02402244: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402244);
     // 0x02402248: 0x48000019
@@ -13391,7 +13389,7 @@ extern "C" void pc2_pin_137(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_137_p, cpu, memory);
 }
-// case 138: ps_merge10
+// case 138: ps_merge00
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -13401,9 +13399,9 @@ extern "C" void pc2_batched_138(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x02402280: 0x10221CA0
+    // 0x02402280: 0x10221C20
     cpu.pc = 0x02402280;
-    nwii::runtime::ppc::ps_merge10(cpu, 1, 2, 3);
+    nwii::runtime::ppc::ps_merge00(cpu, 1, 2, 3);
     // 0x02402284: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402284);
     // 0x02402288: 0x48000019
@@ -13430,8 +13428,8 @@ extern "C" void pc2_lean_138(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402280: 0x10221CA0
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402280}; nwii::runtime::ppc::nopc::ps_merge10(nwii_v, 1, 2, 3); }
+    // 0x02402280: 0x10221C20
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402280}; nwii::runtime::ppc::nopc::ps_merge00(nwii_v, 1, 2, 3); }
     // 0x02402284: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402284);
     // 0x02402288: 0x48000019
@@ -13462,8 +13460,8 @@ extern "C" NWII_PIN_CC void pc2_pin_138_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402280: 0x10221CA0
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402280}; nwii::runtime::pin::ppc::nopc::ps_merge10(nwii_v, 1, 2, 3); }
+    // 0x02402280: 0x10221C20
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402280}; nwii::runtime::pin::ppc::nopc::ps_merge00(nwii_v, 1, 2, 3); }
     // 0x02402284: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402284);
     // 0x02402288: 0x48000019
@@ -13488,7 +13486,7 @@ extern "C" void pc2_pin_138(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_138_p, cpu, memory);
 }
-// case 139: ps_merge11
+// case 139: ps_merge01
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -13498,9 +13496,9 @@ extern "C" void pc2_batched_139(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x024022C0: 0x10221CE0
+    // 0x024022C0: 0x10221C60
     cpu.pc = 0x024022C0;
-    nwii::runtime::ppc::ps_merge11(cpu, 1, 2, 3);
+    nwii::runtime::ppc::ps_merge01(cpu, 1, 2, 3);
     // 0x024022C4: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x024022C4);
     // 0x024022C8: 0x48000019
@@ -13527,8 +13525,8 @@ extern "C" void pc2_lean_139(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x024022C0: 0x10221CE0
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x024022C0}; nwii::runtime::ppc::nopc::ps_merge11(nwii_v, 1, 2, 3); }
+    // 0x024022C0: 0x10221C60
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x024022C0}; nwii::runtime::ppc::nopc::ps_merge01(nwii_v, 1, 2, 3); }
     // 0x024022C4: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x024022C4);
     // 0x024022C8: 0x48000019
@@ -13559,8 +13557,8 @@ extern "C" NWII_PIN_CC void pc2_pin_139_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x024022C0: 0x10221CE0
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x024022C0}; nwii::runtime::pin::ppc::nopc::ps_merge11(nwii_v, 1, 2, 3); }
+    // 0x024022C0: 0x10221C60
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x024022C0}; nwii::runtime::pin::ppc::nopc::ps_merge01(nwii_v, 1, 2, 3); }
     // 0x024022C4: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x024022C4);
     // 0x024022C8: 0x48000019
@@ -13585,7 +13583,7 @@ extern "C" void pc2_pin_139(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_139_p, cpu, memory);
 }
-// case 140: ps_mr
+// case 140: ps_merge10
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -13595,9 +13593,9 @@ extern "C" void pc2_batched_140(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x02402300: 0x10201890
+    // 0x02402300: 0x10221CA0
     cpu.pc = 0x02402300;
-    nwii::runtime::ppc::ps_mr(cpu, 1, 3);
+    nwii::runtime::ppc::ps_merge10(cpu, 1, 2, 3);
     // 0x02402304: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402304);
     // 0x02402308: 0x48000019
@@ -13624,8 +13622,8 @@ extern "C" void pc2_lean_140(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402300: 0x10201890
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402300}; nwii::runtime::ppc::nopc::ps_mr(nwii_v, 1, 3); }
+    // 0x02402300: 0x10221CA0
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402300}; nwii::runtime::ppc::nopc::ps_merge10(nwii_v, 1, 2, 3); }
     // 0x02402304: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402304);
     // 0x02402308: 0x48000019
@@ -13656,8 +13654,8 @@ extern "C" NWII_PIN_CC void pc2_pin_140_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402300: 0x10201890
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402300}; nwii::runtime::pin::ppc::nopc::ps_mr(nwii_v, 1, 3); }
+    // 0x02402300: 0x10221CA0
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402300}; nwii::runtime::pin::ppc::nopc::ps_merge10(nwii_v, 1, 2, 3); }
     // 0x02402304: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402304);
     // 0x02402308: 0x48000019
@@ -13682,7 +13680,7 @@ extern "C" void pc2_pin_140(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_140_p, cpu, memory);
 }
-// case 141: ps_nabs
+// case 141: ps_merge11
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -13692,9 +13690,9 @@ extern "C" void pc2_batched_141(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x02402340: 0x10201910
+    // 0x02402340: 0x10221CE0
     cpu.pc = 0x02402340;
-    nwii::runtime::ppc::ps_nabs(cpu, 1, 3);
+    nwii::runtime::ppc::ps_merge11(cpu, 1, 2, 3);
     // 0x02402344: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402344);
     // 0x02402348: 0x48000019
@@ -13721,8 +13719,8 @@ extern "C" void pc2_lean_141(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402340: 0x10201910
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402340}; nwii::runtime::ppc::nopc::ps_nabs(nwii_v, 1, 3); }
+    // 0x02402340: 0x10221CE0
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402340}; nwii::runtime::ppc::nopc::ps_merge11(nwii_v, 1, 2, 3); }
     // 0x02402344: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402344);
     // 0x02402348: 0x48000019
@@ -13753,8 +13751,8 @@ extern "C" NWII_PIN_CC void pc2_pin_141_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402340: 0x10201910
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402340}; nwii::runtime::pin::ppc::nopc::ps_nabs(nwii_v, 1, 3); }
+    // 0x02402340: 0x10221CE0
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402340}; nwii::runtime::pin::ppc::nopc::ps_merge11(nwii_v, 1, 2, 3); }
     // 0x02402344: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402344);
     // 0x02402348: 0x48000019
@@ -13779,7 +13777,7 @@ extern "C" void pc2_pin_141(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_141_p, cpu, memory);
 }
-// case 142: ps_abs
+// case 142: ps_mr
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -13789,9 +13787,9 @@ extern "C" void pc2_batched_142(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x02402380: 0x10201A10
+    // 0x02402380: 0x10201890
     cpu.pc = 0x02402380;
-    nwii::runtime::ppc::ps_abs(cpu, 1, 3);
+    nwii::runtime::ppc::ps_mr(cpu, 1, 3);
     // 0x02402384: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402384);
     // 0x02402388: 0x48000019
@@ -13818,8 +13816,8 @@ extern "C" void pc2_lean_142(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402380: 0x10201A10
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402380}; nwii::runtime::ppc::nopc::ps_abs(nwii_v, 1, 3); }
+    // 0x02402380: 0x10201890
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402380}; nwii::runtime::ppc::nopc::ps_mr(nwii_v, 1, 3); }
     // 0x02402384: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402384);
     // 0x02402388: 0x48000019
@@ -13850,8 +13848,8 @@ extern "C" NWII_PIN_CC void pc2_pin_142_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402380: 0x10201A10
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402380}; nwii::runtime::pin::ppc::nopc::ps_abs(nwii_v, 1, 3); }
+    // 0x02402380: 0x10201890
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402380}; nwii::runtime::pin::ppc::nopc::ps_mr(nwii_v, 1, 3); }
     // 0x02402384: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402384);
     // 0x02402388: 0x48000019
@@ -13876,7 +13874,7 @@ extern "C" void pc2_pin_142(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_142_p, cpu, memory);
 }
-// case 143: ps_neg
+// case 143: ps_nabs
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -13886,9 +13884,9 @@ extern "C" void pc2_batched_143(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x024023C0: 0x10201850
+    // 0x024023C0: 0x10201910
     cpu.pc = 0x024023C0;
-    nwii::runtime::ppc::ps_neg(cpu, 1, 3);
+    nwii::runtime::ppc::ps_nabs(cpu, 1, 3);
     // 0x024023C4: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x024023C4);
     // 0x024023C8: 0x48000019
@@ -13915,8 +13913,8 @@ extern "C" void pc2_lean_143(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x024023C0: 0x10201850
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x024023C0}; nwii::runtime::ppc::nopc::ps_neg(nwii_v, 1, 3); }
+    // 0x024023C0: 0x10201910
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x024023C0}; nwii::runtime::ppc::nopc::ps_nabs(nwii_v, 1, 3); }
     // 0x024023C4: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x024023C4);
     // 0x024023C8: 0x48000019
@@ -13947,8 +13945,8 @@ extern "C" NWII_PIN_CC void pc2_pin_143_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x024023C0: 0x10201850
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x024023C0}; nwii::runtime::pin::ppc::nopc::ps_neg(nwii_v, 1, 3); }
+    // 0x024023C0: 0x10201910
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x024023C0}; nwii::runtime::pin::ppc::nopc::ps_nabs(nwii_v, 1, 3); }
     // 0x024023C4: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x024023C4);
     // 0x024023C8: 0x48000019
@@ -13973,7 +13971,7 @@ extern "C" void pc2_pin_143(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_143_p, cpu, memory);
 }
-// case 144: ps_res
+// case 144: ps_abs
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -13983,9 +13981,9 @@ extern "C" void pc2_batched_144(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x02402400: 0x10201830
+    // 0x02402400: 0x10201A10
     cpu.pc = 0x02402400;
-    nwii::runtime::ppc::ps_res(cpu, 1, 3);
+    nwii::runtime::ppc::ps_abs(cpu, 1, 3);
     // 0x02402404: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402404);
     // 0x02402408: 0x48000019
@@ -14012,8 +14010,8 @@ extern "C" void pc2_lean_144(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402400: 0x10201830
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402400}; nwii::runtime::ppc::nopc::ps_res(nwii_v, 1, 3); }
+    // 0x02402400: 0x10201A10
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402400}; nwii::runtime::ppc::nopc::ps_abs(nwii_v, 1, 3); }
     // 0x02402404: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402404);
     // 0x02402408: 0x48000019
@@ -14044,8 +14042,8 @@ extern "C" NWII_PIN_CC void pc2_pin_144_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402400: 0x10201830
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402400}; nwii::runtime::pin::ppc::nopc::ps_res(nwii_v, 1, 3); }
+    // 0x02402400: 0x10201A10
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402400}; nwii::runtime::pin::ppc::nopc::ps_abs(nwii_v, 1, 3); }
     // 0x02402404: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402404);
     // 0x02402408: 0x48000019
@@ -14070,7 +14068,7 @@ extern "C" void pc2_pin_144(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_144_p, cpu, memory);
 }
-// case 145: ps_rsqrte
+// case 145: ps_neg
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -14080,9 +14078,9 @@ extern "C" void pc2_batched_145(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x02402440: 0x10201834
+    // 0x02402440: 0x10201850
     cpu.pc = 0x02402440;
-    nwii::runtime::ppc::ps_rsqrte(cpu, 1, 3);
+    nwii::runtime::ppc::ps_neg(cpu, 1, 3);
     // 0x02402444: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402444);
     // 0x02402448: 0x48000019
@@ -14109,8 +14107,8 @@ extern "C" void pc2_lean_145(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402440: 0x10201834
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402440}; nwii::runtime::ppc::nopc::ps_rsqrte(nwii_v, 1, 3); }
+    // 0x02402440: 0x10201850
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402440}; nwii::runtime::ppc::nopc::ps_neg(nwii_v, 1, 3); }
     // 0x02402444: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402444);
     // 0x02402448: 0x48000019
@@ -14141,8 +14139,8 @@ extern "C" NWII_PIN_CC void pc2_pin_145_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402440: 0x10201834
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402440}; nwii::runtime::pin::ppc::nopc::ps_rsqrte(nwii_v, 1, 3); }
+    // 0x02402440: 0x10201850
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402440}; nwii::runtime::pin::ppc::nopc::ps_neg(nwii_v, 1, 3); }
     // 0x02402444: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402444);
     // 0x02402448: 0x48000019
@@ -14167,7 +14165,7 @@ extern "C" void pc2_pin_145(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_145_p, cpu, memory);
 }
-// case 146: ps_cmpo0
+// case 146: ps_res
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -14177,9 +14175,9 @@ extern "C" void pc2_batched_146(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x02402480: 0x11021840
+    // 0x02402480: 0x10201830
     cpu.pc = 0x02402480;
-    nwii::runtime::ppc::ps_cmpo0(cpu, 2, 2, 3);
+    nwii::runtime::ppc::ps_res(cpu, 1, 3);
     // 0x02402484: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402484);
     // 0x02402488: 0x48000019
@@ -14206,8 +14204,8 @@ extern "C" void pc2_lean_146(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402480: 0x11021840
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402480}; nwii::runtime::ppc::nopc::ps_cmpo0(nwii_v, 2, 2, 3); }
+    // 0x02402480: 0x10201830
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402480}; nwii::runtime::ppc::nopc::ps_res(nwii_v, 1, 3); }
     // 0x02402484: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402484);
     // 0x02402488: 0x48000019
@@ -14238,8 +14236,8 @@ extern "C" NWII_PIN_CC void pc2_pin_146_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402480: 0x11021840
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402480}; nwii::runtime::pin::ppc::nopc::ps_cmpo0(nwii_v, 2, 2, 3); }
+    // 0x02402480: 0x10201830
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402480}; nwii::runtime::pin::ppc::nopc::ps_res(nwii_v, 1, 3); }
     // 0x02402484: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402484);
     // 0x02402488: 0x48000019
@@ -14264,7 +14262,7 @@ extern "C" void pc2_pin_146(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_146_p, cpu, memory);
 }
-// case 147: ps_div
+// case 147: ps_rsqrte
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -14274,9 +14272,9 @@ extern "C" void pc2_batched_147(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x024024C0: 0x10221824
+    // 0x024024C0: 0x10201834
     cpu.pc = 0x024024C0;
-    nwii::runtime::ppc::ps_div(cpu, 1, 2, 3);
+    nwii::runtime::ppc::ps_rsqrte(cpu, 1, 3);
     // 0x024024C4: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x024024C4);
     // 0x024024C8: 0x48000019
@@ -14303,8 +14301,8 @@ extern "C" void pc2_lean_147(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x024024C0: 0x10221824
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x024024C0}; nwii::runtime::ppc::nopc::ps_div(nwii_v, 1, 2, 3); }
+    // 0x024024C0: 0x10201834
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x024024C0}; nwii::runtime::ppc::nopc::ps_rsqrte(nwii_v, 1, 3); }
     // 0x024024C4: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x024024C4);
     // 0x024024C8: 0x48000019
@@ -14335,8 +14333,8 @@ extern "C" NWII_PIN_CC void pc2_pin_147_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x024024C0: 0x10221824
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x024024C0}; nwii::runtime::pin::ppc::nopc::ps_div(nwii_v, 1, 2, 3); }
+    // 0x024024C0: 0x10201834
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x024024C0}; nwii::runtime::pin::ppc::nopc::ps_rsqrte(nwii_v, 1, 3); }
     // 0x024024C4: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x024024C4);
     // 0x024024C8: 0x48000019
@@ -14361,7 +14359,7 @@ extern "C" void pc2_pin_147(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_147_p, cpu, memory);
 }
-// case 148: ps_sub
+// case 148: ps_cmpo0
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -14371,9 +14369,9 @@ extern "C" void pc2_batched_148(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x02402500: 0x10221828
+    // 0x02402500: 0x11021840
     cpu.pc = 0x02402500;
-    nwii::runtime::ppc::ps_sub(cpu, 1, 2, 3);
+    nwii::runtime::ppc::ps_cmpo0(cpu, 2, 2, 3);
     // 0x02402504: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402504);
     // 0x02402508: 0x48000019
@@ -14400,8 +14398,8 @@ extern "C" void pc2_lean_148(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402500: 0x10221828
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402500}; nwii::runtime::ppc::nopc::ps_sub(nwii_v, 1, 2, 3); }
+    // 0x02402500: 0x11021840
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402500}; nwii::runtime::ppc::nopc::ps_cmpo0(nwii_v, 2, 2, 3); }
     // 0x02402504: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402504);
     // 0x02402508: 0x48000019
@@ -14432,8 +14430,8 @@ extern "C" NWII_PIN_CC void pc2_pin_148_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402500: 0x10221828
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402500}; nwii::runtime::pin::ppc::nopc::ps_sub(nwii_v, 1, 2, 3); }
+    // 0x02402500: 0x11021840
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402500}; nwii::runtime::pin::ppc::nopc::ps_cmpo0(nwii_v, 2, 2, 3); }
     // 0x02402504: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402504);
     // 0x02402508: 0x48000019
@@ -14458,7 +14456,7 @@ extern "C" void pc2_pin_148(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_148_p, cpu, memory);
 }
-// case 149: ps_add
+// case 149: ps_div
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -14468,9 +14466,9 @@ extern "C" void pc2_batched_149(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x02402540: 0x1022182A
+    // 0x02402540: 0x10221824
     cpu.pc = 0x02402540;
-    nwii::runtime::ppc::ps_add(cpu, 1, 2, 3);
+    nwii::runtime::ppc::ps_div(cpu, 1, 2, 3);
     // 0x02402544: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402544);
     // 0x02402548: 0x48000019
@@ -14497,8 +14495,8 @@ extern "C" void pc2_lean_149(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402540: 0x1022182A
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402540}; nwii::runtime::ppc::nopc::ps_add(nwii_v, 1, 2, 3); }
+    // 0x02402540: 0x10221824
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402540}; nwii::runtime::ppc::nopc::ps_div(nwii_v, 1, 2, 3); }
     // 0x02402544: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402544);
     // 0x02402548: 0x48000019
@@ -14529,8 +14527,8 @@ extern "C" NWII_PIN_CC void pc2_pin_149_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402540: 0x1022182A
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402540}; nwii::runtime::pin::ppc::nopc::ps_add(nwii_v, 1, 2, 3); }
+    // 0x02402540: 0x10221824
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402540}; nwii::runtime::pin::ppc::nopc::ps_div(nwii_v, 1, 2, 3); }
     // 0x02402544: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402544);
     // 0x02402548: 0x48000019
@@ -14555,7 +14553,7 @@ extern "C" void pc2_pin_149(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_149_p, cpu, memory);
 }
-// case 150: ps_mul
+// case 150: ps_sub
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -14565,9 +14563,9 @@ extern "C" void pc2_batched_150(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x02402580: 0x10220132
+    // 0x02402580: 0x10221828
     cpu.pc = 0x02402580;
-    nwii::runtime::ppc::ps_mul(cpu, 1, 2, 4);
+    nwii::runtime::ppc::ps_sub(cpu, 1, 2, 3);
     // 0x02402584: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402584);
     // 0x02402588: 0x48000019
@@ -14594,8 +14592,8 @@ extern "C" void pc2_lean_150(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402580: 0x10220132
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402580}; nwii::runtime::ppc::nopc::ps_mul(nwii_v, 1, 2, 4); }
+    // 0x02402580: 0x10221828
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402580}; nwii::runtime::ppc::nopc::ps_sub(nwii_v, 1, 2, 3); }
     // 0x02402584: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402584);
     // 0x02402588: 0x48000019
@@ -14626,8 +14624,8 @@ extern "C" NWII_PIN_CC void pc2_pin_150_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402580: 0x10220132
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402580}; nwii::runtime::pin::ppc::nopc::ps_mul(nwii_v, 1, 2, 4); }
+    // 0x02402580: 0x10221828
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402580}; nwii::runtime::pin::ppc::nopc::ps_sub(nwii_v, 1, 2, 3); }
     // 0x02402584: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402584);
     // 0x02402588: 0x48000019
@@ -14652,7 +14650,7 @@ extern "C" void pc2_pin_150(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_150_p, cpu, memory);
 }
-// case 151: ps_muls0
+// case 151: ps_add
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -14662,9 +14660,9 @@ extern "C" void pc2_batched_151(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x024025C0: 0x10220118
+    // 0x024025C0: 0x1022182A
     cpu.pc = 0x024025C0;
-    nwii::runtime::ppc::ps_muls0(cpu, 1, 2, 4);
+    nwii::runtime::ppc::ps_add(cpu, 1, 2, 3);
     // 0x024025C4: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x024025C4);
     // 0x024025C8: 0x48000019
@@ -14691,8 +14689,8 @@ extern "C" void pc2_lean_151(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x024025C0: 0x10220118
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x024025C0}; nwii::runtime::ppc::nopc::ps_muls0(nwii_v, 1, 2, 4); }
+    // 0x024025C0: 0x1022182A
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x024025C0}; nwii::runtime::ppc::nopc::ps_add(nwii_v, 1, 2, 3); }
     // 0x024025C4: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x024025C4);
     // 0x024025C8: 0x48000019
@@ -14723,8 +14721,8 @@ extern "C" NWII_PIN_CC void pc2_pin_151_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x024025C0: 0x10220118
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x024025C0}; nwii::runtime::pin::ppc::nopc::ps_muls0(nwii_v, 1, 2, 4); }
+    // 0x024025C0: 0x1022182A
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x024025C0}; nwii::runtime::pin::ppc::nopc::ps_add(nwii_v, 1, 2, 3); }
     // 0x024025C4: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x024025C4);
     // 0x024025C8: 0x48000019
@@ -14749,7 +14747,7 @@ extern "C" void pc2_pin_151(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_151_p, cpu, memory);
 }
-// case 152: ps_muls1
+// case 152: ps_mul
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -14759,9 +14757,9 @@ extern "C" void pc2_batched_152(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x02402600: 0x1022011A
+    // 0x02402600: 0x10220132
     cpu.pc = 0x02402600;
-    nwii::runtime::ppc::ps_muls1(cpu, 1, 2, 4);
+    nwii::runtime::ppc::ps_mul(cpu, 1, 2, 4);
     // 0x02402604: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402604);
     // 0x02402608: 0x48000019
@@ -14788,8 +14786,8 @@ extern "C" void pc2_lean_152(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402600: 0x1022011A
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402600}; nwii::runtime::ppc::nopc::ps_muls1(nwii_v, 1, 2, 4); }
+    // 0x02402600: 0x10220132
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402600}; nwii::runtime::ppc::nopc::ps_mul(nwii_v, 1, 2, 4); }
     // 0x02402604: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402604);
     // 0x02402608: 0x48000019
@@ -14820,8 +14818,8 @@ extern "C" NWII_PIN_CC void pc2_pin_152_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402600: 0x1022011A
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402600}; nwii::runtime::pin::ppc::nopc::ps_muls1(nwii_v, 1, 2, 4); }
+    // 0x02402600: 0x10220132
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402600}; nwii::runtime::pin::ppc::nopc::ps_mul(nwii_v, 1, 2, 4); }
     // 0x02402604: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402604);
     // 0x02402608: 0x48000019
@@ -14846,7 +14844,7 @@ extern "C" void pc2_pin_152(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_152_p, cpu, memory);
 }
-// case 153: ps_sum0
+// case 153: ps_muls0
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -14856,9 +14854,9 @@ extern "C" void pc2_batched_153(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x02402640: 0x10221914
+    // 0x02402640: 0x10220118
     cpu.pc = 0x02402640;
-    nwii::runtime::ppc::ps_sum0(cpu, 1, 2, 4, 3);
+    nwii::runtime::ppc::ps_muls0(cpu, 1, 2, 4);
     // 0x02402644: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402644);
     // 0x02402648: 0x48000019
@@ -14885,8 +14883,8 @@ extern "C" void pc2_lean_153(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402640: 0x10221914
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402640}; nwii::runtime::ppc::nopc::ps_sum0(nwii_v, 1, 2, 4, 3); }
+    // 0x02402640: 0x10220118
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402640}; nwii::runtime::ppc::nopc::ps_muls0(nwii_v, 1, 2, 4); }
     // 0x02402644: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402644);
     // 0x02402648: 0x48000019
@@ -14917,8 +14915,8 @@ extern "C" NWII_PIN_CC void pc2_pin_153_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402640: 0x10221914
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402640}; nwii::runtime::pin::ppc::nopc::ps_sum0(nwii_v, 1, 2, 4, 3); }
+    // 0x02402640: 0x10220118
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402640}; nwii::runtime::pin::ppc::nopc::ps_muls0(nwii_v, 1, 2, 4); }
     // 0x02402644: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402644);
     // 0x02402648: 0x48000019
@@ -14943,7 +14941,7 @@ extern "C" void pc2_pin_153(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_153_p, cpu, memory);
 }
-// case 154: ps_sum1
+// case 154: ps_muls1
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -14953,9 +14951,9 @@ extern "C" void pc2_batched_154(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x02402680: 0x10221916
+    // 0x02402680: 0x1022011A
     cpu.pc = 0x02402680;
-    nwii::runtime::ppc::ps_sum1(cpu, 1, 2, 4, 3);
+    nwii::runtime::ppc::ps_muls1(cpu, 1, 2, 4);
     // 0x02402684: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402684);
     // 0x02402688: 0x48000019
@@ -14982,8 +14980,8 @@ extern "C" void pc2_lean_154(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402680: 0x10221916
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402680}; nwii::runtime::ppc::nopc::ps_sum1(nwii_v, 1, 2, 4, 3); }
+    // 0x02402680: 0x1022011A
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402680}; nwii::runtime::ppc::nopc::ps_muls1(nwii_v, 1, 2, 4); }
     // 0x02402684: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402684);
     // 0x02402688: 0x48000019
@@ -15014,8 +15012,8 @@ extern "C" NWII_PIN_CC void pc2_pin_154_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402680: 0x10221916
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402680}; nwii::runtime::pin::ppc::nopc::ps_sum1(nwii_v, 1, 2, 4, 3); }
+    // 0x02402680: 0x1022011A
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402680}; nwii::runtime::pin::ppc::nopc::ps_muls1(nwii_v, 1, 2, 4); }
     // 0x02402684: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402684);
     // 0x02402688: 0x48000019
@@ -15040,7 +15038,7 @@ extern "C" void pc2_pin_154(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_154_p, cpu, memory);
 }
-// case 155: ps_madds0
+// case 155: ps_sum0
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -15050,9 +15048,9 @@ extern "C" void pc2_batched_155(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x024026C0: 0x1022191C
+    // 0x024026C0: 0x10221914
     cpu.pc = 0x024026C0;
-    nwii::runtime::ppc::ps_madds0(cpu, 1, 2, 4, 3);
+    nwii::runtime::ppc::ps_sum0(cpu, 1, 2, 4, 3);
     // 0x024026C4: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x024026C4);
     // 0x024026C8: 0x48000019
@@ -15079,8 +15077,8 @@ extern "C" void pc2_lean_155(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x024026C0: 0x1022191C
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x024026C0}; nwii::runtime::ppc::nopc::ps_madds0(nwii_v, 1, 2, 4, 3); }
+    // 0x024026C0: 0x10221914
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x024026C0}; nwii::runtime::ppc::nopc::ps_sum0(nwii_v, 1, 2, 4, 3); }
     // 0x024026C4: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x024026C4);
     // 0x024026C8: 0x48000019
@@ -15111,8 +15109,8 @@ extern "C" NWII_PIN_CC void pc2_pin_155_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x024026C0: 0x1022191C
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x024026C0}; nwii::runtime::pin::ppc::nopc::ps_madds0(nwii_v, 1, 2, 4, 3); }
+    // 0x024026C0: 0x10221914
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x024026C0}; nwii::runtime::pin::ppc::nopc::ps_sum0(nwii_v, 1, 2, 4, 3); }
     // 0x024026C4: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x024026C4);
     // 0x024026C8: 0x48000019
@@ -15137,7 +15135,7 @@ extern "C" void pc2_pin_155(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_155_p, cpu, memory);
 }
-// case 156: ps_madds1
+// case 156: ps_sum1
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -15147,9 +15145,9 @@ extern "C" void pc2_batched_156(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x02402700: 0x1022191E
+    // 0x02402700: 0x10221916
     cpu.pc = 0x02402700;
-    nwii::runtime::ppc::ps_madds1(cpu, 1, 2, 4, 3);
+    nwii::runtime::ppc::ps_sum1(cpu, 1, 2, 4, 3);
     // 0x02402704: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402704);
     // 0x02402708: 0x48000019
@@ -15176,8 +15174,8 @@ extern "C" void pc2_lean_156(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402700: 0x1022191E
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402700}; nwii::runtime::ppc::nopc::ps_madds1(nwii_v, 1, 2, 4, 3); }
+    // 0x02402700: 0x10221916
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402700}; nwii::runtime::ppc::nopc::ps_sum1(nwii_v, 1, 2, 4, 3); }
     // 0x02402704: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402704);
     // 0x02402708: 0x48000019
@@ -15208,8 +15206,8 @@ extern "C" NWII_PIN_CC void pc2_pin_156_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402700: 0x1022191E
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402700}; nwii::runtime::pin::ppc::nopc::ps_madds1(nwii_v, 1, 2, 4, 3); }
+    // 0x02402700: 0x10221916
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402700}; nwii::runtime::pin::ppc::nopc::ps_sum1(nwii_v, 1, 2, 4, 3); }
     // 0x02402704: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402704);
     // 0x02402708: 0x48000019
@@ -15234,7 +15232,7 @@ extern "C" void pc2_pin_156(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_156_p, cpu, memory);
 }
-// case 157: ps_sel
+// case 157: ps_madds0
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -15244,9 +15242,9 @@ extern "C" void pc2_batched_157(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x02402740: 0x1022192E
+    // 0x02402740: 0x1022191C
     cpu.pc = 0x02402740;
-    nwii::runtime::ppc::ps_sel(cpu, 1, 2, 4, 3);
+    nwii::runtime::ppc::ps_madds0(cpu, 1, 2, 4, 3);
     // 0x02402744: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402744);
     // 0x02402748: 0x48000019
@@ -15273,8 +15271,8 @@ extern "C" void pc2_lean_157(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402740: 0x1022192E
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402740}; nwii::runtime::ppc::nopc::ps_sel(nwii_v, 1, 2, 4, 3); }
+    // 0x02402740: 0x1022191C
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402740}; nwii::runtime::ppc::nopc::ps_madds0(nwii_v, 1, 2, 4, 3); }
     // 0x02402744: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402744);
     // 0x02402748: 0x48000019
@@ -15305,8 +15303,8 @@ extern "C" NWII_PIN_CC void pc2_pin_157_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402740: 0x1022192E
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402740}; nwii::runtime::pin::ppc::nopc::ps_sel(nwii_v, 1, 2, 4, 3); }
+    // 0x02402740: 0x1022191C
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402740}; nwii::runtime::pin::ppc::nopc::ps_madds0(nwii_v, 1, 2, 4, 3); }
     // 0x02402744: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402744);
     // 0x02402748: 0x48000019
@@ -15331,7 +15329,7 @@ extern "C" void pc2_pin_157(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_157_p, cpu, memory);
 }
-// case 158: ps_msub
+// case 158: ps_madds1
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -15341,9 +15339,9 @@ extern "C" void pc2_batched_158(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x02402780: 0x10221938
+    // 0x02402780: 0x1022191E
     cpu.pc = 0x02402780;
-    nwii::runtime::ppc::ps_msub(cpu, 1, 2, 4, 3);
+    nwii::runtime::ppc::ps_madds1(cpu, 1, 2, 4, 3);
     // 0x02402784: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402784);
     // 0x02402788: 0x48000019
@@ -15370,8 +15368,8 @@ extern "C" void pc2_lean_158(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402780: 0x10221938
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402780}; nwii::runtime::ppc::nopc::ps_msub(nwii_v, 1, 2, 4, 3); }
+    // 0x02402780: 0x1022191E
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402780}; nwii::runtime::ppc::nopc::ps_madds1(nwii_v, 1, 2, 4, 3); }
     // 0x02402784: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402784);
     // 0x02402788: 0x48000019
@@ -15402,8 +15400,8 @@ extern "C" NWII_PIN_CC void pc2_pin_158_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402780: 0x10221938
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402780}; nwii::runtime::pin::ppc::nopc::ps_msub(nwii_v, 1, 2, 4, 3); }
+    // 0x02402780: 0x1022191E
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402780}; nwii::runtime::pin::ppc::nopc::ps_madds1(nwii_v, 1, 2, 4, 3); }
     // 0x02402784: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402784);
     // 0x02402788: 0x48000019
@@ -15428,7 +15426,7 @@ extern "C" void pc2_pin_158(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_158_p, cpu, memory);
 }
-// case 159: ps_madd
+// case 159: ps_sel
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -15438,9 +15436,9 @@ extern "C" void pc2_batched_159(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x024027C0: 0x1022193A
+    // 0x024027C0: 0x1022192E
     cpu.pc = 0x024027C0;
-    nwii::runtime::ppc::ps_madd(cpu, 1, 2, 4, 3);
+    nwii::runtime::ppc::ps_sel(cpu, 1, 2, 4, 3);
     // 0x024027C4: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x024027C4);
     // 0x024027C8: 0x48000019
@@ -15467,8 +15465,8 @@ extern "C" void pc2_lean_159(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x024027C0: 0x1022193A
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x024027C0}; nwii::runtime::ppc::nopc::ps_madd(nwii_v, 1, 2, 4, 3); }
+    // 0x024027C0: 0x1022192E
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x024027C0}; nwii::runtime::ppc::nopc::ps_sel(nwii_v, 1, 2, 4, 3); }
     // 0x024027C4: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x024027C4);
     // 0x024027C8: 0x48000019
@@ -15499,8 +15497,8 @@ extern "C" NWII_PIN_CC void pc2_pin_159_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x024027C0: 0x1022193A
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x024027C0}; nwii::runtime::pin::ppc::nopc::ps_madd(nwii_v, 1, 2, 4, 3); }
+    // 0x024027C0: 0x1022192E
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x024027C0}; nwii::runtime::pin::ppc::nopc::ps_sel(nwii_v, 1, 2, 4, 3); }
     // 0x024027C4: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x024027C4);
     // 0x024027C8: 0x48000019
@@ -15525,7 +15523,7 @@ extern "C" void pc2_pin_159(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_159_p, cpu, memory);
 }
-// case 160: ps_nmsub
+// case 160: ps_msub
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -15535,9 +15533,9 @@ extern "C" void pc2_batched_160(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x02402800: 0x1022193C
+    // 0x02402800: 0x10221938
     cpu.pc = 0x02402800;
-    nwii::runtime::ppc::ps_nmsub(cpu, 1, 2, 4, 3);
+    nwii::runtime::ppc::ps_msub(cpu, 1, 2, 4, 3);
     // 0x02402804: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402804);
     // 0x02402808: 0x48000019
@@ -15564,8 +15562,8 @@ extern "C" void pc2_lean_160(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402800: 0x1022193C
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402800}; nwii::runtime::ppc::nopc::ps_nmsub(nwii_v, 1, 2, 4, 3); }
+    // 0x02402800: 0x10221938
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402800}; nwii::runtime::ppc::nopc::ps_msub(nwii_v, 1, 2, 4, 3); }
     // 0x02402804: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402804);
     // 0x02402808: 0x48000019
@@ -15596,8 +15594,8 @@ extern "C" NWII_PIN_CC void pc2_pin_160_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402800: 0x1022193C
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402800}; nwii::runtime::pin::ppc::nopc::ps_nmsub(nwii_v, 1, 2, 4, 3); }
+    // 0x02402800: 0x10221938
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402800}; nwii::runtime::pin::ppc::nopc::ps_msub(nwii_v, 1, 2, 4, 3); }
     // 0x02402804: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402804);
     // 0x02402808: 0x48000019
@@ -15622,7 +15620,7 @@ extern "C" void pc2_pin_160(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_160_p, cpu, memory);
 }
-// case 161: ps_nmadd
+// case 161: ps_madd
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -15632,9 +15630,9 @@ extern "C" void pc2_batched_161(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x02402840: 0x1022193E
+    // 0x02402840: 0x1022193A
     cpu.pc = 0x02402840;
-    nwii::runtime::ppc::ps_nmadd(cpu, 1, 2, 4, 3);
+    nwii::runtime::ppc::ps_madd(cpu, 1, 2, 4, 3);
     // 0x02402844: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402844);
     // 0x02402848: 0x48000019
@@ -15661,8 +15659,8 @@ extern "C" void pc2_lean_161(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402840: 0x1022193E
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402840}; nwii::runtime::ppc::nopc::ps_nmadd(nwii_v, 1, 2, 4, 3); }
+    // 0x02402840: 0x1022193A
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402840}; nwii::runtime::ppc::nopc::ps_madd(nwii_v, 1, 2, 4, 3); }
     // 0x02402844: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402844);
     // 0x02402848: 0x48000019
@@ -15693,8 +15691,8 @@ extern "C" NWII_PIN_CC void pc2_pin_161_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402840: 0x1022193E
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402840}; nwii::runtime::pin::ppc::nopc::ps_nmadd(nwii_v, 1, 2, 4, 3); }
+    // 0x02402840: 0x1022193A
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402840}; nwii::runtime::pin::ppc::nopc::ps_madd(nwii_v, 1, 2, 4, 3); }
     // 0x02402844: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402844);
     // 0x02402848: 0x48000019
@@ -15719,7 +15717,7 @@ extern "C" void pc2_pin_161(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_161_p, cpu, memory);
 }
-// case 162: lwarx
+// case 162: ps_nmsub
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -15729,9 +15727,9 @@ extern "C" void pc2_batched_162(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x02402880: 0x7C74A828
+    // 0x02402880: 0x1022193C
     cpu.pc = 0x02402880;
-    nwii::runtime::ppc::lwarx(cpu, memory, 3, 20, 21);
+    nwii::runtime::ppc::ps_nmsub(cpu, 1, 2, 4, 3);
     // 0x02402884: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402884);
     // 0x02402888: 0x48000019
@@ -15758,9 +15756,8 @@ extern "C" void pc2_lean_162(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402880: 0x7C74A828
-    cpu.pc = 0x02402880;
-    nwii::runtime::ppc::lwarx(cpu, memory, 3, 20, 21);
+    // 0x02402880: 0x1022193C
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402880}; nwii::runtime::ppc::nopc::ps_nmsub(nwii_v, 1, 2, 4, 3); }
     // 0x02402884: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402884);
     // 0x02402888: 0x48000019
@@ -15791,9 +15788,8 @@ extern "C" NWII_PIN_CC void pc2_pin_162_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402880: 0x7C74A828
-    cpu.pc = 0x02402880;
-    nwii::runtime::pin::ppc::lwarx(cpu, memory, 3, 20, 21);
+    // 0x02402880: 0x1022193C
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402880}; nwii::runtime::pin::ppc::nopc::ps_nmsub(nwii_v, 1, 2, 4, 3); }
     // 0x02402884: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402884);
     // 0x02402888: 0x48000019
@@ -15818,7 +15814,7 @@ extern "C" void pc2_pin_162(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_162_p, cpu, memory);
 }
-// case 163: stwcx.
+// case 163: ps_nmadd
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -15828,9 +15824,9 @@ extern "C" void pc2_batched_163(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x024028C0: 0x7C74A92D
+    // 0x024028C0: 0x1022193E
     cpu.pc = 0x024028C0;
-    nwii::runtime::ppc::stwcx(cpu, memory, 3, 20, 21);
+    nwii::runtime::ppc::ps_nmadd(cpu, 1, 2, 4, 3);
     // 0x024028C4: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x024028C4);
     // 0x024028C8: 0x48000019
@@ -15857,9 +15853,8 @@ extern "C" void pc2_lean_163(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x024028C0: 0x7C74A92D
-    cpu.pc = 0x024028C0;
-    nwii::runtime::ppc::stwcx(cpu, memory, 3, 20, 21);
+    // 0x024028C0: 0x1022193E
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x024028C0}; nwii::runtime::ppc::nopc::ps_nmadd(nwii_v, 1, 2, 4, 3); }
     // 0x024028C4: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x024028C4);
     // 0x024028C8: 0x48000019
@@ -15890,9 +15885,8 @@ extern "C" NWII_PIN_CC void pc2_pin_163_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x024028C0: 0x7C74A92D
-    cpu.pc = 0x024028C0;
-    nwii::runtime::pin::ppc::stwcx(cpu, memory, 3, 20, 21);
+    // 0x024028C0: 0x1022193E
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x024028C0}; nwii::runtime::pin::ppc::nopc::ps_nmadd(nwii_v, 1, 2, 4, 3); }
     // 0x024028C4: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x024028C4);
     // 0x024028C8: 0x48000019
@@ -15917,7 +15911,7 @@ extern "C" void pc2_pin_163(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_163_p, cpu, memory);
 }
-// case 164: tw
+// case 164: lwarx
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -15927,9 +15921,9 @@ extern "C" void pc2_batched_164(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x02402900: 0x7C832808
+    // 0x02402900: 0x7C74A828
     cpu.pc = 0x02402900;
-    nwii::runtime::ppc::tw(cpu, 4, 3, 5);
+    nwii::runtime::ppc::lwarx(cpu, memory, 3, 20, 21);
     // 0x02402904: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402904);
     // 0x02402908: 0x48000019
@@ -15956,9 +15950,9 @@ extern "C" void pc2_lean_164(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402900: 0x7C832808
+    // 0x02402900: 0x7C74A828
     cpu.pc = 0x02402900;
-    nwii::runtime::ppc::tw(cpu, 4, 3, 5);
+    nwii::runtime::ppc::lwarx(cpu, memory, 3, 20, 21);
     // 0x02402904: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402904);
     // 0x02402908: 0x48000019
@@ -15989,9 +15983,9 @@ extern "C" NWII_PIN_CC void pc2_pin_164_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402900: 0x7C832808
+    // 0x02402900: 0x7C74A828
     cpu.pc = 0x02402900;
-    nwii::runtime::pin::ppc::tw(cpu, 4, 3, 5);
+    nwii::runtime::pin::ppc::lwarx(cpu, memory, 3, 20, 21);
     // 0x02402904: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402904);
     // 0x02402908: 0x48000019
@@ -16016,7 +16010,7 @@ extern "C" void pc2_pin_164(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_164_p, cpu, memory);
 }
-// case 165: psq_l
+// case 165: stwcx.
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -16026,9 +16020,9 @@ extern "C" void pc2_batched_165(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x02402940: 0xE0340008
+    // 0x02402940: 0x7C74A92D
     cpu.pc = 0x02402940;
-    nwii::runtime::ppc::psq_l(cpu, memory, 1, 20, false, 0, 8);
+    nwii::runtime::ppc::stwcx(cpu, memory, 3, 20, 21);
     // 0x02402944: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402944);
     // 0x02402948: 0x48000019
@@ -16055,9 +16049,9 @@ extern "C" void pc2_lean_165(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402940: 0xE0340008
+    // 0x02402940: 0x7C74A92D
     cpu.pc = 0x02402940;
-    nwii::runtime::ppc::psq_l(cpu, memory, 1, 20, false, 0, 8);
+    nwii::runtime::ppc::stwcx(cpu, memory, 3, 20, 21);
     // 0x02402944: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402944);
     // 0x02402948: 0x48000019
@@ -16082,38 +16076,40 @@ extern "C" void pc2_lean_165(nwii::runtime::CPUContext& cpu,
 #include "runtime/batch_accounting.h"
 
 extern "C" NWII_PIN_CC void pc2_pin_165_p(NWII_PIN_PARAMS) {
-    nwii::runtime::CPUContext& cpu = nwii_pin_cpu;
-    nwii::runtime::GuestMemory& memory = nwii::runtime::pin::memory_object();
-    nwii::runtime::pin::spill(cpu, nwii_pin_budget, nwii_pin_g0, nwii_pin_g1,
-                              nwii_pin_g2, nwii_pin_g3, nwii_pin_g4);
+    nwii::runtime::pin::CPUContextView cpu{nwii_pin_cpu, nwii_pin_budget,
+        nwii_pin_g0, nwii_pin_g1, nwii_pin_g2, nwii_pin_g3, nwii_pin_g4};
+    nwii::runtime::pin::GuestMemoryView memory{nwii_pin_attr, nwii_pin_base};
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402940: 0xE0340008
+    // 0x02402940: 0x7C74A92D
     cpu.pc = 0x02402940;
-    nwii::runtime::ppc::psq_l(cpu, memory, 1, 20, false, 0, 8);
+    nwii::runtime::pin::ppc::stwcx(cpu, memory, 3, 20, 21);
     // 0x02402944: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402944);
     // 0x02402948: 0x48000019
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402948}; nwii::runtime::ppc::nopc::b(nwii_v, 0x02402960, true); nwii_next = nwii_v.pc; }
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402948}; nwii::runtime::pin::ppc::nopc::b(nwii_v, 0x02402960, true); nwii_next = nwii_v.pc; }
     } catch (const nwii::runtime::GuestFault& fault) {
+        cpu.flush_fault();
         cpu.pc = fault.pc;
-        nwii::runtime::batch_fault(cpu, 0x02402940);
+        nwii::runtime::batch_fault(cpu.real, 0x02402940);
         throw;
     } catch (...) {
         cpu.pc = 0x02402940;
-        nwii::runtime::batch_fault(cpu, 0x02402940);
+        cpu.flush_fault();
+        nwii::runtime::batch_fault(cpu.real, 0x02402940);
         throw;
     }
-    cpu.instruction_count += 3;
+    cpu.account(3);
     cpu.pc = nwii_next;
+    cpu.flush_exit(3);
 }
 
 extern "C" void pc2_pin_165(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_165_p, cpu, memory);
 }
-// case 166: psq_st
+// case 166: tw
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -16123,9 +16119,9 @@ extern "C" void pc2_batched_166(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x02402980: 0xF0548008
+    // 0x02402980: 0x7C832808
     cpu.pc = 0x02402980;
-    nwii::runtime::ppc::psq_st(cpu, memory, 2, 20, true, 0, 8);
+    nwii::runtime::ppc::tw(cpu, 4, 3, 5);
     // 0x02402984: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402984);
     // 0x02402988: 0x48000019
@@ -16152,9 +16148,9 @@ extern "C" void pc2_lean_166(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402980: 0xF0548008
+    // 0x02402980: 0x7C832808
     cpu.pc = 0x02402980;
-    nwii::runtime::ppc::psq_st(cpu, memory, 2, 20, true, 0, 8);
+    nwii::runtime::ppc::tw(cpu, 4, 3, 5);
     // 0x02402984: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402984);
     // 0x02402988: 0x48000019
@@ -16179,38 +16175,40 @@ extern "C" void pc2_lean_166(nwii::runtime::CPUContext& cpu,
 #include "runtime/batch_accounting.h"
 
 extern "C" NWII_PIN_CC void pc2_pin_166_p(NWII_PIN_PARAMS) {
-    nwii::runtime::CPUContext& cpu = nwii_pin_cpu;
-    nwii::runtime::GuestMemory& memory = nwii::runtime::pin::memory_object();
-    nwii::runtime::pin::spill(cpu, nwii_pin_budget, nwii_pin_g0, nwii_pin_g1,
-                              nwii_pin_g2, nwii_pin_g3, nwii_pin_g4);
+    nwii::runtime::pin::CPUContextView cpu{nwii_pin_cpu, nwii_pin_budget,
+        nwii_pin_g0, nwii_pin_g1, nwii_pin_g2, nwii_pin_g3, nwii_pin_g4};
+    nwii::runtime::pin::GuestMemoryView memory{nwii_pin_attr, nwii_pin_base};
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402980: 0xF0548008
+    // 0x02402980: 0x7C832808
     cpu.pc = 0x02402980;
-    nwii::runtime::ppc::psq_st(cpu, memory, 2, 20, true, 0, 8);
+    nwii::runtime::pin::ppc::tw(cpu, 4, 3, 5);
     // 0x02402984: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402984);
     // 0x02402988: 0x48000019
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402988}; nwii::runtime::ppc::nopc::b(nwii_v, 0x024029A0, true); nwii_next = nwii_v.pc; }
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402988}; nwii::runtime::pin::ppc::nopc::b(nwii_v, 0x024029A0, true); nwii_next = nwii_v.pc; }
     } catch (const nwii::runtime::GuestFault& fault) {
+        cpu.flush_fault();
         cpu.pc = fault.pc;
-        nwii::runtime::batch_fault(cpu, 0x02402980);
+        nwii::runtime::batch_fault(cpu.real, 0x02402980);
         throw;
     } catch (...) {
         cpu.pc = 0x02402980;
-        nwii::runtime::batch_fault(cpu, 0x02402980);
+        cpu.flush_fault();
+        nwii::runtime::batch_fault(cpu.real, 0x02402980);
         throw;
     }
-    cpu.instruction_count += 3;
+    cpu.account(3);
     cpu.pc = nwii_next;
+    cpu.flush_exit(3);
 }
 
 extern "C" void pc2_pin_166(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_166_p, cpu, memory);
 }
-// case 167: addi(inline)
+// case 167: psq_l
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -16220,8 +16218,9 @@ extern "C" void pc2_batched_167(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x024029C0: 0x38640064
-    cpu.gpr[3] = cpu.gpr[4] + static_cast<uint32_t>(100);
+    // 0x024029C0: 0xE0340008
+    cpu.pc = 0x024029C0;
+    nwii::runtime::ppc::psq_l(cpu, memory, 1, 20, false, 0, 8);
     // 0x024029C4: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x024029C4);
     // 0x024029C8: 0x48000019
@@ -16248,8 +16247,9 @@ extern "C" void pc2_lean_167(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x024029C0: 0x38640064
-    cpu.gpr[3] = cpu.gpr[4] + static_cast<uint32_t>(100);
+    // 0x024029C0: 0xE0340008
+    cpu.pc = 0x024029C0;
+    nwii::runtime::ppc::psq_l(cpu, memory, 1, 20, false, 0, 8);
     // 0x024029C4: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x024029C4);
     // 0x024029C8: 0x48000019
@@ -16274,39 +16274,38 @@ extern "C" void pc2_lean_167(nwii::runtime::CPUContext& cpu,
 #include "runtime/batch_accounting.h"
 
 extern "C" NWII_PIN_CC void pc2_pin_167_p(NWII_PIN_PARAMS) {
-    nwii::runtime::pin::CPUContextView cpu{nwii_pin_cpu, nwii_pin_budget,
-        nwii_pin_g0, nwii_pin_g1, nwii_pin_g2, nwii_pin_g3, nwii_pin_g4};
-    nwii::runtime::pin::GuestMemoryView memory{nwii_pin_attr, nwii_pin_base};
+    nwii::runtime::CPUContext& cpu = nwii_pin_cpu;
+    nwii::runtime::GuestMemory& memory = nwii::runtime::pin::memory_object();
+    nwii::runtime::pin::spill(cpu, nwii_pin_budget, nwii_pin_g0, nwii_pin_g1,
+                              nwii_pin_g2, nwii_pin_g3, nwii_pin_g4);
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x024029C0: 0x38640064
-    cpu.gpr[3] = cpu.gpr[4] + static_cast<uint32_t>(100);
+    // 0x024029C0: 0xE0340008
+    cpu.pc = 0x024029C0;
+    nwii::runtime::ppc::psq_l(cpu, memory, 1, 20, false, 0, 8);
     // 0x024029C4: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x024029C4);
     // 0x024029C8: 0x48000019
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x024029C8}; nwii::runtime::pin::ppc::nopc::b(nwii_v, 0x024029E0, true); nwii_next = nwii_v.pc; }
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x024029C8}; nwii::runtime::ppc::nopc::b(nwii_v, 0x024029E0, true); nwii_next = nwii_v.pc; }
     } catch (const nwii::runtime::GuestFault& fault) {
-        cpu.flush_fault();
         cpu.pc = fault.pc;
-        nwii::runtime::batch_fault(cpu.real, 0x024029C0);
+        nwii::runtime::batch_fault(cpu, 0x024029C0);
         throw;
     } catch (...) {
         cpu.pc = 0x024029C0;
-        cpu.flush_fault();
-        nwii::runtime::batch_fault(cpu.real, 0x024029C0);
+        nwii::runtime::batch_fault(cpu, 0x024029C0);
         throw;
     }
-    cpu.account(3);
+    cpu.instruction_count += 3;
     cpu.pc = nwii_next;
-    cpu.flush_exit(3);
 }
 
 extern "C" void pc2_pin_167(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_167_p, cpu, memory);
 }
-// case 168: oris(inline)
+// case 168: psq_st
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -16316,8 +16315,9 @@ extern "C" void pc2_batched_168(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x02402A00: 0x64831234
-    cpu.gpr[3] = cpu.gpr[4] | 305397760;
+    // 0x02402A00: 0xF0548008
+    cpu.pc = 0x02402A00;
+    nwii::runtime::ppc::psq_st(cpu, memory, 2, 20, true, 0, 8);
     // 0x02402A04: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402A04);
     // 0x02402A08: 0x48000019
@@ -16344,8 +16344,9 @@ extern "C" void pc2_lean_168(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402A00: 0x64831234
-    cpu.gpr[3] = cpu.gpr[4] | 305397760;
+    // 0x02402A00: 0xF0548008
+    cpu.pc = 0x02402A00;
+    nwii::runtime::ppc::psq_st(cpu, memory, 2, 20, true, 0, 8);
     // 0x02402A04: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402A04);
     // 0x02402A08: 0x48000019
@@ -16370,39 +16371,38 @@ extern "C" void pc2_lean_168(nwii::runtime::CPUContext& cpu,
 #include "runtime/batch_accounting.h"
 
 extern "C" NWII_PIN_CC void pc2_pin_168_p(NWII_PIN_PARAMS) {
-    nwii::runtime::pin::CPUContextView cpu{nwii_pin_cpu, nwii_pin_budget,
-        nwii_pin_g0, nwii_pin_g1, nwii_pin_g2, nwii_pin_g3, nwii_pin_g4};
-    nwii::runtime::pin::GuestMemoryView memory{nwii_pin_attr, nwii_pin_base};
+    nwii::runtime::CPUContext& cpu = nwii_pin_cpu;
+    nwii::runtime::GuestMemory& memory = nwii::runtime::pin::memory_object();
+    nwii::runtime::pin::spill(cpu, nwii_pin_budget, nwii_pin_g0, nwii_pin_g1,
+                              nwii_pin_g2, nwii_pin_g3, nwii_pin_g4);
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402A00: 0x64831234
-    cpu.gpr[3] = cpu.gpr[4] | 305397760;
+    // 0x02402A00: 0xF0548008
+    cpu.pc = 0x02402A00;
+    nwii::runtime::ppc::psq_st(cpu, memory, 2, 20, true, 0, 8);
     // 0x02402A04: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402A04);
     // 0x02402A08: 0x48000019
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402A08}; nwii::runtime::pin::ppc::nopc::b(nwii_v, 0x02402A20, true); nwii_next = nwii_v.pc; }
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402A08}; nwii::runtime::ppc::nopc::b(nwii_v, 0x02402A20, true); nwii_next = nwii_v.pc; }
     } catch (const nwii::runtime::GuestFault& fault) {
-        cpu.flush_fault();
         cpu.pc = fault.pc;
-        nwii::runtime::batch_fault(cpu.real, 0x02402A00);
+        nwii::runtime::batch_fault(cpu, 0x02402A00);
         throw;
     } catch (...) {
         cpu.pc = 0x02402A00;
-        cpu.flush_fault();
-        nwii::runtime::batch_fault(cpu.real, 0x02402A00);
+        nwii::runtime::batch_fault(cpu, 0x02402A00);
         throw;
     }
-    cpu.account(3);
+    cpu.instruction_count += 3;
     cpu.pc = nwii_next;
-    cpu.flush_exit(3);
 }
 
 extern "C" void pc2_pin_168(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_168_p, cpu, memory);
 }
-// case 169: b
+// case 169: addi(inline)
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -16412,11 +16412,13 @@ extern "C" void pc2_batched_169(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x02402A40: 0x3BDE0001
-    cpu.gpr[30] = cpu.gpr[30] + static_cast<uint32_t>(1);
-    // 0x02402A44: 0x4800002C
-    cpu.pc = 0x02402A44;
-    nwii::runtime::ppc::b(cpu, 0x02402A70, false);
+    // 0x02402A40: 0x38640064
+    cpu.gpr[3] = cpu.gpr[4] + static_cast<uint32_t>(100);
+    // 0x02402A44: 0x83590000
+    cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402A44);
+    // 0x02402A48: 0x48000019
+    cpu.pc = 0x02402A48;
+    nwii::runtime::ppc::b(cpu, 0x02402A60, true);
     } catch (const nwii::runtime::GuestFault& fault) {
         if (fault.pc != 0) cpu.pc = fault.pc;
         nwii::runtime::batch_fault(cpu, 0x02402A40);
@@ -16425,7 +16427,7 @@ extern "C" void pc2_batched_169(nwii::runtime::CPUContext& cpu,
         nwii::runtime::batch_fault(cpu, 0x02402A40);
         throw;
     }
-    cpu.instruction_count += 2;
+    cpu.instruction_count += 3;
 }
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
@@ -16438,10 +16440,12 @@ extern "C" void pc2_lean_169(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402A40: 0x3BDE0001
-    cpu.gpr[30] = cpu.gpr[30] + static_cast<uint32_t>(1);
-    // 0x02402A44: 0x4800002C
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402A44}; nwii::runtime::ppc::nopc::b(nwii_v, 0x02402A70, false); nwii_next = nwii_v.pc; }
+    // 0x02402A40: 0x38640064
+    cpu.gpr[3] = cpu.gpr[4] + static_cast<uint32_t>(100);
+    // 0x02402A44: 0x83590000
+    cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402A44);
+    // 0x02402A48: 0x48000019
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402A48}; nwii::runtime::ppc::nopc::b(nwii_v, 0x02402A60, true); nwii_next = nwii_v.pc; }
     } catch (const nwii::runtime::GuestFault& fault) {
         cpu.pc = fault.pc;
         nwii::runtime::batch_fault(cpu, 0x02402A40);
@@ -16451,7 +16455,7 @@ extern "C" void pc2_lean_169(nwii::runtime::CPUContext& cpu,
         nwii::runtime::batch_fault(cpu, 0x02402A40);
         throw;
     }
-    cpu.instruction_count += 2;
+    cpu.instruction_count += 3;
     cpu.pc = nwii_next;
 }
 #include "runtime/pinned_args.h"
@@ -16468,10 +16472,12 @@ extern "C" NWII_PIN_CC void pc2_pin_169_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402A40: 0x3BDE0001
-    cpu.gpr[30] = cpu.gpr[30] + static_cast<uint32_t>(1);
-    // 0x02402A44: 0x4800002C
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402A44}; nwii::runtime::pin::ppc::nopc::b(nwii_v, 0x02402A70, false); nwii_next = nwii_v.pc; }
+    // 0x02402A40: 0x38640064
+    cpu.gpr[3] = cpu.gpr[4] + static_cast<uint32_t>(100);
+    // 0x02402A44: 0x83590000
+    cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402A44);
+    // 0x02402A48: 0x48000019
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402A48}; nwii::runtime::pin::ppc::nopc::b(nwii_v, 0x02402A60, true); nwii_next = nwii_v.pc; }
     } catch (const nwii::runtime::GuestFault& fault) {
         cpu.flush_fault();
         cpu.pc = fault.pc;
@@ -16483,16 +16489,16 @@ extern "C" NWII_PIN_CC void pc2_pin_169_p(NWII_PIN_PARAMS) {
         nwii::runtime::batch_fault(cpu.real, 0x02402A40);
         throw;
     }
-    cpu.account(2);
+    cpu.account(3);
     cpu.pc = nwii_next;
-    cpu.flush_exit(2);
+    cpu.flush_exit(3);
 }
 
 extern "C" void pc2_pin_169(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_169_p, cpu, memory);
 }
-// case 170: bl
+// case 170: oris(inline)
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -16502,11 +16508,13 @@ extern "C" void pc2_batched_170(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     (void)memory;
     try {
-    // 0x02402A80: 0x3BDE0001
-    cpu.gpr[30] = cpu.gpr[30] + static_cast<uint32_t>(1);
-    // 0x02402A84: 0x4800002D
-    cpu.pc = 0x02402A84;
-    nwii::runtime::ppc::b(cpu, 0x02402AB0, true);
+    // 0x02402A80: 0x64831234
+    cpu.gpr[3] = cpu.gpr[4] | 305397760;
+    // 0x02402A84: 0x83590000
+    cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402A84);
+    // 0x02402A88: 0x48000019
+    cpu.pc = 0x02402A88;
+    nwii::runtime::ppc::b(cpu, 0x02402AA0, true);
     } catch (const nwii::runtime::GuestFault& fault) {
         if (fault.pc != 0) cpu.pc = fault.pc;
         nwii::runtime::batch_fault(cpu, 0x02402A80);
@@ -16515,7 +16523,7 @@ extern "C" void pc2_batched_170(nwii::runtime::CPUContext& cpu,
         nwii::runtime::batch_fault(cpu, 0x02402A80);
         throw;
     }
-    cpu.instruction_count += 2;
+    cpu.instruction_count += 3;
 }
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
@@ -16528,10 +16536,12 @@ extern "C" void pc2_lean_170(nwii::runtime::CPUContext& cpu,
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402A80: 0x3BDE0001
-    cpu.gpr[30] = cpu.gpr[30] + static_cast<uint32_t>(1);
-    // 0x02402A84: 0x4800002D
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402A84}; nwii::runtime::ppc::nopc::b(nwii_v, 0x02402AB0, true); nwii_next = nwii_v.pc; }
+    // 0x02402A80: 0x64831234
+    cpu.gpr[3] = cpu.gpr[4] | 305397760;
+    // 0x02402A84: 0x83590000
+    cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402A84);
+    // 0x02402A88: 0x48000019
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402A88}; nwii::runtime::ppc::nopc::b(nwii_v, 0x02402AA0, true); nwii_next = nwii_v.pc; }
     } catch (const nwii::runtime::GuestFault& fault) {
         cpu.pc = fault.pc;
         nwii::runtime::batch_fault(cpu, 0x02402A80);
@@ -16541,7 +16551,7 @@ extern "C" void pc2_lean_170(nwii::runtime::CPUContext& cpu,
         nwii::runtime::batch_fault(cpu, 0x02402A80);
         throw;
     }
-    cpu.instruction_count += 2;
+    cpu.instruction_count += 3;
     cpu.pc = nwii_next;
 }
 #include "runtime/pinned_args.h"
@@ -16558,10 +16568,12 @@ extern "C" NWII_PIN_CC void pc2_pin_170_p(NWII_PIN_PARAMS) {
     (void)memory;
     uint32_t nwii_next = 0;
     try {
-    // 0x02402A80: 0x3BDE0001
-    cpu.gpr[30] = cpu.gpr[30] + static_cast<uint32_t>(1);
-    // 0x02402A84: 0x4800002D
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402A84}; nwii::runtime::pin::ppc::nopc::b(nwii_v, 0x02402AB0, true); nwii_next = nwii_v.pc; }
+    // 0x02402A80: 0x64831234
+    cpu.gpr[3] = cpu.gpr[4] | 305397760;
+    // 0x02402A84: 0x83590000
+    cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02402A84);
+    // 0x02402A88: 0x48000019
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402A88}; nwii::runtime::pin::ppc::nopc::b(nwii_v, 0x02402AA0, true); nwii_next = nwii_v.pc; }
     } catch (const nwii::runtime::GuestFault& fault) {
         cpu.flush_fault();
         cpu.pc = fault.pc;
@@ -16573,16 +16585,16 @@ extern "C" NWII_PIN_CC void pc2_pin_170_p(NWII_PIN_PARAMS) {
         nwii::runtime::batch_fault(cpu.real, 0x02402A80);
         throw;
     }
-    cpu.account(2);
+    cpu.account(3);
     cpu.pc = nwii_next;
-    cpu.flush_exit(2);
+    cpu.flush_exit(3);
 }
 
 extern "C" void pc2_pin_170(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_170_p, cpu, memory);
 }
-// case 171: bc.lt
+// case 171: b
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -16594,9 +16606,9 @@ extern "C" void pc2_batched_171(nwii::runtime::CPUContext& cpu,
     try {
     // 0x02402AC0: 0x3BDE0001
     cpu.gpr[30] = cpu.gpr[30] + static_cast<uint32_t>(1);
-    // 0x02402AC4: 0x4180002C
+    // 0x02402AC4: 0x4800002C
     cpu.pc = 0x02402AC4;
-    nwii::runtime::ppc::bc(cpu, 0x02402AF0, 12, 0, false);
+    nwii::runtime::ppc::b(cpu, 0x02402AF0, false);
     } catch (const nwii::runtime::GuestFault& fault) {
         if (fault.pc != 0) cpu.pc = fault.pc;
         nwii::runtime::batch_fault(cpu, 0x02402AC0);
@@ -16620,8 +16632,8 @@ extern "C" void pc2_lean_171(nwii::runtime::CPUContext& cpu,
     try {
     // 0x02402AC0: 0x3BDE0001
     cpu.gpr[30] = cpu.gpr[30] + static_cast<uint32_t>(1);
-    // 0x02402AC4: 0x4180002C
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402AC4}; nwii::runtime::ppc::nopc::bc(nwii_v, 0x02402AF0, 12, 0, false); nwii_next = nwii_v.pc; }
+    // 0x02402AC4: 0x4800002C
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402AC4}; nwii::runtime::ppc::nopc::b(nwii_v, 0x02402AF0, false); nwii_next = nwii_v.pc; }
     } catch (const nwii::runtime::GuestFault& fault) {
         cpu.pc = fault.pc;
         nwii::runtime::batch_fault(cpu, 0x02402AC0);
@@ -16650,8 +16662,8 @@ extern "C" NWII_PIN_CC void pc2_pin_171_p(NWII_PIN_PARAMS) {
     try {
     // 0x02402AC0: 0x3BDE0001
     cpu.gpr[30] = cpu.gpr[30] + static_cast<uint32_t>(1);
-    // 0x02402AC4: 0x4180002C
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402AC4}; nwii::runtime::pin::ppc::nopc::bc(nwii_v, 0x02402AF0, 12, 0, false); nwii_next = nwii_v.pc; }
+    // 0x02402AC4: 0x4800002C
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402AC4}; nwii::runtime::pin::ppc::nopc::b(nwii_v, 0x02402AF0, false); nwii_next = nwii_v.pc; }
     } catch (const nwii::runtime::GuestFault& fault) {
         cpu.flush_fault();
         cpu.pc = fault.pc;
@@ -16672,7 +16684,7 @@ extern "C" void pc2_pin_171(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_171_p, cpu, memory);
 }
-// case 172: bc.ne.l
+// case 172: bl
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -16684,9 +16696,9 @@ extern "C" void pc2_batched_172(nwii::runtime::CPUContext& cpu,
     try {
     // 0x02402B00: 0x3BDE0001
     cpu.gpr[30] = cpu.gpr[30] + static_cast<uint32_t>(1);
-    // 0x02402B04: 0x4086FFED
+    // 0x02402B04: 0x4800002D
     cpu.pc = 0x02402B04;
-    nwii::runtime::ppc::bc(cpu, 0x02402AF0, 4, 6, true);
+    nwii::runtime::ppc::b(cpu, 0x02402B30, true);
     } catch (const nwii::runtime::GuestFault& fault) {
         if (fault.pc != 0) cpu.pc = fault.pc;
         nwii::runtime::batch_fault(cpu, 0x02402B00);
@@ -16710,8 +16722,8 @@ extern "C" void pc2_lean_172(nwii::runtime::CPUContext& cpu,
     try {
     // 0x02402B00: 0x3BDE0001
     cpu.gpr[30] = cpu.gpr[30] + static_cast<uint32_t>(1);
-    // 0x02402B04: 0x4086FFED
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402B04}; nwii::runtime::ppc::nopc::bc(nwii_v, 0x02402AF0, 4, 6, true); nwii_next = nwii_v.pc; }
+    // 0x02402B04: 0x4800002D
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402B04}; nwii::runtime::ppc::nopc::b(nwii_v, 0x02402B30, true); nwii_next = nwii_v.pc; }
     } catch (const nwii::runtime::GuestFault& fault) {
         cpu.pc = fault.pc;
         nwii::runtime::batch_fault(cpu, 0x02402B00);
@@ -16740,8 +16752,8 @@ extern "C" NWII_PIN_CC void pc2_pin_172_p(NWII_PIN_PARAMS) {
     try {
     // 0x02402B00: 0x3BDE0001
     cpu.gpr[30] = cpu.gpr[30] + static_cast<uint32_t>(1);
-    // 0x02402B04: 0x4086FFED
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402B04}; nwii::runtime::pin::ppc::nopc::bc(nwii_v, 0x02402AF0, 4, 6, true); nwii_next = nwii_v.pc; }
+    // 0x02402B04: 0x4800002D
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402B04}; nwii::runtime::pin::ppc::nopc::b(nwii_v, 0x02402B30, true); nwii_next = nwii_v.pc; }
     } catch (const nwii::runtime::GuestFault& fault) {
         cpu.flush_fault();
         cpu.pc = fault.pc;
@@ -16762,7 +16774,7 @@ extern "C" void pc2_pin_172(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_172_p, cpu, memory);
 }
-// case 173: bdnz
+// case 173: bc.lt
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -16774,9 +16786,9 @@ extern "C" void pc2_batched_173(nwii::runtime::CPUContext& cpu,
     try {
     // 0x02402B40: 0x3BDE0001
     cpu.gpr[30] = cpu.gpr[30] + static_cast<uint32_t>(1);
-    // 0x02402B44: 0x4200001C
+    // 0x02402B44: 0x4180002C
     cpu.pc = 0x02402B44;
-    nwii::runtime::ppc::bc(cpu, 0x02402B60, 16, 0, false);
+    nwii::runtime::ppc::bc(cpu, 0x02402B70, 12, 0, false);
     } catch (const nwii::runtime::GuestFault& fault) {
         if (fault.pc != 0) cpu.pc = fault.pc;
         nwii::runtime::batch_fault(cpu, 0x02402B40);
@@ -16800,8 +16812,8 @@ extern "C" void pc2_lean_173(nwii::runtime::CPUContext& cpu,
     try {
     // 0x02402B40: 0x3BDE0001
     cpu.gpr[30] = cpu.gpr[30] + static_cast<uint32_t>(1);
-    // 0x02402B44: 0x4200001C
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402B44}; nwii::runtime::ppc::nopc::bc(nwii_v, 0x02402B60, 16, 0, false); nwii_next = nwii_v.pc; }
+    // 0x02402B44: 0x4180002C
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402B44}; nwii::runtime::ppc::nopc::bc(nwii_v, 0x02402B70, 12, 0, false); nwii_next = nwii_v.pc; }
     } catch (const nwii::runtime::GuestFault& fault) {
         cpu.pc = fault.pc;
         nwii::runtime::batch_fault(cpu, 0x02402B40);
@@ -16830,8 +16842,8 @@ extern "C" NWII_PIN_CC void pc2_pin_173_p(NWII_PIN_PARAMS) {
     try {
     // 0x02402B40: 0x3BDE0001
     cpu.gpr[30] = cpu.gpr[30] + static_cast<uint32_t>(1);
-    // 0x02402B44: 0x4200001C
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402B44}; nwii::runtime::pin::ppc::nopc::bc(nwii_v, 0x02402B60, 16, 0, false); nwii_next = nwii_v.pc; }
+    // 0x02402B44: 0x4180002C
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402B44}; nwii::runtime::pin::ppc::nopc::bc(nwii_v, 0x02402B70, 12, 0, false); nwii_next = nwii_v.pc; }
     } catch (const nwii::runtime::GuestFault& fault) {
         cpu.flush_fault();
         cpu.pc = fault.pc;
@@ -16852,7 +16864,7 @@ extern "C" void pc2_pin_173(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_173_p, cpu, memory);
 }
-// case 174: bdz.eq
+// case 174: bc.ne.l
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -16864,9 +16876,9 @@ extern "C" void pc2_batched_174(nwii::runtime::CPUContext& cpu,
     try {
     // 0x02402B80: 0x3BDE0001
     cpu.gpr[30] = cpu.gpr[30] + static_cast<uint32_t>(1);
-    // 0x02402B84: 0x4142001C
+    // 0x02402B84: 0x4086FFED
     cpu.pc = 0x02402B84;
-    nwii::runtime::ppc::bc(cpu, 0x02402BA0, 10, 2, false);
+    nwii::runtime::ppc::bc(cpu, 0x02402B70, 4, 6, true);
     } catch (const nwii::runtime::GuestFault& fault) {
         if (fault.pc != 0) cpu.pc = fault.pc;
         nwii::runtime::batch_fault(cpu, 0x02402B80);
@@ -16890,8 +16902,8 @@ extern "C" void pc2_lean_174(nwii::runtime::CPUContext& cpu,
     try {
     // 0x02402B80: 0x3BDE0001
     cpu.gpr[30] = cpu.gpr[30] + static_cast<uint32_t>(1);
-    // 0x02402B84: 0x4142001C
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402B84}; nwii::runtime::ppc::nopc::bc(nwii_v, 0x02402BA0, 10, 2, false); nwii_next = nwii_v.pc; }
+    // 0x02402B84: 0x4086FFED
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402B84}; nwii::runtime::ppc::nopc::bc(nwii_v, 0x02402B70, 4, 6, true); nwii_next = nwii_v.pc; }
     } catch (const nwii::runtime::GuestFault& fault) {
         cpu.pc = fault.pc;
         nwii::runtime::batch_fault(cpu, 0x02402B80);
@@ -16920,8 +16932,8 @@ extern "C" NWII_PIN_CC void pc2_pin_174_p(NWII_PIN_PARAMS) {
     try {
     // 0x02402B80: 0x3BDE0001
     cpu.gpr[30] = cpu.gpr[30] + static_cast<uint32_t>(1);
-    // 0x02402B84: 0x4142001C
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402B84}; nwii::runtime::pin::ppc::nopc::bc(nwii_v, 0x02402BA0, 10, 2, false); nwii_next = nwii_v.pc; }
+    // 0x02402B84: 0x4086FFED
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402B84}; nwii::runtime::pin::ppc::nopc::bc(nwii_v, 0x02402B70, 4, 6, true); nwii_next = nwii_v.pc; }
     } catch (const nwii::runtime::GuestFault& fault) {
         cpu.flush_fault();
         cpu.pc = fault.pc;
@@ -16942,7 +16954,7 @@ extern "C" void pc2_pin_174(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_174_p, cpu, memory);
 }
-// case 175: bclr
+// case 175: bdnz
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -16954,9 +16966,9 @@ extern "C" void pc2_batched_175(nwii::runtime::CPUContext& cpu,
     try {
     // 0x02402BC0: 0x3BDE0001
     cpu.gpr[30] = cpu.gpr[30] + static_cast<uint32_t>(1);
-    // 0x02402BC4: 0x4E800020
+    // 0x02402BC4: 0x4200001C
     cpu.pc = 0x02402BC4;
-    nwii::runtime::ppc::bclr(cpu, 0x14, 0, false);
+    nwii::runtime::ppc::bc(cpu, 0x02402BE0, 16, 0, false);
     } catch (const nwii::runtime::GuestFault& fault) {
         if (fault.pc != 0) cpu.pc = fault.pc;
         nwii::runtime::batch_fault(cpu, 0x02402BC0);
@@ -16980,8 +16992,8 @@ extern "C" void pc2_lean_175(nwii::runtime::CPUContext& cpu,
     try {
     // 0x02402BC0: 0x3BDE0001
     cpu.gpr[30] = cpu.gpr[30] + static_cast<uint32_t>(1);
-    // 0x02402BC4: 0x4E800020
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402BC4}; nwii::runtime::ppc::nopc::bclr(nwii_v, 0x14, 0, false); nwii_next = nwii_v.pc; }
+    // 0x02402BC4: 0x4200001C
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402BC4}; nwii::runtime::ppc::nopc::bc(nwii_v, 0x02402BE0, 16, 0, false); nwii_next = nwii_v.pc; }
     } catch (const nwii::runtime::GuestFault& fault) {
         cpu.pc = fault.pc;
         nwii::runtime::batch_fault(cpu, 0x02402BC0);
@@ -17010,8 +17022,8 @@ extern "C" NWII_PIN_CC void pc2_pin_175_p(NWII_PIN_PARAMS) {
     try {
     // 0x02402BC0: 0x3BDE0001
     cpu.gpr[30] = cpu.gpr[30] + static_cast<uint32_t>(1);
-    // 0x02402BC4: 0x4E800020
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402BC4}; nwii::runtime::pin::ppc::nopc::bclr(nwii_v, 0x14, 0, false); nwii_next = nwii_v.pc; }
+    // 0x02402BC4: 0x4200001C
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402BC4}; nwii::runtime::pin::ppc::nopc::bc(nwii_v, 0x02402BE0, 16, 0, false); nwii_next = nwii_v.pc; }
     } catch (const nwii::runtime::GuestFault& fault) {
         cpu.flush_fault();
         cpu.pc = fault.pc;
@@ -17032,7 +17044,7 @@ extern "C" void pc2_pin_175(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_175_p, cpu, memory);
 }
-// case 176: bclrl
+// case 176: bdz.eq
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -17044,9 +17056,9 @@ extern "C" void pc2_batched_176(nwii::runtime::CPUContext& cpu,
     try {
     // 0x02402C00: 0x3BDE0001
     cpu.gpr[30] = cpu.gpr[30] + static_cast<uint32_t>(1);
-    // 0x02402C04: 0x4E800021
+    // 0x02402C04: 0x4142001C
     cpu.pc = 0x02402C04;
-    nwii::runtime::ppc::bclr(cpu, 0x14, 0, true);
+    nwii::runtime::ppc::bc(cpu, 0x02402C20, 10, 2, false);
     } catch (const nwii::runtime::GuestFault& fault) {
         if (fault.pc != 0) cpu.pc = fault.pc;
         nwii::runtime::batch_fault(cpu, 0x02402C00);
@@ -17070,8 +17082,8 @@ extern "C" void pc2_lean_176(nwii::runtime::CPUContext& cpu,
     try {
     // 0x02402C00: 0x3BDE0001
     cpu.gpr[30] = cpu.gpr[30] + static_cast<uint32_t>(1);
-    // 0x02402C04: 0x4E800021
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402C04}; nwii::runtime::ppc::nopc::bclr(nwii_v, 0x14, 0, true); nwii_next = nwii_v.pc; }
+    // 0x02402C04: 0x4142001C
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402C04}; nwii::runtime::ppc::nopc::bc(nwii_v, 0x02402C20, 10, 2, false); nwii_next = nwii_v.pc; }
     } catch (const nwii::runtime::GuestFault& fault) {
         cpu.pc = fault.pc;
         nwii::runtime::batch_fault(cpu, 0x02402C00);
@@ -17100,8 +17112,8 @@ extern "C" NWII_PIN_CC void pc2_pin_176_p(NWII_PIN_PARAMS) {
     try {
     // 0x02402C00: 0x3BDE0001
     cpu.gpr[30] = cpu.gpr[30] + static_cast<uint32_t>(1);
-    // 0x02402C04: 0x4E800021
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402C04}; nwii::runtime::pin::ppc::nopc::bclr(nwii_v, 0x14, 0, true); nwii_next = nwii_v.pc; }
+    // 0x02402C04: 0x4142001C
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402C04}; nwii::runtime::pin::ppc::nopc::bc(nwii_v, 0x02402C20, 10, 2, false); nwii_next = nwii_v.pc; }
     } catch (const nwii::runtime::GuestFault& fault) {
         cpu.flush_fault();
         cpu.pc = fault.pc;
@@ -17122,7 +17134,7 @@ extern "C" void pc2_pin_176(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_176_p, cpu, memory);
 }
-// case 177: bnelr
+// case 177: bclr
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -17134,9 +17146,9 @@ extern "C" void pc2_batched_177(nwii::runtime::CPUContext& cpu,
     try {
     // 0x02402C40: 0x3BDE0001
     cpu.gpr[30] = cpu.gpr[30] + static_cast<uint32_t>(1);
-    // 0x02402C44: 0x4C820020
+    // 0x02402C44: 0x4E800020
     cpu.pc = 0x02402C44;
-    nwii::runtime::ppc::bclr(cpu, 0x4, 2, false);
+    nwii::runtime::ppc::bclr(cpu, 0x14, 0, false);
     } catch (const nwii::runtime::GuestFault& fault) {
         if (fault.pc != 0) cpu.pc = fault.pc;
         nwii::runtime::batch_fault(cpu, 0x02402C40);
@@ -17160,8 +17172,8 @@ extern "C" void pc2_lean_177(nwii::runtime::CPUContext& cpu,
     try {
     // 0x02402C40: 0x3BDE0001
     cpu.gpr[30] = cpu.gpr[30] + static_cast<uint32_t>(1);
-    // 0x02402C44: 0x4C820020
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402C44}; nwii::runtime::ppc::nopc::bclr(nwii_v, 0x4, 2, false); nwii_next = nwii_v.pc; }
+    // 0x02402C44: 0x4E800020
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402C44}; nwii::runtime::ppc::nopc::bclr(nwii_v, 0x14, 0, false); nwii_next = nwii_v.pc; }
     } catch (const nwii::runtime::GuestFault& fault) {
         cpu.pc = fault.pc;
         nwii::runtime::batch_fault(cpu, 0x02402C40);
@@ -17190,8 +17202,8 @@ extern "C" NWII_PIN_CC void pc2_pin_177_p(NWII_PIN_PARAMS) {
     try {
     // 0x02402C40: 0x3BDE0001
     cpu.gpr[30] = cpu.gpr[30] + static_cast<uint32_t>(1);
-    // 0x02402C44: 0x4C820020
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402C44}; nwii::runtime::pin::ppc::nopc::bclr(nwii_v, 0x4, 2, false); nwii_next = nwii_v.pc; }
+    // 0x02402C44: 0x4E800020
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402C44}; nwii::runtime::pin::ppc::nopc::bclr(nwii_v, 0x14, 0, false); nwii_next = nwii_v.pc; }
     } catch (const nwii::runtime::GuestFault& fault) {
         cpu.flush_fault();
         cpu.pc = fault.pc;
@@ -17212,7 +17224,7 @@ extern "C" void pc2_pin_177(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_177_p, cpu, memory);
 }
-// case 178: bdnzlr
+// case 178: bclrl
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -17224,9 +17236,9 @@ extern "C" void pc2_batched_178(nwii::runtime::CPUContext& cpu,
     try {
     // 0x02402C80: 0x3BDE0001
     cpu.gpr[30] = cpu.gpr[30] + static_cast<uint32_t>(1);
-    // 0x02402C84: 0x4E000020
+    // 0x02402C84: 0x4E800021
     cpu.pc = 0x02402C84;
-    nwii::runtime::ppc::bclr(cpu, 0x10, 0, false);
+    nwii::runtime::ppc::bclr(cpu, 0x14, 0, true);
     } catch (const nwii::runtime::GuestFault& fault) {
         if (fault.pc != 0) cpu.pc = fault.pc;
         nwii::runtime::batch_fault(cpu, 0x02402C80);
@@ -17250,8 +17262,8 @@ extern "C" void pc2_lean_178(nwii::runtime::CPUContext& cpu,
     try {
     // 0x02402C80: 0x3BDE0001
     cpu.gpr[30] = cpu.gpr[30] + static_cast<uint32_t>(1);
-    // 0x02402C84: 0x4E000020
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402C84}; nwii::runtime::ppc::nopc::bclr(nwii_v, 0x10, 0, false); nwii_next = nwii_v.pc; }
+    // 0x02402C84: 0x4E800021
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402C84}; nwii::runtime::ppc::nopc::bclr(nwii_v, 0x14, 0, true); nwii_next = nwii_v.pc; }
     } catch (const nwii::runtime::GuestFault& fault) {
         cpu.pc = fault.pc;
         nwii::runtime::batch_fault(cpu, 0x02402C80);
@@ -17280,8 +17292,8 @@ extern "C" NWII_PIN_CC void pc2_pin_178_p(NWII_PIN_PARAMS) {
     try {
     // 0x02402C80: 0x3BDE0001
     cpu.gpr[30] = cpu.gpr[30] + static_cast<uint32_t>(1);
-    // 0x02402C84: 0x4E000020
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402C84}; nwii::runtime::pin::ppc::nopc::bclr(nwii_v, 0x10, 0, false); nwii_next = nwii_v.pc; }
+    // 0x02402C84: 0x4E800021
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402C84}; nwii::runtime::pin::ppc::nopc::bclr(nwii_v, 0x14, 0, true); nwii_next = nwii_v.pc; }
     } catch (const nwii::runtime::GuestFault& fault) {
         cpu.flush_fault();
         cpu.pc = fault.pc;
@@ -17302,7 +17314,7 @@ extern "C" void pc2_pin_178(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_178_p, cpu, memory);
 }
-// case 179: bctr
+// case 179: bnelr
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -17314,9 +17326,9 @@ extern "C" void pc2_batched_179(nwii::runtime::CPUContext& cpu,
     try {
     // 0x02402CC0: 0x3BDE0001
     cpu.gpr[30] = cpu.gpr[30] + static_cast<uint32_t>(1);
-    // 0x02402CC4: 0x4E800420
+    // 0x02402CC4: 0x4C820020
     cpu.pc = 0x02402CC4;
-    nwii::runtime::ppc::bcctr(cpu, 0x14, 0, false);
+    nwii::runtime::ppc::bclr(cpu, 0x4, 2, false);
     } catch (const nwii::runtime::GuestFault& fault) {
         if (fault.pc != 0) cpu.pc = fault.pc;
         nwii::runtime::batch_fault(cpu, 0x02402CC0);
@@ -17340,8 +17352,8 @@ extern "C" void pc2_lean_179(nwii::runtime::CPUContext& cpu,
     try {
     // 0x02402CC0: 0x3BDE0001
     cpu.gpr[30] = cpu.gpr[30] + static_cast<uint32_t>(1);
-    // 0x02402CC4: 0x4E800420
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402CC4}; nwii::runtime::ppc::nopc::bcctr(nwii_v, 0x14, 0, false); nwii_next = nwii_v.pc; }
+    // 0x02402CC4: 0x4C820020
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402CC4}; nwii::runtime::ppc::nopc::bclr(nwii_v, 0x4, 2, false); nwii_next = nwii_v.pc; }
     } catch (const nwii::runtime::GuestFault& fault) {
         cpu.pc = fault.pc;
         nwii::runtime::batch_fault(cpu, 0x02402CC0);
@@ -17370,8 +17382,8 @@ extern "C" NWII_PIN_CC void pc2_pin_179_p(NWII_PIN_PARAMS) {
     try {
     // 0x02402CC0: 0x3BDE0001
     cpu.gpr[30] = cpu.gpr[30] + static_cast<uint32_t>(1);
-    // 0x02402CC4: 0x4E800420
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402CC4}; nwii::runtime::pin::ppc::nopc::bcctr(nwii_v, 0x14, 0, false); nwii_next = nwii_v.pc; }
+    // 0x02402CC4: 0x4C820020
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402CC4}; nwii::runtime::pin::ppc::nopc::bclr(nwii_v, 0x4, 2, false); nwii_next = nwii_v.pc; }
     } catch (const nwii::runtime::GuestFault& fault) {
         cpu.flush_fault();
         cpu.pc = fault.pc;
@@ -17392,7 +17404,7 @@ extern "C" void pc2_pin_179(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_179_p, cpu, memory);
 }
-// case 180: bctrl
+// case 180: bdnzlr
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -17404,9 +17416,9 @@ extern "C" void pc2_batched_180(nwii::runtime::CPUContext& cpu,
     try {
     // 0x02402D00: 0x3BDE0001
     cpu.gpr[30] = cpu.gpr[30] + static_cast<uint32_t>(1);
-    // 0x02402D04: 0x4E800421
+    // 0x02402D04: 0x4E000020
     cpu.pc = 0x02402D04;
-    nwii::runtime::ppc::bcctr(cpu, 0x14, 0, true);
+    nwii::runtime::ppc::bclr(cpu, 0x10, 0, false);
     } catch (const nwii::runtime::GuestFault& fault) {
         if (fault.pc != 0) cpu.pc = fault.pc;
         nwii::runtime::batch_fault(cpu, 0x02402D00);
@@ -17430,8 +17442,8 @@ extern "C" void pc2_lean_180(nwii::runtime::CPUContext& cpu,
     try {
     // 0x02402D00: 0x3BDE0001
     cpu.gpr[30] = cpu.gpr[30] + static_cast<uint32_t>(1);
-    // 0x02402D04: 0x4E800421
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402D04}; nwii::runtime::ppc::nopc::bcctr(nwii_v, 0x14, 0, true); nwii_next = nwii_v.pc; }
+    // 0x02402D04: 0x4E000020
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402D04}; nwii::runtime::ppc::nopc::bclr(nwii_v, 0x10, 0, false); nwii_next = nwii_v.pc; }
     } catch (const nwii::runtime::GuestFault& fault) {
         cpu.pc = fault.pc;
         nwii::runtime::batch_fault(cpu, 0x02402D00);
@@ -17460,8 +17472,8 @@ extern "C" NWII_PIN_CC void pc2_pin_180_p(NWII_PIN_PARAMS) {
     try {
     // 0x02402D00: 0x3BDE0001
     cpu.gpr[30] = cpu.gpr[30] + static_cast<uint32_t>(1);
-    // 0x02402D04: 0x4E800421
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402D04}; nwii::runtime::pin::ppc::nopc::bcctr(nwii_v, 0x14, 0, true); nwii_next = nwii_v.pc; }
+    // 0x02402D04: 0x4E000020
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402D04}; nwii::runtime::pin::ppc::nopc::bclr(nwii_v, 0x10, 0, false); nwii_next = nwii_v.pc; }
     } catch (const nwii::runtime::GuestFault& fault) {
         cpu.flush_fault();
         cpu.pc = fault.pc;
@@ -17482,7 +17494,7 @@ extern "C" void pc2_pin_180(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_180_p, cpu, memory);
 }
-// case 181: beqctr
+// case 181: bctr
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
@@ -17494,9 +17506,9 @@ extern "C" void pc2_batched_181(nwii::runtime::CPUContext& cpu,
     try {
     // 0x02402D40: 0x3BDE0001
     cpu.gpr[30] = cpu.gpr[30] + static_cast<uint32_t>(1);
-    // 0x02402D44: 0x4D860420
+    // 0x02402D44: 0x4E800420
     cpu.pc = 0x02402D44;
-    nwii::runtime::ppc::bcctr(cpu, 0xC, 6, false);
+    nwii::runtime::ppc::bcctr(cpu, 0x14, 0, false);
     } catch (const nwii::runtime::GuestFault& fault) {
         if (fault.pc != 0) cpu.pc = fault.pc;
         nwii::runtime::batch_fault(cpu, 0x02402D40);
@@ -17520,8 +17532,8 @@ extern "C" void pc2_lean_181(nwii::runtime::CPUContext& cpu,
     try {
     // 0x02402D40: 0x3BDE0001
     cpu.gpr[30] = cpu.gpr[30] + static_cast<uint32_t>(1);
-    // 0x02402D44: 0x4D860420
-    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402D44}; nwii::runtime::ppc::nopc::bcctr(nwii_v, 0xC, 6, false); nwii_next = nwii_v.pc; }
+    // 0x02402D44: 0x4E800420
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402D44}; nwii::runtime::ppc::nopc::bcctr(nwii_v, 0x14, 0, false); nwii_next = nwii_v.pc; }
     } catch (const nwii::runtime::GuestFault& fault) {
         cpu.pc = fault.pc;
         nwii::runtime::batch_fault(cpu, 0x02402D40);
@@ -17550,8 +17562,8 @@ extern "C" NWII_PIN_CC void pc2_pin_181_p(NWII_PIN_PARAMS) {
     try {
     // 0x02402D40: 0x3BDE0001
     cpu.gpr[30] = cpu.gpr[30] + static_cast<uint32_t>(1);
-    // 0x02402D44: 0x4D860420
-    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402D44}; nwii::runtime::pin::ppc::nopc::bcctr(nwii_v, 0xC, 6, false); nwii_next = nwii_v.pc; }
+    // 0x02402D44: 0x4E800420
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402D44}; nwii::runtime::pin::ppc::nopc::bcctr(nwii_v, 0x14, 0, false); nwii_next = nwii_v.pc; }
     } catch (const nwii::runtime::GuestFault& fault) {
         cpu.flush_fault();
         cpu.pc = fault.pc;
@@ -17571,6 +17583,186 @@ extern "C" NWII_PIN_CC void pc2_pin_181_p(NWII_PIN_PARAMS) {
 extern "C" void pc2_pin_181(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&pc2_pin_181_p, cpu, memory);
+}
+// case 182: bctrl
+#include "runtime/cpu_context.h"
+#include "runtime/memory.h"
+#include "runtime/ppc_semantics.h"
+#include "runtime/batch_accounting.h"
+
+extern "C" void pc2_batched_182(nwii::runtime::CPUContext& cpu,
+                               nwii::runtime::GuestMemory& memory) {
+    (void)memory;
+    try {
+    // 0x02402D80: 0x3BDE0001
+    cpu.gpr[30] = cpu.gpr[30] + static_cast<uint32_t>(1);
+    // 0x02402D84: 0x4E800421
+    cpu.pc = 0x02402D84;
+    nwii::runtime::ppc::bcctr(cpu, 0x14, 0, true);
+    } catch (const nwii::runtime::GuestFault& fault) {
+        if (fault.pc != 0) cpu.pc = fault.pc;
+        nwii::runtime::batch_fault(cpu, 0x02402D80);
+        throw;
+    } catch (...) {
+        nwii::runtime::batch_fault(cpu, 0x02402D80);
+        throw;
+    }
+    cpu.instruction_count += 2;
+}
+#include "runtime/cpu_context.h"
+#include "runtime/memory.h"
+#include "runtime/ppc_semantics.h"
+#include "runtime/ppc_nopc.h"
+#include "runtime/batch_accounting.h"
+
+extern "C" void pc2_lean_182(nwii::runtime::CPUContext& cpu,
+                               nwii::runtime::GuestMemory& memory) {
+    (void)memory;
+    uint32_t nwii_next = 0;
+    try {
+    // 0x02402D80: 0x3BDE0001
+    cpu.gpr[30] = cpu.gpr[30] + static_cast<uint32_t>(1);
+    // 0x02402D84: 0x4E800421
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402D84}; nwii::runtime::ppc::nopc::bcctr(nwii_v, 0x14, 0, true); nwii_next = nwii_v.pc; }
+    } catch (const nwii::runtime::GuestFault& fault) {
+        cpu.pc = fault.pc;
+        nwii::runtime::batch_fault(cpu, 0x02402D80);
+        throw;
+    } catch (...) {
+        cpu.pc = 0x02402D80;
+        nwii::runtime::batch_fault(cpu, 0x02402D80);
+        throw;
+    }
+    cpu.instruction_count += 2;
+    cpu.pc = nwii_next;
+}
+#include "runtime/pinned_args.h"
+#include "runtime/cpu_context.h"
+#include "runtime/memory.h"
+#include "runtime/ppc_semantics.h"
+#include "runtime/ppc_nopc.h"
+#include "runtime/batch_accounting.h"
+
+extern "C" NWII_PIN_CC void pc2_pin_182_p(NWII_PIN_PARAMS) {
+    nwii::runtime::pin::CPUContextView cpu{nwii_pin_cpu, nwii_pin_budget,
+        nwii_pin_g0, nwii_pin_g1, nwii_pin_g2, nwii_pin_g3, nwii_pin_g4};
+    nwii::runtime::pin::GuestMemoryView memory{nwii_pin_attr, nwii_pin_base};
+    (void)memory;
+    uint32_t nwii_next = 0;
+    try {
+    // 0x02402D80: 0x3BDE0001
+    cpu.gpr[30] = cpu.gpr[30] + static_cast<uint32_t>(1);
+    // 0x02402D84: 0x4E800421
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402D84}; nwii::runtime::pin::ppc::nopc::bcctr(nwii_v, 0x14, 0, true); nwii_next = nwii_v.pc; }
+    } catch (const nwii::runtime::GuestFault& fault) {
+        cpu.flush_fault();
+        cpu.pc = fault.pc;
+        nwii::runtime::batch_fault(cpu.real, 0x02402D80);
+        throw;
+    } catch (...) {
+        cpu.pc = 0x02402D80;
+        cpu.flush_fault();
+        nwii::runtime::batch_fault(cpu.real, 0x02402D80);
+        throw;
+    }
+    cpu.account(2);
+    cpu.pc = nwii_next;
+    cpu.flush_exit(2);
+}
+
+extern "C" void pc2_pin_182(nwii::runtime::CPUContext& cpu,
+                               nwii::runtime::GuestMemory& memory) {
+    nwii::runtime::pin::enter(&pc2_pin_182_p, cpu, memory);
+}
+// case 183: beqctr
+#include "runtime/cpu_context.h"
+#include "runtime/memory.h"
+#include "runtime/ppc_semantics.h"
+#include "runtime/batch_accounting.h"
+
+extern "C" void pc2_batched_183(nwii::runtime::CPUContext& cpu,
+                               nwii::runtime::GuestMemory& memory) {
+    (void)memory;
+    try {
+    // 0x02402DC0: 0x3BDE0001
+    cpu.gpr[30] = cpu.gpr[30] + static_cast<uint32_t>(1);
+    // 0x02402DC4: 0x4D860420
+    cpu.pc = 0x02402DC4;
+    nwii::runtime::ppc::bcctr(cpu, 0xC, 6, false);
+    } catch (const nwii::runtime::GuestFault& fault) {
+        if (fault.pc != 0) cpu.pc = fault.pc;
+        nwii::runtime::batch_fault(cpu, 0x02402DC0);
+        throw;
+    } catch (...) {
+        nwii::runtime::batch_fault(cpu, 0x02402DC0);
+        throw;
+    }
+    cpu.instruction_count += 2;
+}
+#include "runtime/cpu_context.h"
+#include "runtime/memory.h"
+#include "runtime/ppc_semantics.h"
+#include "runtime/ppc_nopc.h"
+#include "runtime/batch_accounting.h"
+
+extern "C" void pc2_lean_183(nwii::runtime::CPUContext& cpu,
+                               nwii::runtime::GuestMemory& memory) {
+    (void)memory;
+    uint32_t nwii_next = 0;
+    try {
+    // 0x02402DC0: 0x3BDE0001
+    cpu.gpr[30] = cpu.gpr[30] + static_cast<uint32_t>(1);
+    // 0x02402DC4: 0x4D860420
+    { nwii::runtime::ppc::nopc::Ctx nwii_v{cpu, 0x02402DC4}; nwii::runtime::ppc::nopc::bcctr(nwii_v, 0xC, 6, false); nwii_next = nwii_v.pc; }
+    } catch (const nwii::runtime::GuestFault& fault) {
+        cpu.pc = fault.pc;
+        nwii::runtime::batch_fault(cpu, 0x02402DC0);
+        throw;
+    } catch (...) {
+        cpu.pc = 0x02402DC0;
+        nwii::runtime::batch_fault(cpu, 0x02402DC0);
+        throw;
+    }
+    cpu.instruction_count += 2;
+    cpu.pc = nwii_next;
+}
+#include "runtime/pinned_args.h"
+#include "runtime/cpu_context.h"
+#include "runtime/memory.h"
+#include "runtime/ppc_semantics.h"
+#include "runtime/ppc_nopc.h"
+#include "runtime/batch_accounting.h"
+
+extern "C" NWII_PIN_CC void pc2_pin_183_p(NWII_PIN_PARAMS) {
+    nwii::runtime::pin::CPUContextView cpu{nwii_pin_cpu, nwii_pin_budget,
+        nwii_pin_g0, nwii_pin_g1, nwii_pin_g2, nwii_pin_g3, nwii_pin_g4};
+    nwii::runtime::pin::GuestMemoryView memory{nwii_pin_attr, nwii_pin_base};
+    (void)memory;
+    uint32_t nwii_next = 0;
+    try {
+    // 0x02402DC0: 0x3BDE0001
+    cpu.gpr[30] = cpu.gpr[30] + static_cast<uint32_t>(1);
+    // 0x02402DC4: 0x4D860420
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02402DC4}; nwii::runtime::pin::ppc::nopc::bcctr(nwii_v, 0xC, 6, false); nwii_next = nwii_v.pc; }
+    } catch (const nwii::runtime::GuestFault& fault) {
+        cpu.flush_fault();
+        cpu.pc = fault.pc;
+        nwii::runtime::batch_fault(cpu.real, 0x02402DC0);
+        throw;
+    } catch (...) {
+        cpu.pc = 0x02402DC0;
+        cpu.flush_fault();
+        nwii::runtime::batch_fault(cpu.real, 0x02402DC0);
+        throw;
+    }
+    cpu.account(2);
+    cpu.pc = nwii_next;
+    cpu.flush_exit(2);
+}
+
+extern "C" void pc2_pin_183(nwii::runtime::CPUContext& cpu,
+                               nwii::runtime::GuestMemory& memory) {
+    nwii::runtime::pin::enter(&pc2_pin_183_p, cpu, memory);
 }
 
 using Pc2Block = void (*)(nwii::runtime::CPUContext&, nwii::runtime::GuestMemory&);
@@ -17757,5 +17949,7 @@ extern const Pc2Block pc2_table[][3] = {
     {&pc2_batched_179, &pc2_lean_179, &pc2_pin_179},
     {&pc2_batched_180, &pc2_lean_180, &pc2_pin_180},
     {&pc2_batched_181, &pc2_lean_181, &pc2_pin_181},
+    {&pc2_batched_182, &pc2_lean_182, &pc2_pin_182},
+    {&pc2_batched_183, &pc2_lean_183, &pc2_pin_183},
 };
-extern const unsigned pc2_table_size = 182;
+extern const unsigned pc2_table_size = 184;
