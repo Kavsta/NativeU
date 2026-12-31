@@ -2248,6 +2248,28 @@ void test_virtual_memory_mapping() {
     test::require(machine.main_context().gpr[3] == 1, "OSFreeVirtAddr releases the range");
 }
 
+void test_errno_and_dynload_allocator_getters() {
+    constexpr uint32_t set_errno = kImportBase, get_errno = kImportBase + 4,
+                       set_alloc = kImportBase + 8, get_alloc = kImportBase + 12;
+    auto image = make_image();
+    image.imports.emplace(set_errno, nwii::runtime::ImportTarget{"coreinit", "__gh_set_errno"});
+    image.imports.emplace(get_errno, nwii::runtime::ImportTarget{"coreinit", "__gh_get_errno"});
+    image.imports.emplace(set_alloc, nwii::runtime::ImportTarget{"coreinit", "OSDynLoad_SetAllocator"});
+    image.imports.emplace(get_alloc, nwii::runtime::ImportTarget{"coreinit", "OSDynLoad_GetAllocator"});
+    image.memory.map(kData, 0x100, {true, true, false});
+    Machine machine(image);
+    invoke(machine, set_errno, {34});
+    invoke(machine, get_errno, {});
+    test::require(machine.main_context().gpr[3] == 34, "__gh_get_errno reads what __gh_set_errno wrote");
+    invoke(machine, get_alloc, {kData, kData + 4});
+    test::require(machine.main_context().gpr[3] == 0 && image.memory.read32(kData, 0) == 0,
+                  "no allocator before OSDynLoad_SetAllocator");
+    invoke(machine, set_alloc, {0x02001000, 0x02002000});
+    invoke(machine, get_alloc, {kData, kData + 4});
+    test::require(image.memory.read32(kData, 0) == 0x02001000 && image.memory.read32(kData + 4, 0) == 0x02002000,
+                  "OSDynLoad_GetAllocator reports the set pair");
+}
+
 void test_os_init_message_queue() {
     constexpr uint32_t init = kImportBase;
     constexpr uint32_t queue = kData;
@@ -3358,6 +3380,7 @@ int main() {
     test_os_test_thread_cancel_honors_pending_request();
     test_system_message_queue();
     test_virtual_memory_mapping();
+    test_errno_and_dynload_allocator_getters();
     // Gate read once per process: on for every memcpy test below (legacy
     // memories keep the bounce path, so the older tests are unaffected).
     setenv("NWIIU_MEMCPY_FAST", "1", 1);

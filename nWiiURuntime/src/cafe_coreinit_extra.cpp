@@ -317,6 +317,18 @@ void CafeCoreinit::register_extra_handlers(CafeRuntime& runtime) {
             init_semaphore(cpu, 0);
             return HleAction::return_to_lr;
         });
+    // asa: OSGetSemaphoreCount (Unity's Mono threads).
+    runtime.register_handler(
+        "coreinit", "OSGetSemaphoreCount",
+        [this](CPUContext& cpu, GuestMemory&) {
+            const uint32_t address = cpu.gpr[3];
+            validate_range(address, kOsSemaphoreSize, cpu.pc, MemoryAccess::read);
+            if (!semaphores_.contains(address) ||
+                abi::read_u32(memory_, address, 0, cpu.pc) != kOsSemaphoreTag)
+                fault("invalid semaphore", address, kOsSemaphoreSize, cpu.pc);
+            cpu.gpr[3] = abi::read_u32(memory_, address, kSemaphoreCountOffset, cpu.pc);
+            return HleAction::return_to_lr;
+        });
     runtime.register_handler(
         "coreinit", "OSTryWaitSemaphore",
         [this](CPUContext& cpu, GuestMemory&) {

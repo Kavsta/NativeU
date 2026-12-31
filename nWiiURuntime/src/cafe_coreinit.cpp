@@ -4817,6 +4817,16 @@ runtime.register_handler(
             cpu.gpr[3] = 0;
             return HleAction::return_to_lr;
         });
+    // OSDynLoad_GetAllocator(alloc*, free*): the pair set by OSDynLoad_SetAllocator (0 until set;
+    // the runtime links RPLs itself, so the guest allocator is only reported back).
+    runtime.register_handler(
+        "coreinit", "OSDynLoad_GetAllocator",
+        [this](CPUContext& cpu, GuestMemory& memory) {
+            if (cpu.gpr[3] != 0) memory.write32(cpu.gpr[3], dynload_alloc_, cpu.pc);
+            if (cpu.gpr[4] != 0) memory.write32(cpu.gpr[4], dynload_free_, cpu.pc);
+            cpu.gpr[3] = 0;
+            return HleAction::return_to_lr;
+        });
     runtime.register_handler(
         "coreinit", "OSDynLoad_SetAllocator",
         [this](CPUContext& cpu, GuestMemory&) {
@@ -6076,6 +6086,12 @@ runtime.register_handler(
         task_wait_wake(address, true);
         return action;
     });
+    runtime.register_handler(
+        "coreinit", "__gh_get_errno",
+        [](CPUContext& cpu, GuestMemory& memory) {
+            cpu.gpr[3] = memory.read32(abi::kGhsErrno, cpu.pc);
+            return HleAction::return_to_lr;
+        });
     runtime.register_handler(
         "coreinit", "__gh_set_errno",
         [](CPUContext& cpu, GuestMemory& memory) {
