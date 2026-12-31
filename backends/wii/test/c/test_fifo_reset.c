@@ -42,5 +42,37 @@ int main(void) {
     CHECK_EQ(polls_run, deferring ? 0 : 1);
     CHECK_EQ(interrupt_budget, deferring ? 0 : 100);
   }
+
+  // With the commands thread: a whole command before the reset still runs, the one it has
+  // only the start of is dropped, and the game's fresh FIFO after it parses as commands.
+  static uint8_t bytes[64];
+  ring = bytes;
+  threaded = 1;
+  static const uint8_t token_8001[] = {0x61, 0x47, 0x00, 0x80, 0x01};
+  static const uint8_t xf_start[] = {0x10, 0x00, 0x03, 0x10, 0x00};  // Four values to come, none here.
+  static const uint8_t token_8003[] = {0x61, 0x47, 0x00, 0x80, 0x03};
+  memcpy(bytes, token_8001, 5);
+  memcpy(bytes + 5, xf_start, 5);
+  ring_written = 10;
+  CHECK_EQ(ring_step(0, ring_written), 5);
+  CHECK_EQ(token_parsed, 0x8001);
+  CHECK_EQ(ring_step(5, ring_written), 0);  // Waits for the rest, as it should before a reset.
+  memcpy(bytes, token_8001, 5);
+  ring_written = 10;
+  ring_cut = 0;
+  CHECK(graphics_write(PI_FIFO_RESET, 1, 4));
+  CHECK_EQ(ring_cut, 10);
+  token_parsed = 0;
+  CHECK_EQ(ring_step(0, ring_written), 5);  // Whole before the cut: runs.
+  CHECK_EQ(token_parsed, 0x8001);
+  CHECK_EQ(ring_step(5, ring_written), 5);  // Cut short: dropped.
+  memcpy(bytes + 10, token_8003, 5);
+  ring_written = 15;
+  CHECK_EQ(ring_step(10, ring_written), 5);
+  CHECK_EQ(token_parsed, 0x8003);
+  CHECK_EQ(ring_step(15, ring_written), 0);
+  // A reset with nothing waiting changes nothing.
+  CHECK(graphics_write(PI_FIFO_RESET, 1, 4));
+  CHECK_EQ(ring_step(15, ring_written), 0);
   return finish();
 }

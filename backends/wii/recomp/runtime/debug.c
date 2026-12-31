@@ -31,6 +31,7 @@
 #include "gaps.h"
 #include "gx.h"
 #include "hardware.h"
+#include "stall_watch.h"
 
 // The game's OS keeps its live threads in a list from ACTIVE_THREADS, and the one running in
 // CURRENT_THREAD. A thread is its saved context, then the OS's own fields.
@@ -376,7 +377,16 @@ void debug_poll(uint64_t seconds_running) {
   }
   guest_memory_report();
   gap_flush();
+  static StallWatch stall;
+  static uint64_t last_second = ~0ull;
+  int new_second = seconds_running != last_second;
+  last_second = seconds_running;
+  if (new_second && stall_watch(&stall, gx_stats.to_screen)) {
+    fprintf(stderr, "graphics: no picture for %d seconds, so here is where each thread waits\n", STALL_SECONDS);
+    debug_threads();
+  }
   report_activity(seconds_running);
+  if (new_second) stall.last_count = gx_stats.to_screen;  // The activity report may have set the counts back.
   report_sound(seconds_running);
   static const char *after;
   static int looked;
