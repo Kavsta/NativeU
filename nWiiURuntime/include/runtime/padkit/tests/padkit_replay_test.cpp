@@ -41,6 +41,7 @@ int main(int argc, char** argv) {
         CHECK(!play("words popup=X:300\nat 0 buttons=X\nat 100 buttons=none\nrun 300\nexpect buttons=none never=X\n").ok());
         CHECK(play("words popup=X:300\nat 0 buttons=X\nat 100 buttons=none\nrun 300\nexpect buttons=none\nrun 400\nexpect never=X\n").ok());
         CHECK(!play("words popup=X:300\nat 0\nexpect never=Q\n").ok());
+        CHECK(!play("words popup=X:300\nat 0\nexpect never=none\n").ok() && !play("words popup=X:300\nat 0\nexpect tol=1\n").ok());
         CHECK(!play("at 0\nrun 100\nwords popup=X:300\nexpect toggles=0\n").ok());             // words after polls
         CHECK(!play("at 0\nrun 100\nrate 30\nexpect toggles=0\n").ok());
         CHECK(!play("rate 0\nat 0\nexpect toggles=0\n").ok() && !play("window 0 720\nat 0\nexpect toggles=0\n").ok());

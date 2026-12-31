@@ -710,9 +710,9 @@ static int test_cursor() {
         s.buttons = kLeft, s.now = 900 * kMs, o = k.step(c, s, true, kAspect);
         CHECK(std::fabs(o.u - 0.6875f) < 1e-6f);
         s.now = 890 * kMs, o = k.step(c, s, true, kAspect);
-        s.now = 1189 * kMs, o = k.step(c, s, true, kAspect);
+        s.now = 1199 * kMs, o = k.step(c, s, true, kAspect);
         CHECK(std::fabs(o.u - 0.6875f) < 1e-6f);
-        s.now = 1190 * kMs, o = k.step(c, s, true, kAspect);
+        s.now = 1200 * kMs, o = k.step(c, s, true, kAspect);
         CHECK(std::fabs(o.u - 0.625f) < 1e-6f);
         {
             // (review) a tap whose release is read with a slightly older clock still lasts its minimum
@@ -723,9 +723,18 @@ static int test_cursor() {
             CHECK(j.step(c, y, true).down);
             y.buttons = 0, y.now = 1015 * kMs;
             CHECK(j.step(c, y, true).down);
-            y.now = 1064 * kMs;
-            CHECK(j.step(c, y, true).down);     // 49 ms of forward time
             y.now = 1065 * kMs;
+            CHECK(j.step(c, y, true).down);     // 49 ms since the press: the read out of order is not counted twice
+            y.now = 1066 * kMs;
+            CHECK(!j.step(c, y, true).down);
+            // (review 2) ... nor does it end early when the release itself is read far out of order
+            y.buttons = kA, y.now = 1116 * kMs;
+            CHECK(j.step(c, y, true).down);
+            y.buttons = 0, y.now = 1060 * kMs;
+            CHECK(j.step(c, y, true).down);
+            y.now = 1118 * kMs;
+            CHECK(j.step(c, y, true).down);
+            y.now = 1166 * kMs;
             CHECK(!j.step(c, y, true).down);
             // a clock that jumps far back cannot keep the touch: time counts on from there
             y.buttons = kA, y.now = 1100 * kMs, j.step(c, y, true);
@@ -1325,6 +1334,44 @@ static int test_session() {
         CHECK(!o.touch.down);
         in.now = 1716 * kMs, o = s.poll(in);
         CHECK(o.touch.down && !o.from_cursor && o.touch_edge && o.touch.u == 0.9f);
+        // (review 2) ... and the click whose first poll was that up still gets its whole minimum: a tap let go
+        // before the next poll, which comes late (a hitch), is delivered there and lasts 50 ms from there
+        in.direct.down = false, in.buttons = kA, in.now = 1800 * kMs, o = s.poll(in);
+        CHECK(!o.touch.down);
+        in.buttons = 0, in.now = 1870 * kMs, o = s.poll(in);
+        CHECK(o.touch.down && o.from_cursor && o.touch_edge);
+        in.now = 1919 * kMs, o = s.poll(in);
+        CHECK(o.touch.down);
+        in.now = 1920 * kMs, o = s.poll(in);
+        CHECK(!o.touch.down);
+        // a tap of A while the finger has the panel is dropped whole, and the next click works
+        in.direct = pointer::Touch{true, 0.2f, 0.2f}, in.now = 2000 * kMs, o = s.poll(in);
+        in.buttons = kA, in.now = 2016 * kMs, o = s.poll(in);
+        in.buttons = 0, in.now = 2032 * kMs, o = s.poll(in);
+        CHECK(o.touch.down && !o.from_cursor);
+        in.direct.down = false, in.now = 2200 * kMs, o = s.poll(in);
+        in.now = 2216 * kMs, o = s.poll(in);
+        CHECK(!o.touch.down);
+        in.buttons = kA, in.now = 2300 * kMs, o = s.poll(in);
+        CHECK(o.touch.down && o.from_cursor);
+        in.buttons = 0, in.now = 2400 * kMs, o = s.poll(in);
+        CHECK(!o.touch.down);
+        // a click just begun when the screen mode changes under it is dropped whole too; the next one works
+        Session q;
+        parse_words("X:300", "auto", q.words);
+        In iq = base_in(1000);
+        iq.popped = true, iq.host.docked = true;
+        q.poll(iq);
+        iq.host.docked = false, iq.host.touch = true, iq.now = 1016 * kMs, q.poll(iq);
+        iq.buttons = kA, iq.now = 1500 * kMs, o = q.poll(iq);
+        CHECK(o.touch.down && o.from_cursor);
+        iq.now = 1516 * kMs, o = q.poll(iq);   // the mode has settled: the panel's touch is nobody's
+        CHECK(!o.touch.down && !o.mode.controller_pointer);
+        iq.buttons = 0, iq.now = 1532 * kMs, o = q.poll(iq);
+        iq.now = 1700 * kMs, o = q.poll(iq);
+        CHECK(!o.touch.down);
+        iq.buttons = kA, iq.now = 1716 * kMs, o = q.poll(iq);
+        CHECK(o.touch.down && o.from_cursor);
     }
     // 4. panel DOWN with the pointer word: nothing of the pointer's is touched (A, B, D-pad, stick are the game's)
     {
@@ -1573,11 +1620,12 @@ static int fuzz_session() {
         const uint32_t ptr_owned = pc.enabled ? pointer::Cursor::owned(pc) : 0;
         In in = base_in(100000);
         bool popped = false, prev_touch = false;
-        uint64_t idle_fwd = 0, prev_now = in.now, release_at = 0;
+        uint64_t idle_fwd = 0, prev_now = in.now, release_at = 0, mlast = 0;
+        bool press_toggled = false;
         uint32_t withheld = 0;   // (model) the pointer's buttons held when it went away: not the game's until let go
         bool was_idle = false, prev_up = false, press_no_panel = false, was_held = false, back_since_release = false;
         for (int i = 0; i < 30000; ++i) {
-            if (rng.chance(0.002f)) in.now -= uint64_t(rng.next() % 3000) * kMs;   // the clock goes back
+            if ((seed & 1) && rng.chance(0.002f)) in.now -= uint64_t(rng.next() % 3000) * kMs;   // the clock goes back (odd seeds)
             else in.now += uint64_t(rng.next() % 40) * kMs / (rng.chance(0.1f) ? 40 : 1);
             if (rng.chance(0.08f)) in.buttons ^= 1u << (rng.next() % 19);
             if (rng.chance(0.04f)) in.buttons ^= pc.click;
@@ -1629,8 +1677,14 @@ static int fuzz_session() {
                 const uint32_t pm = s.words.popup.mask;
                 const bool held = (in.buttons & pm) != 0;
                 if (in.now < prev_now) back_since_release = true;
+                const bool by_close = up && pc.close && (in.buttons & pc.close);
                 if (held) {
-                    if (!in.panel) press_no_panel = true;
+                    if (!was_held) press_no_panel = !in.panel, press_toggled = false;   // (a press's fate is set at its start)
+                    if (press_no_panel) CHECK(o.buttons & pm);                          // the game's press stays the game's
+                    if (o.toggled && !by_close) {   // one press, one toggle
+                        CHECK(!press_toggled);
+                        press_toggled = true;
+                    }
                     // (or the tail of the last short press's pulse, when pressed again inside it)
                     if (o.buttons & pm) CHECK(press_no_panel || back_since_release || in.now - release_at < s.words.popup.pulse_ns);
                 } else {
@@ -1675,7 +1729,10 @@ static int fuzz_session() {
             // no stuck touch: with every source let go, the touch is gone within the click's minimum length
             // (forward time only: a clock read out of order is no time)
             const bool idle = !in.direct.down && !(in.buttons & pc.click);
-            idle_fwd = idle ? idle_fwd + (was_idle && in.now > prev_now ? in.now - prev_now : 0) : 0;
+            uint64_t el = 0;
+            if (in.now > mlast) el = in.now - mlast, mlast = in.now;
+            else if (mlast - in.now > 100 * kMs) mlast = in.now;
+            idle_fwd = idle ? idle_fwd + (was_idle ? el : 0) : 0;
             if (idle && o.touch.down) CHECK(o.from_cursor && idle_fwd < pc.min_down_ns);
             was_idle = idle, prev_now = in.now;
         }

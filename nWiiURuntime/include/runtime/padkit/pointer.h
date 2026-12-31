@@ -269,6 +269,7 @@ struct Cursor {
     uint64_t last = 0;
     // timers count the clock's forward steps only (a clock read out of order is no time, never a stuck timer)
     uint64_t down_for = 0;      // how long the panel has been pressed (up to min_down)
+    bool undelivered = false;   // set by the Session after a poll in which the press could not be the guest's yet
     uint64_t freeze_left = 0;   // the gyro stays still this long after a press
     uint64_t dpad_wait = 0;     // until a held D-pad direction repeats
     uint32_t dpad_dir = 0;
@@ -304,10 +305,15 @@ struct Cursor {
         prev = s.buttons;
         o.buttons = s.buttons & ~take;
         // time step: never backwards, never a jump (a stalled poll must not throw the cursor across the panel)
-        const uint64_t el = s.now > last ? s.now - last : 0;
-        last = s.now;
+        // (a clock read a little out of order is no time, and is not counted twice afterwards; a clock set far back
+        // counts on from where it is)
+        uint64_t el = 0;
+        if (s.now > last) el = s.now - last, last = s.now;
+        else if (last - s.now > 100'000'000ull) last = s.now;
         const float dt = el > 100'000'000ull ? 0.1f : float(double(el) * 1e-9);
-        if (down && down_for < c.min_down_ns) down_for += el > c.min_down_ns ? c.min_down_ns : el;
+        // (a press the guest has not been given yet - Session: the poll between two sources' touches - has not begun)
+        if (down && !undelivered && down_for < c.min_down_ns) down_for += el > c.min_down_ns ? c.min_down_ns : el;
+        undelivered = false;
         freeze_left = freeze_left > el ? freeze_left - el : 0;
         dpad_wait = dpad_wait > el ? dpad_wait - el : 0;
         if (!(aspect > 0.0f) || !std::isfinite(aspect)) aspect = 854.0f / 480.0f;

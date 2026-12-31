@@ -94,6 +94,9 @@ struct Out {
 };
 
 // One per pop-up (its owner's controller). poll() once per controller poll.
+// The glue's side of the contract: give the controller's RAW buttons and the RAW finger / mouse state every poll,
+// also behind a menu (`blocked` says so; zeroing them first looks like a release and a new press), and positions
+// inside 0..1 (a position outside ends that touch until the finger lifts).
 struct Session {
     Words words;
     padpopup::Hold hold;
@@ -189,6 +192,8 @@ struct Session {
         o.gyro_used = p.cursor && s.gyro;
         if (p.close) o.toggled = true;
         o.touch = arbiter.route(direct, pointer::Touch{p.down, p.u, p.v});
+        // (the up between two sources' touches: the click's minimum length starts when the guest gets it)
+        if (p.down && arbiter.owner == pointer::Arbiter::kNone && !arbiter.cursor_stale) cursor.undelivered = true;
         o.from_cursor = o.touch.down && arbiter.owner == pointer::Arbiter::kCursor;
         mark_touch(o, in);
         return o;

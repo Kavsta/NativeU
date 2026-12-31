@@ -260,7 +260,7 @@ private:
                 if (k == "never") {
                     // none of these buttons reached the game in ANY poll since the last expect (a one-poll leak)
                     uint32_t b = 0;
-                    if (!buttons_from(v, b)) return bad(err, "expect: " + tok[i]);
+                    if (!buttons_from(v, b) || !b) return bad(err, "expect: " + tok[i]);
                     if (b & seen_buttons_) {
                         char t[64];
                         std::snprintf(t, sizeof t, " never=%#x (seen %#x)", unsigned(b), unsigned(seen_buttons_));
@@ -293,7 +293,10 @@ private:
                 else if (k == "from_cursor") num("from_cursor", o.from_cursor, want, 0);
                 else if (k == "gyro_used") num("gyro_used", o.gyro_used, want, 0);
                 else if (k == "badwords") num("badwords", bad_words_, want, 0);
-                else if (k == "tol") continue;
+                else if (k == "tol") {
+                    if (tok.size() < 3) return bad(err, "expect: nothing to check");
+                    continue;
+                }
                 else return bad(err, "expect: unknown " + k);
             }
             ++r.checks;
