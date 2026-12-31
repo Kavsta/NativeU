@@ -358,6 +358,8 @@ public:
         cafe_.set_fast_pad_downs(input_controls_.fast_downs());  // nxinput (NWIIU_PAD_MIN_READS)
         cafe_.set_fast_pad_down_counts(input_controls_.fast_down_counts());  // nxlatch (NWIIU_PAD_LATCH_FRAMES)
         gamepad_display_.initialize(window_, renderer_, initial_layout);
+        gamepad_display_.set_tv_touch(NWII_CACHED_GETENV("NWIIU_DRC_TV_TOUCH") != nullptr &&
+                                      std::strcmp(NWII_CACHED_GETENV("NWIIU_DRC_TV_TOUCH"), "0") != 0);
         gx2_.attach_event_callback(this, render_event);
         install_surface_hook();
         // NWIIU_ASYNC_RENDER=1 (default off) records GX2 events into
@@ -13182,6 +13184,14 @@ private:
             !gamepad_display_.draw_corner(drc.texture, drc.width, drc.height, destination,
                                          output_width, output_height)) {
             fail("SDL GX2 present");
+        }
+        if (gamepad_display_.tv_touch() && gamepad_display_.layout() == GamePadLayout::hidden) {
+            // NWIIU_DRC_TV_TOUCH: the TV picture is the touch area unless the loading card covers it.
+            if (source.texture != nullptr && !(load_view.show && load_view.alpha >= 1.0f)) {
+                gamepad_display_.draw_tv_touch(destination, output_width, output_height);
+            } else {
+                gamepad_display_.clear_touch_area();
+            }
         }
         if (load_view.show) {
             draw_load_card(load_view);
