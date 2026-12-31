@@ -725,6 +725,8 @@ void Executor::step(CPUContext& cpu) {
         case 439:
         case 534:
         case 662:
+        case 790:
+        case 918:
             if (instruction.rc() ||
                 ((xo == 0 || xo == 32) &&
                  (instruction.rt() & 0x3) != 0)) {
@@ -1195,6 +1197,24 @@ void Executor::step(CPUContext& cpu) {
             ppc::stwbrx(cpu, image_.memory, instruction.rs(), instruction.ra(),
                         instruction.rb());
             return;
+        case 790: {  // lhbrx
+            const uint32_t address = (instruction.ra() == 0 ? 0 : cpu.gpr[instruction.ra()]) +
+                                     cpu.gpr[instruction.rb()];
+            cpu.gpr[instruction.rt()] =
+                static_cast<uint16_t>(__builtin_bswap16(image_.memory.read16(address, cpu.pc)));
+            cpu.pc += 4;
+            return;
+        }
+        case 918: {  // sthbrx
+            const uint32_t address = (instruction.ra() == 0 ? 0 : cpu.gpr[instruction.ra()]) +
+                                     cpu.gpr[instruction.rb()];
+            image_.memory.write16(address,
+                                  static_cast<uint16_t>(__builtin_bswap16(
+                                      static_cast<uint16_t>(cpu.gpr[instruction.rs()]))),
+                                  cpu.pc);
+            cpu.pc += 4;
+            return;
+        }
         case 1014:
             ppc::dcbz(cpu, image_.memory, instruction.ra(), instruction.rb());
             return;

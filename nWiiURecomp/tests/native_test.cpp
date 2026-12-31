@@ -1436,6 +1436,22 @@ void test_startup_surface_generation() {
             "indexed_or_carry_form", kProgramAddress,
             std::array<uint32_t, 2>{word, 0x4E800020}, {});
     };
+    // pushmo 12-31: lhbrx / sthbrx are written out (no ppc:: helper, shard ABI unchanged).
+    test::require(
+        emission(x_form(31, 3, 4, 8, 790)).find(
+            "cpu.gpr[3] = static_cast<uint16_t>(__builtin_bswap16(memory.read16(cpu.gpr[4] + cpu.gpr[8], cpu.pc)));") !=
+            std::string::npos,
+        "lhbrx emission reads ra+rb byte-reversed");
+    test::require(
+        emission(x_form(31, 27, 0, 8, 918)).find(
+            "memory.write16(cpu.gpr[8], static_cast<uint16_t>(__builtin_bswap16(static_cast<uint16_t>(cpu.gpr[27]))), cpu.pc);") !=
+            std::string::npos,
+        "sthbrx emission with ra=0 uses rb alone and stores RS");
+    for (const uint32_t xo : {790u, 918u}) {
+        bool threw = false;
+        try { (void)emission(x_form(31, 3, 4, 8, xo, true)); } catch (const std::exception&) { threw = true; }
+        test::require(threw, "lhbrx./sthbrx. (Rc=1) stay unsupported");
+    }
     test::require(
         emission(x_form(31, 6, 4, 5, 631)).find(
             "nwii::runtime::ppc::lfdux(cpu, memory, 6, 4, 5);") !=
