@@ -856,8 +856,11 @@ void test_modes_save_absence_state_and_exception_translation() {
     modes.string(kMode, "w");
     test::require(modes.call("SAVEOpenFile", {kClientA, kCmdA, 7, kPath,
                                               kMode, kHandle,
-                                              kAllErrors}) == kFatal,
-                  "absolute save guest path rejected");
+                                              kAllErrors}) == kOk &&
+                      std::filesystem::is_regular_file(tree.save / "slot-7" /
+                                                       "absolute.bin"),
+                  "a leading '/' save path stays inside the slot");
+    modes.call("FSCloseFile", {kClientA, kCmdA, modes.handle(), kAllErrors});
 
     modes.string(kPath, "/vol/content/Common/test.bin");
     for (const auto mode : {"r+", "w", "w+", "a", "a+"}) {
