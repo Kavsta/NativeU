@@ -877,8 +877,8 @@ void test_audio_callback_runs_without_consuming_guest_thread() {
 // Exercise the real scheduler boundary, including multiple frames queued before
 // any guest callback gets to run. Aux C has no direct/main send, like the music.
 void test_aux_audio_frame_pipeline() {
-    std::array<std::vector<std::array<int16_t, nwii::runtime::CafeRuntime::kAudioFrameSamples>>, 20> reference;
-    std::array<std::vector<uint8_t>, 20> reference_guest;
+    std::array<std::vector<std::array<int16_t, nwii::runtime::CafeRuntime::kAudioFrameSamples>>, 22> reference;
+    std::array<std::vector<uint8_t>, 22> reference_guest;
     // variant 2 (fable-L2): the lean offloaded mix (NWIIU_NX_AUDIO_OFFLOAD=lean) through the same scheduler path
     // must meet every expectation of the stock mix and reproduce its PCM and guest buffers.
     for (int variant = 0; variant < 3; ++variant) {

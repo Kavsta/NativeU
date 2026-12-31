@@ -26,12 +26,12 @@ struct ExecutionImage {
     std::map<uint32_t, uint32_t> branch_overrides;
     std::map<uint32_t, ImportTarget> imports;
     uint32_t preinit_user{};
-    // Thread-local storage template of the RPX (.thrdata/.thrbss sections, kShfRplTls):
-    // guest range copied into each thread's block by __tls_get_addr. Size 0 = no TLS.
     // Data imports of the RPX by (module, symbol): the slot address is the variable
     // itself (CafeCoreinit fills _iob, environ, ...). Dynamic RPLs that import the
     // same system variable are bound to this address, so every module shares it.
     std::map<std::pair<std::string, std::string>, uint32_t> data_imports;
+    // Thread-local storage template of the RPX (.thrdata/.thrbss sections, kShfRplTls):
+    // guest range copied into each thread's block by __tls_get_addr. Size 0 = no TLS.
     uint32_t tls_start{};
     uint32_t tls_size{};
     uint32_t mem2_heap_base{abi::kMem2Heap};
