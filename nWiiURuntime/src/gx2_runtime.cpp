@@ -7367,19 +7367,6 @@ runtime.register_handler(
                                cpu.pc, state_.geometry_uniform_blocks);
             return HleAction::return_to_lr;
         });
-    // macyoshi-gs NWIIU_GS_EMU: GX2SetGeometryShader(gs) binds the object (the
-    // renderer reads its registers, GS program and copy program at the draw).
-    // Word off: a no-op as before (and in the stub list below).
-    if (gsemu::enabled()) {
-        runtime.register_handler(
-            "gx2", "GX2SetGeometryShader",
-            [this](CPUContext& cpu, GuestMemory&) {
-                if (cpu.gpr[3] != 0)
-                    memory_.validate_range(cpu.gpr[3], gsemu::kGsObjectSize, cpu.pc, MemoryAccess::read);
-                state_.geometry_shader_address = cpu.gpr[3];
-                return HleAction::return_to_lr;
-            });
-    }
     runtime.register_handler(
         "gx2", "GX2SetPixelTexture",
         [this](CPUContext& cpu, GuestMemory&) {
@@ -8514,8 +8501,19 @@ runtime.register_handler(
             std::string_view(symbol) == "GX2SetBlendConstantColorReg") {
             continue;
         }
-        // macyoshi-gs: real handler registered above when NWIIU_GS_EMU is on
-        if (gsemu::enabled() && std::string_view(symbol) == "GX2SetGeometryShader") continue;
+        // macyoshi-gs NWIIU_GS_EMU (gx2_gs_emu.h): GX2SetGeometryShader(gs) binds the
+        // object (the renderer reads its registers, GS and copy programs at the
+        // draw). Same registration slot either way; word off = the no-op as before.
+        if (std::string_view(symbol) == "GX2SetGeometryShader") {
+            runtime.register_handler("gx2", symbol, [this](CPUContext& cpu, GuestMemory&) {
+                if (!gsemu::enabled()) return HleAction::return_to_lr;
+                if (cpu.gpr[3] != 0)
+                    memory_.validate_range(cpu.gpr[3], gsemu::kGsObjectSize, cpu.pc, MemoryAccess::read);
+                state_.geometry_shader_address = cpu.gpr[3];
+                return HleAction::return_to_lr;
+            });
+            continue;
+        }
         runtime.register_handler(
             "gx2", symbol,
             [](CPUContext&, GuestMemory&) {
