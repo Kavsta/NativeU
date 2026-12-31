@@ -59,6 +59,8 @@ bool linked();
 // -1 undecided, 0 off, 1 on (Executor::run_slice tests it on every slice: one load).
 extern int g_decided;
 inline bool maybe() { return g_decided != 0; }
+// The tier runs guest threads (savestate refuses saves then).
+bool active();
 // The word: NWIIU_SWHD_CPU=1, the module loaded (NWIIU_SWHD_LIB=<dylib>, default swhd-game.dylib next to the exe),
 // the executor's memory has an arena, no host threads, no save states. Decided once per process (first call);
 // prints one SWHD-CPU line with the verdict and why.
