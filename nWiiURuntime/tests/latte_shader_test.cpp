@@ -297,6 +297,32 @@ std::vector<uint8_t> two_clause_fetch_program(uint32_t second = 2) {
     return bytes;
 }
 
+// Pushmo World's block fetch shader lists semantics 11-14 twice: one attribute
+// per semantic, the later fetch wins (inputs and rates).
+void test_fetch_duplicate_semantic_last_wins() {
+    std::vector<uint8_t> bytes(32 + 3 * 16);
+    put_word(bytes, 0, 4);
+    put_word(bytes, 4, cf_normal(2, 3, 3));
+    put_word(bytes, 8, 0);
+    put_word(bytes, 12, cf_normal(0, 0x14, 1));
+    const auto entry = [&](size_t i, uint32_t semantic, uint32_t offset, bool instance) {
+        const size_t at = 32 + i * 16;
+        put_word(bytes, at, 0x1C00A001u | (instance ? (1u << 5) | (3u << 24) : 0u));
+        put_word(bytes, at + 4, 0x27961000u | semantic);
+        put_word(bytes, at + 8, 0x000A0000u | offset);
+    };
+    entry(0, 11, 0, false);
+    entry(1, 12, 16, false);
+    entry(2, 11, 32, true);
+    const auto inputs = nwii::runtime::latte_vertex_inputs(bytes, {});
+    test::require(inputs.size() == 2 && inputs[0].semantic == 12 && inputs[0].offset == 16 &&
+                      inputs[1].semantic == 11 && inputs[1].offset == 32,
+                  "one input per semantic, the last fetch wins");
+    const auto rates = nwii::runtime::latte_fetch_rates(bytes);
+    test::require(rates.size() == 2 && rates[1].semantic == 11 && rates[1].instance,
+                  "the rate of the semantic is the last fetch's too");
+}
+
 void test_fetch_clauses_gate() {
     const auto fs = two_clause_fetch_program();
     test::require(nwii::runtime::latte_fetch_clause_count(fs) == 2, "two VTX clauses counted");
@@ -2120,6 +2146,7 @@ void test_pos_invariant_gate() {
 
 int main() {
     test_fetch_rates_mark_instance_inputs();
+    test_fetch_duplicate_semantic_last_wins();
     test_fetch_clauses_gate();
     setenv("NWIIU_ALPHA_TEST", "1", 1);
     setenv("NWIIU_EXPORT_BURST", "1", 1);
