@@ -267,6 +267,11 @@ inline Vars builtin_profile_vars(std::string_view name) {
     // MetalFX 2.69 -> 1.40 ms with sharpen; frames = copy path (noise level).
     v.emplace_back("NWIIU_UPSCALE_ZEROCOPY", "1");
     v.emplace_back("NWIIU_UPSCALE_SHARPEN", "0.3");
+    // pmcs-look (USER 2026-12-31): holding the right stick click 2 s pops the GamePad panel (battle card hand,
+    // Cutout tracing) up to 80 % over the TV picture and back (pad_popup.h; Tab on the keyboard). Not X (field
+    // Paint Hammer, read on press) and not +/- (map); the stick clicks are not in the game's controls. Input only:
+    // no shader or pipeline key changes.
+    v.emplace_back("NWIIU_PAD_POPUP", "StickR:2000");
     if (fast) {
         for (const char* k :
              {"NWIIU_SHADER_MEMO", "NWIIU_SCAN_SKIP_DRC", "NWIIU_SCAN_ASYNC",
