@@ -17,7 +17,7 @@ From `backends/wii`, with `GEN` a copy of the title's `generated` folder, `DOL` 
 
 ```sh
 # The game's code in SwitchWakerHD's form, with the title's native rows.
-WII_SWHD_WB_CLEAN=1 WII_SWHD_MFCR_BIT=1 \
+NATIVEU_WII_SWHD_WB_CLEAN=1 NATIVEU_WII_SWHD_MFCR_BIT=1 \
   python3 recomp/translate/swhd_wii.py "$DOL" "$GEN" --swhd "$SWHD" --native-profile "$ROOT/configs/wii-epic-yarn/native.txt"
 
 # The disc as one pack for the card (no thousands of small files).
@@ -25,16 +25,16 @@ python3 recomp/tools/pack_disc.py pack <extracted disc folder> <out folder>
 
 cmake -S platform/switch -B build-nx -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_TOOLCHAIN_FILE="$DEVKITPRO/cmake/Switch.cmake" \
-  -DNX_WII_GENERATED="$GEN" -DNX_WII_NAME=kirby_nx \
-  -DNX_WII_CONTROLLERS_PRESET="$ROOT/configs/wii-epic-yarn/controllers.ini" \
-  -DNX_WII_ENV_PRESET="$ROOT/configs/wii-epic-yarn/env.txt" \
-  -DNX_WII_OPT="-O3;-mcpu=cortex-a57" -DNX_WII_PIPE_INLINE=ON \
-  -DNX_WII_BASE_REG=ON -DNX_WII_HIDDEN=ON -DNX_WII_SWHD_MEM_INLINE=ON -DNX_WII_SWHD_WB_SAVED=ON \
-  -DNX_WII_SWHD_FIND_CACHE=ON -DNX_WII_SWHD_FIND_PAIRS=ON -DNX_WII_SWHD_ICACHE=4
+  -DNATIVEU_WII_GENERATED="$GEN" -DNATIVEU_WII_NAME=kirby_nx \
+  -DNATIVEU_WII_CONTROLLERS_PRESET="$ROOT/configs/wii-epic-yarn/controllers.ini" \
+  -DNATIVEU_WII_ENV_PRESET="$ROOT/configs/wii-epic-yarn/env.txt" \
+  -DNATIVEU_WII_OPT="-O3;-mcpu=cortex-a57" -DNATIVEU_WII_PIPE_INLINE=ON \
+  -DNATIVEU_WII_BASE_REG=ON -DNATIVEU_WII_HIDDEN=ON -DNATIVEU_WII_SWHD_MEM_INLINE=ON -DNATIVEU_WII_SWHD_WB_SAVED=ON \
+  -DNATIVEU_WII_SWHD_FIND_CACHE=ON -DNATIVEU_WII_SWHD_FIND_PAIRS=ON -DNATIVEU_WII_SWHD_ICACHE=4
 ninja -C build-nx
 ```
 
-The translation words (`WII_SWHD_WB_CLEAN`, `WII_SWHD_MFCR_BIT`) and the speed options are the ones the hardware tests used; each is off by default and each build without them is the plain one. Leave `NX_WII_DEV` off: a player build never reads the dev-only words (`platform/switch/src/nx_dev.h`), and its log's boot line says `switch: debug=off`. The host tests check this gate:
+The translation words (`NATIVEU_WII_SWHD_WB_CLEAN`, `NATIVEU_WII_SWHD_MFCR_BIT`) and the speed options are the ones the hardware tests used; each is off by default and each build without them is the plain one. Leave `NATIVEU_WII_DEV` off: a player build never reads the dev-only words (`platform/switch/src/nx_dev.h`), and its log's boot line says `switch: debug=off`. The host tests check this gate:
 
 ```sh
 python3 -m unittest discover test -p 'test_recomp_switch_platform.py'
@@ -44,7 +44,7 @@ python3 -m unittest discover test -p 'test_recomp_switch_platform.py'
 
 The SMNE01 revision 2 translation linked as a Switch NRO with the generic Wii runtime. The uncompressed disc pack verified all 1,189 files. The [SMNE01 profile](../../../configs/wii-smne01/) includes controller bindings and card settings for the Wii target. The performance target is 60 presented frames per second (16.67 ms per frame). Measure gameplay separately from menus and record missing shaders and skipped draws.
 
-Use a separate `NX_WII_ROOT` such as `sdmc:/nativeu-smne01` and set `NATIVEU_WII_DISC_PACK=sdmc:/nativeu-smne01/disc.cpak` in that folder. Copy the index and all its parts together. Start with a sideways Wii Remote without an attachment. Omit the Kirby entry hooks, stage list and title-specific optimisations. Collect fresh recipes for this disc revision before assessing rendering.
+Use a separate `NATIVEU_WII_ROOT` such as `sdmc:/nativeu-smne01` and set `NATIVEU_WII_DISC_PACK=sdmc:/nativeu-smne01/disc.cpak` in that folder. Copy the index and all its parts together. Start with a sideways Wii Remote without an attachment. Omit the Kirby entry hooks, stage list and title-specific optimisations. Collect fresh recipes for this disc revision before assessing rendering.
 
 ### Emulator checks
 
@@ -56,9 +56,9 @@ The world map remains slow in Ryujinx. At one point the backend submitted about 
 
 ## The card
 
-Use `NATIVEU_WII_` for Switch Wii runtime settings. The loader accepts legacy `NX_WII_` keys too. The first value wins across both spellings, with card settings taking priority over title presets. CMake options retain their existing names.
+Use `NATIVEU_WII_` for Switch Wii runtime settings. Use `NATIVEU_WII_ENGINE_` for shared engine options. Older builds require `NX_WII_` and `WII_RECOMP_` respectively. Updated loaders accept both spellings. The first value wins across both spellings, with card settings taking priority over title presets. CMake accepts `-DNATIVEU_WII_...` as an alias for the corresponding `-DNX_WII_...` option. Use only one spelling per option. Set `NATIVEU_WII_DISPLAY_NAME` to change the Homebrew Menu label independently of the filename.
 
-The NRO reads its folder `sdmc:/wii_recomp/` (CMake `NX_WII_ROOT`): `env.txt`, the disc (`NATIVEU_WII_DISC_PACK=<card path>/disc.cpak`, or an extracted `disc/sys` folder), `shaders.dkp`, and the saves and title data it makes itself. `env.txt` holds one `KEY=VALUE` a line. These settings are the ones the hardware play tests used:
+The NRO reads its folder `sdmc:/wii_recomp/` (CMake `NATIVEU_WII_ROOT`): `env.txt`, the disc (`NATIVEU_WII_DISC_PACK=<card path>/disc.cpak`, or an extracted `disc/sys` folder), `shaders.dkp`, and the saves and title data it makes itself. `env.txt` holds one `KEY=VALUE` a line. These settings are the ones the hardware play tests used:
 
 ```ini
 NATIVEU_WII_DISC_PACK=sdmc:/wii_recomp/disc.cpak
@@ -72,17 +72,17 @@ NATIVEU_WII_TEX_FAST=1
 NATIVEU_WII_TEX_WORKER=1
 NATIVEU_WII_RAM_ALIGN_2M=1
 NATIVEU_WII_SHADER_FALLBACK=1
-WII_RECOMP_FAST_HASH=1
-WII_RECOMP_FAST_KEYS=1
-WII_RECOMP_COPIES_ON_CARD=1
-WII_RECOMP_HASH_PLACES=128
+NATIVEU_WII_ENGINE_FAST_HASH=1
+NATIVEU_WII_ENGINE_FAST_KEYS=1
+NATIVEU_WII_ENGINE_COPIES_ON_CARD=1
+NATIVEU_WII_ENGINE_HASH_PLACES=128
 ```
 
 To leave, hold **Plus and D-pad Up** for 2 seconds (or L, R, Plus and Minus for 1 second); `NATIVEU_WII_EXIT_CHORD=0` turns the chord off.
 
 ### Title defaults
 
-A title's profile can carry default settings (`configs/<title>/env.txt`, built in with `NX_WII_ENV_PRESET`). They are read after the card's `env.txt`, so a line there wins. For Kirby's Epic Yarn the preset turns on:
+A title's profile can carry default settings (`configs/<title>/env.txt`, built in with `NATIVEU_WII_ENV_PRESET`). They are read after the card's `env.txt`, so a line there wins. For Kirby's Epic Yarn the preset turns on:
 
 | Setting | Effect | Off |
 | --- | --- | --- |
@@ -116,13 +116,13 @@ A Wii game has no shaders on its disc: the runtime builds each one from graphics
 
 1. Play on the console (or in the Mac build). The runtime records every new shader recipe in its title data, `title-data/.../shaders.bin` under the card folder. A draw whose shader the pack lacks is drawn with a close stand-in where one exists (`NATIVEU_WII_SHADER_FALLBACK=1`), and its shader text is written to `glsl/` on the card.
 2. Copy `shaders.bin` (and `glsl/`, if it has files) to your computer. Merge the files of several sessions or machines with `platform/switch/tools/wii_recipe_harvest.py <out shaders.bin> --base <first shaders.bin> --base <second shaders.bin>`; each recipe is kept once, and a file from another title is refused.
-3. Build the pack with the NRO: add `-DNX_WII_RECIPES=<shaders.bin>` (and `-DNX_WII_SHADER_TEXTS=<glsl folder>`) to the CMake line. The build runs `wii_recipe_texts` and `uam` and writes `build-nx/shaders.dkp`. Copy it to the card folder.
+3. Build the pack with the NRO: add `-DNATIVEU_WII_RECIPES=<shaders.bin>` (and `-DNATIVEU_WII_SHADER_TEXTS=<glsl folder>`) to the CMake line. The build runs `wii_recipe_texts` and `uam` and writes `build-nx/shaders.dkp`. Copy it to the card folder.
 
 Each round of play and rebuild covers more of the game. Keep the pack private like the rest of your build.
 
 ## Dev builds
 
-`-DNX_WII_DEV=ON` is for your own testing builds only. It reads the dev words listed in `nx_dev.h` (lifting the 60 fps cap, profiling lines, missing-shader reports, a picture chord, forced crash and hang checks, and `NX_WII_GOTO_*`: starting a chosen level directly for recipe harvests, with a translation built with `swhd_wii.py --entry-hooks configs/wii-epic-yarn/goto.txt`) and the launch words of an unattended test agent: its run folders, end records, fresh way home, pristine-home copy and the per-run recipe files (`recipes-harvest-NN.txt`, merged with `wii_recipe_harvest.py`). None of these is read in a player build. A few test settings (timed exits, a watchdog, scripted input, sampling, per-frame pictures) are read in every build but do nothing unless set; leave them out of a player's `env.txt` (the list is in `nx_dev.h`).
+`-DNATIVEU_WII_DEV=ON` is for your own testing builds only. It reads the dev words listed in `nx_dev.h` (lifting the 60 fps cap, profiling lines, missing-shader reports, a picture chord, forced crash and hang checks, and `NATIVEU_WII_GOTO_*`: starting a chosen level directly for recipe harvests, with a translation built with `swhd_wii.py --entry-hooks configs/wii-epic-yarn/goto.txt`) and the launch words of an unattended test agent: its run folders, end records, fresh way home, pristine-home copy and the per-run recipe files (`recipes-harvest-NN.txt`, merged with `wii_recipe_harvest.py`). None of these is read in a player build. A few test settings (timed exits, a watchdog, scripted input, sampling, per-frame pictures) are read in every build but do nothing unless set; leave them out of a player's `env.txt` (the list is in `nx_dev.h`).
 
 ## Licence
 

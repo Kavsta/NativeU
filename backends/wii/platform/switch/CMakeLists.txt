@@ -2,7 +2,7 @@
 # Switch: the Wii runtime (backends/wii/recomp) as a Nintendo Switch homebrew program (libnx),
 # built with devkitA64:
 #   cmake -S backends/wii/platform/switch -B build-nx -G Ninja -DCMAKE_TOOLCHAIN_FILE=$DEVKITPRO/cmake/Switch.cmake \
-#         [-DNX_WII_GENERATED=<a title's recomp/build-<ID>/generated>] [-DNX_WII_NAME=wii_recomp_nx]
+#         [-DNX_WII_GENERATED=<a title's recomp/build-<ID>/generated>] [-DNATIVEU_WII_NAME=nativeu_wii]
 # Without NX_WII_GENERATED only the runtime library and a title-less NRO are built (it stops with "no title").
 # With it, the title's translated C is compiled for the A57 and linked in: one NRO, no dynamic loading.
 # Generated code and disc files are the owner's own and never go into the repository.
@@ -15,7 +15,23 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_EXTENSIONS ON)
 get_filename_component(R "${CMAKE_CURRENT_SOURCE_DIR}/../../recomp/runtime" ABSOLUTE)
 get_filename_component(T "${CMAKE_CURRENT_SOURCE_DIR}/../../recomp/translate" ABSOLUTE)
-set(NX_WII_NAME "wii_recomp_nx" CACHE STRING "NRO name")
+# Accept NativeU command-line names without changing internal target flags or
+# invalidating existing build trees. Consume the alias so a later legacy -D
+# can override it on reconfigure. The canonical cache entry retains its type.
+get_cmake_property(_options CACHE_VARIABLES)
+foreach(_key IN LISTS _options)
+    if(_key MATCHES "^NATIVEU_WII_([A-Z0-9_]+)$")
+        set(_legacy "NX_WII_${CMAKE_MATCH_1}")
+        if(DEFINED CACHE{${_legacy}})
+            set_property(CACHE ${_legacy} PROPERTY VALUE "${${_key}}")
+        else()
+            set(${_legacy} "${${_key}}" CACHE STRING "NativeU Wii option")
+        endif()
+        unset(${_key} CACHE)
+    endif()
+endforeach()
+set(NX_WII_NAME "nativeu_wii" CACHE STRING "NRO filename stem")
+set(NX_WII_DISPLAY_NAME "NativeU - ${NX_WII_NAME}" CACHE STRING "Homebrew Menu display name")
 
 # The same interface stamp build_file.py gives the Mac build, so a title built against other headers is refused.
 set(_digest "")
@@ -110,6 +126,7 @@ if(NX_WII_PIPE_INLINE)
     target_compile_definitions(wii_runtime_nx PRIVATE WII_RECOMP_PIPE_INLINE)
 endif()
 set(NX_WII_ROOT "sdmc:/wii_recomp" CACHE STRING "the SD folder that holds env.txt, disc/, saves, shaders.dkp, log.txt")
+set_property(SOURCE ${S}/nx_wii_main.c APPEND PROPERTY COMPILE_DEFINITIONS "NX_WII_NRO_FILE=\"${NX_WII_NAME}.nro\"")
 target_compile_definitions(wii_runtime_nx PRIVATE "NX_WII_ROOT=\"${NX_WII_ROOT}\"")
 set(NX_WII_RUN_NAME "wii" CACHE STRING "nxremote run folder prefix and log name (sdmc:/nxport/runs/<name>-<unix>/<name>.log)")
 target_compile_definitions(wii_runtime_nx PRIVATE "NX_WII_RUN_NAME=\"${NX_WII_RUN_NAME}\"")
@@ -226,7 +243,7 @@ if(NX_WII_ENV_PRESET)
     target_sources(${NX_WII_NAME} PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/env_preset.c)
     message(STATUS "switch: settings preset ${NX_WII_ENV_PRESET}")
 endif()
-nx_generate_nacp(${NX_WII_NAME}.nacp NAME "${NX_WII_NAME}" AUTHOR "Wii Recomp" VERSION "0.1-switch1")
+nx_generate_nacp(${NX_WII_NAME}.nacp NAME "${NX_WII_DISPLAY_NAME}" AUTHOR "NativeU" VERSION "0.1-switch1")
 nx_create_nro(${NX_WII_NAME} NACP ${NX_WII_NAME}.nacp)
 
 # ---- the shader pack (deko3d), a standard part of the build when the title's recipes are given ----

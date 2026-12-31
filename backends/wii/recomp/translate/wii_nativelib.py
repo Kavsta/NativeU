@@ -507,7 +507,11 @@ def param_values(row, words, addr=0, words_at=None):
 def configure(title_on, env=None):
     """the rows on for this translation: the title's profile, then WII_RECOMP_NATIVELIB(_OFF)"""
     global ENABLED
-    env = os.environ if env is None else env
+    env = dict(os.environ if env is None else env)
+    for option in ("NATIVELIB", "NATIVELIB_BATCH", "NATIVELIB_OFF"):
+        key = "NATIVEU_WII_ENGINE_" + option
+        if key in env:
+            env["WII_RECOMP_" + option] = env[key]
     on = {"1": True, "0": False}.get(env.get("WII_RECOMP_NATIVELIB", ""), bool(title_on))
     batches = title_on if isinstance(title_on, frozenset) else frozenset()
     if "WII_RECOMP_NATIVELIB_BATCH" in env:

@@ -300,6 +300,56 @@ static int descriptor_take(void) {
 static DkGpuAddr image_descriptors(void) { return dkMemBlockGetGpuAddr(descriptor_block); }
 static DkGpuAddr sampler_descriptors(void) { return image_descriptors() + IMAGE_DESCRIPTORS * DESCRIPTOR_BYTES; }
 
+// Adjacent strips can share one indexed draw when all bindings match.
+// Indices live beside the vertex data in the same fenced slot. An explicit
+// restart preserves winding, unlike concatenating the original vertices.
+static int batch_strips, stage_indices;
+// Avoid alternating tiny uncached index and vertex stores on every strip.
+static uint32_t pending_indices[8192];
+static uint32_t index_bytes, index_used, strip_start, strip_count;
+static uint64_t strips_joined, strip_batches;
+
+static void flush_strips(void) {
+  if (!strip_count) return;
+  if (stage_indices) {
+    uint8_t *data = dkMemBlockGetCpuAddr(slot->data);
+    memcpy(data + VERTEX_RING + CONSTANT_RING + strip_start * sizeof(uint32_t),
+           pending_indices, strip_count * sizeof(uint32_t));
+  }
+  dkCmdBufDrawIndexed(cmd, DkPrimitive_TriangleStrip, strip_count, 1, strip_start, 0, 0);
+  strip_count = 0;
+  strip_batches++;
+}
+
+static void append_strip(uint32_t first, uint32_t count) {
+  // Every vertex range is consumed once and each strip needs at most one
+  // extra index. If the ring is exhausted, keep the original draw.
+  if (stage_indices && (uint64_t)strip_count + count + 1 > sizeof pending_indices / sizeof *pending_indices) {
+    flush_strips();
+    if (count > sizeof pending_indices / sizeof *pending_indices) {
+      dkCmdBufDraw(cmd, DkPrimitive_TriangleStrip, count, 1, first, 0);
+      return;
+    }
+  }
+  if ((uint64_t)index_used + count + 1 > index_bytes / sizeof(uint32_t)) {
+    flush_strips();
+    dkCmdBufDraw(cmd, DkPrimitive_TriangleStrip, count, 1, first, 0);
+    return;
+  }
+  uint8_t *data = dkMemBlockGetCpuAddr(slot->data);
+  uint32_t *indices = (uint32_t *)(data + VERTEX_RING + CONSTANT_RING);
+  uint32_t pos = index_used;
+  if (stage_indices) indices = pending_indices, pos = strip_count;
+  if (strip_count) {
+    indices[pos++] = UINT32_MAX;
+    index_used++;
+    strips_joined++;
+  } else strip_start = index_used;
+  for (uint32_t i = 0; i < count; i++) indices[pos++] = first + i;
+  index_used += count;
+  strip_count = index_used - strip_start;
+}
+
 // A new descriptor for the texture's image as it is now: its channels, or d, d, d, 1 for depth.
 static void describe(GxTexture *texture) {
   if (texture->descriptor) retire(-1, 0, 0, texture->descriptor);
@@ -316,6 +366,7 @@ static void describe(GxTexture *texture) {
   }
   DkImageDescriptor descriptor;
   dkImageDescriptorInitialize(&descriptor, &view, false, false);
+  flush_strips();
   dkCmdBufPushData(cmd, image_descriptors() + (DkGpuAddr)texture->descriptor * DESCRIPTOR_BYTES, &descriptor, sizeof descriptor);
   descriptors_written = 1;
   maps_dirty = 1;
@@ -337,6 +388,10 @@ static void all_dirty(void) {
 
 // Everything a command list starts from: nothing is assumed to carry from one list to the next.
 static void bind_basics(void) {
+  if (batch_strips) {
+    dkCmdBufBindIdxBuffer(cmd, DkIdxFormat_Uint32, dkMemBlockGetGpuAddr(slot->data) + VERTEX_RING + CONSTANT_RING);
+    dkCmdBufSetPrimitiveRestart(cmd, true, UINT32_MAX);
+  }
   dkCmdBufBindImageDescriptorSet(cmd, image_descriptors(), IMAGE_DESCRIPTORS);
   dkCmdBufBindSamplerDescriptorSet(cmd, sampler_descriptors(), SAMPLER_DESCRIPTORS);
   if (attribute_count) dkCmdBufBindVtxAttribState(cmd, attributes, (uint32_t)attribute_count);
@@ -347,6 +402,7 @@ static void bind_basics(void) {
 }
 
 static void slot_rings_reset(void) {
+  index_used = 0;
   slot->vertices = (DekoRing){VERTEX_RING, 0};
   slot->constants = (DekoRing){CONSTANT_RING, 0};
   slot->staging = (DekoRing){STAGING_RING, 0};
@@ -415,6 +471,10 @@ static void prof_log(void) {
     prof_zone_ticks[zone] = ticks;
   }
   char text[768];
+  if (gx_zones_on >= 2) {
+    gx_zones_format(ms, text, sizeof text);
+    nx_wii_log("%s", text);
+  }
   nx_wii_prof_format(ms, ZONE_COUNT, &prof_gpu, text, sizeof text);
   for (char *line = text, *next; *line; line = next) {
     next = strchr(line, '\n');
@@ -450,7 +510,7 @@ static void frame_begin(void) {
   bind_basics();
 }
 
-static void submit(void) { dkQueueSubmitCommands(queue, dkCmdBufFinishList(cmd)); }
+static void submit(void) { flush_strips(); dkQueueSubmitCommands(queue, dkCmdBufFinishList(cmd)); }
 
 // NX_WII_GPU_KICK=<draws> (nx_wii_gpu_kick_word; off by default): the frame's commands so far are
 // handed to the GPU every that many draws and after each picture copy, without waiting, so it
@@ -494,6 +554,7 @@ static int was_written(const DkImage *image) {
 // A transfer reading `from` and writing `to` (either may be 0): it waits for the 3D work before it,
 // and for an earlier transfer that wrote either image (a copy then its read back, an upload then a blit).
 static void transfer_begin(const DkImage *from, const DkImage *to) {
+  flush_strips();
   if (drawn_since_transfer || was_written(from) || was_written(to)) {
     dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
     written_count = 0;
@@ -611,10 +672,16 @@ static void start(const GxAttribute *given, int given_count, size_t bytes) {
   cmd_maker.cbAddMem = add_command_memory;
   cmd = dkCmdBufCreate(&cmd_maker);
 
+  const char *stage = getenv("NX_WII_STAGE_INDICES");
+  stage_indices = stage && !strcmp(stage, "1");
+  const char *batch = getenv("NX_WII_BATCH_STRIPS");
+  batch_strips = batch && !strcmp(batch, "1");
+  if (batch_strips && VERTEX_RING < (16u << 20)) VERTEX_RING = 16u << 20;
   uint64_t largest = (uint64_t)MAX_VERTICES * bytes;
   if (largest > VERTEX_RING) VERTEX_RING = (uint32_t)((largest + 0xffff) & ~(uint64_t)0xffff);
+  if (batch_strips) index_bytes = (uint32_t)(((VERTEX_RING / bytes) * 8 + 0xffff) & ~(uint64_t)0xffff);
   for (int i = 0; i < SLOTS; i++) {
-    slots[i].data = block_make(VERTEX_RING + CONSTANT_RING, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
+    slots[i].data = block_make(VERTEX_RING + CONSTANT_RING + index_bytes, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
     slots[i].upload = block_make(STAGING_RING, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached |
                                                     (upload_by_copy ? 0 : DkMemBlockFlags_Image));  // Copy: as s4b had it.
     slots[i].command = block_make(COMMAND_BYTES, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
@@ -870,6 +937,7 @@ static int sampler_for(const GxSampling *sampling) {
   DkSamplerDescriptor descriptor;
   dkSamplerDescriptorInitialize(&descriptor, &sampler);
   int id = sampler_count++;
+  flush_strips();
   dkCmdBufPushData(cmd, sampler_descriptors() + (DkGpuAddr)id * DESCRIPTOR_BYTES, &descriptor, sizeof descriptor);
   descriptors_written = 1;
   samplers[at].key = key, samplers[at].id = id;
@@ -938,15 +1006,15 @@ static void bind_state(void) {
 static int bind_constants(void) {
   for (int i = 0; i < GX_CONSTANT_BLOCKS; i++) {
     if (!blocks[i].dirty) continue;
-    uint32_t bytes = (uint32_t)((blocks[i].bytes + 15) & ~(size_t)15);
+    uint32_t bytes = (uint32_t)((blocks[i].bytes + DK_UNIFORM_BUF_ALIGNMENT - 1) & ~(size_t)(DK_UNIFORM_BUF_ALIGNMENT - 1));
     uint32_t at = deko_ring_take(&slot->constants, bytes, DK_UNIFORM_BUF_ALIGNMENT);
     if (at == UINT32_MAX) {
       flush_wait();
       return 0;
     }
     uint32_t offset = VERTEX_RING + at;
-    memcpy((uint8_t *)dkMemBlockGetCpuAddr(slot->data) + offset, blocks[i].data, blocks[i].bytes);
     DkGpuAddr gpu = dkMemBlockGetGpuAddr(slot->data) + offset;
+    memcpy((uint8_t *)dkMemBlockGetCpuAddr(slot->data) + offset, blocks[i].data, blocks[i].bytes);
     unsigned stages = deko_block_stages(i, CONSTANTS_PIXEL, one_stage_blocks);
     if (stages & DEKO_STAGE_VERTEX) dkCmdBufBindUniformBuffer(cmd, DkStage_Vertex, (uint32_t)i, gpu, bytes);
     if (stages & DEKO_STAGE_FRAGMENT) dkCmdBufBindUniformBuffer(cmd, DkStage_Fragment, (uint32_t)i, gpu, bytes);
@@ -967,6 +1035,13 @@ static void draw(int primitive, int count) {
   if (!vertex || !fragment || !vertex->ok || !fragment->ok || kind == DkPrimitive_Points) {
     counts.skipped++;
     return;
+  }
+  int strip = batch_strips && kind == DkPrimitive_TriangleStrip && count >= 3;
+  if (strip_count) {
+    int change = !strip || state_dirty || maps_dirty || viewport_dirty || scissor_dirty || targets_dirty ||
+                 program_bound != program_wanted || transfer_pending || descriptors_written || shaders_loaded;
+    for (int i = 0; i < GX_CONSTANT_BLOCKS; i++) change |= blocks[i].dirty;
+    if (change) flush_strips();
   }
   if (!bind_constants()) {
     // The rings started again after the GPU went idle; this draw's vertices are still where they were.
@@ -1007,11 +1082,13 @@ static void draw(int primitive, int count) {
     }
     nx_wii_log("%s", line);
   }
-  dkCmdBufDraw(cmd, kind, (uint32_t)count, 1, first_vertex, 0);
+  if (strip) append_strip(first_vertex, (uint32_t)count);
+  else dkCmdBufDraw(cmd, kind, (uint32_t)count, 1, first_vertex, 0);
   if (kick_every && ++draws_since_kick >= kick_every) kick();
 }
 
 static void clear(const GxClear *c) {
+  flush_strips();
   TRACE("clear");
   if (!started) return;
   DkScissor area;
@@ -1025,6 +1102,7 @@ static void clear(const GxClear *c) {
 }
 
 static void poke(int depth, int x, int y, int width, uint32_t rgba, float depth_value) {
+  flush_strips();
   TRACE("poke");
   GxClear c;
   memset(&c, 0, sizeof c);
@@ -1229,6 +1307,8 @@ static void log_now(void) {
   uint64_t now = armGetSystemTick();
   if (counts.presents != 1 && now - counts.last_tick < armNsToTicks(5000000000ull)) return;
   counts.last_tick = now;
+  if (batch_strips) nx_wii_log("strips: %llu batches, %llu draws saved", (unsigned long long)strip_batches,
+                               (unsigned long long)strips_joined);
   nx_wii_log("present %llu: %llu draws (%llu skipped), %u stages (%llu missing), %u programs, %llu uploads (%llu MiB), "
              "%llu copies, %llu reads (%llu waits, %llu back already, %llu let go for room), %llu flushes, %d image chunks, %d retired, %llu out of memory "
              "(image %llu+%llu, descriptors %llu, upload %llu, vertices %llu, read-back %llu)",
@@ -1249,6 +1329,7 @@ static void log_now(void) {
 static void present(const GxRectangle *from) {
   TRACE("present");
   if (!started) return;
+  flush_strips();
   counts.presents++;
   shot_if_wanted(from);
   uint64_t acquired = nx_census_start();

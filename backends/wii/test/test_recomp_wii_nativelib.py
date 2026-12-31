@@ -324,6 +324,13 @@ class Batches(unittest.TestCase):
     def tearDown(self):
         nl.configure(False, {})
 
+    def test_nativeu_options(self):
+        options = {"NATIVEU_WII_ENGINE_NATIVELIB": "1", "NATIVEU_WII_ENGINE_NATIVELIB_BATCH": "gx1",
+                   "NATIVEU_WII_ENGINE_NATIVELIB_OFF": "ps_mtx_copy", "WII_RECOMP_NATIVELIB": "0"}
+        expected = nl.configure(True, {"WII_RECOMP_NATIVELIB_BATCH": "gx1", "WII_RECOMP_NATIVELIB_OFF": "ps_mtx_copy"})
+        self.assertEqual(nl.configure(False, options), expected)
+        self.assertEqual(options["WII_RECOMP_NATIVELIB"], "0")
+
     def test_off_without_the_word(self):
         self.assertEqual(nl.configure(True, {}), {"axfx_reverb_kernel", "ps_mtx_concat", "ps_mtx_copy"})
         gx1 = {r.name for r in nl.ROWS if r.batch == "gx1"}

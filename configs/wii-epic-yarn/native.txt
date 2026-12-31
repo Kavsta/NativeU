@@ -1,7 +1,7 @@
 # Kirby's Epic Yarn (RK5E01): native-function library (backends/wii/recomp/translate/wii_nativelib.py).
 # `nativelib on`: the generic rows are placed wherever their shape is found. The address lines are where this
 # title's build is expected to have a row (the translation log reports MISSING when the code there differs).
-# `batch NAME on|off`: a batch of rows is placed only when it is on here (or in WII_RECOMP_NATIVELIB_BATCH=gx1,... at
+# `batch NAME on|off`: a batch of rows is placed only when it is on here (or in NATIVEU_WII_ENGINE_NATIVELIB_BATCH=gx1,... at
 # translation). At run time WII_NATIVE_OFF takes row and batch names (WII_NATIVE_OFF=gx3,gx_begin).
 # Addresses only: no game code here.
 nativelib on

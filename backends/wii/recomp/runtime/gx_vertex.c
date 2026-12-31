@@ -397,7 +397,7 @@ typedef struct {
   float scale;
 } Step;
 typedef struct {
-  int ready, steps_count;
+  int ready, steps_count, indexed_mesh;
   uint32_t bytes;
   Step steps[MOST_STEPS];
 } Plan;
@@ -446,6 +446,15 @@ static const Plan *plan_for(int format) {
     at += attribute_bytes(f->texture[i], direct);
   }
   plan->bytes = format_bytes[format];
+  // Four indexed attributes, no per-vertex matrix selectors. Recognise the
+  // layout from the actual plan so other formats retain their normal reader.
+  const Step *t = plan->steps;
+  plan->indexed_mesh = plan->steps_count == 4 && t[0].at == 0 &&
+      t[0].array == ARRAY_POSITION && t[0].kind == KIND_INDEX16 &&
+      (t[0].read == read_float_3 || t[0].read == read_s16_3) &&
+      t[1].array == ARRAY_NORMAL && t[1].kind == KIND_INDEX16 && t[1].read == read_s16_3 &&
+      t[2].array == ARRAY_COLOR && t[2].kind == KIND_INDEX8 && t[2].read == read_rgba8 &&
+      t[3].array == ARRAY_TEXTURE && (t[3].kind == KIND_INDEX16 || t[3].kind == KIND_INDEX8) && t[3].read == read_s16_2;
   return plan;
 }
 
@@ -475,6 +484,7 @@ static inline const uint8_t *element(const Array *a, int array, uint32_t index) 
 typedef struct {
   unsigned written;
   Vertex start;
+  uint32_t matrix_a, matrix_b;
   Array arrays[MOST_STEPS];
   int coordinate_matrices[TEXTURES], coordinate_matrix_count;
 } Prepared;
@@ -482,7 +492,19 @@ static Prepared prepared[8];
 
 static const Prepared *prepare(int format, const Plan *plan, const Format *f) {
   Prepared *ready = &prepared[format];
-  if (ready->written == gx_cp_written) return ready;
+  // XF writes may change coordinate matrices without a CP write. Rebuild
+  // just the template in that case. The array addresses are still valid.
+  uint32_t a_index = default_matrix_a(), b_index = gx.xf[XF_MATRIX_INDEX_B];
+  if (ready->written == gx_cp_written) {
+    if (ready->matrix_a != a_index || ready->matrix_b != b_index) {
+      vertex_start(f, &ready->start);
+      ready->matrix_a = a_index;
+      ready->matrix_b = b_index;
+    }
+    return ready;
+  }
+  ready->matrix_a = a_index;
+  ready->matrix_b = b_index;
   ready->written = gx_cp_written;
   // The arrays' places are registers too, kept for element(); the general decoder sets the same.
   for (int a = 0; a < ARRAYS; a++) array_base[a] = gx.cp[CP_ARRAY_BASE + a], array_stride[a] = gx.cp[CP_ARRAY_STRIDE + a] & 0xff;
@@ -498,7 +520,35 @@ static const Prepared *prepare(int format, const Plan *plan, const Format *f) {
   return ready;
 }
 
+// Keep the address checks and the last normal even for a skipped position.
+// Inline the four readers instead of doing four indirect calls per vertex.
+static int read_indexed_mesh(const Plan *plan, const Prepared *ready, const uint8_t *data, int count, Vertex *out, const Format *f) {
+  int kept = 0;
+  const Array *a = ready->arrays;
+  const Step *t = plan->steps;
+  for (int n = 0; n < count; n++, data += plan->bytes) {
+    Vertex *v = out + kept;
+    *v = ready->start;
+    uint32_t index = big16(data);
+    const uint8_t *pos = element(a, ARRAY_POSITION, index);
+    const uint8_t *normal = element(a + 1, ARRAY_NORMAL, big16(data + 2));
+    const uint8_t *color = element(a + 2, ARRAY_COLOR, data[4]);
+    const uint8_t *uv = element(a + 3, ARRAY_TEXTURE, t[3].kind == KIND_INDEX16 ? big16(data + 5) : data[5]);
+    if (pos) {
+      if (t[0].read == read_float_3) read_float_3(pos, v->position, t[0].scale);
+      else read_s16_3(pos, v->position, t[0].scale);
+    }
+    if (normal) read_s16_3(normal, v->normal, t[1].scale);
+    if (color) read_rgba8(color, v->color[0], 0);
+    if (uv) read_s16_2(uv, v->uv[0], t[3].scale);
+    if (n == count - 1) keep_last_normals(f, v);
+    kept += index != NULL_INDEX16;
+  }
+  return kept;
+}
+
 static int read_vertices_planned(const Plan *plan, const Prepared *ready, const uint8_t *data, int count, Vertex *out, const Format *f) {
+  if (plan->indexed_mesh) return read_indexed_mesh(plan, ready, data, count, out, f);
   const Step *steps = plan->steps;
   const int steps_count = plan->steps_count, position_index = f->position_index, coordinate_matrix_count = ready->coordinate_matrix_count;
   const uint32_t bytes = plan->bytes;

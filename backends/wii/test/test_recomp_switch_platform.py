@@ -421,7 +421,9 @@ class RemoteRuns(unittest.TestCase):
         dev = (PLATFORM / "nx_dev.h").read_text()
         self.assertIn('X("NX_WII_PROF_SPLIT")', dev)
         main = (PLATFORM / "nx_wii_main.c").read_text()
-        self.assertIn('if (nx_wii_prof_split()) setenv("WII_RECOMP_GX_ZONES", "1", 1);', main)
+        # Split profiling defaults to coarse zones. Respect explicit fine-grained overrides.
+        self.assertIn('if (nx_wii_prof_split()) setenv("WII_RECOMP_GX_ZONES", "1", 0);', main)
+        self.assertIn('if (gx_zones_on >= 2)', deko)
 
     def test_chord_and_route_in_the_pads(self):
         pads = (PLATFORM / "nx_pads.c").read_text()
