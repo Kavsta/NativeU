@@ -836,8 +836,9 @@ int main(int argc, char** argv) {
         for (const char* thread : {"1", "0"}) {
             const std::string t = std::string("badcb_rt") + thread;
             const Run ref = run_mode(argv[0], dir, nullptr, nullptr, {{"NWIIU_RENDER_THREAD", thread}}, t + "_ref");
+            // (expect_visible false: the null buffers' 3 extra draws move the child's per-frame edit check)
             const Run bad = run_mode(argv[0], dir, nullptr, nullptr,
-                                     {{"NWIIU_RENDER_THREAD", thread}, {"NWIIU_RFG_BADCB", "1"}}, t);
+                                     {{"NWIIU_RENDER_THREAD", thread}, {"NWIIU_RFG_BADCB", "1"}}, t, false);
             test::require(ref.err.find("RENDER-SKIP") == std::string::npos, t + ": no skip without the bad buffers");
             // asa-mac-popup2 (gx2_null_color.h): the 0x64 buffer and the image-0 buffer are null colour buffers now:
             // their 3 draws run (depth only, no colour target), only the 20000x16 one is skipped
