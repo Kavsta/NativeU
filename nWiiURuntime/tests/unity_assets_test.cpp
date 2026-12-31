@@ -122,10 +122,21 @@ void B2_blob_damage() {
     vr[16] = 33;
     refused(unity_fx::blob(vr, vp, ps_regs(), pp), "B2 num_sq_vtx_semantic > 32");
     refused(unity_fx::blob(unity_fx::vs_regs(), vp, ps_regs(33), pp), "B2 num_spi_ps_input_cntl > 32");
-    // vertex part too short to hold the size + pointer words
-    b = good;
-    b[4] = 0, b[5] = 0, b[6] = 0, b[7] = 0xD4;
-    refused(b, "B2 vertex part shorter than 54 words");
+    // vertex part too short to hold the size + pointer words, otherwise self-consistent: 0xD4 bytes of part,
+    // whose would-be size word is read from the pixel part (any value keeps it refused)
+    {
+        std::vector<uint8_t> s;
+        unity_fx::be32(s, 0xCAFEEFAC);
+        unity_fx::be32(s, 0xD4);
+        const auto p = unity_fx::part(ps_regs(), 41, 0x20, 0);
+        unity_fx::be32(s, static_cast<uint32_t>(p.size()));
+        for (int i = 0; i < 0xD4 / 4; ++i) unity_fx::be32(s, 0);
+        s.insert(s.end(), p.begin(), p.end());
+        const auto vprog = prog(0x40, 1), pprog = prog(0x20, 9);
+        s.insert(s.end(), vprog.begin(), vprog.end());
+        s.insert(s.end(), pprog.begin(), pprog.end());
+        refused(s, "B2 vertex part shorter than 54 words");
+    }
     // part sizes that overflow 32 bits when added
     b = good;
     b[4] = 0xFF, b[5] = 0xFF, b[6] = 0xFF, b[7] = 0xF0;
@@ -134,7 +145,7 @@ void B2_blob_damage() {
     // a program size word that points past the end
     b = good;
     const size_t size_at = 12 + 52 * 4;
-    b[size_at] = 0x7F;
+    b[size_at] = 0, b[size_at + 1] = 0, b[size_at + 2] = 0x10, b[size_at + 3] = 0;  // 0x1000: in cap, 8-aligned
     refused(b, "B2 vertex size word past the end");
     std::vector<gfd::Shader> out;
     check(unity::parse_blob(good, out) && out.size() == 2, "B2 the undamaged blob still parses");
@@ -271,7 +282,26 @@ void X1_damage() {
         const auto r = unity::scan(source(unity_fx::file({{48, obj}})));
         check(r.error.empty() && r.stats.bad_objects == 1 && r.shaders.empty(), "X1 script length bounded by the object");
     }
-    // metadata size past the file is not a serialized file; a short type tree is damage
+    // metadata size past the file is not a serialized file
+    {
+        auto g = f;
+        g[0] = 0x7F;
+        check(!unity::scan(source(g)).serialized, "X1 metadata size past the file: not a serialized file");
+    }
+    // repeated / overlapping object entries are read once (a hostile table cannot multiply the work)
+    {
+        auto g = f;
+        const size_t e0 = 44, e1 = e0 + 20;  // entries: path id, offset, size, type, class+destroyed
+        for (int i = 0; i < 8; ++i) g[e1 + 4 + i] = g[e0 + 4 + i];  // entry 1 = entry 0's range
+        const auto r = unity::scan(source(g));
+        check(r.error.empty() && r.stats.shaders == 2 && r.stats.blobs == 1 && r.stats.bad_objects == 1,
+              "X1 a repeated object range is damage, read once");
+        auto h = f;
+        h[e1 + 4] = 0, h[e1 + 5] = 0, h[e1 + 6] = 0, h[e1 + 7] = 4;  // entry 1 starts 4 bytes into entry 0 (at 0)
+        const auto r2 = unity::scan(source(h));
+        check(r2.stats.bad_objects >= 1 && r2.stats.blobs <= 1, "X1 overlapping object ranges are damage");
+    }
+    // a short type tree is damage
     {
         unity_fx::FileOptions fo;
         fo.type_tree = true;
@@ -280,7 +310,8 @@ void X1_damage() {
         const size_t root_children = 20 + 8 + 4 + 4 + 4 + 7 + 5 + 20;
         g[root_children] = 0x7F;
         const auto r = unity::scan(source(g));
-        check(r.serialized && !r.error.empty() && r.shaders.empty(), "X1 damaged type tree refused");
+        check(r.serialized && r.error.find("object table") != std::string::npos && r.shaders.empty(),
+              "X1 damaged type tree refused");
     }
 }
 
@@ -313,6 +344,15 @@ void X2_sweeps() {
             if (r.stats.blobs > 3) check(false, "X2 truncation never invents pipelines");
         }
         check(at_most <= 3, "X2 truncation sweep");
+        // a truncation inside the last Shader object loses it: reported, never silent
+        {
+            const size_t n = f.size() - 3;
+            std::vector<uint8_t> g(f.begin(), f.begin() + static_cast<std::ptrdiff_t>(n));
+            for (int i = 0; i < 4; ++i) g[4 + i] = static_cast<uint8_t>(n >> (24 - 8 * i));
+            const auto r = unity::scan(source(g));
+            check(r.error.empty() && r.stats.bad_objects == 1 && r.stats.blobs == 2,
+                  "X2 a cut Shader object is counted as damage, the others read");
+        }
         // random byte flips across the whole file
         uint32_t seed = tree ? 77 : 12345;
         for (int it = 0; it < 20000; ++it) {

@@ -521,11 +521,11 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
     // One pass body for both sources: `path` is the real file or the archive-relative virtual one.
     const auto visit = [&](const std::filesystem::path& path) {
         const std::string name = path.filename().string();
-        if (want_unity) unity_candidates.push_back(path);
         if (resources && (name.ends_with(".bfres.cmp") || name.ends_with(".tbn"))) {
             gfd_files.push_back(path);
             return;
         }
+        if (want_unity) unity_candidates.push_back(path);
         const bool lz = name.size() > 9 && name.compare(name.size() - 9, 9, ".bfsha.lz") == 0;
         const bool raw = name.size() > 6 && name.compare(name.size() - 6, 6, ".bfsha") == 0;
         if (want_bfsha && ((lz && allow_lz) || (raw && allow_raw))) files.push_back(path);
@@ -579,13 +579,21 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
             visit(it->path());
         }
     }
+    // A file another container already selected (gfd / sharcfb / sarc_gfd extensions) stays with that
+    // container: the Unity reader takes only files no other finder reads.
+    std::vector<std::string> unity_open_errors;
     for (const auto& f : unity_candidates) {
+        if (gfd_set.count(f) != 0 || sharc_set.count(f) != 0) continue;
         auto src = open_ranged(opt, f);
         std::vector<uint8_t> head(20);
-        if (!src || src->size < head.size() || !src->read(0, head) || !unity::sniff(head, src->size)) continue;
-        if (!unity_set.insert(f).second) continue;
-        if (gfd_set.count(f) == 0 && sharc_set.count(f) == 0) gfd_files.push_back(f);
+        if (!src) { unity_open_errors.push_back(f.filename().string() + ": cannot open"); continue; }
+        if (src->size < head.size()) continue;
+        if (!src->read(0, head)) { unity_open_errors.push_back(f.filename().string() + ": cannot read"); continue; }
+        if (!unity::sniff(head, src->size)) continue;
+        if (unity_set.insert(f).second) gfd_files.push_back(f);
     }
+    rep.archives_failed += unity_open_errors.size();
+    for (auto& e : unity_open_errors) rep.archive_errors.push_back(std::move(e));
     // a file named by both containers is read once and searched for both (it would dedupe away otherwise)
     for (const auto& f : sharc_set) {
         if (gfd_set.count(f) == 0) gfd_files.push_back(f);
@@ -901,7 +909,13 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
                 g.unity = true;
                 const auto src = open_ranged(opt, f);
                 if (!src) { g.failed = true; return; }
-                g.unity_result = unity::scan(*src);
+                try {
+                    g.unity_result = unity::scan(*src);
+                } catch (const std::exception&) {  // allocation failure: never terminate the worker
+                    g.failed = true;
+                    return;
+                }
+                if (!g.unity_result.serialized) { g.failed = true; return; }  // the header read failed after the sniff
                 g.shaders = std::move(g.unity_result.shaders);
                 // dedupe key: the decoded pipelines (two copies of one asset file scan once)
                 std::vector<uint8_t> id;
@@ -971,6 +985,7 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
                 const auto& u = g.unity_result;
                 if (!u.error.empty()) {
                     ++rep.unity_refused;
+                    ++rep.archives_failed;
                     rep.archive_errors.push_back(g.name + ": " + u.error);
                     continue;
                 }

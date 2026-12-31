@@ -3,7 +3,9 @@
 // Unity serialized files (*.assets, sharedassets*.assets, resources.assets, level<N>, mainData,
 // "unity default resources") read for the static shader scan (`[shader_scan]` container "unity_assets").
 // Reimplemented from the observed layout (no third-party code). Supported: serialized format 9 written by
-// Unity 4.x (the Wii U player of Unity 4.3); every other format / Unity major is refused by name.
+// Unity 4.x (the Wii U player of Unity 4.3). Other formats with the same 20-byte header (5..21) and format 9
+// from another Unity major are refused by name; other layouts (pre-9 metadata-at-end, 22+) are not recognised
+// as serialized files at all. Shader objects are sorted by offset; repeated or overlapping ranges are damage.
 //
 //   header (always big-endian)    u32 metadata size, u32 file size, u32 format, u32 data offset,
 //                                 u8 endianness (1 = big), 3 reserved zero bytes
@@ -48,6 +50,7 @@ inline constexpr uint32_t kBlobMagic = 0xCAFEEFAC;
 inline constexpr uint64_t kMaxMetadata = uint64_t{256} << 20;  // object table + type trees
 inline constexpr uint64_t kMaxShaderObject = uint64_t{64} << 20;
 inline constexpr uint32_t kMaxProgram = 1u << 20;              // one stage's program bytes
+inline constexpr size_t kMaxStages = size_t{1} << 20;         // stages one file may yield
 
 // Random access to one file: read() fills all of `out` from `offset` or returns false.
 struct Source {

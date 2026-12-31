@@ -1,5 +1,6 @@
 #include "runtime/unity_assets.h"
 
+#include <algorithm>
 #include <cstring>
 
 namespace nwii::runtime::unity {
@@ -262,11 +263,18 @@ ScanResult scan(const Source& src) {
         r.error = "damaged metadata (object table)";
         return r;
     }
+    // Each byte range is read once: repeated or overlapping entries (never written by Unity) are damage, so a
+    // hostile table cannot make the reader decode one object millions of times. Total bytes stay <= the file.
+    std::sort(shaders.begin(), shaders.end(), [](const Obj& a, const Obj& b) { return a.offset < b.offset; });
     std::vector<uint8_t> obj;
+    uint64_t next_free = 0;
     for (const auto& o : shaders) {
         ++r.stats.shaders;
         const uint64_t at = uint64_t{h->data_offset} + o.offset;
-        if (o.size < 8 || o.size > kMaxShaderObject || !read_at(src, at, o.size, obj)) {
+        const bool overlaps = uint64_t{o.offset} < next_free;
+        if (!overlaps) next_free = uint64_t{o.offset} + o.size;
+        if (overlaps || o.size < 8 || o.size > kMaxShaderObject || r.shaders.size() >= kMaxStages ||
+            !read_at(src, at, o.size, obj)) {
             ++r.stats.bad_objects;
             continue;
         }

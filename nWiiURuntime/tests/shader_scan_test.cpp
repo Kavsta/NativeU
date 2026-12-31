@@ -964,6 +964,16 @@ void C9_unity_assets_container() {
     o4.profile.roots = {"content/Data"};
     const auto r4 = run_scan(o4);
     check(r4.unity_files == 0 && r4.unique_ps == 0, "C9 unity_assets only when named");
+    // combined profile: a file another container selected stays with it (a Unity file named *.gsh is searched
+    // for Gfx2 streams only), the others are Unity-read; both sets of stages arrive
+    write_bytes(ut / "content/Data/fx.gsh", gfd_fx::container({vp}, {vregs}, {pp}, {pregs}));
+    write_bytes(ut / "content/Data/odd.gsh", unity_fx::file({{48, unity_fx::shader_object("X", unity_fx::script({b1}))}}));
+    auto o5 = options(ut, tmp.path() / "cu5");
+    o5.profile.containers = {"gfd", "unity_assets"};
+    o5.profile.roots = {"content/Data"};
+    const auto r5 = run_scan(o5);
+    check(r5.gfd_files == 1 && r5.unity_files == 4 && r5.unique_ps == 2 && r5.failures.empty(),
+          "C9 gfd + unity_assets together, one owner per file");
     const auto parsed = parse_profile("[shader_scan]\ncontainers = [\"unity_assets\"]\nroots = [\"content/Data\"]\n");
     check(parsed.profile && validate_profile(*parsed.profile).empty(), "C9 [shader_scan] text with unity_assets");
 }
