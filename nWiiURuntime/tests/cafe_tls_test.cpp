@@ -67,6 +67,14 @@ int main() {
                              "TLS area exhausted", "the area has a hard limit");
         test::require(blocks.block_for(1, memory, kTemplate, 16, 0) == kArea,
                       "existing threads still resolve when the area is full");
+        memory.write8(kArea + 32, 0x55, 0);
+        blocks.release(2);
+        test::require(blocks.slots() == 1, "a released thread leaves the table");
+        test::require(blocks.block_for(3, memory, kTemplate, 16, 0) == kArea + 32 &&
+                          memory.read8(kArea + 32, 0) == 0xA0,
+                      "a new thread reuses the released block with a fresh template");
+        blocks.release(99);
+        test::require(blocks.slots() == 2, "releasing an unknown thread is a no-op");
     }
     return 0;
 }

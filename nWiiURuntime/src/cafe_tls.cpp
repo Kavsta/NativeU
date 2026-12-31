@@ -14,11 +14,15 @@ uint32_t TlsBlocks::block_for(uint32_t thread, GuestMemory& memory,
     auto it = slots_.find(thread);
     if (it == slots_.end()) {
         const uint32_t stride = (tls_size + 31u) & ~31u;
-        if (stride == 0 || stride > end_ - next_) {
-            throw std::runtime_error("TLS area exhausted");
+        if (stride == 0) throw std::runtime_error("TLS area exhausted");
+        if (!free_.empty()) {
+            it = slots_.emplace(thread, Slot{free_.back(), true}).first;
+            free_.pop_back();
+        } else {
+            if (stride > end_ - next_) throw std::runtime_error("TLS area exhausted");
+            it = slots_.emplace(thread, Slot{next_, true}).first;
+            next_ += stride;
         }
-        it = slots_.emplace(thread, Slot{next_, true}).first;
-        next_ += stride;
     }
     Slot& slot = it->second;
     if (slot.fresh) {
@@ -34,6 +38,14 @@ void TlsBlocks::forget(uint32_t thread) {
     std::lock_guard lock(mutex_);
     if (const auto it = slots_.find(thread); it != slots_.end()) {
         it->second.fresh = true;
+    }
+}
+
+void TlsBlocks::release(uint32_t thread) {
+    std::lock_guard lock(mutex_);
+    if (const auto it = slots_.find(thread); it != slots_.end()) {
+        free_.push_back(it->second.address);
+        slots_.erase(it);
     }
 }
 

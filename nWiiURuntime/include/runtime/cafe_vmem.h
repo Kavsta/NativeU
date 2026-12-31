@@ -29,11 +29,25 @@ public:
     // starting below `floor` is skipped (the overlay arena when enabled).
     uint32_t alloc(uint32_t size, uint32_t alignment, uint32_t floor = 0);
     bool free(uint32_t address);
+    // Inside the window and at/above the floor (set_floor: the overlay arena owns the range below).
     bool in_window(uint32_t address, uint32_t size) const;
+    void set_floor(uint32_t floor);
+    // Anything allocated or backed (a save state does not carry this yet; OSEnableOverlayArena
+    // cannot take over the window once pages are backed).
+    bool in_use() const;
+    bool has_backed() const;
     // Pages of [address, address+size) not backed yet; they become backed.
     std::vector<std::pair<uint32_t, uint32_t>> take_unbacked(uint32_t address, uint32_t size);
+    // take_unbacked + map each new run while holding the lock, so a second thread mapping the
+    // same page cannot see it backed before it is.
+    template <class MapRun>
+    void back(uint32_t address, uint32_t size, MapRun&& map_run) {
+        std::lock_guard lock(mutex_);
+        for (const auto& [run, bytes] : take_unbacked_locked(address, size)) map_run(run, bytes);
+    }
 
 private:
+    std::vector<std::pair<uint32_t, uint32_t>> take_unbacked_locked(uint32_t address, uint32_t size);
     struct Range {
         uint32_t address, size;
     };
@@ -41,6 +55,7 @@ private:
     std::vector<Range> ranges_;
     std::set<uint32_t> backed_;  // page addresses
     uint32_t base_, end_;
+    uint32_t floor_{0};
 };
 
 } // namespace nwii::runtime

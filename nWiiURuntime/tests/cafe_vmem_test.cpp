@@ -31,9 +31,26 @@ void test_allocator() {
     test::require(again.size() == 1 && again[0].first == 0xA0000000 + 3 * kVirtPage &&
                       again[0].second == kVirtPage, "only the new page is returned");
 }
+
+// The overlay arena owns 0xA0000000..+448 MiB once enabled: nothing maps or allocates below the floor.
+void test_floor() {
+    VirtMemory vm;
+    test::require(!vm.in_use() && !vm.has_backed(), "empty at start");
+    vm.set_floor(0xBC000000);
+    test::require(!vm.in_window(0xA0000000, 0x1000) && vm.in_window(0xBC000000, 0x1000),
+                  "the window starts at the floor");
+    test::require(vm.alloc(0x1000, 0) == 0xBC000000 && vm.in_use(), "allocation starts at the floor");
+    int runs = 0;
+    vm.back(0xBC000000, 0x1000, [&](uint32_t run, uint32_t bytes) {
+        runs += run == 0xBC000000 && bytes == kVirtPage;
+    });
+    vm.back(0xBC000000, 0x1000, [&](uint32_t, uint32_t) { runs += 10; });
+    test::require(runs == 1 && vm.has_backed(), "back() maps each page once");
+}
 }  // namespace
 
 int main() {
     test_allocator();
+    test_floor();
     return 0;
 }

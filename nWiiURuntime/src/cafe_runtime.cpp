@@ -1805,8 +1805,11 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
             const uint16_t y = memory.read16(input + 2, cpu.pc);
             const uint16_t touched = memory.read16(input + 4, cpu.pc);
             const uint16_t validity = memory.read16(input + 6, cpu.pc);
-            memory.write16(output, static_cast<uint16_t>(static_cast<float>(x) * (width / 4096.0f)), cpu.pc);
-            memory.write16(output + 2, static_cast<uint16_t>((4096.0f - y) * (height / 4096.0f)), cpu.pc);
+            const auto clamp = [](float v, float dim) {
+                return static_cast<uint16_t>(std::clamp(v, 0.0f, dim - 1.0f));
+            };
+            memory.write16(output, clamp(static_cast<float>(x) * (width / 4096.0f), width), cpu.pc);
+            memory.write16(output + 2, clamp((4096.0f - y) * (height / 4096.0f), height), cpu.pc);
             memory.write16(output + 4, touched, cpu.pc);
             memory.write16(output + 6, validity, cpu.pc);
             return HleAction::return_to_lr;

@@ -2189,6 +2189,7 @@ void test_wait_timeout_and_swap64_use_the_r5_r6_pair() {
 
 // asa: Unity polls coreinit's system message queue; it is a real, empty queue at a fixed address.
 void test_system_message_queue() {
+    ::setenv("NWIIU_SYSTEM_QUEUE", "1", 1);
     constexpr uint32_t get = kImportBase;
     constexpr uint32_t receive = kImportBase + 4;
     auto image = make_image();
@@ -2215,6 +2216,7 @@ void test_system_message_queue() {
 
 // asa: Unity maps its Mono heap with OSAllocVirtAddr + OSMapMemory.
 void test_virtual_memory_mapping() {
+    ::setenv("NWIIU_COREINIT_VMEM", "1", 1);
     constexpr uint32_t phys = kImportBase, alloc = kImportBase + 4, map = kImportBase + 8,
                        unmap = kImportBase + 12, free_va = kImportBase + 16;
     auto image = make_image();
@@ -2232,6 +2234,9 @@ void test_virtual_memory_mapping() {
     invoke(machine, alloc, {0, 0x300000, 0});
     const uint32_t va = machine.main_context().gpr[3];
     test::require(va == nwii::runtime::kVirtRangeBase, "OSAllocVirtAddr returns the window start");
+    invoke(machine, alloc, {0, 0x1000, 0x100000});
+    test::require(machine.main_context().gpr[3] == nwii::runtime::kVirtRangeBase + 0x300000,
+                  "size in r4, alignment in r5");
     invoke(machine, alloc, {0x12340000, 0x1000, 0});
     test::require(machine.main_context().gpr[3] == 0, "a fixed address is refused");
     invoke(machine, map, {va, nwii::runtime::kPhysRangeBase, 0x300000, 2});

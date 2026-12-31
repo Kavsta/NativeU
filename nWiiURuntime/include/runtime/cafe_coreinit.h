@@ -89,6 +89,10 @@ public:
     HleAction allocate_default_heap(
         CPUContext& cpu, uint32_t size, int32_t alignment,
         std::function<void(CPUContext&, uint32_t)> done);
+    // asa: a retired thread's TLS block is reused by the next new thread.
+    void release_thread_tls(uint32_t thread) { tls_blocks_.release(thread); }
+    // Save states do not carry the TLS blocks / virtual memory window yet.
+    bool state_unsupported() const { return tls_blocks_.slots() != 0 || virt_memory_.in_use(); }
     // Returns guest function bindings by import slot for dispatch setup.
     std::map<uint32_t, uint32_t> mount_cafe_libs(const std::filesystem::path& directory);
     HleAction release_cafe_library(CPUContext& cpu);

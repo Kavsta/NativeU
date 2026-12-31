@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <map>
+#include <vector>
 #include <mutex>
 
 namespace nwii::runtime {
@@ -40,6 +41,9 @@ public:
     // The thread object at `thread` is being (re)created: its next use gets a
     // fresh template copy in the same slot.
     void forget(uint32_t thread);
+    // The thread at `thread` is retired (joined / detached and ended): its
+    // block goes back to a free list for the next new thread.
+    void release(uint32_t thread);
     size_t slots() const;
 
 private:
@@ -49,6 +53,7 @@ private:
     };
     mutable std::mutex mutex_;
     std::map<uint32_t, Slot> slots_;
+    std::vector<uint32_t> free_;
     uint32_t next_;
     uint32_t end_;
 };

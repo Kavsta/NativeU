@@ -424,6 +424,7 @@ bool Machine::retire_terminated_thread(uint32_t thread_address, bool detached_on
     // address after the exit HLE returned. Leaving it moribund makes that
     // worker skip requeueing it; a subsequent create appends a new generation.
     queue_deallocator(terminated);
+    coreinit_.release_thread_tls(thread_address);
     live_threads_.erase(thread_address);
     terminated.wait_object = 0;
     terminated.wake_tick = 0;

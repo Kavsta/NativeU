@@ -46,3 +46,7 @@ base = "bringup-fast"
 NWIIU_DRC_LAYOUT = "stacked"
 # Unity's Mono AOT assemblies (code/*.rpl) are acquired through OSDynLoad: link them at boot.
 NWIIU_CAFE_LIBS = "code"
+# Unity's Mono heap reserves and maps virtual memory (OSAllocVirtAddr / OSMapMemory), boot run i3.
+NWIIU_COREINIT_VMEM = "1"
+# Unity polls OSGetSystemMessageQueue at boot (i3 stopped there; i4 "invalid message queue").
+NWIIU_SYSTEM_QUEUE = "1"

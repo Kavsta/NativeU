@@ -41,7 +41,10 @@ RplProviderMap system_data_providers(const ExecutionImage& image) {
 
 std::filesystem::path resolve_cafe_libs(const std::filesystem::path& value,
                                         const std::filesystem::path& content_root) {
-    if (value.is_absolute()) return value;
+    // A relative path that exists from the working directory keeps its old meaning;
+    // otherwise it names a folder of the title (asa: "code").
+    std::error_code ec;
+    if (value.is_absolute() || std::filesystem::is_directory(value, ec)) return value;
     return content_root.parent_path() / value;
 }
 
@@ -66,6 +69,8 @@ std::map<uint32_t, uint32_t> CafeCoreinit::mount_cafe_libs(
     // asa: system data variables an RPL imports (coreinit _iob, MEMAllocFromDefaultHeapEx, ...) are the
     // RPX's own data-import slots, so a guest allocator installed through one module is seen by all.
     RplProviderMap providers = system_data_providers(image_);
+    // A module that is really here exports its own data; only system modules use the RPX slots.
+    for (const auto& name : names) providers.erase(name);
     for (const auto& name : names) {
         auto module = load_rpl_module({directory, name, layout}, providers);
         layout = std::move(module.next_layout);

@@ -58,8 +58,10 @@ public:
 
     void cycle_layout() {
         switch (layout_) {
-        case GamePadLayout::corner: set_layout(GamePadLayout::stacked); break;
-        case GamePadLayout::stacked: set_layout(GamePadLayout::side); break;
+        // F1 keeps its old corner -> window -> hidden cycle; stacked / side come from the
+        // menu or NWIIU_DRC_LAYOUT and step on to the window.
+        case GamePadLayout::corner: set_layout(GamePadLayout::popup); break;
+        case GamePadLayout::stacked:
         case GamePadLayout::side: set_layout(GamePadLayout::popup); break;
         case GamePadLayout::popup: set_layout(GamePadLayout::hidden); break;
         case GamePadLayout::hidden: set_layout(GamePadLayout::corner); break;
