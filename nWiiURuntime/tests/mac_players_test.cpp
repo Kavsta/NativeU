@@ -291,8 +291,9 @@ void test_glue_fake_sdl() {
         mp::Players<FakeBackend> many(none3, 2);
         many.start(0, 0, 3);
         many.tick(5000);
-        test::require(many.assigner().device(1) == mp::kSynthId && many.assigner().waiting() == 2,
-                      "3 scripted with 2 players max: one plays, two wait");
+        VpadInput extra;
+        test::require(many.assigner().device(1) == mp::kSynthId && many.p1_device() == 0 && !many.read(2, extra),
+                      "3 scripted with 2 players max: one plays as P2, none takes P1, no P3");
         mp::Players<FakeBackend> clamp(none3, 4);
         clamp.start(0, 0, 9);
         clamp.tick(9000);
