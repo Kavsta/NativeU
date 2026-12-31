@@ -8,8 +8,8 @@ uint32_t VirtMemory::alloc(uint32_t size, uint32_t alignment, uint32_t floor) {
     std::lock_guard lock(mutex_);
     if (size == 0) return 0;
     if (alignment == 0) alignment = 1;
+    if ((alignment & (alignment - 1)) != 0) return 0;
     const uint64_t align = std::max<uint64_t>(alignment, kVirtPage);
-    if ((align & (align - 1)) != 0) return 0;
     uint64_t current = std::max<uint64_t>(base_, floor);
     for (;;) {
         current = (current + align - 1) & ~(align - 1);
