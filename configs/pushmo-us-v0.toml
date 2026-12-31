@@ -27,3 +27,6 @@ lean_guard       = true
 
 [env_profile.pushmo]
 base = "bringup-fast"
+# GamePad mirrors the TV in play (dump compare 12-31): with the GamePad window hidden a click
+# on the TV picture is GamePad touch (menus, Pushmo Studio).
+NWIIU_DRC_TV_TOUCH = "1"
