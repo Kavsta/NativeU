@@ -1,6 +1,6 @@
 #!/bin/bash
 # Kirby's Epic Yarn (RK5E01) on the Mac: the app bundle's launcher (Contents/MacOS/Launch). Beside it go the console
-# (wii-recomp) and title.dylib; in Contents/Resources go mac-play.env (this folder's), and optionally controls.ini,
+# (wii-recomp) and title.dylib; in Contents/Resources go mac-play.env (this folder's), and optionally controls.ini (mac-controls.ini),
 # shader-seed.bin (recomp/tools/shader_seed.py: game data, never in the repository) and disc/ (the extracted disc).
 # KIRBY_DISC=<folder holding sys/> picks another disc. A word already set by the player wins over mac-play.env.
 set -eu
@@ -27,5 +27,19 @@ if [ -z "${WII_RECOMP_SHADER_SEED:-}" ] && [ -f "$res/shader-seed.bin" ]; then
 fi
 if [[ -f "$res/controls.ini" && ! -e "$WII_RECOMP_CONTROLLERS" ]]; then
     cp -n "$res/controls.ini" "$WII_RECOMP_CONTROLLERS"
+elif [[ -f "$res/controls.ini" && -f "$WII_RECOMP_CONTROLLERS" ]]; then
+    # A [playerN] section of the app's file that the player's file sets nothing in (an older app copied player 1's
+    # only) is added at its end; every line the player's file has stays as it is.
+    add="$(awk '
+        FNR == 1 { file++; s = "" }
+        /^[ \t]*\[/ { s = $0; gsub(/[ \t\[\]]/, "", s); next }
+        file == 1 { if (s ~ /^player[0-9]+$/ && $0 !~ /^[ \t]*(#|$)/) set[s] = 1; next }
+        s ~ /^player[0-9]+$/ && !(s in set) { if (!(s in out)) { out[s] = 1; order[++n] = s } text[s] = text[s] $0 "\n" }
+        END { for (i = 1; i <= n; i++) printf "\n[%s]\n%s", order[i], text[order[i]] }
+    ' "$WII_RECOMP_CONTROLLERS" "$res/controls.ini")"
+    if [ -n "$add" ]; then
+        { cat "$WII_RECOMP_CONTROLLERS"; printf '%s\n' "$add"; } > "$WII_RECOMP_CONTROLLERS.new"
+        mv "$WII_RECOMP_CONTROLLERS.new" "$WII_RECOMP_CONTROLLERS"
+    fi
 fi
 exec "$bin/wii-recomp" "$disc/sys" > "$data/latest.log" 2>&1

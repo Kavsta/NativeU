@@ -247,13 +247,57 @@ class ThreeControllers(unittest.TestCase):
             program = Path(folder) / "program"
             subprocess.run(["clang", *map(str, sources), "-w", "-O1", "-fwrapv", f"-I{RUNTIME}", f"-I{HERE}", f"-I{HERE / 'c'}", "-I/usr/local/include",
                             "-I/opt/homebrew/include", "-lm", *compile_flags.split(), *link_flags.split(), "-o", str(program)], check=True)
-            result = subprocess.run([str(program)], capture_output=True, text=True, timeout=60, env={**os.environ, "SDL_JOYSTICK_HIDAPI": "0"}, cwd=folder)
+            result = subprocess.run([str(program)], capture_output=True, text=True, timeout=60, env={**os.environ, "SDL_JOYSTICK_HIDAPI": "0", "SDL_JOYSTICK_MFI": "0", "SDL_JOYSTICK_IOKIT": "0"}, cwd=folder)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue(result.stdout.endswith("ok\n"), result.stdout)
         for player in (1, 2, 3):
             self.assertIn("controllers: Virtual Pro Controller is player %d" % player, result.stderr)
         self.assertIn("controllers: player 3's Virtual Pro Controller disconnected", result.stderr)
         self.assertNotIn("is player 4", result.stderr)
+
+    def sticks(self, controls, mode):
+        import build_file
+        try:
+            compile_flags, link_flags = build_file.sdl3_flags()
+        except SystemExit:
+            self.skipTest("needs SDL3")
+        sources = [HERE / "c/test_pads_sticks.c"] + [RUNTIME / name for name in ("pads.c", "pad_map.c", "input.c", "controllers.c", "settings_file.c")]
+        with tempfile.TemporaryDirectory() as folder:
+            program = Path(folder) / "program"
+            ini = Path(folder) / "controls.ini"
+            ini.write_text(controls)
+            subprocess.run(["clang", *map(str, sources), "-w", "-O1", "-fwrapv", f"-I{RUNTIME}", f"-I{HERE}", f"-I{HERE / 'c'}", "-I/usr/local/include",
+                            "-I/opt/homebrew/include", "-lm", *compile_flags.split(), *link_flags.split(), "-o", str(program)], check=True)
+            return subprocess.run([str(program), str(ini), mode], capture_output=True, text=True, timeout=120,
+                                  env={**os.environ, "SDL_JOYSTICK_HIDAPI": "0", "SDL_JOYSTICK_MFI": "0", "SDL_JOYSTICK_IOKIT": "0"}, cwd=folder)
+
+    def test_every_stick_moves_its_player_with_the_apps_controls(self):
+        """Three controllers, stick only: each player walks both ways as player 1 does (the Mac app's file)."""
+        result = self.sticks((CONFIGS / "wii-epic-yarn/mac-controls.ini").read_text(), "new")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(result.stdout.endswith("ok\n"), result.stdout)
+
+    def test_the_old_file_left_players_2_and_3_without_a_stick(self):
+        """The file older apps shipped (player 1's section only): the stick reached player 1 alone (the bug)."""
+        old = "[player1]\nattachment = none\nsideways = yes\n\n[keys]\nup = left\ndown = right\nleft = down\nright = up\n"
+        result = self.sticks(old, "old")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(result.stdout.endswith("ok\n"), result.stdout)
+
+    def test_the_mac_controls_hold_every_player_as_player_1(self):
+        text = (CONFIGS / "wii-epic-yarn/mac-controls.ini").read_text()
+        sections, name = {}, None
+        for line in text.splitlines():
+            line = line.split("#", 1)[0].strip()
+            if line.startswith("["):
+                name = line
+                sections[name] = []
+            elif line:
+                sections[name].append(line)
+        for player in (2, 3, 4):
+            self.assertEqual(sections["[player%d]" % player], sections["[player1]"])
+        self.assertIn("sideways = yes", sections["[player1]"])
+        self.assertIn("attachment = none", sections["[player1]"])
 
     def test_the_kirby_preset_has_player_3(self):
         """The third controller is held as the others are: [player3] is the same as [player2]."""

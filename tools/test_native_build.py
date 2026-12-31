@@ -897,6 +897,10 @@ class NativeBuildTest(unittest.TestCase):
             if platform == "wii":
                 self.assertTrue((resources / source.name).is_file())
                 self.assertTrue((resources / "controls.ini").is_file())
+                controls = (resources / "controls.ini").read_text()
+                for player in range(1, 5):  # every pad held sideways, not player 1's alone
+                    self.assertIn(f"[player{player}]\nattachment = none\nsideways = yes\n", controls)
+                self.assertIn("[playerN] section", launcher)
                 self.assertIn("WII_RECOMP_USER_DIR", launcher)
             else:
                 self.assertEqual((resources / "input.txt").read_text().strip(), str(source.resolve()))

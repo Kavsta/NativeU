@@ -86,7 +86,7 @@ class MacBuild(unittest.TestCase):
 class Launcher(unittest.TestCase):
     """configs/wii-epic-yarn/mac-launch.sh is what reads mac-play.env: run it around a stand-in console."""
 
-    def launch(self, extra=None, seed=False):
+    def launch(self, extra=None, seed=False, controls=None, players_file=None, runs=1):
         with tempfile.TemporaryDirectory() as folder:
             top = Path(folder) / "Game.app/Contents"
             (top / "MacOS").mkdir(parents=True)
@@ -95,12 +95,19 @@ class Launcher(unittest.TestCase):
             shutil.copy(CONFIG / "mac-play.env", top / "Resources/mac-play.env")
             if seed:
                 (top / "Resources/shader-seed.bin").write_bytes(b"x")
+            if controls is not None:
+                (top / "Resources/controls.ini").write_text(controls)
             console = top / "MacOS/wii-recomp"
             console.write_text('#!/bin/sh\nenv; echo "ARG=$1"\n')
             console.chmod(0o755)
             data = Path(folder) / "data"
             env = {"HOME": folder, "PATH": "/usr/bin:/bin", "WII_RECOMP_USER_DIR": str(data), **(extra or {})}
-            subprocess.run(["/bin/bash", str(top / "MacOS/Launch")], env=env, check=True, capture_output=True, timeout=20)
+            if players_file is not None:
+                data.mkdir()
+                (data / "controllers.ini").write_text(players_file)
+            for _ in range(runs):
+                subprocess.run(["/bin/bash", str(top / "MacOS/Launch")], env=env, check=True, capture_output=True, timeout=20)
+            self.controllers = (data / "controllers.ini").read_text() if (data / "controllers.ini").exists() else None
             got = dict(line.split("=", 1) for line in (data / "latest.log").read_text().splitlines() if "=" in line)
             self.assertTrue((data / "shader-cache").is_dir())  # The console makes only the last level.
             return got
@@ -116,6 +123,60 @@ class Launcher(unittest.TestCase):
         got = self.launch({"WII_RECOMP_RENDERER": "vulkan"}, seed=True)
         self.assertEqual(got["WII_RECOMP_RENDERER"], "vulkan")
         self.assertTrue(got["WII_RECOMP_SHADER_SEED"].endswith("Resources/shader-seed.bin"))
+
+
+def sections(text):
+    out, name = {}, None
+    for line in text.splitlines():
+        line = line.split("#", 1)[0].strip()
+        if line.startswith("["):
+            name = line.strip("[]").strip()
+            out.setdefault(name, [])
+        elif line:
+            out[name].append(line)
+    return out
+
+
+class LauncherControls(Launcher):
+    """The app's controls.ini (mac-controls.ini) reaches the player's controllers.ini: whole the first time, and later
+    only the [playerN] sections that file sets nothing in (an older app copied player 1's alone: pads 2 and 3 then had
+    no stick), never changing a line the player's file has."""
+    APP = (CONFIG / "mac-controls.ini").read_text()
+    OLD = "[player1]\nattachment = none\nsideways = yes\n\n[keys]\nup = left\ndown = right\nleft = down\nright = up\n"
+
+    def test_first_start_copies_the_file(self):
+        self.launch(controls=self.APP)
+        self.assertEqual(self.controllers, self.APP)
+
+    def test_an_old_file_gets_players_2_to_4_and_keeps_its_lines(self):
+        self.launch(controls=self.APP, players_file=self.OLD)
+        self.assertTrue(self.controllers.startswith(self.OLD))
+        got = sections(self.controllers)
+        for player in (2, 3, 4):
+            self.assertEqual(got["player%d" % player], ["attachment = none", "sideways = yes"])
+        self.assertEqual(got["keys"], sections(self.OLD)["keys"])
+
+    def test_twice_adds_nothing_more(self):
+        self.launch(controls=self.APP, players_file=self.OLD, runs=2)
+        self.assertEqual(self.controllers.count("[player2]"), 1)
+        self.assertEqual(self.controllers.count("[player4]"), 1)
+
+    def test_a_players_own_section_wins(self):
+        mine = self.OLD + "\n[player2]\nsideways = no\nattachment = nunchuk\n"
+        self.launch(controls=self.APP, players_file=mine)
+        got = sections(self.controllers)
+        self.assertEqual(got["player2"], ["sideways = no", "attachment = nunchuk"])
+        self.assertEqual(got["player3"], ["attachment = none", "sideways = yes"])
+        self.assertTrue(self.controllers.startswith(mine))
+
+    def test_a_section_with_comments_only_is_filled(self):
+        mine = self.OLD + "\n[player3]\n# sideways = no\n\n"
+        self.launch(controls=self.APP, players_file=mine)
+        self.assertEqual(sections(self.controllers)["player3"], ["attachment = none", "sideways = yes"])
+
+    def test_no_app_file_leaves_the_players_file_alone(self):
+        self.launch(players_file=self.OLD)
+        self.assertEqual(self.controllers, self.OLD)
 
 
 class Comments(unittest.TestCase):

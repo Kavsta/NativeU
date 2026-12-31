@@ -7,6 +7,17 @@
 #include "controllers.h"
 #include "input.h"
 #include "pads.h"
+#include <SDL3/SDL.h>
+
+// Only the virtual controllers: a real one connected to the machine running the test would take a player.
+static void virtual_only(void) {
+  SDL_SetHintWithPriority(SDL_HINT_JOYSTICK_HIDAPI, "0", SDL_HINT_OVERRIDE);
+  SDL_SetHintWithPriority(SDL_HINT_JOYSTICK_MFI, "0", SDL_HINT_OVERRIDE);
+  SDL_SetHintWithPriority(SDL_HINT_JOYSTICK_IOKIT, "0", SDL_HINT_OVERRIDE);
+  const char *each[] = {SDL_HINT_JOYSTICK_HIDAPI_SWITCH, SDL_HINT_JOYSTICK_HIDAPI_SWITCH2, SDL_HINT_JOYSTICK_HIDAPI_JOY_CONS,
+                        SDL_HINT_JOYSTICK_HIDAPI_PS4, SDL_HINT_JOYSTICK_HIDAPI_PS5, SDL_HINT_JOYSTICK_HIDAPI_XBOX};
+  for (size_t i = 0; i < sizeof each / sizeof *each; i++) SDL_SetHintWithPriority(each[i], "0", SDL_HINT_OVERRIDE);
+}
 
 static _Atomic uint64_t now;
 uint64_t time_base(void) { return now; }
@@ -25,6 +36,7 @@ static void send(const char *line) {
 }
 
 int main(void) {
+  virtual_only();
   pads_start();
   input_connect(0, 1);  // As controllers_start leaves player 1 with the defaults.
   for (int p = 0; p < 3; p++) input_attach(p, ATTACHMENT_NONE);
