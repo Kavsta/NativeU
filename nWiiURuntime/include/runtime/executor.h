@@ -240,6 +240,9 @@ private:
     int native_chain_{};
     uint32_t slice_slack_{};
     bool indirect_chain_{};
+    // macyoshi-recompimpl NWIIU_PATCH_COVER_CHAIN=1: keep the --fast-guard chain bound while every published code
+    // patch lies in the export's declared cover (runtime/code_patch_cover.h). Default off.
+    bool cover_chain_{};
     // pinregs NWIIU_PINNED_ENTRY: RegisteredNative::block holds the pinned
     // body (bit-cast) for every block registered with one. A build is either
     // all pinned or all plain, so one flag describes every `block`.

@@ -165,6 +165,19 @@ void test_malformed_input_names_the_line() {
         test::require(cfg.project_name == "x" && cfg.target.title_id == "0005000010143600",
                       "[env_profile.*] tables are accepted (read by the runtime), later tables still parse");
     }
+    {  // macyoshi-recompimpl: NWIIU_CODE_PATCH_<NAME> rows of any env profile reach the generator
+        const auto cfg = parse_game_config(
+            "project_name = \"x\"\n[env_profile.x]\nNWIIU_CODE_PATCH_MAP60 = \"02B38D7C:41800020>48000020\"\n"
+            "NWIIU_IDLE_SKIP = \"1\"\nNWIIU_CODE_PATCH_ = \"0:0>0\"\n[env_profile.x-fast]\n"
+            "NWIIU_CODE_PATCH_B = \"02000000:60000000>4E800020\"\n");
+        test::require(cfg.code_patch_rows.size() == 2, "two named code patch rows (empty name skipped)");
+        test::require(cfg.code_patch_rows.size() == 2 && cfg.code_patch_rows[0].first == "MAP60" &&
+                          cfg.code_patch_rows[0].second == "02B38D7C:41800020>48000020" &&
+                          cfg.code_patch_rows[1].first == "B",
+                      "code patch rows keep name, unquoted spec and file order");
+        test::require(parse_game_config("project_name = \"x\"\n").code_patch_rows.empty(),
+                      "no code patch rows by default");
+    }
     test::require_throws(
         [] { parse_game_config("[env_profile.x y]\n"); }, "unsupported character",
         "an env_profile name is a bare key");

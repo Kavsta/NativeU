@@ -1,5 +1,6 @@
 #include "runtime/slice_inline.h"
 #include "runtime/executor.h"
+#include "runtime/code_patch_cover.h"
 #include "runtime/fault_table.h"
 #include "runtime/native_lookup.h"
 #include "runtime/ax_ungated.h"
@@ -61,6 +62,11 @@ void so_static_violation(uint32_t pc) {
 }
 
 namespace {
+// code_patch_cover.h: publish_chain_bound zeroed the bound only because a patch exists (gate on, executor set),
+// and every published patch is declared: chained code cannot reach one.
+inline bool cover_chain_bound_ok() {
+    return g_patch_any && g_chain_gate.enabled && cpcover::declared() && !cpcover::uncovered();
+}
 inline bool native_patch_overlap(uint32_t pc, uint32_t count) {
     return g_patch_any && range_has_patch(pc, count);
 }
@@ -300,6 +306,9 @@ Executor::Executor(ExecutionImage& image)
         indirect != nullptr && indirect[0] == '1' && !dispatch_diagnostics_enabled()) {
         indirect_chain_ = true;
     }
+    if (const char* cover = std::getenv("NWIIU_PATCH_COVER_CHAIN"); cover != nullptr && cover[0] == '1') {
+        cover_chain_ = true;
+    }
     if (const char* causes = std::getenv("NWIIU_EXIT_CAUSES"); causes != nullptr && causes[0] == '1') {
         set_exit_causes(true);
     }
@@ -371,6 +380,9 @@ void Executor::register_native(uint32_t address, uint64_t instruction_count,
         return;
     }
     if (block != nullptr) plain_blocks_ = true;
+    // code_patch_cover.h: a block over a declared code-patch address is never a chain target, direct (generator)
+    // or indirect (no `block` here: the dispatcher enters it through the thunk, whose patch test applies).
+    if (block != nullptr && cpcover::declared() && cpcover::covers_range(address, instruction_count)) block = nullptr;
     auto& page = native_pages_[address >> 16];
     if (page == nullptr) {
         page = std::make_unique<NativePage>();
@@ -2320,6 +2332,9 @@ ExecutionSlice Executor::run_slice(
             // nxguest: --fast-guard bound and --indirect-chain table for this
             // dispatch (block_chain.h chain_fast / indirect_target).
             publish_chain_bound(cpu);
+            if (cover_chain_ && cpu.chain_endpoint == 0 && cover_chain_bound_ok()) {
+                cpu.chain_endpoint = cpu.native_instruction_endpoint;
+            }
             cpu.chain_pages = indirect_chain_ && lean && native_chain_ >= 2 &&
                                       !trace_enabled_ && cpu.chain_endpoint != 0
                                   ? static_cast<const void*>(chain_directory_.data())

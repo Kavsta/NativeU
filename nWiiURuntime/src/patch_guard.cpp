@@ -1,6 +1,8 @@
 #include "runtime/patch_guard.h"
+#include "runtime/code_patch_cover.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <vector>
 
@@ -64,6 +66,7 @@ void set_patched_addresses(const uint32_t* addresses, uint32_t count) {
         g_patch_hi = 0u;
         g_patch_any = g_disable_range_active;
         refresh_chain_bracket();
+        cpcover::refresh();
         return;
     }
     g_sorted.assign(addresses, addresses + count);
@@ -78,6 +81,7 @@ void set_patched_addresses(const uint32_t* addresses, uint32_t count) {
     g_patch_hi = g_sorted.back();
     g_patch_any = true;
     refresh_chain_bracket();
+    cpcover::refresh();
 }
 
 bool range_has_patch_slow(uint32_t start, uint32_t instructions) {
@@ -104,3 +108,47 @@ bool range_has_patch_slow(uint32_t start, uint32_t instructions) {
     return it != last && static_cast<uint64_t>(*it) < end;
 }
 }
+
+// macyoshi-recompimpl: runtime/code_patch_cover.h
+namespace nwii::runtime::cpcover {
+namespace {
+std::vector<uint32_t> g_cover;  // sorted, unique
+bool g_declared = false;
+std::atomic<bool> g_uncovered{false};
+}  // namespace
+
+void refresh() {
+    bool out = g_disable_range_active;
+    for (uint32_t i = 0; !out && i < g_patched_count; ++i) {
+        out = !std::binary_search(g_cover.begin(), g_cover.end(), g_patched_addresses[i]);
+    }
+    g_uncovered.store(out, std::memory_order_relaxed);
+}
+
+void declare(std::span<const uint32_t> addresses) {
+    g_cover.assign(addresses.begin(), addresses.end());
+    std::sort(g_cover.begin(), g_cover.end());
+    g_cover.erase(std::unique(g_cover.begin(), g_cover.end()), g_cover.end());
+    g_declared = true;
+    refresh();
+}
+
+bool declared() { return g_declared; }
+
+bool covers_range(uint32_t start, uint64_t instructions) {
+    const uint64_t end = static_cast<uint64_t>(start) + instructions * 4u;
+    const auto it = std::lower_bound(g_cover.begin(), g_cover.end(), start);
+    return it != g_cover.end() && static_cast<uint64_t>(*it) < end;
+}
+
+// g_disable_range_active too: the range is set at static init, before any refresh.
+bool uncovered() { return g_disable_range_active || g_uncovered.load(std::memory_order_relaxed); }
+
+void reset_for_test() {
+    g_cover.clear();
+    g_declared = false;
+    refresh();
+}
+
+}  // namespace nwii::runtime::cpcover
+

@@ -294,8 +294,13 @@ GameConfig parse_game_config(std::string_view text,
             config_error(number, "missing value");
         }
 
-        if (table == "shader_scan" || table == "shader_list" ||
-            table.rfind("env_profile.", 0) == 0) {
+        if (table.rfind("env_profile.", 0) == 0) {
+            // read by the runtime (envprofile), except the code patch rows the generator needs too
+            constexpr std::string_view kCodePatch = "NWIIU_CODE_PATCH_";
+            if (key.rfind(kCodePatch, 0) == 0 && key.size() > kCodePatch.size()) {
+                config.code_patch_rows.emplace_back(key.substr(kCodePatch.size()), decode_string(value, number));
+            }
+        } else if (table == "shader_scan" || table == "shader_list") {
             // read by the runtime (shader scanner / titlecfg shipped list), not here
         } else if (table.empty()) {
             assign_root(config, key, value, number);
