@@ -103,9 +103,8 @@ std::string generate_source(const std::vector<ModuleBlocks>& list,
     out << "\n};\n";
     for (const auto& block : emitted) {
         out << "void " << block.symbol << "_v(nwii::runtime::CPUContext& cpu, nwii::runtime::GuestMemory& memory) {\n"
-            << "    nwii::runtime::verify_companion_block(cpu, memory, kCompanionBytes + " << std::dec
-            << block.bytes_offset << ", " << block.count << ");\n"
-            << "    " << block.symbol << "(cpu, memory);\n}\n";
+            << "    nwii::runtime::run_companion_checked(cpu, memory, kCompanionBytes + " << std::dec
+            << block.bytes_offset << ", " << block.count << ", &" << block.symbol << ");\n}\n";
     }
     out << "const nwii::runtime::CompanionBlock kCompanionBlocks[] = {\n";
     for (const auto& block : emitted) {

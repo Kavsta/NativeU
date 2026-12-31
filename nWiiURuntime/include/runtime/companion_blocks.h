@@ -42,9 +42,11 @@ inline constexpr uint32_t kCompanionMaxInstructions = 64;
 // The generated translation unit sets this from a static initializer; empty without one.
 std::span<const CompanionBlock>& companion_catalog();
 
-// NWIIU_COMPANION_NATIVE=1 / NWIIU_COMPANION_VERIFY=1 (read once).
+// NWIIU_COMPANION_NATIVE=1 / NWIIU_COMPANION_VERIFY=1 or 2 (read once). VERIFY=2 is the lockstep
+// check below (it implies the byte check).
 bool companion_enabled();
 bool companion_verify();
+bool companion_lockstep();
 
 struct CompanionInstall {
     size_t offered{};
@@ -61,5 +63,30 @@ CompanionInstall install_companion_blocks(Executor& executor, ExecutionImage& im
 // NWIIU_COMPANION_VERIFY: aborts (message + std::abort) when the live bytes changed.
 void verify_companion_block(const CPUContext& cpu, GuestMemory& memory, const uint8_t* bytes,
                             uint32_t count);
+
+// The verifying entry of a generated block: the byte check, then the block, or with lockstep on
+// (set_companion_lockstep) the lockstep check in its place.
+void run_companion_checked(CPUContext& cpu, GuestMemory& memory, const uint8_t* bytes, uint32_t count,
+                           NativeThunk thunk);
+
+// Lockstep (NWIIU_COMPANION_VERIFY=2, diagnostic, single guest core only): every block entry runs
+// the interpreter over the block's instructions (the authoritative result, which the guest
+// keeps), undoes its stores, runs the recompiled block from the same entry state, and compares
+// registers and every stored byte. A difference is logged (`COMPANION-LOCKSTEP mismatch ...`,
+// the first 32) and counted. A block with a store form the check cannot bound is interpreted
+// only (`unbounded`). Slow; never in a measurement.
+struct CompanionLockstep {
+    uint64_t blocks{};      // compared
+    uint64_t mismatches{};
+    uint64_t bails{};       // the block handed back to the interpreter mid-way: not compared
+    uint64_t left{};        // the interpreter left the block early (exception / fault): not compared
+    uint64_t unbounded{};   // interpreted only
+};
+void set_companion_lockstep(Executor* executor);  // null = off
+CompanionLockstep companion_lockstep_counts();
+// The bytes a store instruction writes: false for an instruction that stores nothing; `bounded`
+// false for a store whose range the check does not compute (string stores).
+bool companion_store_range(uint32_t word, const CPUContext& cpu, uint32_t& address, uint32_t& bytes,
+                           bool& bounded);
 
 } // namespace nwii::runtime

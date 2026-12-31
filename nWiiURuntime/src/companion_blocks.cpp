@@ -2,10 +2,13 @@
 
 #include "runtime/patch_guard.h"
 
+#include <array>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string_view>
+#include <vector>
 
 namespace nwii::runtime {
 namespace {
@@ -31,8 +34,16 @@ bool companion_enabled() {
     return on;
 }
 
+bool companion_lockstep() {
+    static const bool on = [] {
+        const char* value = std::getenv("NWIIU_COMPANION_VERIFY");
+        return value != nullptr && std::string_view(value) == "2";
+    }();
+    return on;
+}
+
 bool companion_verify() {
-    static const bool on = env_is_one("NWIIU_COMPANION_VERIFY");
+    static const bool on = env_is_one("NWIIU_COMPANION_VERIFY") || companion_lockstep();
     return on;
 }
 
@@ -132,6 +143,221 @@ void verify_companion_block(const CPUContext& cpu, GuestMemory& memory, const ui
                      cpu.pc, count);
         std::abort();
     }
+}
+
+namespace {
+std::atomic<Executor*> g_lockstep_executor{nullptr};
+struct LockstepCounters {
+    std::atomic<uint64_t> blocks{}, mismatches{}, bails{}, left{}, unbounded{};
+} g_lockstep;
+
+struct StoredBytes {
+    uint8_t* at;
+    uint32_t address;
+    uint32_t bytes;
+    std::array<uint8_t, 128> before;
+    std::array<uint8_t, 128> after;
+};
+
+void lockstep_report(uint32_t pc, uint32_t count, const char* what, uint64_t interpreter, uint64_t block) {
+    if (g_lockstep.mismatches.fetch_add(1, std::memory_order_relaxed) < 32) {
+        std::fprintf(stderr, "COMPANION-LOCKSTEP mismatch pc=%08X count=%u %s interpreter=%llX block=%llX\n",
+                     pc, count, what, static_cast<unsigned long long>(interpreter),
+                     static_cast<unsigned long long>(block));
+    }
+}
+
+// False when the states differ (first difference reported).
+bool lockstep_same(uint32_t pc, uint32_t count, const CPUContext& a, const CPUContext& b) {
+    char name[24];
+    for (size_t i = 0; i < a.gpr.size(); ++i) {
+        if (a.gpr[i] != b.gpr[i]) {
+            std::snprintf(name, sizeof name, "r%zu", i);
+            lockstep_report(pc, count, name, a.gpr[i], b.gpr[i]);
+            return false;
+        }
+    }
+    for (size_t i = 0; i < a.fpr.size(); ++i) {
+        for (size_t half = 0; half < 2; ++half) {
+            if (a.fpr[i][half] != b.fpr[i][half]) {
+                std::snprintf(name, sizeof name, "f%zu.%zu", i, half);
+                lockstep_report(pc, count, name, a.fpr[i][half], b.fpr[i][half]);
+                return false;
+            }
+        }
+    }
+    for (size_t i = 0; i < a.cr.size(); ++i) {
+        if (a.cr[i] != b.cr[i]) {
+            std::snprintf(name, sizeof name, "cr%zu", i);
+            lockstep_report(pc, count, name, a.cr[i], b.cr[i]);
+            return false;
+        }
+    }
+    for (size_t i = 0; i < a.gqr.size(); ++i) {
+        if (a.gqr[i] != b.gqr[i]) {
+            std::snprintf(name, sizeof name, "gqr%zu", i);
+            lockstep_report(pc, count, name, a.gqr[i], b.gqr[i]);
+            return false;
+        }
+    }
+    const struct { const char* name; uint64_t a, b; } scalars[] = {
+        {"xer", a.xer, b.xer}, {"lr", a.lr, b.lr}, {"ctr", a.ctr, b.ctr}, {"pc", a.pc, b.pc},
+        {"fpscr", a.fpscr, b.fpscr}, {"instruction_count", a.instruction_count, b.instruction_count},
+        {"reservation_valid", a.reservation_valid, b.reservation_valid},
+        {"reservation_address", a.reservation_valid ? a.reservation_address : 0,
+         b.reservation_valid ? b.reservation_address : 0},
+        {"running", a.running, b.running},
+    };
+    for (const auto& scalar : scalars) {
+        if (scalar.a != scalar.b) {
+            lockstep_report(pc, count, scalar.name, scalar.a, scalar.b);
+            return false;
+        }
+    }
+    return true;
+}
+
+void lockstep_block(Executor& executor, CPUContext& cpu, GuestMemory& memory, const uint8_t* bytes,
+                    uint32_t count, NativeThunk thunk) {
+    const CPUContext entry = cpu;
+    const uint32_t start = cpu.pc;
+    std::vector<StoredBytes> stores;
+    bool bounded = true;
+    bool left = false;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (cpu.pc != start + i * 4 || !cpu.running) {
+            left = true;  // an exception redirected the interpreter out of the block
+            break;
+        }
+        const uint8_t* p = bytes + size_t{i} * 4;
+        const uint32_t word = (uint32_t{p[0]} << 24) | (uint32_t{p[1]} << 16) | (uint32_t{p[2]} << 8) | p[3];
+        uint32_t address = 0, length = 0;
+        bool known = true;
+        if (companion_store_range(word, cpu, address, length, known)) {
+            if (!known) {
+                bounded = false;
+            } else if (bounded) {
+                StoredBytes stored{};
+                try {
+                    stored.at = memory.checked_span(address, length, cpu.pc, MemoryAccess::write);
+                } catch (const GuestFault&) {
+                    stored.at = nullptr;  // the step below faults the same way
+                }
+                if (stored.at != nullptr) {
+                    stored.address = address;
+                    stored.bytes = length;
+                    std::memcpy(stored.before.data(), stored.at, length);
+                    stores.push_back(stored);
+                }
+            }
+        }
+        executor.step(cpu);  // a fault propagates: the interpreter's state stands, nothing compared
+    }
+    if (!bounded) {
+        g_lockstep.unbounded.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    if (left) {
+        g_lockstep.left.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    // Undo the interpreter's stores (newest first), run the block from the entry state, compare,
+    // then put the interpreter's bytes back: its result is the one the guest keeps.
+    for (auto& stored : stores) std::memcpy(stored.after.data(), stored.at, stored.bytes);
+    for (auto it = stores.rbegin(); it != stores.rend(); ++it) std::memcpy(it->at, it->before.data(), it->bytes);
+    CPUContext shadow = entry;
+    bool faulted = false;
+    try {
+        thunk(shadow, memory);
+    } catch (const GuestFault&) {
+        faulted = true;
+    }
+    if (faulted) {
+        lockstep_report(start, count, "block-fault", 0, 1);
+    } else if (shadow.native_bail != 0) {
+        g_lockstep.bails.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        g_lockstep.blocks.fetch_add(1, std::memory_order_relaxed);
+        if (lockstep_same(start, count, cpu, shadow)) {
+            for (const auto& stored : stores) {
+                if (std::memcmp(stored.at, stored.after.data(), stored.bytes) != 0) {
+                    uint64_t a = 0, b = 0;
+                    for (uint32_t k = 0; k < stored.bytes && k < 8; ++k) {
+                        a = (a << 8) | stored.after[k];
+                        b = (b << 8) | stored.at[k];
+                    }
+                    char name[32];
+                    std::snprintf(name, sizeof name, "store@%08X/%u", stored.address, stored.bytes);
+                    lockstep_report(start, count, name, a, b);
+                    break;
+                }
+            }
+        }
+    }
+    for (const auto& stored : stores) std::memcpy(stored.at, stored.after.data(), stored.bytes);
+}
+} // namespace
+
+bool companion_store_range(uint32_t word, const CPUContext& cpu, uint32_t& address, uint32_t& bytes,
+                           bool& bounded) {
+    const uint32_t opcode = word >> 26;
+    const uint32_t rs = (word >> 21) & 31u;
+    const uint32_t ra = (word >> 16) & 31u;
+    const uint32_t rb = (word >> 11) & 31u;
+    const uint32_t base = ra == 0 ? 0 : cpu.gpr[ra];
+    const uint32_t displaced = base + static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(word & 0xFFFFu)));
+    const uint32_t indexed = base + cpu.gpr[rb];
+    bounded = true;
+    switch (opcode) {
+    case 36: case 37: case 52: case 53: address = displaced; bytes = 4; return true;  // stw(u) stfs(u)
+    case 38: case 39: address = displaced; bytes = 1; return true;                    // stb(u)
+    case 44: case 45: address = displaced; bytes = 2; return true;                    // sth(u)
+    case 54: case 55: address = displaced; bytes = 8; return true;                    // stfd(u)
+    case 47: address = displaced; bytes = (32 - rs) * 4; return true;                 // stmw
+    case 60: case 61: {                                                               // psq_st(u)
+        const uint32_t d = word & 0xFFFu;
+        address = base + ((d & 0x800u) ? (d | 0xFFFFF000u) : d);
+        bytes = 8;
+        return true;
+    }
+    case 4: {
+        const uint32_t xo6 = (word >> 1) & 0x3Fu;
+        if (xo6 == 7 || xo6 == 39) { address = indexed; bytes = 8; return true; }     // psq_st(u)x
+        if (((word >> 1) & 0x3FFu) == 1014) { address = indexed & ~31u; bytes = 32; return true; }  // dcbz_l
+        return false;
+    }
+    case 31:
+        switch ((word >> 1) & 0x3FFu) {
+        case 151: case 183: case 662: case 663: case 695: case 983: case 150:        // stwx stwux stwbrx stfsx stfsux stfiwx stwcx.
+            address = indexed; bytes = 4; return true;
+        case 215: case 247: address = indexed; bytes = 1; return true;                // stbx stbux
+        case 407: case 439: case 918: address = indexed; bytes = 2; return true;      // sthx sthux sthbrx
+        case 727: case 759: address = indexed; bytes = 8; return true;                // stfdx stfdux
+        case 1014: address = indexed & ~31u; bytes = 32; return true;                 // dcbz
+        case 661: case 725: bounded = false; address = 0; bytes = 0; return true;     // stswx stswi
+        default: return false;
+        }
+    default: return false;
+    }
+}
+
+void set_companion_lockstep(Executor* executor) {
+    g_lockstep_executor.store(executor, std::memory_order_release);
+}
+
+CompanionLockstep companion_lockstep_counts() {
+    return {g_lockstep.blocks.load(), g_lockstep.mismatches.load(), g_lockstep.bails.load(),
+            g_lockstep.left.load(), g_lockstep.unbounded.load()};
+}
+
+void run_companion_checked(CPUContext& cpu, GuestMemory& memory, const uint8_t* bytes, uint32_t count,
+                           NativeThunk thunk) {
+    verify_companion_block(cpu, memory, bytes, count);
+    if (Executor* executor = g_lockstep_executor.load(std::memory_order_acquire)) {
+        lockstep_block(*executor, cpu, memory, bytes, count, thunk);
+        return;
+    }
+    thunk(cpu, memory);
 }
 
 } // namespace nwii::runtime

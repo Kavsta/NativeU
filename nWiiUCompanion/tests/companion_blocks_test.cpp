@@ -306,6 +306,99 @@ void test_needs_the_arena() {
                   "paged memory (no arena) installs nothing");
 }
 
+// Lockstep: the generated blocks agree with the interpreter on the synthetic program; a block that
+// computes something else is reported, and the guest keeps the interpreter's result either way.
+void wrong_block(CPUContext& cpu, GuestMemory& memory) {
+    // What block +24 (lis r5 / stw r3,0x40(r5) / lwz r6 / bl) does, with a wrong stored value.
+    cpu.gpr[5] = 0x10000000;
+    memory.write32(0x10000040, cpu.gpr[3] + 1, cpu.pc);
+    cpu.gpr[6] = cpu.gpr[3];
+    cpu.lr = cpu.pc + 16;
+    cpu.pc = kFunction;
+    cpu.instruction_count += 4;
+}
+
+void test_lockstep() {
+    const Outcome reference = run(false, false, 1000, 2);
+    {
+        auto image = make_image();
+        Executor executor(image);
+        executor.set_native_chain(2);
+        executor.register_native(kExit, 1, native_exit);
+        static_cast<void>(install_companion_blocks(executor, image, companion_catalog(), true));
+        set_companion_lockstep(&executor);
+        const auto before = companion_lockstep_counts();
+        CPUContext cpu;
+        cpu.pc = kText;
+        static_cast<void>(executor.run_slice(cpu, 1000));
+        set_companion_lockstep(nullptr);
+        const auto after = companion_lockstep_counts();
+        test::require(after.blocks - before.blocks == 7 + 9 /* the loop block 10 times */ + 0 &&
+                      after.mismatches == before.mismatches && after.unbounded == before.unbounded,
+                      "every generated block entry agrees with the interpreter");
+        test::require(cpu.gpr == reference.cpu.gpr && cpu.instruction_count == reference.cpu.instruction_count &&
+                      cpu.lr == reference.cpu.lr && image.memory.read32(kData + 0x40, 0) == reference.stored,
+                      "the lockstep run reaches the interpreter's state");
+    }
+    {
+        auto image = make_image();
+        Executor executor(image);
+        executor.set_native_chain(2);
+        executor.register_native(kExit, 1, native_exit);
+        const auto& real = companion_catalog()[2];  // block +24
+        test::require(real.address == kText + 24 && real.count == 4, "the fixture's store block");
+        static const uint8_t* bytes;
+        bytes = real.bytes;
+        const NativeThunk checked = [](CPUContext& cpu, GuestMemory& memory) {
+            run_companion_checked(cpu, memory, bytes, 4, wrong_block);
+        };
+        const CompanionBlock row[] = {{kText + 24, 4, real.bytes, wrong_block, checked, true, kFunction}};
+        test::require(install_companion_blocks(executor, image, row, true).installed == 1, "the wrong block installs");
+        set_companion_lockstep(&executor);
+        const auto before = companion_lockstep_counts();
+        CPUContext cpu;
+        cpu.pc = kText;
+        static_cast<void>(executor.run_slice(cpu, 1000));
+        set_companion_lockstep(nullptr);
+        const auto after = companion_lockstep_counts();
+        test::require(after.mismatches - before.mismatches == 1 && after.blocks - before.blocks == 1,
+                      "a block that stores another value is reported");
+        test::require(cpu.gpr == reference.cpu.gpr && image.memory.read32(kData + 0x40, 0) == reference.stored &&
+                      cpu.instruction_count == reference.cpu.instruction_count,
+                      "the guest keeps the interpreter's result");
+    }
+    // The store ranges the check undoes.
+    CPUContext cpu;
+    cpu.gpr[1] = 0x1000;
+    cpu.gpr[4] = 0x20;
+    uint32_t address = 0, bytes = 0;
+    bool bounded = false;
+    test::require(companion_store_range(0x90610008, cpu, address, bytes, bounded) && address == 0x1008 && bytes == 4 &&
+                  bounded, "stw r3,8(r1)");
+    test::require(companion_store_range(0x9421FFF0, cpu, address, bytes, bounded) && address == 0xFF0 && bytes == 4,
+                  "stwu r1,-16(r1)");
+    test::require(companion_store_range(0x98600010, cpu, address, bytes, bounded) && address == 0x10 && bytes == 1,
+                  "stb r3,16(0)");
+    test::require(companion_store_range(0xB0610002, cpu, address, bytes, bounded) && address == 0x1002 && bytes == 2,
+                  "sth r3,2(r1)");
+    test::require(companion_store_range(0xD8210008, cpu, address, bytes, bounded) && address == 0x1008 && bytes == 8,
+                  "stfd f1,8(r1)");
+    test::require(companion_store_range(0xBF810000, cpu, address, bytes, bounded) && address == 0x1000 && bytes == 16,
+                  "stmw r28,0(r1)");
+    test::require(companion_store_range(0x7C61212E, cpu, address, bytes, bounded) && address == 0x1020 && bytes == 4,
+                  "stwx r3,r1,r4");
+    test::require(companion_store_range(0x7C6121AE, cpu, address, bytes, bounded) && address == 0x1020 && bytes == 1,
+                  "stbx r3,r1,r4");
+    test::require(companion_store_range(0x7C2125AE, cpu, address, bytes, bounded) && address == 0x1020 && bytes == 8,
+                  "stfdx f1,r1,r4");
+    test::require(companion_store_range(0x7C0127EC, cpu, address, bytes, bounded) && address == 0x1020 && bytes == 32,
+                  "dcbz r1,r4");
+    test::require(companion_store_range(0x7C6125AA, cpu, address, bytes, bounded) && !bounded, "stswi is not bounded");
+    test::require(!companion_store_range(0x80610008, cpu, address, bytes, bounded) &&
+                  !companion_store_range(0x7C632214, cpu, address, bytes, bounded) &&
+                  !companion_store_range(0x4E800020, cpu, address, bytes, bounded), "lwz, add, blr store nothing");
+}
+
 int main() {
     test_needs_the_arena();
     setenv("NWIIU_GMEM_FAST", "1", 1);  // arena memory, as every fast profile
@@ -313,6 +406,7 @@ int main() {
     test_same_state_as_the_interpreter();
     test_resumed_slices_match();
     test_install_refusals();
+    test_lockstep();
     std::puts("companion_blocks_test ok");
     return 0;
 }
