@@ -338,6 +338,9 @@ void test_threads() {
     }
     test::require(a_done && b_done, "threads: both finish");
     const uint64_t sum = static_cast<uint64_t>(kRounds) * (kRounds - 1) / 2;
+    std::printf("swhd_cpu_test A: r4=%u r5=%u r6=%u r7=%u r8=%u leaf=%u retries=%u sync=%u injected=%u quanta=%u\n",
+                a.gpr[4], a.gpr[5], a.gpr[6], a.gpr[7], a.gpr[8], w.leaf_calls, w.retries, w.sync_cbs, w.injected,
+                a_quanta);
     test::require(a.gpr[4] == static_cast<uint32_t>(sum), "A: direct import results (r4)");
     test::require(a.gpr[5] == static_cast<uint32_t>(2 * sum), "A: direct + indirect call results (r5)");
     test::require(a.gpr[6] == static_cast<uint32_t>(sum), "A: indirect import results (r6)");
@@ -346,8 +349,6 @@ void test_threads() {
     double f14;
     std::memcpy(&f14, &a.fpr[14][0], 8);
     test::require(f14 == f14_0 + kRounds * 0.5, "A: FPR local kept across calls and yields");
-    std::printf("swhd_cpu_test A: leaf=%u retries=%u sync=%u injected=%u quanta=%u\n", w.leaf_calls, w.retries,
-                w.sync_cbs, w.injected, a_quanta);
     test::require(w.retries > 0 && w.sync_cbs > 0 && w.injected > 0, "A: retries, sync and injected callbacks");
     test::require(b.gpr[9] == kSpinN, "B: loop count after yields (r9)");
     test::require(w.exits == 2, "two exits");
