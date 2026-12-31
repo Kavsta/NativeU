@@ -25,7 +25,7 @@ add_library(nwiiu_runtime STATIC ${lzma920_sources} src/cafe_lzma.cpp src/memory
                                   src/gx2_runtime.cpp src/gx2r_resources.cpp src/h264_runtime.cpp
                                   src/latte_surface.cpp src/latte_shader.cpp
                                   src/cafe_coreinit.cpp src/cafe_coreinit_extra.cpp src/cafe_coreinit_mp.cpp
-                                  src/cafe_libs.cpp src/cafe_tls.cpp src/dynamic_rpl.cpp
+                                  src/cafe_libs.cpp src/cafe_tls.cpp src/cafe_vmem.cpp src/dynamic_rpl.cpp
                                   src/cafe_nfp.cpp src/cafe_zlib.cpp src/cafe_misc.cpp
                                   src/cafe_filesystem.cpp src/save_journal.cpp src/cafe_olv.cpp
                                   src/cafe_padscore.cpp src/cafe_swkbd.cpp src/cafe_act.cpp
@@ -474,6 +474,10 @@ target_link_libraries(reservation_test PRIVATE nwiiu_runtime)
 target_include_directories(reservation_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME reservation_test COMMAND reservation_test)
 
+add_executable(cafe_vmem_test tests/cafe_vmem_test.cpp)
+target_link_libraries(cafe_vmem_test PRIVATE nwiiu_runtime)
+target_include_directories(cafe_vmem_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME cafe_vmem_test COMMAND cafe_vmem_test)
 add_executable(cafe_tls_test tests/cafe_tls_test.cpp)
 target_link_libraries(cafe_tls_test PRIVATE nwiiu_runtime)
 target_include_directories(cafe_tls_test PRIVATE ../nWiiUAnalyzer/tests)

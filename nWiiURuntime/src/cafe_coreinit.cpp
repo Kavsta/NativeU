@@ -6475,6 +6475,60 @@ runtime.register_handler(
     if (image_.tls_size != 0) {
         memory_.map(kTlsArea, kTlsAreaSize, {true, true, false});
     }
+    // asa: virtual memory mapping (cafe_vmem.h, Cemu coreinit_MemoryMapping).
+    runtime.register_handler(
+        "coreinit", "OSGetAvailPhysAddrRange",
+        [](CPUContext& cpu, GuestMemory& memory) {
+            memory.write32(cpu.gpr[3], kPhysRangeBase, cpu.pc);
+            memory.write32(cpu.gpr[4], kPhysRangeSize, cpu.pc);
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "coreinit", "OSAllocVirtAddr",
+        [this](CPUContext& cpu, GuestMemory&) {
+            // r3 = wanted address (0 = any; a fixed address is not supported), r4 size, r5 alignment.
+            const uint32_t floor = overlay_arena_enabled_ ? 0xA0000000u + 448u * 1024 * 1024 : 0;
+            cpu.gpr[3] = cpu.gpr[3] != 0 ? 0 : virt_memory_.alloc(cpu.gpr[4], cpu.gpr[5], floor);
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "coreinit", "OSFreeVirtAddr",
+        [this](CPUContext& cpu, GuestMemory&) {
+            cpu.gpr[3] = virt_memory_.free(cpu.gpr[3]) ? 1 : 0;
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "coreinit", "OSMapMemory",
+        [this](CPUContext& cpu, GuestMemory& memory) {
+            // r3 virtual, r4 physical (not aliased: fresh zeroed backing), r5 size, r6 mode (1 RO, 2 RW).
+            const uint32_t address = cpu.gpr[3], size = cpu.gpr[5];
+            if (!virt_memory_.in_window(address, size)) {
+                cpu.gpr[3] = 0;
+                return HleAction::return_to_lr;
+            }
+            for (const auto& [run, bytes] : virt_memory_.take_unbacked(address, size)) {
+                memory.map(run, bytes, {true, true, false});
+            }
+            cpu.gpr[3] = 1;
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "coreinit", "OSUnmapMemory",
+        [this](CPUContext& cpu, GuestMemory& memory) {
+            const uint32_t address = cpu.gpr[3], size = cpu.gpr[4];
+            if (!virt_memory_.in_window(address, size)) {
+                cpu.gpr[3] = 0;
+                return HleAction::return_to_lr;
+            }
+            // Pages stay backed (no guest unmap); the next map must see zeroes.
+            for (const auto& [run, bytes] : virt_memory_.take_unbacked(address, size)) {
+                memory.map(run, bytes, {true, true, false});
+            }
+            static constexpr uint8_t kZero[1] = {0};
+            memory.fill(address, size, kZero, cpu.pc);
+            cpu.gpr[3] = 1;
+            return HleAction::return_to_lr;
+        });
     // OSGetSystemMessageQueue (Cemu: a coreinit-owned queue the system posts
     // to; nothing posts here, so receivers see it empty). Initialised on first use.
     memory_.map(kSystemQueuePage, 0x1000, {true, true, false});

@@ -2213,6 +2213,41 @@ void test_system_message_queue() {
                   "a non-blocking receive on the empty system queue returns FALSE");
 }
 
+// asa: Unity maps its Mono heap with OSAllocVirtAddr + OSMapMemory.
+void test_virtual_memory_mapping() {
+    constexpr uint32_t phys = kImportBase, alloc = kImportBase + 4, map = kImportBase + 8,
+                       unmap = kImportBase + 12, free_va = kImportBase + 16;
+    auto image = make_image();
+    image.imports.emplace(phys, nwii::runtime::ImportTarget{"coreinit", "OSGetAvailPhysAddrRange"});
+    image.imports.emplace(alloc, nwii::runtime::ImportTarget{"coreinit", "OSAllocVirtAddr"});
+    image.imports.emplace(map, nwii::runtime::ImportTarget{"coreinit", "OSMapMemory"});
+    image.imports.emplace(unmap, nwii::runtime::ImportTarget{"coreinit", "OSUnmapMemory"});
+    image.imports.emplace(free_va, nwii::runtime::ImportTarget{"coreinit", "OSFreeVirtAddr"});
+    image.memory.map(kData, 0x100, {true, true, false});
+    Machine machine(image);
+    invoke(machine, phys, {kData, kData + 4});
+    test::require(image.memory.read32(kData, 0) == nwii::runtime::kPhysRangeBase &&
+                      image.memory.read32(kData + 4, 0) == nwii::runtime::kPhysRangeSize,
+                  "OSGetAvailPhysAddrRange reports the physical window");
+    invoke(machine, alloc, {0, 0x300000, 0});
+    const uint32_t va = machine.main_context().gpr[3];
+    test::require(va == nwii::runtime::kVirtRangeBase, "OSAllocVirtAddr returns the window start");
+    invoke(machine, alloc, {0x12340000, 0x1000, 0});
+    test::require(machine.main_context().gpr[3] == 0, "a fixed address is refused");
+    invoke(machine, map, {va, nwii::runtime::kPhysRangeBase, 0x300000, 2});
+    test::require(machine.main_context().gpr[3] == 1, "OSMapMemory backs the range");
+    image.memory.write32(va + 0x2FFFFC, 0xDEADBEEF, 0);
+    invoke(machine, unmap, {va, 0x300000});
+    test::require(machine.main_context().gpr[3] == 1 && image.memory.read32(va + 0x2FFFFC, 0) == 0,
+                  "OSUnmapMemory leaves zeroed backing");
+    invoke(machine, map, {va, nwii::runtime::kPhysRangeBase, 0x300000, 2});
+    test::require(machine.main_context().gpr[3] == 1, "re-mapping the same pages succeeds");
+    invoke(machine, map, {0x20000000, nwii::runtime::kPhysRangeBase, 0x1000, 2});
+    test::require(machine.main_context().gpr[3] == 0, "a range outside the window is refused");
+    invoke(machine, free_va, {va});
+    test::require(machine.main_context().gpr[3] == 1, "OSFreeVirtAddr releases the range");
+}
+
 void test_os_init_message_queue() {
     constexpr uint32_t init = kImportBase;
     constexpr uint32_t queue = kData;
@@ -3322,6 +3357,7 @@ void test_os_test_thread_cancel_honors_pending_request() {
 int main() {
     test_os_test_thread_cancel_honors_pending_request();
     test_system_message_queue();
+    test_virtual_memory_mapping();
     // Gate read once per process: on for every memcpy test below (legacy
     // memories keep the bounce path, so the older tests are unaffected).
     setenv("NWIIU_MEMCPY_FAST", "1", 1);
