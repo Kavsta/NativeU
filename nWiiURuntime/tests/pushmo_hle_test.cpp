@@ -232,17 +232,17 @@ void test_ghs_ftrylock() {
 }
 
 void test_ghs_ftrylock_contended() {
+    // The test machine has one extra thread slot: main holds the lock and parks,
+    // a second thread tries it.
     constexpr uint32_t sem = kData + 0x100;
     Rig rig({{"coreinit", "OSInitSemaphore"}, {"coreinit", "OSWaitSemaphore"},
              {"coreinit", "__ghs_ftrylock_file"}});
     rig.call("OSInitSemaphore", {sem, 0});
-    const uint32_t holder = rig.peer("__ghs_ftrylock_file", {0});
-    rig.arm_main("OSWaitSemaphore", {sem});
-    rig.machine->run(1, 1);  // main parks on the empty semaphore
-    rig.machine->wake_thread(holder);
-    for (int i = 0; i < 4; ++i) rig.machine->run(1, 1);
-    test::require(rig.machine->context(holder).gpr[3] == 0, "another thread takes the free lock (0)");
+    rig.call("__ghs_ftrylock_file", {0});
+    test::require(rig.r3() == 0, "main takes the free lock (0)");
     const uint32_t other = rig.peer("__ghs_ftrylock_file", {3});
+    rig.arm_main("OSWaitSemaphore", {sem});
+    rig.machine->run(1, 1);  // main parks on the empty semaphore, still holding the lock
     rig.machine->wake_thread(other);
     for (int i = 0; i < 4; ++i) rig.machine->run(1, 1);
     test::require(rig.machine->context(other).gpr[3] != 0,
