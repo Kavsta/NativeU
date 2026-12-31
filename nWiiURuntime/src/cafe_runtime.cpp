@@ -1788,6 +1788,29 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                 return HleAction::return_to_lr;
             });
     }
+    // asa: VPADGetTPCalibratedPointEx(chan, resolution, out, in): as VPADGetTPCalibratedPoint, scaled to
+    // the requested resolution (0 = 1920x1080, 1 = 1280x720, 2 = 854x480; others 1280x720) with the
+    // same raw-space convention as the GamePad display (raw 0..4095, y up).
+    register_handler(
+        "vpad", "VPADGetTPCalibratedPointEx",
+        [](CPUContext& cpu, GuestMemory& memory) {
+            const uint32_t output = cpu.gpr[5];
+            const uint32_t input = cpu.gpr[6];
+            const auto [width, height] = cpu.gpr[4] == 0 ? std::pair{1920.0f, 1080.0f}
+                                       : cpu.gpr[4] == 2 ? std::pair{854.0f, 480.0f}
+                                                         : std::pair{1280.0f, 720.0f};
+            memory.validate_range(output, 8, cpu.pc, MemoryAccess::write);
+            memory.validate_range(input, 8, cpu.pc, MemoryAccess::read);
+            const uint16_t x = memory.read16(input, cpu.pc);
+            const uint16_t y = memory.read16(input + 2, cpu.pc);
+            const uint16_t touched = memory.read16(input + 4, cpu.pc);
+            const uint16_t validity = memory.read16(input + 6, cpu.pc);
+            memory.write16(output, static_cast<uint16_t>(static_cast<float>(x) * (width / 4096.0f)), cpu.pc);
+            memory.write16(output + 2, static_cast<uint16_t>((4096.0f - y) * (height / 4096.0f)), cpu.pc);
+            memory.write16(output + 4, touched, cpu.pc);
+            memory.write16(output + 6, validity, cpu.pc);
+            return HleAction::return_to_lr;
+        });
     register_handler(
         "vpad", "VPADGetTPCalibratedPoint",
         [](CPUContext& cpu, GuestMemory& memory) {

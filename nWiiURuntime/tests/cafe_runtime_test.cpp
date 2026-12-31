@@ -14,6 +14,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <tuple>
 #include <cstdio>
 #include <cstdlib>
 #include <string_view>
@@ -102,6 +103,35 @@ ExecutionImage make_image() {
         kAxUserIsProtected,
         nwii::runtime::ImportTarget{"snd_core", "AXUserIsProtected"});
     return image;
+}
+
+// asa: VPADGetTPCalibratedPointEx scales to the requested resolution.
+void test_touch_calibrated_ex() {
+    auto image = make_image();
+    constexpr uint32_t call = kCapturedA + 0x104;
+    image.imports.emplace(call, nwii::runtime::ImportTarget{"vpad", "VPADGetTPCalibratedPointEx"});
+    CafeRuntime cafe(image);
+    Executor executor(image);
+    cafe.register_imports(executor);
+    for (const auto& [mode, w, h] : {std::tuple{0u, 1920u, 1080u}, std::tuple{1u, 1280u, 720u},
+                                     std::tuple{2u, 854u, 480u}}) {
+        image.memory.write16(kData + 0x10, 2048, 0);  // raw x (centre)
+        image.memory.write16(kData + 0x12, 1024, 0);  // raw y (lower quarter, y up)
+        image.memory.write16(kData + 0x14, 1, 0);
+        image.memory.write16(kData + 0x16, 0, 0);
+        CPUContext cpu{};
+        cpu.pc = call;
+        cpu.lr = kReturn;
+        cpu.gpr[3] = 0;
+        cpu.gpr[4] = mode;
+        cpu.gpr[5] = kData;
+        cpu.gpr[6] = kData + 0x10;
+        test::require(executor.run(cpu, 1).category == StopCategory::instruction_budget &&
+                          image.memory.read16(kData, 0) == w / 2 &&
+                          image.memory.read16(kData + 2, 0) == h * 3 / 4 &&
+                          image.memory.read16(kData + 4, 0) == 1,
+                      "calibrated Ex point in the requested resolution");
+    }
 }
 
 void test_offline_network_clock() {
@@ -1497,6 +1527,7 @@ int main(int argc, char** argv) {
     }
     test_exact_routing_and_captured_state();
     test_offline_network_clock();
+    test_touch_calibrated_ex();
     test_offline_resolver();
     test_offline_friends_lifecycle();
     test_lzma_dictionary_streams();
