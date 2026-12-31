@@ -11,6 +11,7 @@
 #include "support/fsha_builder.h"
 #include "support/gfac_builder.h"
 #include "support/sharc_builder.h"
+#include "support/unity_builder.h"
 #include "support/latte_fixtures.h"
 #include "test_support.h"
 
@@ -865,6 +866,106 @@ void C1_gfd_container() {
     o4.profile.roots = {"content/shaders", "content/Effect"};
     const auto r4 = run_scan(o4);
     check(r4.archives == 2 && r4.gfd_files == 2 && r4.unique_ps == 4, "C1 bfsha and gfd together");
+}
+
+// asa-unityscan unity_assets container (Unity 4.x serialized files, Affordable Space Adventures): the same
+// shaders as a GX2 GFD file, stored as "!!CAFE" pipeline blobs in Shader objects of serialized files (any file
+// name, found by the header), give identical stage files, the same journal pair hit and the same catalog
+// words; other files under the roots are ignored, an unsupported format is refused by name and the rest of the
+// title still scans.
+void C9_unity_assets_container() {
+    test::TempDir tmp;
+    const auto vp = fx::vertex_program(0), pp = fx::pixel_program(), pp2 = fx::sample_program();
+    const std::vector<uint32_t> vregs{0x108, 0, 4, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x7F, 1, 0x100};
+    const std::vector<uint32_t> pregs{2, 2, 0x14000002, 0, 1, 0x100};
+    const auto gt = tmp.path() / "gfdtitle", ut = tmp.path() / "unitytitle";
+    write_bytes(gt / "content/Effect/raw.gsh", gfd_fx::container({vp}, {vregs}, {pp, pp2}, {pregs, pregs}));
+    const auto b1 = unity_fx::blob(vregs, vp, pregs, pp), b2 = unity_fx::blob(vregs, vp, pregs, pp2);
+    const auto assets = unity_fx::file({{21, std::vector<uint8_t>(40, 1)},
+                                        {48, unity_fx::shader_object("Lit", unity_fx::script({b1, b2}))}});
+    write_bytes(ut / "content/Data/sharedassets0.assets", assets);
+    write_bytes(ut / "content/Data/level3", unity_fx::file({{48, unity_fx::shader_object("Again", unity_fx::script({b2}))}}));
+    write_bytes(ut / "content/Data/Resources/unity default resources", assets);  // same pipelines: one dedupe
+    write_bytes(ut / "content/Data/level0", unity_fx::file({{1, std::vector<uint8_t>(64, 0)}}));  // no shaders
+    write_bytes(ut / "content/Data/sharedassets1.assets.resS", std::vector<uint8_t>(4096, 0x33));  // raw data
+    write_bytes(ut / "content/Data/Managed/UnityEngine.dll", std::vector<uint8_t>{'M', 'Z', 0x90, 0});
+    unity_fx::FileOptions u5;
+    u5.format = 15;
+    u5.version = "5.3.4f1";
+    write_bytes(ut / "content/Data/sharedassets9.assets", unity_fx::file({{48, unity_fx::shader_object("New", unity_fx::script({b1}))}}, u5));
+    const auto journal = tmp.path() / "journal";
+    const auto fetch = fx::fetch_program({{.semantic = 0, .format = 30}});
+    {
+        const auto g = gfd::find_shaders(gfd_fx::container({vp}, {vregs}, {pp}, {pregs}));
+        pm4::ShaderObject vo{g[0].words, g[0].size_word, g[0].ptr_word}, po{g[1].words, g[1].size_word, g[1].ptr_word};
+        shcache::ShaderSource src;
+        src.vs_regs.assign(pm4::vs_regs(vo).begin(), pm4::vs_regs(vo).end());
+        src.ps_regs.assign(pm4::ps_regs(po).begin(), pm4::ps_regs(po).end());
+        src.vs_program = vp;
+        src.ps_program = pp;
+        src.fetch_program = fetch;
+        shcache::ShaderDiskCache(journal).store_source(shcache::content_key(src.input(), "scanstamp"), src);
+    }
+    auto og = options(gt, tmp.path() / "cg");
+    og.profile.containers = {"gfd"};
+    og.profile.roots = {"content"};
+    og.signatures_from = journal;
+    og.verify_journal = journal;
+    const auto rg = run_scan(og);
+    auto ou = options(ut, tmp.path() / "cu");
+    ou.profile.containers = {"unity_assets"};
+    ou.profile.roots = {"content/Data"};
+    ou.signatures_from = journal;
+    ou.verify_journal = journal;
+    check(validate_profile(ou.profile).empty(), "C9 unity_assets container accepted");
+    const auto ru = run_scan(ou);
+    std::fprintf(stderr, "C9 unity files=%zu refused=%zu shaders=%zu programs=%zu pipelines=%zu damaged=%zu dup=%zu vs=%zu ps=%zu errors=%zu\n",
+                 ru.unity_files, ru.unity_refused, ru.unity_shaders, ru.unity_programs, ru.unity_blobs,
+                 ru.unity_damaged, ru.archives_duplicate, ru.unique_vs, ru.unique_ps, ru.archive_errors.size());
+    check(!ru.refused && ru.failures.empty(), "C9 unity scan succeeds");
+    check(ru.unity_files == 4 && ru.unity_shaders == 3 && ru.unity_blobs == 5 && ru.unity_programs == 10 &&
+              ru.unity_damaged == 0 && ru.archives_duplicate == 1,
+          "C9 four serialized files read (one shader-less; counts include the copy), the copy deduped, resS / dll ignored");
+    check(ru.unity_refused == 1 && ru.archive_errors.size() == 1 &&
+              ru.archive_errors[0].find("sharedassets9.assets: unsupported Unity serialized format 15") == 0,
+          "C9 the Unity 5 file is refused by name");
+    check(ru.unique_vs == 1 && ru.unique_ps == 2 && ru.vs_translated == 1 && ru.ps_translated == 2 && ru.gfd_files == 0,
+          "C9 stages deduped across files, PS + harvested VS translated");
+    check(rg.unique_vs == 1 && rg.unique_ps == 2 && rg.vs_translated == 1, "C9 the gfd control scan");
+    check(tree(tmp.path() / "cu", "st") == tree(tmp.path() / "cg", "st") && tree(tmp.path() / "cu", "st").size() == 3,
+          "C9 identical stage files (keys and contents) from Unity assets and from GFD");
+    check(ru.verify_blobs == 1 && ru.verify_pair_hit == 1 && ru.verify_misses.empty() && rg.verify_pair_hit == 1,
+          "C9 the runtime's struct-path journal pair is a hit from the Unity scan");
+    check(ru.text().find("unity_assets files=4 refused=1 shaders=3 programs=10 pipelines=5 damaged=0") != std::string::npos,
+          "C9 report line");
+    plist::PsCatalog cat;
+    auto o2 = options(ut, tmp.path() / "cu2");
+    o2.profile = ou.profile;
+    o2.ps_catalog = &cat;
+    check(run_scan(o2).ps_catalog == 2, "C9 catalog collects the PS variants");
+    const auto& vars = cat.by_id.at(shcache::ps_stage_id(pp));
+    check(vars.size() == 1 && vars[0].regs.size() == pm4::kPsRegWords && vars[0].regs[2] == 0x14000002,
+          "C9 catalog regs are the GX2 struct words");
+    // damaged program strings are counted per file and named; the file's other pipelines still scan
+    auto bad = b1;
+    bad[0] ^= 1;
+    write_bytes(ut / "content/Data/level3",
+                unity_fx::file({{48, unity_fx::shader_object("Again", unity_fx::script({b2, bad}))}}));
+    auto o3 = options(ut, tmp.path() / "cu3");
+    o3.profile = ou.profile;
+    const auto r3 = run_scan(o3);
+    check(r3.unity_damaged == 1 && r3.unique_ps == 2, "C9 damaged blob counted, other pipelines kept");
+    bool named = false;
+    for (const auto& e : r3.archive_errors) named = named || e.find("level3: 1 damaged Unity shader program") == 0;
+    check(named, "C9 damaged file named in the archive errors");
+    // the container is not read unless named
+    auto o4 = options(ut, tmp.path() / "cu4");
+    o4.profile.containers = {"gfd"};
+    o4.profile.roots = {"content/Data"};
+    const auto r4 = run_scan(o4);
+    check(r4.unity_files == 0 && r4.unique_ps == 0, "C9 unity_assets only when named");
+    const auto parsed = parse_profile("[shader_scan]\ncontainers = [\"unity_assets\"]\nroots = [\"content/Data\"]\n");
+    check(parsed.profile && validate_profile(*parsed.profile).empty(), "C9 [shader_scan] text with unity_assets");
 }
 
 // zshaders2 sharcfb container (AGL SHARCFB archives, Wind Waker HD): the same shaders as a GX2 GFD file, stored
@@ -2022,6 +2123,7 @@ int main(int argc, char** argv) {
     C8_gfac_container();
     C5_sharcfb_container();
     C7_sarc_gfd_container();
+    C9_unity_assets_container();
     C3_record_size_sibling();
     V1_register_variants();
     V2_variant_misses_and_harvest_check();

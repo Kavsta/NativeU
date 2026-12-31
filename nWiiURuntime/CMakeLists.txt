@@ -34,7 +34,7 @@ add_library(nwiiu_runtime STATIC ${lzma920_sources} src/cafe_lzma.cpp src/memory
                                   src/patch_guard.cpp src/block_chain.cpp src/pinned_args.cpp src/fault_access.cpp src/flightrec.cpp
                                   src/shader_cache.cpp src/zcache.cpp src/nxpak.cpp src/content_pack.cpp src/pipeline_list.cpp src/lz.cpp
                                   src/shader_optimizer.cpp
-                                  src/pm4_shader.cpp src/nw4f_bfsha.cpp src/gfac.cpp src/gfd.cpp src/sharc.cpp
+                                  src/pm4_shader.cpp src/nw4f_bfsha.cpp src/gfac.cpp src/gfd.cpp src/sharc.cpp src/unity_assets.cpp
                                   src/shader_scan.cpp src/msl_convert.cpp src/msl_shgen.cpp src/title_config.cpp src/first_launch.cpp src/pretranslate.cpp
                                   src/cemu_entries.cpp
                                   src/metalfx_upscale.cpp src/card_text.cpp
@@ -1258,6 +1258,10 @@ add_test(NAME gx2_pm4_resource_test COMMAND gx2_pm4_resource_test)
 add_executable(gfac_test tests/gfac_test.cpp)
 target_link_libraries(gfac_test PRIVATE nwiiu_runtime)
 add_test(NAME gfac_test COMMAND gfac_test)
+
+add_executable(unity_assets_test tests/unity_assets_test.cpp)
+target_link_libraries(unity_assets_test PRIVATE nwiiu_runtime)
+add_test(NAME unity_assets_test COMMAND unity_assets_test)
 
 add_executable(lz_test tests/lz_test.cpp)
 target_link_libraries(lz_test PRIVATE nwiiu_runtime)
