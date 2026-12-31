@@ -69,6 +69,9 @@ endfunction()
 # switching gen -> use -> off rebuilds only the runtime + renderer, and the profile survives a
 # regenerated export. Link flags stay global (the instrumented runtime needs the profile library).
 # all (default) = the old behaviour: every target gets the flags.
+# Limits (review 12-31): inline helpers the shards and the runtime share (ppc_semantics, memory.h) may link from
+# the plain shard object, so those copies stay unprofiled in the runtime too; the mp10 compat profile builds its
+# shards without nwiiu_generated_compile_options, so scope runtime does not reach them (warning below).
 
 # nwiiu_pgo_strip(<scope> <list> <pgo_flags> <out_var>): <list> without the items of <pgo_flags>
 # when scope is runtime; unchanged for all. Pure function (script-mode test).
@@ -118,6 +121,9 @@ macro(nwiiu_pgo_apply)
         set(_nwiiu_pgo_defs "")
     endif()
     set_property(GLOBAL PROPERTY NWIIU_PGO_COMPILE_FLAGS "${_nwiiu_pgo_compile}")
+    if("${NWIIU_PGO_SCOPE}" STREQUAL "runtime" AND NWIIU_MP10_COMPAT)
+        message(WARNING "NWIIU_PGO_SCOPE=runtime: the mp10 shards do not use nwiiu_generated_compile_options and keep the PGO flags")
+    endif()
     if(_nwiiu_pgo_compile OR _nwiiu_pgo_link)
         message(STATUS "nwiiu: PGO='${NWIIU_PGO}' LTO='${NWIIU_LTO}' profile='${NWIIU_PGO_PROFILE}' scope='${NWIIU_PGO_SCOPE}'")
         add_compile_options(${_nwiiu_pgo_compile})

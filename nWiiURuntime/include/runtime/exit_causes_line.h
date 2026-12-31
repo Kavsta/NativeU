@@ -4,6 +4,10 @@
 // every 300 swaps next to "thr:", so the Mac can see lean-loop dispatches per frame (the indirect-chain lever).
 //   dispatch_f = ret + ctr + after_import + other  (re-entries of the lean loop per frame)
 // Header only; the formatter is a template over the counter struct so a test needs no executor object.
+// Notes (review 12-31): the line comes from the render-thread stats window (RENDER_THREAD on); the counts are 0 unless
+// the lean loop runs (NWIIU_NATIVE_CHAIN=2). The executor counters are plain integers written by the guest host
+// thread(s) and read here without synchronisation: diagnostic and approximate by design (default off; a TSan build
+// will report it).
 #include <cstdint>
 #include <cstdio>
 #include <string>
