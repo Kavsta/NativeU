@@ -5685,8 +5685,14 @@ private:
                     return v != nullptr ? static_cast<uint32_t>(std::strtoul(v, nullptr, 10)) : 0u;
                 }();
                 if (head_vertices != 0 && b.size > 512 && b.stride != 0) {
+                    // macyoshi-sponge NWIIU_DRAW_INPUT_DUMP_VTX_KB=<k>: raise the 8 KiB cap (whole buffers)
+                    static const uint32_t cap = [] {
+                        const char* v = NWII_CACHED_GETENV("NWIIU_DRAW_INPUT_DUMP_VTX_KB");
+                        const unsigned long kb = v != nullptr ? std::strtoul(v, nullptr, 10) : 0ul;
+                        return kb == 0 ? 8192u : static_cast<uint32_t>(std::min(kb, 4096ul) << 10);
+                    }();
                     const uint32_t n = std::min<uint32_t>(
-                        {b.size, head_vertices * b.stride, 8192u});
+                        {b.size, head_vertices * b.stride, cap});
                     try {
                         std::vector<uint8_t> bytes(n);
                         mem_.read_bytes(b.address, bytes, 0);
@@ -5757,12 +5763,17 @@ private:
                           state.last_draw.indices, state.last_draw.count);
             line += part + hash_guest_range(state.last_draw.indices,
                                             state.last_draw.count * isz, 65536) + "\"";
-            if (state.last_draw.count <= 96) {
+            // macyoshi-sponge NWIIU_DRAW_INPUT_DUMP_IDX=1: range + bytes of the whole index buffer (cap 1 MiB)
+            static const bool idx_full = NWII_CACHED_GETENV("NWIIU_DRAW_INPUT_DUMP_IDX") != nullptr;
+            if (state.last_draw.count <= 96 || idx_full) {
                 try {
-                    std::vector<uint8_t> bytes(state.last_draw.count * isz);
+                    std::vector<uint8_t> bytes(std::min<uint32_t>(state.last_draw.count * isz, 1u << 20));
                     mem_.read_bytes(state.last_draw.indices, bytes, 0);
                     line += ",\"hex\":\"" + hex_bytes(bytes.data(), bytes.size()) + "\",\"isz\":" +
-                            std::to_string(isz);
+                            std::to_string(isz) + ",\"itype\":" + std::to_string(state.last_draw.index_type);
+                    if (idx_full)
+                        line += inputextra::index_stats_json(
+                            inputextra::index_stats(bytes, state.last_draw.index_type));
                 } catch (const std::exception&) {
                 }
             }

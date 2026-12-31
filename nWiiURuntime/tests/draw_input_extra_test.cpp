@@ -47,6 +47,23 @@ int main() {
                       "{\"en\":1,\"mask\":1,\"buf\":[[\"26DC0000\",65536,12696],[\"00000000\",0,0],"
                       "[\"00000000\",0,0],[\"00000000\",0,0]]}",
                   "stream-out json");
+    {   // index_stats: byte orders and sizes
+        const uint8_t be16[] = {0x00, 0x05, 0x08, 0x00, 0x00, 0x01};
+        auto s = ie::index_stats(be16, 4);
+        test::require(!s.empty && s.min == 1 && s.max == 0x800 && s.count == 3, "u16 BE");
+        s = ie::index_stats(be16, 0);
+        test::require(s.min == 0x100 && s.max == 0x500 && s.count == 3, "u16 LE");
+        const uint8_t be32[] = {0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x07, 0xAA};
+        s = ie::index_stats(be32, 9);
+        test::require(s.min == 7 && s.max == 0x1000 && s.count == 2, "u32 BE, trailing byte ignored");
+        s = ie::index_stats(be32, 1);
+        test::require(s.min == 0x00100000u && s.max == 0x07000000u, "u32 LE");
+        s = ie::index_stats(std::span<const uint8_t>(be16, 1), 4);
+        test::require(s.empty && s.count == 0, "no complete index");
+        test::require(ie::index_stats_json(s) == ",\"imin\":null,\"imax\":null", "empty json");
+        test::require(ie::index_stats_json(ie::index_stats(be16, 4)) == ",\"imin\":1,\"imax\":2048",
+                      "stats json");
+    }
     std::puts("draw_input_extra_test OK");
     return 0;
 }
