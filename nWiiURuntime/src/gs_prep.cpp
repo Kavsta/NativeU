@@ -370,6 +370,9 @@ std::vector<uint8_t> program_bytes(std::span<const uint8_t> record_and_tail, uin
     return code;
 }
 
+// how far back find_groups looks for a GS variant's shared ES (Yoshi: up to ~0x2E0 bytes over 3 variants)
+constexpr size_t kEsWalk = 0x1000;
+
 std::vector<Group> find_groups(std::span<const uint8_t> file, size_t* skipped) {
     std::vector<Group> out;
     size_t skip = 0;
@@ -420,8 +423,19 @@ std::vector<Group> find_groups(std::span<const uint8_t> file, size_t* skipped) {
         const auto gs = record_at(p);
         if (!gs || gs->tag != 4 || gs->flag != 2 || gs->word1 != 0) continue;
         const auto copy = record_at(p + 0x18);
-        const auto es = record_at(p - 0x18);
-        if (!copy || copy->tag != 3 || copy->flag != 2 || copy->dl != gs->dl || !es || es->tag != 2 || es->flag != 2) {
+        // The ES: the nearest flag-2 ES record before the GS. A shader with several GS variants keeps one ES and
+        // then (GS, copy, PS, attribute table) per variant, so the walk crosses the earlier variants' records.
+        std::optional<Rec> es;
+        for (size_t q = p - 0x18, steps = 0; q >= 0x10 && steps < kEsWalk / 4; q -= 4, ++steps) {
+            const auto r = record_at(q);
+            if (!r) continue;
+            if (r->flag != 2) break;      // left the GS shader's records
+            if (r->tag == 2) {
+                es = r;
+                break;
+            }
+        }
+        if (!copy || copy->tag != 3 || copy->flag != 2 || copy->dl != gs->dl || !es) {
             ++skip;
             continue;
         }

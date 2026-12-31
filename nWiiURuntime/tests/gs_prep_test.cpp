@@ -7,6 +7,7 @@
 #include "gs_test_programs.h"
 #include "test_support.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -179,6 +180,33 @@ void groups_refused() {
     auto f = make_file();
     f.file.resize(0x1500);  // the copy / PS programs cut off
     test::require(gp::find_groups(f.file).empty(), "truncated archive: no crash, no group");
+}
+
+// NW4F GS variants: one ES, then (GS, copy, PS, attribute table) per variant. The second variant's GS finds the
+// shared ES across the first variant's records and its 0xFF table; a plain (flag 0) record ends the walk.
+void groups_share_es() {
+    auto f = make_file();
+    auto& b = f.file;
+    const size_t gs2_prog = 0x2000, gs2_dl = 0xB00, r = 0x100;
+    b.resize(0x2400, 0);
+    put_bytes(b, gs2_prog, f.gs);
+    put_list(b, gs2_dl, {{0x21B, {static_cast<uint32_t>(gs2_prog >> 8), static_cast<uint32_t>(f.gs.size() >> 3)}},
+                         {0x21F, {0x31}},
+                         {0x216, {static_cast<uint32_t>(0x1800 >> 8), static_cast<uint32_t>(f.copy.size() >> 3)}},
+                         {0x22B, {64}}});
+    for (size_t i = 0; i < 0x48; ++i) b[r + 0x60 + i] = 0xFF;  // attribute table between the variants
+    put_record(b, r + 0xA8, 4, 2, 0, static_cast<uint32_t>(f.gs.size()), gs2_prog, gs2_dl);
+    put_record(b, r + 0xC0, 3, 2, 0x58, static_cast<uint32_t>(f.copy.size()), 0x1800, gs2_dl);
+    size_t skipped = 0;
+    const auto groups = gp::find_groups(b, &skipped);
+    test::require(groups.size() == 2 && skipped == 0, "two GS variants, none skipped");
+    test::require(groups[1].record == r + 0xA8 && groups[1].gs.regs[0] == 0x31, "second variant's GS");
+    test::require(groups[1].es_program == f.es && std::ranges::equal(pm4::vs_regs(groups[1].es), pm4::vs_regs(groups[0].es)),
+                  "both variants use the shared ES");
+    // a plain shader record (flag 0) between the variants: the walk stops there
+    put_record(b, r + 0x90, 2, 0, 0, static_cast<uint32_t>(f.es.size()), 0x1000, 0x600);
+    skipped = 0;
+    test::require(gp::find_groups(b, &skipped).size() == 1 && skipped == 1, "a flag-0 record ends the ES walk");
 }
 
 void program_bytes_rule() {
@@ -425,6 +453,7 @@ void marker_word() {
 int main() {
     groups_found();
     groups_refused();
+    groups_share_es();
     program_bytes_rule();
     ids();
     rows_text();
