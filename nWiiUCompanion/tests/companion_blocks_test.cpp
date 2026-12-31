@@ -64,6 +64,14 @@ Outcome run(bool install, bool verify, uint64_t budget, int native_chain, Compan
 
 void test_catalog_and_words() {
     test::require(companion_catalog().size() == 7, "the generated unit registers its seven blocks");
+    size_t routed = 0;
+    for (const auto& block : companion_catalog()) {
+        if (!block.routed) continue;
+        ++routed;
+        test::require(block.address + (block.count - 1) * 4 == kRoutedSite && block.routed_target == kFunction,
+                      "the block that ends with the routed call carries its target");
+    }
+    test::require(routed == 1, "one routed block");
     for (const auto& block : companion_catalog()) {
         test::require(block.thunk != nullptr && block.verify != nullptr && block.bytes != nullptr &&
                       block.count >= 1 && block.address >= kText && block.address < kText + 0x80,
@@ -163,6 +171,63 @@ void test_install_refusals() {
         Executor executor(image);
         const auto r = install_companion_blocks(executor, image, catalog, false);
         test::require(r.installed == 6 && r.blocked == 1, "a routed site inside a block blocks it");
+    }
+    {   // the routed call goes somewhere else in this run (the code word is the same)
+        auto image = make_image();
+        image.branch_overrides[kRoutedSite] = kFunction + 4;
+        Executor executor(image);
+        const auto r = install_companion_blocks(executor, image, catalog, false);
+        test::require(r.installed == 6 && r.blocked == 1 && r.changed == 0,
+                      "another routed target blocks the block that ends with the call");
+    }
+    {   // the call is not routed in this run
+        auto image = make_image();
+        image.branch_overrides.clear();
+        Executor executor(image);
+        const auto r = install_companion_blocks(executor, image, catalog, false);
+        test::require(r.installed == 6 && r.blocked == 1, "a routed block needs its route");
+    }
+    {   // a route on a last instruction the block was generated without
+        auto image = make_image();
+        image.branch_overrides.emplace(kText + 20, kText);  // the bdnz
+        Executor executor(image);
+        const auto r = install_companion_blocks(executor, image, catalog, false);
+        test::require(r.installed == 6 && r.blocked == 1, "an unknown route on the last instruction blocks");
+    }
+    {   // another native block already starts inside the range (or at its start)
+        for (const uint32_t at : {kText + 24, kText + 28}) {
+            auto image = make_image();
+            Executor executor(image);
+            executor.register_native(at, 1, native_exit);
+            const auto r = install_companion_blocks(executor, image, catalog, false);
+            test::require(r.installed == 6 && r.blocked == 1, "an existing native block is never replaced or run through");
+        }
+        auto image = make_image();
+        Executor executor(image);
+        const CompanionBlock twice[] = {catalog[0], catalog[0]};
+        const auto r = install_companion_blocks(executor, image, twice, false);
+        test::require(r.installed == 1 && r.blocked == 1, "a repeated row installs once");
+    }
+    {   // code that is not executable
+        ExecutionImage image;
+        image.memory.map(kText, 0x80, {true, false, false}, bytes());
+        image.memory.map(kData, 0x100, {true, true, false});
+        image.branch_overrides.emplace(kRoutedSite, kFunction);
+        Executor executor(image);
+        const auto r = install_companion_blocks(executor, image, catalog, false);
+        test::require(r.installed == 0 && r.blocked == 7, "non-executable memory installs nothing");
+    }
+    {   // a range over a read-only and a writable mapping
+        ExecutionImage image;
+        const auto code = bytes();
+        image.memory.map(kText, 0x10000, {true, false, true}, code);
+        image.memory.map(kText + 0x10000, 0x10000, {true, true, true});
+        Executor executor(image);
+        static const uint8_t nops[8] = {0x60, 0, 0, 0, 0, 0, 0, 0};
+        image.memory.patch32(kText + 0xFFFC, 0x60000000);
+        const CompanionBlock straddle[] = {{kText + 0xFFFC, 2, nops, native_exit, native_exit}};
+        const auto r = install_companion_blocks(executor, image, straddle, false);
+        test::require(r.installed == 0 && r.blocked == 1, "a partly writable range is writable");
     }
     {   // a host patch in the range
         auto image = make_image();

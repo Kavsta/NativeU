@@ -66,11 +66,14 @@ CompanionInstall install_companion_blocks(Executor& executor, ExecutionImage& im
             continue;
         }
         // Text the guest can write is never baked: nothing would tell the block about a change.
-        bool writable = true;
-        try {
-            static_cast<void>(image.memory.checked_span(block.address, size, block.address, MemoryAccess::write));
-        } catch (const GuestFault&) {
-            writable = false;
+        // Word by word: a range over two mappings is writable when either is.
+        bool writable = false;
+        for (uint32_t pc = block.address; !writable && pc < end; pc += 4) {
+            try {
+                static_cast<void>(image.memory.checked_span(pc, 4, pc, MemoryAccess::write));
+                writable = true;
+            } catch (const GuestFault&) {
+            }
         }
         if (writable) {
             ++result.blocked;
@@ -80,20 +83,33 @@ CompanionInstall install_companion_blocks(Executor& executor, ExecutionImage& im
             ++result.changed;
             continue;
         }
-        // A loader-routed branch is fine only as the block's last instruction: the generator
-        // gave that one its routed target (and the block re-reads the word); an import address
-        // or a host patch anywhere in the range belongs to the dispatcher.
+        // A loader-routed branch is fine only as the block's last instruction, and only with the
+        // target the generator gave it: the loader leaves the code word alone, so the byte
+        // compare above says nothing about where it goes. An import address, a host patch or
+        // another native block anywhere in the range belongs to the dispatcher.
         const uint32_t last = block.address + size - 4;
         bool routed_inside = false;
+        bool routed_last = false;
+        uint32_t routed_target = 0;
         for (auto it = image.branch_overrides.lower_bound(block.address);
              it != image.branch_overrides.end() && it->first < end; ++it) {
-            if (it->first != last) routed_inside = true;
+            if (it->first != last) {
+                routed_inside = true;
+            } else {
+                routed_last = true;
+                routed_target = it->second;
+            }
         }
+        const bool routed_differs = routed_last != block.routed ||
+                                    (routed_last && routed_target != block.routed_target);
         bool patched = range_has_patch(block.address, block.count);
-        for (uint32_t pc = block.address; !patched && pc < end; pc += 4) {
-            patched = executor.is_patched(pc);
+        bool native = false;
+        for (uint32_t pc = block.address; pc < end; pc += 4) {
+            patched = patched || executor.is_patched(pc);
+            native = native || executor.has_native(pc);
         }
-        if (routed_inside || patched || any_in_range(image.imports, block.address, end)) {
+        if (routed_inside || routed_differs || patched || native ||
+            any_in_range(image.imports, block.address, end)) {
             ++result.blocked;
             continue;
         }

@@ -385,6 +385,10 @@ void Executor::register_native_pinned(uint32_t address,
     pinned_blocks_ = true;
 }
 
+bool Executor::has_native(uint32_t address) const {
+    return (address & 3u) == 0 && aligned_native(native_pages_, address) != nullptr;
+}
+
 void Executor::register_native(uint32_t address, uint64_t instruction_count,
                                NativeThunk thunk, NativeThunk block) {
     if (instruction_count == 0) {

@@ -11,8 +11,9 @@
 //
 // Safety: a block is installed only when the guest memory at its address holds exactly the bytes
 // it was generated from (another module version, load order or layout = different bytes = the
-// interpreter keeps that code), the range is executable and not writable, and it holds no import,
-// loader-routed branch slot the block does not know, or host patch. Default off:
+// interpreter keeps that code), the range is executable and no word of it writable, it holds no
+// import, host patch or other native block, no loader-routed branch before its last instruction,
+// and the routed target of that last instruction is the one it was generated with. Default off:
 // NWIIU_COMPANION_NATIVE=1 installs. NWIIU_COMPANION_VERIFY=1 (diagnostic) re-compares the bytes
 // on every block entry and aborts on a difference.
 
@@ -30,6 +31,10 @@ struct CompanionBlock {
     const uint8_t* bytes;    // count * 4 big-endian code bytes the block was generated from
     NativeThunk thunk;       // the block (it accounts pc / instruction count itself)
     NativeThunk verify;      // the same block behind verify_companion_block
+    // The loader routes relative branches of a module through a table and leaves the code word
+    // alone, so the bytes do not show the target: the block's last instruction carried this one.
+    bool routed{};
+    uint32_t routed_target{};
 };
 
 inline constexpr uint32_t kCompanionMaxInstructions = 64;
@@ -45,7 +50,8 @@ struct CompanionInstall {
     size_t offered{};
     size_t installed{};
     size_t changed{};   // guest bytes differ from the block's (other module version / layout)
-    size_t blocked{};   // malformed, unmapped, writable, import, routed branch or patch in range
+    size_t blocked{};   // malformed, unmapped, writable, import, patch, native or routed branch in
+                        // range, or another routed target than the block's
 };
 
 // Registers every block that passes the checks above. `verify` picks the checked entry.

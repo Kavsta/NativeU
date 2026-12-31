@@ -26,6 +26,8 @@ std::string generate_source(const std::vector<ModuleBlocks>& list,
         uint32_t count;
         size_t bytes_offset;
         std::string symbol;
+        bool routed;
+        uint32_t routed_target;
     };
     std::ostringstream code;
     std::vector<Emitted> emitted;
@@ -75,7 +77,9 @@ std::string generate_source(const std::vector<ModuleBlocks>& list,
                 continue;
             }
             code << source << '\n';
-            emitted.push_back({address, block.count, bytes.size(), symbol.str()});
+            const auto routed = overrides.find(last);
+            emitted.push_back({address, block.count, bytes.size(), symbol.str(), routed != overrides.end(),
+                               routed != overrides.end() ? routed->second : 0});
             bytes.insert(bytes.end(), text.bytes.begin() + block.offset,
                          text.bytes.begin() + block.offset + block.count * 4);
             ++summary.blocks;
@@ -107,9 +111,10 @@ std::string generate_source(const std::vector<ModuleBlocks>& list,
     for (const auto& block : emitted) {
         out << "    {0x" << std::hex << block.address << std::dec << "u, " << block.count
             << ", kCompanionBytes + " << block.bytes_offset << ", &" << block.symbol << ", &"
-            << block.symbol << "_v},\n";
+            << block.symbol << "_v, " << (block.routed ? "true" : "false") << ", 0x" << std::hex
+            << block.routed_target << std::dec << "u},\n";
     }
-    if (emitted.empty()) out << "    {0, 0, nullptr, nullptr, nullptr},\n";
+    if (emitted.empty()) out << "    {0, 0, nullptr, nullptr, nullptr, false, 0},\n";
     out << "};\n"
            "const bool kCompanionRegistered = [] {\n";
     if (!emitted.empty()) out << "    nwii::runtime::companion_catalog() = kCompanionBlocks;\n";
