@@ -78,7 +78,7 @@ ParseResult parse_bfsha(std::span<const uint8_t> file) {
         return fail("bad magic (not an FSHA archive)");
     }
     const uint8_t major = file[4], minor = file[5];
-    if (major != 3 || minor != 5) {
+    if (major != 3 || (minor != 5 && minor != 4 && minor != 2)) {
         char buf[64];
         std::snprintf(buf, sizeof buf, "unsupported FSHA version %u.%u.%u.%u", major,
                       minor, file[6], file[7]);

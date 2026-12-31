@@ -20,10 +20,17 @@ chain_blocks     = true
 batch_accounting = true
 lean_guard       = true
 
-# [shader_list]
-# list       = "configs/pushmo-us-v0/pushmo-us-v0.nwpl"
-# signatures = "configs/pushmo-us-v0/pushmo-us-v0.nwsg"
-# gates      = "raster,formats"
+# Shaders: NW4F archives (3.2 / 3.4), GFD files (also inside the layout / effect archives) and the
+# executable's static GX2 structs.
+[shader_scan]
+containers = ["nw4f_bfsha", "gfd", "rpx_gfd", "sarc_gfd"]
+roots = ["content"]
+compression = ["none"]
+extensions = ["gsh", "ptcl"]
+sharc_extensions = ["arc", "pack", "sarc", "szs"]
+key_path = "pm4_dl"
+skip_streamout = true
+max_vs_signatures_per_program = 8
 
 [env_profile.pushmo]
 base = "bringup-fast"
