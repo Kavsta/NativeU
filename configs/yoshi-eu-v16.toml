@@ -337,6 +337,13 @@ NWIIU_SHADOW_PLAYER_SPEC = "stage=102A7714,count=F4,objmgr=102B473C,list=90,numb
 # shrunk panel. Inert unless NWIIU_SHADOW_PLAYERS=1 and two KPAD
 # controllers are connected; NWIIU_EXTRA_PANEL=0 keeps the game's two-panel screen.
 NWIIU_EXTRA_PANEL_SPEC = "root=102A55B4,screen=EnvPlayStyle,panel=EnvPlayStyleInfo,ctor=02A22F34,expect=3884AA44,expect_at=3C,ctx_fn=02B379BC,ctx_obj=1029AA20,ctx_arg=7,prio=91,index=1,claim_fn=02A22EC4,press_fn=0209BE00,press_arg=1,press_mask=20,tint1=W_base_red+W_playerbase_01,sel1=01000203,tint2=W_base_blue+W_playerbase_02,sel2=02000003,title=T_player_02,items=N_concheck_00+N_concheck_01+N_concheck_03+N_concheck_04+N_concheck_05+N_button_ok,x2a=-296,x2b=296,x3a=-416,x3b=0,x3c=416,scale=70"
+# yoshi3p-p3label 2026-12-31 (USER: "there are 2 P2's when the second one should be P3"): runtime/player_label.h. The
+# "P1"/"P2" markers over the players and on the controller screen's cursor are one BFRES model (LIFE02MULTIPL, a shape
+# per number); there is no "P3" in the game. The runtime builds one from the game's own "2" shape in private guest
+# memory (upper half of the digit kept and mirrored = "3") and gives it only to the shadow body's marker and the third
+# panel's cursor tag (their material 1 = the "2P" one), then has the game re-record those models' display lists
+# (02BF6F9C(model, pass key) = 02BF6EF4 with the model's own flags). Player 2 keeps its "P2". NWIIU_PLAYER_LABEL=0 = off.
+NWIIU_PLAYER_LABEL_SPEC = "rebuild=02BF6F9C,expect=80A300D8,expect_at=0,source=1,cut=-60,region=62000000,region_size=20000"
 # macyoshi-speedimpl (12-31) NWIIU_SO_GATHER + NWIIU_SO_LAND (so_cpu.h Op::Gather, so_land.h; active with the launcher's
 # SO_CPU/SO_FAST words): the bone-palette stream-out kernels run on the CPU instead of a GPU job + batch flush per frame,
 # landed with one write + indexed stream-cache invalidate per buffer. b1 A-B-B-A at 1-5 (yoshi-4k): SO GPU jobs 900 -> 0

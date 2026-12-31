@@ -42,6 +42,7 @@
 #include "runtime/pad_script.h"
 #include "runtime/extra_panel.h"
 #include "runtime/shadow_player.h"
+#include "runtime/player_label.h"
 
 namespace nwii::runtime {
 void register_lzma920(CafeRuntime& runtime);
@@ -252,6 +253,7 @@ struct ShadowRun {
     bool off = false;
     uint64_t frames = 0;
     uint64_t load_generation = 0;
+    uint32_t body = 0;  // the shadow body of the last frame (0 = none)
 };
 ShadowRun& shadow_run(const void* owner) {
     static ShadowRun run;
@@ -409,6 +411,7 @@ bool shadow_frame(CPUContext& cpu, GuestMemory& memory, Machine& machine, CafePa
     if (panel_declined(owner)) connected = 0;  // player 3 said no on the controller screen: no body
     sh.set_preferred(panel_joined_device(owner));  // the controller that confirmed the third panel
     const shadow::Shadow::Frame f = sh.on_frame(memory, connected);
+    run.body = f.bodies.shadow;
     const bool log = NWII_CACHED_GETENV("NWIIU_SHADOW_PLAYER_LOG") != nullptr;
     const bool dump = NWII_CACHED_GETENV("NWIIU_SHADOW_PLAYER_DUMP") != nullptr;
     ++run.frames;
@@ -487,6 +490,96 @@ bool shadow_frame(CPUContext& cpu, GuestMemory& memory, Machine& machine, CafePa
     } catch (const GuestFault&) {
         sh.call_failed(memory);
         std::fprintf(stderr, "SHADOW spawn: %08X is not guest code, no call\n", sh.spec().spawn);
+        return false;
+    }
+    return true;
+}
+// yoshi3p-p3label NWIIU_PLAYER_LABEL_SPEC (runtime/player_label.h): the extra player's "P3" marker and
+// cursor tag, built from the game's "P2" shape at run time. Same thread and call pattern as the panel.
+struct LabelRun {
+    const void* owner = nullptr;
+    std::unique_ptr<plabel::Label> label;
+    bool off = false;
+    uint64_t frames = 0;
+    uint64_t load_generation = 0;
+};
+LabelRun& label_run(const void* owner) {
+    static LabelRun run;
+    if (run.owner != owner) run = LabelRun{owner};
+    return run;
+}
+bool label_frame(CPUContext& cpu, GuestMemory& memory, Machine& machine, CafePadscore& padscore,
+                 const void* owner) {
+    LabelRun& run = label_run(owner);
+    if (run.off) return false;
+    ShadowRun& sr = shadow_run(owner);
+    if (sr.off || !sr.shadow) return false;
+    if (!run.label) {
+        const char* text = NWII_CACHED_GETENV("NWIIU_PLAYER_LABEL_SPEC");
+        if (text == nullptr || *text == '\0' || !plabel::enabled_in(NWII_CACHED_GETENV("NWIIU_PLAYER_LABEL"))) {
+            run.off = true;  // no spec for this title, or switched off: the game's own labels
+            return false;
+        }
+        try {
+            run.label = std::make_unique<plabel::Label>(plabel::parse_spec(text));
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "LABEL3 off: %s\n", e.what());
+            run.off = true;
+            return false;
+        }
+        const plabel::Spec& sp = run.label->spec();
+        if (!run.label->check_version(memory)) {
+            std::fprintf(stderr, "LABEL3 off: the guest word at %08X is not expect=%08X (other game version?)\n",
+                         sp.rebuild + sp.expect_at, sp.expect);
+            run.label.reset();
+            run.off = true;
+            return false;
+        }
+        try {
+            memory.validate_range(sp.region, sp.region_size, 0, MemoryAccess::write);
+        } catch (const GuestFault&) {
+            try {
+                memory.map(sp.region, sp.region_size, {true, true, false});
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "LABEL3 off: region %08X+%X: %s\n", sp.region, sp.region_size, e.what());
+                run.label.reset();
+                run.off = true;
+                return false;
+            }
+        }
+        std::fprintf(stderr, "LABEL3 on: the extra player's number shape built in %08X+%X\n", sp.region, sp.region_size);
+    }
+    plabel::Label& label = *run.label;
+    if (padscore.load_generation() != run.load_generation) {  // a savestate load: another guest world
+        run.load_generation = padscore.load_generation();
+        run.label = std::make_unique<plabel::Label>(label.spec());
+        return false;
+    }
+    const PanelRun& pr = panel_run(owner);
+    const uint32_t body = sr.body;
+    const uint32_t third = pr.panel ? pr.panel->third() : 0;
+    std::vector<uint32_t> models;
+    try {
+        models.push_back(label.label_model(memory, body));
+        models.push_back(third != 0 ? label.tag_model(memory, memory.read32(third + pr.panel->spec().p_cursor, 0)) : 0);
+    } catch (const GuestFault&) {
+        return false;
+    }
+    const plabel::Label::Frame f = label.on_frame(memory, models);
+    const bool log = NWII_CACHED_GETENV("NWIIU_PLAYER_LABEL_LOG") != nullptr;
+    ++run.frames;
+    if (log && run.frames % 300 == 0)
+        std::fprintf(stderr, "LABEL3 frame=%llu body=%08X model=%08X third=%08X tag=%08X built=%u swaps=%llu rebuilds=%llu faults=%llu\n",
+                     static_cast<unsigned long long>(run.frames), body, models[0], third, models[1], label.built_count(),
+                     static_cast<unsigned long long>(label.swaps()), static_cast<unsigned long long>(label.rebuilds()),
+                     static_cast<unsigned long long>(label.faults()));
+    if (f.call_fn == 0) return false;
+    std::fprintf(stderr, "LABEL3 %s: %08X(%08X, %08X) shape=%08X\n", f.what, f.call_fn, f.call_a0, f.call_a1, f.shape);
+    try {
+        machine.call_guest_function(cpu, f.call_fn, f.call_a0, f.call_a1, [](CPUContext&, uint32_t) {});
+    } catch (const GuestFault&) {
+        std::fprintf(stderr, "LABEL3 %s: %08X is not guest code, no call\n", f.what, f.call_fn);
+        run.off = true;
         return false;
     }
     return true;
@@ -1951,6 +2044,7 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
             if (channel == 0 && machine_ != nullptr && shadow::enabled_in(NWII_CACHED_GETENV("NWIIU_SHADOW_PLAYERS"))) {
                 if (panel_frame(cpu, memory, *machine_, padscore_, this)) return HleAction::reschedule;
                 if (shadow_frame(cpu, memory, *machine_, padscore_, this)) return HleAction::reschedule;
+                if (label_frame(cpu, memory, *machine_, padscore_, this)) return HleAction::reschedule;
             }
             return HleAction::return_to_lr;
         });
