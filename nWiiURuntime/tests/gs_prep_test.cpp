@@ -213,6 +213,14 @@ void ids() {
     r2[16] = 2;
     test::require(!(base == gp::program_id(gr.gs_program, gr.copy_program, gr.gs, gr.es_program, r2, in, 3)), "ES regs");
     test::require(!(gp::kernel_key(base, "a") == gp::kernel_key(base, "b")), "kernel key carries the stamp");
+    const auto k_off = gp::kernel_key(base, "a");
+    latte_set_mul_nonieee_for_test(1);
+    const auto k_on = gp::kernel_key(base, "a");
+    latte_set_mul_nonieee_for_test(0);
+    const auto k_off2 = gp::kernel_key(base, "a");
+    latte_set_mul_nonieee_for_test(-1);
+    test::require(!(k_on == k_off2), "kernel key carries translator gates (NWIIU_MUL_NONIEEE)");
+    test::require(k_off2 == k_off || !(k_on == k_off), "kernel key is stable per gate set");
     test::require(gp::pipeline_key(base) != gp::pipeline_key(gp::kernel_key(base, "a")), "pipeline keys differ per id");
 }
 
@@ -237,6 +245,10 @@ void rows_text() {
         std::vector<gp::Row> out;
         test::require(!gp::parse_rows(bad, out).empty() && out.empty(), "refused: " + bad);
     }
+    std::vector<gp::Row> kept;
+    const std::string mixed = "G " + id + " 1 0\nG zz 1 0\nG " + std::string(32, 'b') + " 3 0\n";
+    const auto why = gp::parse_rows(mixed, kept);
+    test::require(why.rfind("line 2:", 0) == 0 && kept.size() == 2, "a bad line is skipped, good rows kept: " + why);
     std::vector<gp::Row> one;
     test::require(gp::parse_rows("G " + id + " 2 0\r\n", one).empty() && one.size() == 1 && one[0].prim_verts == 2,
                   "CRLF, no inputs");
@@ -264,10 +276,11 @@ void journal_and_launch_rows() {
     const auto rows = gp::launch_rows(list, dir);
     test::require(rows.size() == 3 && rows[0] == a && rows[1] == c && rows[2] == b, "sidecar first, journal added");
     test::require(gp::launch_rows("", "").empty(), "no list, no cache: none");
-    std::ofstream(gp::journal_path(dir)) << "garbage\n";
-    test::require(gp::journal_row(dir, c), "a damaged journal is rewritten");
+    std::ofstream(gp::journal_path(dir)) << "garbage\n" << gp::serialize_rows({a});
+    test::require(gp::journal_row(dir, c), "a damaged journal is repaired");
     got.clear();
-    test::require(gp::read_rows(gp::journal_path(dir), got).empty() && got.size() == 1 && got[0] == c, "rewritten");
+    test::require(gp::read_rows(gp::journal_path(dir), got).empty() && got.size() == 2 && got[0] == a && got[1] == c,
+                  "damaged lines dropped, good rows kept");
     std::filesystem::remove_all(dir);
 }
 

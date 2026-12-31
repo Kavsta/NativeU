@@ -41,7 +41,8 @@ string(REGEX MATCHALL "std::string table = \"#include[ ]+\\\\\"runtime/[A-Za-z0-
 foreach(hit ${tables})
     string(REGEX REPLACE ".*\\\\\"(runtime/[^\\]+)\\\\\".*" "\\1" header "${hit}")
     string(FIND "${native_text}" "\\\"${header}\\\"" in_shards)
-    if(in_shards EQUAL -1)
+    string(FIND "${shard_heads}" "${header}" in_heads)   # also inserted at the top of every shard: keep it
+    if(in_shards EQUAL -1 AND in_heads EQUAL -1)
         list(REMOVE_ITEM todo "${header}")
     endif()
 endforeach()
