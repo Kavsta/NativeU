@@ -1,5 +1,6 @@
 // pmharden: these tests use assert(); keep it live in Release (-DNDEBUG) builds.
 #undef NDEBUG
+#include "runtime/gx2_poly_offset.h"
 #include "runtime/state_archive.h"
 #include "runtime/gx2_dl_sampler.h"
 #include "runtime/gx2_blend_constant.h"
@@ -5335,6 +5336,55 @@ void test_flush_submits_pending_command_state() {
     test::require(!cpu.gpr[3], "future 64-bit token cannot retire");
 }
 
+// asa (Unity): register initialisers and queries that were stubs.
+void test_init_regs_and_queries() {
+    auto image = make_image();
+    constexpr uint32_t masks = 0xc0ffef00, poly = masks + 4, retired = masks + 8, pitch = masks + 12;
+    image.imports.emplace(masks, nwii::runtime::ImportTarget{"gx2", "GX2InitTargetChannelMasksReg"});
+    image.imports.emplace(poly, nwii::runtime::ImportTarget{"gx2", "GX2InitPolygonOffsetReg"});
+    image.imports.emplace(retired, nwii::runtime::ImportTarget{"gx2", "GX2GetRetiredTimeStamp"});
+    image.imports.emplace(pitch, nwii::runtime::ImportTarget{"gx2", "GX2GetSurfaceMipPitch"});
+    image.imports.emplace(kFlushImport, nwii::runtime::ImportTarget{"gx2", "GX2Flush"});
+    constexpr uint32_t stack = 0x31000000, reg = 0x31000100, surface = 0x31000200;
+    image.memory.map(stack, 0x1000, {true, true, false});
+    CafeRuntime runtime(image);
+    Executor executor(image);
+    runtime.register_imports(executor);
+    CPUContext cpu;
+    cpu.lr = kReturn;
+    auto invoke = [&](uint32_t pc) {
+        cpu.pc = pc;
+        const auto result = executor.run(cpu, cpu.instruction_count + 1);
+        test::require(result.category == StopCategory::instruction_budget && cpu.pc == kReturn, "returns");
+    };
+    cpu.gpr[1] = stack;
+    image.memory.write32(stack + 8, 0x9, 0);  // t7
+    cpu.gpr[3] = reg;
+    for (uint32_t i = 0; i < 7; ++i) cpu.gpr[4 + i] = i + 1;
+    invoke(masks);
+    test::require(image.memory.read32(reg, 0) == 0x97654321u, "CB_TARGET_MASK nibbles t0..t7 (t7 from the stack)");
+    cpu.gpr[3] = reg;
+    const auto set = [&](uint32_t n, double v) { cpu.fpr[n][0] = std::bit_cast<uint64_t>(v); };
+    set(1, 1.5); set(2, 2.0); set(3, -0.5); set(4, 0.25); set(5, 3.0);
+    invoke(poly);
+    std::array<uint32_t, 5> words{};
+    for (uint32_t i = 0; i < 5; ++i) words[i] = image.memory.read32(reg + 4 * i, 0);
+    const auto o = nwii::runtime::poly_offset_from_reg(words);
+    test::require(o.front_offset == 1.5f && o.front_scale == 2.0f && o.back_offset == -0.5f &&
+                      o.back_scale == 0.25f && o.clamp == 3.0f,
+                  "GX2InitPolygonOffsetReg is GX2SetPolygonOffsetReg's inverse");
+    invoke(kFlushImport);
+    invoke(kFlushImport);
+    invoke(retired);
+    test::require(cpu.gpr[3] == 0 && cpu.gpr[4] == 2 && runtime.gx2().state().retired_timestamp == 2,
+                  "GX2GetRetiredTimeStamp retires everything submitted");
+    image.memory.write32(surface + 0x3C, 256, 0);
+    cpu.gpr[3] = surface;
+    cpu.gpr[4] = 0;
+    invoke(pitch);
+    test::require(cpu.gpr[3] == 256, "GX2GetSurfaceMipPitch level 0 is the surface pitch");
+}
+
 void test_draw_done_flushes_and_reports_completion() {
     auto image = make_image();
     image.imports.emplace(
@@ -5838,6 +5888,7 @@ int main() {
     test_swap_scan_buffers_advances_status();
     test_set_context_state_tracks_bound_shadow_state();
     test_flush_submits_pending_command_state();
+    test_init_regs_and_queries();
     test_draw_done_flushes_and_reports_completion();
     return 0;
 }

@@ -8014,6 +8014,61 @@ runtime.register_handler(
                              cpu.gpr[3], cpu.gpr[4], static_cast<unsigned long long>(state_.draw_count), cpu.lr);
             return HleAction::return_to_lr;
         });
+    // asa (Unity): register-struct initialisers and two queries (Cemu GX2_State /
+    // GX2_Surface / GX2_Command). Unstubbed, the zeroed CB_TARGET_MASK disabled
+    // every colour write (a uniform cleared screen).
+    runtime.register_handler(
+        "gx2", "GX2InitTargetChannelMasksReg",
+        [this](CPUContext& cpu, GuestMemory&) {
+            // reg in r3, t0..t6 in r4..r10, t7 in the first stack argument (sp+8).
+            uint32_t mask = 0;
+            for (uint32_t i = 0; i < 7; ++i) mask |= (cpu.gpr[4 + i] & 0xFu) << (4 * i);
+            mask |= (memory_.read32(cpu.gpr[1] + 8, cpu.pc) & 0xFu) << 28;
+            memory_.write32(cpu.gpr[3], mask, cpu.pc);
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "gx2", "GX2InitPolygonOffsetReg",
+        [this](CPUContext& cpu, GuestMemory&) {
+            // (reg, frontOffset, frontScale, backOffset, backScale, clamp) in f1..f5; the
+            // words GX2SetPolygonOffsetReg reads: FRONT_SCALE x16, FRONT_OFFSET, BACK_SCALE x16,
+            // BACK_OFFSET, CLAMP (float32 bit patterns, poly_offset_from_reg's inverse).
+            const auto f = [&cpu](uint32_t n) {
+                return static_cast<float>(std::bit_cast<double>(cpu.fpr[n][0]));
+            };
+            const std::array<float, 5> words{f(2) * 16.0f, f(1), f(4) * 16.0f, f(3), f(5)};
+            for (uint32_t i = 0; i < 5; ++i)
+                memory_.write32(cpu.gpr[3] + 4 * i, std::bit_cast<uint32_t>(words[i]), cpu.pc);
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "gx2", "GX2GetRetiredTimeStamp", [this](CPUContext& cpu, GuestMemory&) {
+            // Same conservative retirement as GX2WaitTimeStamp: a poll sees all submitted work done.
+            if (state_.retired_timestamp < state_.submitted_timestamp) {
+                live_frame_fence(rthread::kFenceDrawDone, false);
+                state_.retired_timestamp = state_.submitted_timestamp;
+            }
+            cpu.gpr[3] = static_cast<uint32_t>(state_.retired_timestamp >> 32);
+            cpu.gpr[4] = static_cast<uint32_t>(state_.retired_timestamp);
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "gx2", "GX2GetSurfaceMipPitch",
+        [this](CPUContext& cpu, GuestMemory&) {
+            const uint32_t surface = cpu.gpr[3];
+            const uint32_t level = cpu.gpr[4];
+            const uint32_t pitch = read_be32(memory_, surface + 0x3C, cpu.pc);
+            if (level == 0) {
+                cpu.gpr[3] = pitch;
+                return HleAction::return_to_lr;
+            }
+            const auto mip = latte_mip_level_layout(read_be32(memory_, surface + 0x30, cpu.pc),
+                                                    read_be32(memory_, surface + 0x14, cpu.pc),
+                                                    read_be32(memory_, surface + 0x04, cpu.pc),
+                                                    read_be32(memory_, surface + 0x08, cpu.pc), level);
+            cpu.gpr[3] = mip ? mip->pitch : std::max<uint32_t>(pitch >> level, 1u);
+            return HleAction::return_to_lr;
+        });
     runtime.register_handler(
         "gx2", "GX2SetTargetChannelMasksReg",
         [this](CPUContext& cpu, GuestMemory&) {
