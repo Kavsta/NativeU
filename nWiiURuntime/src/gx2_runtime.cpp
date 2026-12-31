@@ -24,6 +24,7 @@
 #include "runtime/tex_preload.h"
 #include "runtime/flightrec.h"
 #include "runtime/gx2_runtime.h"
+#include "runtime/gx2_gs_emu.h"
 #include "runtime/ctx_host_keep.h"
 #include "runtime/gx2_state_regions.h"
 #include "runtime/gx2_list_xfer.h"
@@ -7356,11 +7357,29 @@ runtime.register_handler(
             }
             return HleAction::return_to_lr;
         });
+    // macyoshi-gs NWIIU_GS_EMU (gx2_gs_emu.h): the GS blocks (kcache banks of
+    // the geometry shader). Word off: a no-op as before.
     runtime.register_handler(
         "gx2", "GX2SetGeometryUniformBlock",
-        [](CPUContext&, GuestMemory&) {
+        [this](CPUContext& cpu, GuestMemory&) {
+            if (!gsemu::enabled()) return HleAction::return_to_lr;
+            bind_uniform_block(memory_, cpu.gpr[3], cpu.gpr[4], cpu.gpr[5],
+                               cpu.pc, state_.geometry_uniform_blocks);
             return HleAction::return_to_lr;
         });
+    // macyoshi-gs NWIIU_GS_EMU: GX2SetGeometryShader(gs) binds the object (the
+    // renderer reads its registers, GS program and copy program at the draw).
+    // Word off: a no-op as before (and in the stub list below).
+    if (gsemu::enabled()) {
+        runtime.register_handler(
+            "gx2", "GX2SetGeometryShader",
+            [this](CPUContext& cpu, GuestMemory&) {
+                if (cpu.gpr[3] != 0)
+                    memory_.validate_range(cpu.gpr[3], gsemu::kGsObjectSize, cpu.pc, MemoryAccess::read);
+                state_.geometry_shader_address = cpu.gpr[3];
+                return HleAction::return_to_lr;
+            });
+    }
     runtime.register_handler(
         "gx2", "GX2SetPixelTexture",
         [this](CPUContext& cpu, GuestMemory&) {
@@ -8495,6 +8514,8 @@ runtime.register_handler(
             std::string_view(symbol) == "GX2SetBlendConstantColorReg") {
             continue;
         }
+        // macyoshi-gs: real handler registered above when NWIIU_GS_EMU is on
+        if (gsemu::enabled() && std::string_view(symbol) == "GX2SetGeometryShader") continue;
         runtime.register_handler(
             "gx2", symbol,
             [](CPUContext&, GuestMemory&) {

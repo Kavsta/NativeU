@@ -33,7 +33,7 @@
     X(pixel_shader_address) X(fetch_shader_address) X(compute_shader_address) X(drc_gamma) X(tv_gamma) X(aa_mode)    \
     X(misc_params) X(gx2r_allocator) X(vertex_bindings) X(pixel_bindings) X(vertex_texture_addresses)                \
     X(pixel_texture_addresses) X(attribute_buffers) X(pixel_sampler_addresses)                \
-    X(vertex_sampler_addresses)
+    X(vertex_sampler_addresses) X(geometry_shader_address) X(geometry_uniform_blocks)
 // last_draw is W too; it is hashed apart (Gx2StateKey::draw).
 #define NWII_GX2_STATE_W_DRAW(X) X(last_draw)
 #define NWII_GX2_STATE_P(X) X(uniforms)

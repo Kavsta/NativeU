@@ -59,6 +59,7 @@
 #include "runtime/ublock_bind.h"
 #include "runtime/nx_alpha_fold.h"
 #include "runtime/so_batch.h"
+#include "runtime/gx2_gs_emu.h"
 #include "runtime/so_cpu.h"
 #include "runtime/so_land.h"
 #include "runtime/so_spirv.h"
@@ -10750,6 +10751,330 @@ private:
     // Returns true when the stream-out ran or was queued. hoisting (yoshidraw
     // NWIIU_SO_HOIST): return false instead of flushing when its inputs read a
     // pending record, so the look-ahead stops there.
+
+    // ---- macyoshi-gs NWIIU_GS_EMU (gx2_gs_emu.h) -------------------------------------------------------------
+    // One per (ES, fetch shader, GS object content, input primitive size): the kernel and the copy shader's form.
+    struct GsProgram {
+        std::string error;
+        gsemu::Info info;
+        std::vector<gsemu::CopyParam> params;
+        std::vector<LatteVertexInput> es_inputs;
+        LatteGsKernel kernel;
+        gsemu::Passthrough pass;
+        uint64_t key{};
+    };
+    std::unordered_map<uint64_t, std::unique_ptr<GsProgram>> gs_programs_;
+    // The pass-through VS + the game's PS, per (program, PS content): an ordinary cached translation.
+    struct GsPass {
+        std::unique_ptr<LatteTranslation> translated;
+        uint64_t hash{};
+        std::string error;
+    };
+    std::unordered_map<uint64_t, GsPass> gs_pass_;
+    gsemu::Stats gs_stats_;
+    uint64_t gs_report_swap_{};
+    std::vector<uint32_t> gs_zero_bank_ = std::vector<uint32_t>(1024, 0u);
+
+    static uint64_t gs_fnv(const void* data, size_t bytes, uint64_t h) {
+        const auto* p = static_cast<const uint8_t*>(data);
+        for (size_t i = 0; i < bytes; ++i) h = (h ^ p[i]) * 1099511628211ull;
+        return h;
+    }
+    void gs_note(const Gx2State& state, const std::string& why) {
+        ++gs_stats_.skipped;
+        static std::mutex m;
+        static std::set<std::string> seen;
+        std::lock_guard lock(m);
+        if (seen.size() < 64 && seen.insert(why).second)
+            std::fprintf(stderr, "GS-EMU skip gs=%08X vs=%08X mode=%u: %s\n", state.geometry_shader_address,
+                         state.vertex_shader_address, state.last_draw.mode, why.c_str());
+    }
+    // Returns true when the draw was handled (drawn, or skipped on purpose); false = the old path draws it.
+    bool gs_draw(const Gx2State& state, SDL_Texture* software_target) {
+        ++gs_stats_.draws;
+        if (swap_count_ != gs_report_swap_ && swap_count_ % 300 == 0) {
+            gs_report_swap_ = swap_count_;
+            std::fprintf(stderr,
+                         "GS-EMU swap=%llu draws=%llu drawn=%llu skipped=%llu prims=%llu verts=%llu tris=%llu "
+                         "kernels=%llu kernel_ms=%.3f programs=%zu\n",
+                         static_cast<unsigned long long>(swap_count_),
+                         static_cast<unsigned long long>(gs_stats_.draws),
+                         static_cast<unsigned long long>(gs_stats_.drawn),
+                         static_cast<unsigned long long>(gs_stats_.skipped),
+                         static_cast<unsigned long long>(gs_stats_.prims),
+                         static_cast<unsigned long long>(gs_stats_.verts_out),
+                         static_cast<unsigned long long>(gs_stats_.tris),
+                         static_cast<unsigned long long>(gs_stats_.kernels), gs_stats_.kernel_ns / 1e6,
+                         gs_programs_.size());
+        }
+        if (!gpu_ || ra_ != nullptr) { gs_note(state, "no GPU or resolve-ahead helper"); return false; }
+        if (state.vertex_shader_address == 0 || state.pixel_shader_address == 0 || state.fetch_shader_address == 0) {
+            gs_note(state, "missing shader");
+            return true;
+        }
+        if (state.last_draw.instances > 1) { gs_note(state, "instanced GS draw"); return true; }
+        if (state.stream_out.draw_mask != 0) { gs_note(state, "GS draw with stream-out"); return true; }
+        const uint32_t mode = state.last_draw.mode;
+        const uint32_t prim_verts = gsemu::prim_vertices(mode);
+        const uint32_t prims = gsemu::prim_count(mode, state.last_draw.count);
+        if (prim_verts == 0) { gs_note(state, "input primitive mode " + std::to_string(mode)); return true; }
+        if (prims == 0) return true;
+        // pending stream-out records this draw may read land first
+        if (!so_batch_.empty()) {
+            ++so_stats_.read_sites[1];
+            so_flush(sobatch::Read);
+        }
+        const RenderMemory& m = mem_;
+        try {
+            const gsemu::Object obj = gsemu::read_object(state.geometry_shader_address,
+                                                         [&m](uint32_t a) { return m.read32(a, 0); });
+            if (obj.program == 0 || obj.copy == 0 || obj.program_size == 0 || obj.copy_size == 0 ||
+                obj.program_size > (1u << 20) || obj.copy_size > (1u << 20)) {
+                gs_note(state, "GS object without programs");
+                return true;
+            }
+            std::vector<uint8_t> gs_bytes(obj.program_size), copy_bytes(obj.copy_size);
+            m.read_bytes(obj.program, gs_bytes, 0);
+            m.read_bytes(obj.copy, copy_bytes, 0);
+            OwnedShaderInput es = read_shader_input(state);
+            uint64_t key = 0xcbf29ce484222325ull;
+            key = gs_fnv(gs_bytes.data(), gs_bytes.size(), key);
+            key = gs_fnv(copy_bytes.data(), copy_bytes.size(), key);
+            key = gs_fnv(obj.regs.data(), obj.regs.size() * 4, key);
+            key = gs_fnv(&obj.ring_itemsize, 4, key);
+            key = gs_fnv(es.vs.data(), es.vs.size(), key);
+            key = gs_fnv(es.fs.data(), es.fs.size(), key);
+            key = gs_fnv(es.vs_regs.data(), es.vs_regs.size() * 4, key);
+            key = gs_fnv(&prim_verts, 4, key);
+            auto it = gs_programs_.find(key);
+            if (it == gs_programs_.end()) {
+                auto prog = std::make_unique<GsProgram>();
+                prog->key = key;
+                std::string why;
+                try {
+                    const auto info = gsemu::info_of(obj, &why);
+                    if (!info) throw std::runtime_error(why);
+                    prog->info = *info;
+                    if (gsemu::index_slots(info->out_prim, info->max_verts) == 0)
+                        throw std::runtime_error("GS output primitive " + std::to_string(info->out_prim));
+                    auto params = gsemu::parse_copy(copy_bytes, &why);
+                    if (!params) throw std::runtime_error(why);
+                    prog->params = std::move(*params);
+                    const auto pos = gsemu::position_offset(prog->params);
+                    if (!pos || (*pos & 3u) != 0) throw std::runtime_error("copy shader without a position");
+                    for (const auto& p : prog->params)
+                        if ((p.offset & 3u) != 0 || p.offset / 4u + 4u > info->vert_dwords)
+                            throw std::runtime_error("copy shader reads past the GS vertex");
+                    prog->es_inputs = latte_vertex_inputs(es.fs, es.vs_regs);
+                    for (const auto& in : prog->es_inputs)
+                        if (!drawprep::supported_format(in.data_format))
+                            throw std::runtime_error("unsupported vertex format " + std::to_string(in.data_format));
+                    LatteGsShape shape{prim_verts, info->out_prim, info->vert_dwords, info->max_verts, *pos / 4u};
+                    prog->kernel = translate_gs_expand(es.vs, es.vs_regs, prog->es_inputs, gs_bytes, shape);
+                    auto pass = gsemu::make_passthrough(prog->params, obj, &why);
+                    if (!pass) throw std::runtime_error(why);
+                    prog->pass = std::move(*pass);
+                } catch (const std::exception& e) {
+                    prog->error = e.what();
+                }
+                std::fprintf(stderr, "GS-EMU program gs=%08X vs=%08X key=%016llx prim_verts=%u %s%s\n",
+                             state.geometry_shader_address, state.vertex_shader_address,
+                             static_cast<unsigned long long>(key), prim_verts,
+                             prog->error.empty() ? "ok" : "error: ", prog->error.c_str());
+                if (prog->error.empty())
+                    std::fprintf(stderr, "GS-EMU program key=%016llx out_prim=%u vert_dwords=%u max_verts=%u "
+                                 "kernel_max_verts=%u es_vec4=%u params=%zu es_inputs=%zu\n",
+                                 static_cast<unsigned long long>(key), prog->info.out_prim, prog->info.vert_dwords,
+                                 prog->info.max_verts, prog->kernel.max_verts, prog->kernel.es_vec4,
+                                 prog->params.size(), prog->es_inputs.size());
+                if (const char* dir = NWII_CACHED_GETENV("NWIIU_GS_DUMP"); dir != nullptr && prog->error.empty()) {
+                    try {
+                        std::filesystem::create_directories(dir);
+                        char name[64];
+                        std::snprintf(name, sizeof(name), "gs_%016llx.comp", static_cast<unsigned long long>(key));
+                        std::ofstream(std::filesystem::path(dir) / name) << prog->kernel.glsl;
+                    } catch (const std::exception&) {
+                    }
+                }
+                it = gs_programs_.emplace(key, std::move(prog)).first;
+            }
+            const GsProgram& prog = *it->second;
+            if (!prog.error.empty()) { gs_note(state, prog.error); return true; }
+            const LatteGsKernel& k = prog.kernel;
+            // the pass-through translation for this PS
+            uint64_t pkey = gs_fnv(es.ps.data(), es.ps.size(), key ^ 0x9E3779B97F4A7C15ull);
+            pkey = gs_fnv(es.ps_regs.data(), es.ps_regs.size() * 4, pkey);
+            pkey = gs_fnv(&es.ps_cube_mask, 4, pkey);
+            auto pit = gs_pass_.find(pkey);
+            if (pit == gs_pass_.end()) {
+                GsPass gp;
+                OwnedShaderInput in;
+                in.vs_regs = prog.pass.vs_regs;
+                in.vs = prog.pass.vs;
+                in.fs = prog.pass.fs;
+                in.ps_regs = es.ps_regs;
+                in.ps = es.ps;
+                in.ps_cube_mask = es.ps_cube_mask;
+                uint64_t h = 1469598103934665603ull;
+                h = gs_fnv(in.vs_regs.data(), in.vs_regs.size() * 4, h);
+                h = gs_fnv(in.vs.data(), in.vs.size(), h);
+                h = gs_fnv(in.fs.data(), in.fs.size(), h);
+                h = gs_fnv(in.ps_regs.data(), in.ps_regs.size() * 4, h);
+                h = gs_fnv(in.ps.data(), in.ps.size(), h);
+                h = gs_fnv(&in.ps_cube_mask, 4, h);
+                gp.hash = h;
+                try {
+                    gp.translated = std::make_unique<LatteTranslation>(translate_input(in.view()));
+                } catch (const std::exception& e) {
+                    gp.error = e.what();
+                    std::fprintf(stderr, "GS-EMU pass-through ps=%08X failed: %s\n", state.pixel_shader_address,
+                                 e.what());
+                }
+                pit = gs_pass_.emplace(pkey, std::move(gp)).first;
+            }
+            const GsPass& pass = pit->second;
+            if (!pass.error.empty()) { gs_note(state, "pass-through: " + pass.error); return true; }
+            // inputs: per primitive vertex the ES inputs (decoded like a stream-out job) + its vertex id
+            const auto source = draw_indices(state.last_draw);
+            uint32_t lo = UINT32_MAX, hi = 0;
+            for (uint32_t p = 0; p < prims; ++p) {
+                std::array<uint32_t, 3> ids;
+                gsemu::prim_vertex_ids(mode, p, ids);
+                for (uint32_t v = 0; v < prim_verts; ++v) {
+                    if (ids[v] >= source.size()) { gs_note(state, "primitive past the draw"); return true; }
+                    lo = std::min(lo, source[ids[v]]);
+                    hi = std::max(hi, source[ids[v]]);
+                }
+            }
+            if (hi - lo >= drawprep::max_range_vertices) { gs_note(state, "vertex range too large"); return true; }
+            const uint32_t span_n = hi - lo + 1;
+            const uint32_t slots = static_cast<uint32_t>(prog.es_inputs.size());
+            std::vector<uint8_t> gathered(size_t{span_n} * std::max<uint32_t>(1u, slots) * 16u, 0);
+            if (slots != 0) {
+                std::vector<drawprep::SoSlot> sl(slots);
+                for (uint32_t i = 0; i < slots; ++i) {
+                    const auto& in = prog.es_inputs[i];
+                    if (in.buffer >= state.attribute_buffers.size()) { gs_note(state, "input buffer index"); return true; }
+                    sl[i] = drawprep::SoSlot{in.buffer,
+                                             drawprep::InputFmt{in.data_format, in.offset, in.endian, in.num_format,
+                                                                in.is_signed,
+                                                                vtx_int_on_ && vertex_attr_is_int(true, in.num_format)},
+                                             false};
+                }
+                std::vector<drawprep::SoBuffer> sb(state.attribute_buffers.size());
+                for (size_t b = 0; b < sb.size(); ++b) {
+                    const auto& src = state.attribute_buffers[b];
+                    sb[b] = drawprep::SoBuffer{src.address, src.stride, src.size, src.valid};
+                }
+                drawprep::gather_so_input(m, std::span<const drawprep::SoSlot>(sl),
+                                          std::span<const drawprep::SoBuffer>(sb), lo, span_n, gathered.data(),
+                                          so_gather_scratch_, true);
+            }
+            const uint32_t row_vec4 = slots + 1;
+            sobatch::Job job;
+            job.input.assign(size_t{prims} * prim_verts * row_vec4 * 16u, 0);
+            for (uint32_t p = 0; p < prims; ++p) {
+                std::array<uint32_t, 3> ids;
+                gsemu::prim_vertex_ids(mode, p, ids);
+                for (uint32_t v = 0; v < prim_verts; ++v) {
+                    const uint32_t vid = source[ids[v]];
+                    uint8_t* row = job.input.data() + (size_t{p} * prim_verts + v) * row_vec4 * 16u;
+                    if (slots != 0)
+                        std::memcpy(row, gathered.data() + size_t{vid - lo} * slots * 16u, size_t{slots} * 16u);
+                    std::memcpy(row + size_t{slots} * 16u, &vid, 4);
+                }
+            }
+            // uniforms: the ES image then the GS image, each padded to its declared size
+            const auto image_words = [](size_t refs, size_t fetch) {
+                return 4u * (256u + std::max<size_t>(1, refs) + size_t{latte_fetch_block_vectors(fetch)} * fetch);
+            };
+            std::vector<uint32_t> uniforms = gpu_uniforms(state.uniforms.vertex(), state.vertex_uniform_blocks,
+                                                          k.es_uniform_blocks, k.es_fetch_blocks);
+            const size_t es_words = image_words(k.es_uniform_blocks.size(), k.es_fetch_blocks.size());
+            if (uniforms.size() > es_words) { gs_note(state, "ES uniform image too large"); return true; }
+            uniforms.resize(es_words, 0u);
+            std::vector<uint32_t> gimage = gpu_uniforms(gs_zero_bank_, state.geometry_uniform_blocks,
+                                                        k.gs_uniform_blocks, k.gs_fetch_blocks);
+            const size_t gs_words = image_words(k.gs_uniform_blocks.size(), k.gs_fetch_blocks.size());
+            if (gimage.size() > gs_words) { gs_note(state, "GS uniform image too large"); return true; }
+            gimage.resize(gs_words, 0u);
+            uniforms.insert(uniforms.end(), gimage.begin(), gimage.end());
+            const uint32_t record_slots = 1u + prims * k.max_verts;
+            const uint64_t index_base = uint64_t{record_slots} * k.vert_dwords;
+            const uint64_t out_dwords64 = index_base + uint64_t{prims} * k.index_slots;
+            if (out_dwords64 > (64ull << 20) / 4) { gs_note(state, "GS output too large"); return true; }
+            const uint32_t out_dwords = static_cast<uint32_t>(out_dwords64);
+            job.key = key ^ 0x6753454D55000000ull;  // "gsEMU": never an SO kernel key
+            job.spirv = &k.spirv;
+            job.uniforms = std::move(uniforms);
+            job.params = {prims, row_vec4, k.vert_dwords, static_cast<uint32_t>(index_base)};
+            job.vertices = prims;
+            job.vs = state.vertex_shader_address;
+            const uint64_t t0 = cpprof::now_ns();
+            std::vector<uint32_t> out;
+            {
+                cpprof::EventScope cp_so(cpprof::EvSo);
+                out = gpu_->run_stream_out_batch(std::span<const sobatch::Job>(&job, 1), out_dwords,
+                                                 gsemu::mode() == 1);
+            }
+            gs_stats_.kernel_ns += cpprof::now_ns() - t0;
+            ++gs_stats_.kernels;
+            if (out.size() < out_dwords) { gs_note(state, "kernel output short"); return true; }
+            // the pass-through VS's vertex streams (one float4 per copy param) and the triangle list
+            std::vector<std::vector<uint8_t>> planes;
+            gsemu::split_streams(std::span<const uint32_t>(out.data(), static_cast<size_t>(index_base)),
+                                 k.vert_dwords, record_slots, prog.params, planes);
+            std::vector<WiiUGpu::VertexStream> streams;
+            const LatteTranslation& t = *pass.translated;
+            streams.reserve(t.vertex_inputs.size());
+            for (const auto& in : t.vertex_inputs) {
+                if (in.semantic >= planes.size()) { gs_note(state, "pass-through input"); return true; }
+                WiiUGpu::VertexStream st{in.semantic, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 16u, {}};
+                st.data = std::move(planes[in.semantic]);
+                streams.push_back(std::move(st));
+            }
+            std::vector<uint32_t> indices(out.begin() + static_cast<std::ptrdiff_t>(index_base),
+                                          out.begin() + static_cast<std::ptrdiff_t>(out_dwords));
+            uint64_t tris = 0, verts = 0;
+            for (size_t i = 0; i + 2 < indices.size(); i += 3) {
+                if (indices[i] >= record_slots || indices[i + 1] >= record_slots || indices[i + 2] >= record_slots) {
+                    gs_note(state, "kernel index out of range");
+                    return true;
+                }
+                tris += indices[i] != 0 || indices[i + 1] != 0 || indices[i + 2] != 0;
+            }
+            for (uint32_t i = 0; i < indices.size(); ++i) verts = std::max<uint64_t>(verts, indices[i]);
+            gs_stats_.prims += prims;
+            gs_stats_.tris += tris;
+            gs_stats_.verts_out += verts;
+            if (tris == 0) { ++gs_stats_.drawn; return true; }
+            const std::vector<uint32_t> no_source;
+            Resolved R;
+            R.translated = &t;
+            R.shader_hash = pass.hash;
+            R.max_index = record_slots - 1;
+            R.streams = &streams;
+            R.indices = &indices;
+            R.source_indices = &no_source;
+            Gx2State st = state;
+            st.last_draw.mode = 4;  // triangle list
+            st.last_draw.indexed = 0;
+            st.last_draw.count = static_cast<uint32_t>(indices.size());
+            st.last_draw.offset = 0;
+            st.last_draw.instances = 1;
+            st.last_draw.base_instance = 0;
+            pkt2_cur_ = nullptr;
+            cpprof::DrawScope cp_draw;
+            const bool ok = gpu_draw_emit(st, R, software_target, cp_draw);
+            ++gs_stats_.drawn;
+            if (!ok) gs_note(state, "emit fell back");
+            return true;
+        } catch (const std::exception& e) {
+            gs_note(state, std::string("exception: ") + e.what());
+            return true;
+        }
+    }
+
     bool run_stream_out(const Gx2State& state, bool hoisting = false) {
         rd32census::Scope rd32_scope(rd32census::kStreamOut);  // nxsnapspan census tag
         static const bool on = [] {
@@ -12132,6 +12457,14 @@ private:
                 state.color_buffers[0].args[0]);
         trace_shader(state);
         auto& output = target(state.color_buffers[0].args[0]);
+        if (gsemu::enabled() && state.geometry_shader_address != 0 && state.shader_mode.valid &&
+            state.shader_mode.args[0] == gsemu::kShaderModeGeometry) {
+            // macyoshi-gs NWIIU_GS_EMU: a GS draw (gs_draw). Not handled = the old path (the ES as the VS).
+            if (gs_draw(state, output.texture)) {
+                so_gpu_draw_ = false;
+                return;
+            }
+        }
         if (gpu_draw(state, output.texture) ||
             !gx2_color_writes_enabled(state.cb_color_control)) {
             so_gpu_draw_ = false;
@@ -16569,6 +16902,14 @@ private:
         if (unique_textures_) rthread::plan_unique_textures(state, use, options, add);
         else rthread::plan_textures(state, use, options, add);
         rthread::plan_blocks(state, use, options, add);
+        if (gsemu::enabled() && state.geometry_shader_address != 0) {
+            // macyoshi-gs: the GS kernel reads the geometry blocks (not in the pair's use): copy them whole
+            for (const auto& b : state.geometry_uniform_blocks) {
+                const uint32_t n = rthread::ublock_whole_bytes(b.size);
+                if (b.valid && b.address != 0 && n != 0 && uint64_t{b.address} + n <= (uint64_t{1} << 32))
+                    add(rthread::kSnapBlock, b.address, n);
+            }
+        }
         const auto& draw = state.last_draw;
         const auto desc = drawprep_desc(draw);
         const uint64_t index_bytes = draw.indexed ? uint64_t{draw.count} * drawprep::index_size(desc) : 0;
