@@ -4063,7 +4063,7 @@ private:
         std::span<const Gx2UniformBlockState> blocks,
         std::span<const LatteUniformBlockRef> refs,
         std::span<const uint32_t> fetch_blocks = {},
-        size_t suffix_words = 0) {
+        size_t suffix_words = 0, uint32_t fetch_vectors_override = 0) {
         CostScope cost(render_timing_ ? &render_cost_.uniform_ns : nullptr);
         std::vector<uint32_t> values;
         if (uniform_reserve_) {
@@ -4104,7 +4104,8 @@ private:
             for (size_t i = 0; i < out.size(); ++i)
                 out[i] = SDL_Swap32(mem_.read32(address + uint32_t(i * 4), 0));
         };
-        const uint32_t fetch_vectors = latte_fetch_block_vectors(fetch_blocks.size());
+        const uint32_t fetch_vectors = fetch_vectors_override != 0 ? fetch_vectors_override
+                                                                   : latte_fetch_block_vectors(fetch_blocks.size());
         const auto append_fetch_blocks = [&] {
             for (const uint32_t block : fetch_blocks) {
                 const size_t first = values.size();
@@ -10823,7 +10824,10 @@ private:
         const uint32_t mode = state.last_draw.mode;
         const uint32_t prim_verts = gsemu::prim_vertices(mode);
         const uint32_t prims = gsemu::prim_count(mode, state.last_draw.count);
-        if (prim_verts == 0) { gs_note(state, "input primitive mode " + std::to_string(mode)); return true; }
+        if (prim_verts == 0) {  // not a GS-capable draw: the normal path
+            gs_note(state, "input primitive mode " + std::to_string(mode));
+            return false;
+        }
         if (prims == 0) return true;
         // pending stream-out records this draw may read land first
         if (!so_batch_.empty()) {
@@ -10996,16 +11000,18 @@ private:
                 }
             }
             // uniforms: the ES image then the GS image, each padded to its declared size
-            const auto image_words = [](size_t refs, size_t fetch) {
-                return 4u * (256u + std::max<size_t>(1, refs) + size_t{latte_fetch_block_vectors(fetch)} * fetch);
+            // fetch blocks of both stages share one 32 KiB push (LatteGsKernel::fetch_vectors each)
+            const auto image_words = [&k](size_t refs, size_t fetch) {
+                return 4u * (256u + std::max<size_t>(1, refs) + size_t{k.fetch_vectors} * fetch);
             };
             std::vector<uint32_t> uniforms = gpu_uniforms(state.uniforms.vertex(), state.vertex_uniform_blocks,
-                                                          k.es_uniform_blocks, k.es_fetch_blocks);
+                                                          k.es_uniform_blocks, k.es_fetch_blocks, 0,
+                                                          k.fetch_vectors);
             const size_t es_words = image_words(k.es_uniform_blocks.size(), k.es_fetch_blocks.size());
             if (uniforms.size() > es_words) { gs_note(state, "ES uniform image too large"); return true; }
             uniforms.resize(es_words, 0u);
             std::vector<uint32_t> gimage = gpu_uniforms(gs_zero_bank_, state.geometry_uniform_blocks,
-                                                        k.gs_uniform_blocks, k.gs_fetch_blocks);
+                                                        k.gs_uniform_blocks, k.gs_fetch_blocks, 0, k.fetch_vectors);
             const size_t gs_words = image_words(k.gs_uniform_blocks.size(), k.gs_fetch_blocks.size());
             if (gimage.size() > gs_words) { gs_note(state, "GS uniform image too large"); return true; }
             gimage.resize(gs_words, 0u);

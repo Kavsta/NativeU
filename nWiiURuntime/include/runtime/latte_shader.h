@@ -158,6 +158,8 @@ struct LatteGsKernel {
     std::vector<LatteUniformBlockRef> es_uniform_blocks, gs_uniform_blocks;
     std::vector<uint32_t> es_fetch_blocks, gs_fetch_blocks;
     uint32_t es_vec4{}, prim_verts{}, vert_dwords{}, max_verts{}, index_slots{}, pos_dword{};
+    // vec4 per fetch block (fbN / gfbN) in the one 32 KiB image both stages share
+    uint32_t fetch_vectors{};
 };
 LatteGsKernel translate_gs_expand(std::span<const uint8_t> es_program, std::span<const uint32_t> es_regs,
                                   std::span<const LatteVertexInput> es_inputs,

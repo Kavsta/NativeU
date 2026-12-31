@@ -2760,6 +2760,14 @@ LatteGsKernel translate_gs_expand(std::span<const uint8_t> es_program, std::span
     k.pos_dword = shape.pos_dword;
     k.es_vec4 = std::max({1u, es.es_ring_vec4(), (gs.gs_fetch_end() + 15u) / 16u});
     const uint32_t es_bytes = k.es_vec4 * 16u;
+    {  // both stages' images in one 32 KiB push (2048 vec4): the fetch blocks split what c/gc/b/gb leave
+        const size_t fixed = 512 + std::max<size_t>(1, k.es_uniform_blocks.size()) +
+                             std::max<size_t>(1, k.gs_uniform_blocks.size());
+        const size_t nf = k.es_fetch_blocks.size() + k.gs_fetch_blocks.size();
+        if (fixed >= 2048) throw std::runtime_error("Latte GS expand: uniform blocks over the 32 KiB image");
+        k.fetch_vectors = nf == 0 ? 1u
+            : static_cast<uint32_t>(std::min<size_t>(kLatteFetchBlockVectors, (2048 - fixed) / nf));
+    }
 
     std::ostringstream cs;
     cs << "#version 450\n"
@@ -2770,10 +2778,10 @@ LatteGsKernel translate_gs_expand(std::span<const uint8_t> es_program, std::span
     cs << "layout(std140, set=2, binding=0) uniform Regs { vec4 c[256]; vec4 b["
        << std::max<size_t>(1, k.es_uniform_blocks.size()) << "]; ";
     for (size_t i = 0; i < k.es_fetch_blocks.size(); ++i)
-        cs << "vec4 fb" << i << "[" << latte_fetch_block_vectors(k.es_fetch_blocks.size()) << "]; ";
+        cs << "vec4 fb" << i << "[" << k.fetch_vectors << "]; ";
     cs << "vec4 gc[256]; vec4 gb[" << std::max<size_t>(1, k.gs_uniform_blocks.size()) << "]; ";
     for (size_t i = 0; i < k.gs_fetch_blocks.size(); ++i)
-        cs << "vec4 gfb" << i << "[" << latte_fetch_block_vectors(k.gs_fetch_blocks.size()) << "]; ";
+        cs << "vec4 gfb" << i << "[" << k.fetch_vectors << "]; ";
     cs << "};\n"
           "layout(std140, set=2, binding=1) uniform SoParams { uvec4 so; uvec4 soBaseIn; uvec4 soStride; };\n";
     cs << kMulHiHelpers << (latte_mul_nonieee_enabled() ? latte_mul0_helper_text() : "");
