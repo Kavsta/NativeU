@@ -2,6 +2,7 @@
 """Write the NativeU glue for a swhd-base recomp.py output directory (macyoshi-swhdcpu 2026-12-31).
 
 usage: swhd_glue.py GEN_DIR OUT_C
+       swhd_glue.py --rewrite GEN_DIR OUT_DIR   (code files with data page constants -> slot addresses)
 
 GEN_DIR is the output of swhd-base `tools/recomp/recomp.py --title <t> <rpx> GEN_DIR` (funcs.h, table.c, code_*.c).
 OUT_C gets, in place of the generator's weak imports.c:
@@ -12,6 +13,7 @@ Data imports (is_func 0) need no glue: the generated code loads them from guest 
 put them. The file holds addresses and names of the title's imports only (no code); it is generated next to the
 game code and, like it, stays local.
 """
+import os
 import re
 import sys
 
@@ -74,7 +76,51 @@ def glue(rows):
     return "\n".join(out)
 
 
+def rewrite_data_addresses(text, rows):
+    """swhd-base gives each data import its own page (0xC1000000 + 0x1000 * i) and the generated code reads that
+    constant; NativeU binds a data import to its slot (the guest's own stores, e.g. a title's allocator hook, go
+    there and the runtime reads them there). Returns (text with each page constant replaced by its slot, count)."""
+    n = 0
+    for slot, addr, _lib, _name, is_func, _fn in rows:
+        if is_func or slot == addr:
+            continue
+        pat = re.compile(r"\b0x%08Xu\b" % addr)
+        text, k = pat.subn("0x%08Xu" % slot, text)
+        n += k
+    return text, n
+
+
+def rewrite_dir(gen, rows, out_dir):
+    """Rewritten copies of the code files that use a data page constant; prints `original<TAB>copy` per file."""
+    os.makedirs(out_dir, exist_ok=True)
+    total = 0
+    for name in sorted(os.listdir(gen)):
+        if not (name.startswith("code_") and name.endswith(".c")):
+            continue
+        with open(os.path.join(gen, name)) as f:
+            text = f.read()
+        new, n = rewrite_data_addresses(text, rows)
+        if n == 0:
+            continue
+        total += n
+        dst = os.path.join(out_dir, name)
+        old = None
+        if os.path.exists(dst):
+            with open(dst) as f:
+                old = f.read()
+        if old != new:
+            with open(dst, "w") as f:
+                f.write(new)
+        print("%s\t%s" % (os.path.join(gen, name), dst))
+    sys.stderr.write("swhd_glue: %d data page constants rewritten to slots\n" % total)
+
+
 def main(argv):
+    if len(argv) == 4 and argv[1] == "--rewrite":
+        gen, out_dir = argv[2], argv[3]
+        with open(gen + "/table.c") as f:
+            rewrite_dir(gen, parse_imports(f.read()), out_dir)
+        return 0
     if len(argv) != 3:
         raise SystemExit(__doc__.strip().splitlines()[2])
     gen, out_c = argv[1], argv[2]

@@ -62,6 +62,11 @@ def main():
         check(False, "duplicate binding refused")
     except SystemExit:
         pass
+    # data page constants are rewritten to the slot, function imports and other constants are left alone
+    src = "x = ld32(0xC1001000u); y = 0xC1001000uL; z = ld32(0xC1001004u); w = 0xC0000010u;"
+    out, n = swhd_glue.rewrite_data_addresses(src, rows)
+    check(n == 1 and out.startswith("x = ld32(0xC0000018u);") and "0xC1001004u" in out and "0xC0000010u" in out,
+          "data page rewrite: %r" % out)
     # the CLI writes the file and leaves an identical one untouched
     with tempfile.TemporaryDirectory() as d:
         with open(os.path.join(d, "table.c"), "w") as f:
