@@ -831,6 +831,29 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                 (!memory.read16(offsets + 2, cpu.pc) || current == region(4));
             return HleAction::return_to_lr;
         });
+    // asa (Unity's FMOD-less AX path): running query, seek, voice cap (Cemu ax_voice).
+    register_handler(
+        "snd_core", "AXIsVoiceRunning",
+        [this](CPUContext& cpu, GuestMemory&) {
+            cpu.gpr[3] = ax_voice(cpu.gpr[3]).playing ? 1 : 0;
+            return HleAction::return_to_lr;
+        });
+    register_handler(
+        "snd_core", "AXSetVoiceCurrentOffset",
+        [this](CPUContext& cpu, GuestMemory& memory) {
+            auto& voice = ax_voice(cpu.gpr[3]);
+            trace_audio_voice("current", cpu, voice);
+            voice.current_offset = cpu.gpr[4];
+            voice.sample_data = voice.data;
+            memory.write32(cpu.gpr[3] + 0x40, cpu.gpr[4], cpu.pc);
+            return HleAction::return_to_lr;
+        });
+    register_handler(
+        "snd_core", "AXSetMaxVoices",
+        [](CPUContext& cpu, GuestMemory&) {
+            cpu.gpr[3] = 0;  // the voice pool is fixed; any cap the title asks for fits it
+            return HleAction::return_to_lr;
+        });
     register_handler(
         "snd_core", "AXGetVoiceCurrentOffsetEx",
         [this](CPUContext& cpu, GuestMemory&) {
