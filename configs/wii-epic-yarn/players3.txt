@@ -88,12 +88,10 @@ sp apart 0.06 10
 sp draw_pass 6 7
 sp tint hue 170 280 135 0.55 1.0
 
-# No crown: there is only one prince. Player 2's crown and its shadow are two quads of the 2P eye model, which the
-# game draws straight after the body's own draws (outside them, so in the hide window, gx_tint.h). Only the draws
-# that sample these two textures are left out; the body, the yarn and the eyes are drawn as ever, and player 2 keeps
-# its crown. Keys are gx_tint_texture_key's (format, size and texel bytes of cr01_001.00 and cr01sh_001.00).
-sp hide_texture 19dbf34c92e07fd5
-sp hide_texture 2af67e6a3c78be49
+# The crown (not yet left out): it is two quads of the 2P eye model, textures cr01_001.00 (key 19dbf34c92e07fd5)
+# and its shadow cr01sh_001.00 (2af67e6a3c78be49). The game draws both players' crowns together after the shadow's
+# own draws, so `sp hide_texture` with the hide window takes player 2's crown too: not used until the shadow's
+# crown can be told from player 2's.
 
 # For the log (WII_RECOMP_SHADOW_PLAYER_LOG=1): where the three are.
 sp show [p1+0xC]

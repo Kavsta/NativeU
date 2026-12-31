@@ -78,7 +78,7 @@ class ShadowPlayerLogic(unittest.TestCase):
                               '           s.alias_count == 1 && s.aliases[0].bytes == 240 && s.poke_count == 2 && s.when_count == 4 &&\n'
                               '           s.delay == 60 && s.has_tint && s.hue_to == 135 && s.tint_value < 0.7f && s.has_leash && s.pass_count == 2 &&\n'
                               '           s.has_side && s.side_settle == 20 && s.has_apart && s.side_gap > s.side_rx &&\n'
-                              '           s.hide_count == 2 && s.hides[0] == 0x19dbf34c92e07fd5ull && s.hides[1] == 0x2af67e6a3c78be49ull); }\n'
+                              '           s.hide_count == 0); }\n'
                               % entryhooks.c_string(lines))
             program = Path(folder) / "program"
             build([source, RUNTIME / "shadow_player_logic.c"], program)
@@ -127,7 +127,7 @@ class ShadowPlayerLogic(unittest.TestCase):
         frame = glue[glue.index("} else if (address == spec.frame) {"):]
         self.assertLess(frame.index("gx_tint_hide_mark_word(0)"), frame.index("sp_frame(&state"))
         draws = (RUNTIME / "gx_draw.c").read_text()
-        self.assertIn("(gx_tint_on() || gx_tint_hiding() || tint_capture_on() == 2) && (gx_tint_hides_any() || tint_capture_on())", draws)
+        self.assertIn("(gx_tint_on() || gx_tint_hiding() || tint_capture_on() >= 2) && (gx_tint_hides_any() || tint_capture_on())", draws)
         # a tinted texture is a texture of its own in both caches
         self.assertIn("gx_palette_identity(image, palette) ^ gx_tint_identity())", (RUNTIME / "gx_draw.c").read_text())
         texture = (RUNTIME / "gx_texture.c").read_text()

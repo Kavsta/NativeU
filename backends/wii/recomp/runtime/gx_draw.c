@@ -502,7 +502,7 @@ void gx_draw(int primitive, int count) {
   }
   // A tint's hidden parts (gx_tint.h): a draw under the tint that samples a hidden texture is left out. The backend
   // was told nothing of it, so the next draw works its state out afresh.
-  if ((gx_tint_on() || gx_tint_hiding() || tint_capture_on() == 2) && (gx_tint_hides_any() || tint_capture_on()) && tint_draw_hidden(last.maps, primitive, count)) {
+  if ((gx_tint_on() || gx_tint_hiding() || tint_capture_on() >= 2) && (gx_tint_hides_any() || tint_capture_on()) && tint_draw_hidden(last.maps, primitive, count)) {
     last.valid = 0;
     gx_zone_leave(zone);
     return;
