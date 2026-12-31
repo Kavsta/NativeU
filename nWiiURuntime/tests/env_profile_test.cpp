@@ -161,6 +161,23 @@ void test_alpha_fold() {
                   "profile value of NWIIU_ALPHA_FOLD turns the latte gate on");
 }
 
+// pmcs-look: the GamePad pop-up on the right stick click, both Color Splash profiles; never for other titles; the
+// user's value (or "0") wins.
+void test_pad_popup_word() {
+    for (const char* name : {"color-splash", "color-splash-fast"}) {
+        test::require(has(profile_vars(name), "NWIIU_PAD_POPUP", "StickR:2000"), "color-splash pop-up on StickR 2 s");
+        Env z;
+        z.set("NWIIU_PAD_POPUP", "0");
+        apply(name, [&](const char* k) { return z.get(k); }, [&](const char* k, const char* v) { z.set(k, v); });
+        test::require(std::string(z.get("NWIIU_PAD_POPUP")) == "0", "user can turn the pop-up off");
+    }
+    for (const char* name : {"wwhd", "wwhd-fast", "nativeu-fast", "bringup-fast"}) {
+        for (const auto& [k, val] : profile_vars(name)) {
+            test::require(k != "NWIIU_PAD_POPUP", "pop-up word is Color Splash's only");
+        }
+    }
+}
+
 // pm-mfx: MetalFX 2x is the color-splash default present; wwhd unchanged.
 void test_metalfx_default() {
     for (const char* name : {"color-splash", "color-splash-fast"}) {
@@ -898,6 +915,9 @@ void test_asa_profile() {
     test::require(has(asa.vars, "NWIIU_TEX_R16", "2"), "asa reads R16 little-endian");
     test::require(has(asa.vars, "NWIIU_COMPANION_NATIVE", "1") && has(asa.vars, "NWIIU_INTERP_CHAIN", "2"),
                   "asa module code: companion blocks + interpreter chain");
+    // asa-popup-1231: the pop-up panel's pointer, gyro on in a window too (USER 12-31: no pointer for the gyro)
+    test::require(has(asa.vars, "NWIIU_PAD_POPUP", "X:2000") && has(asa.vars, "NWIIU_PAD_POINTER", "on"),
+                  "asa pop-up on X 2 s with the pointer (gyro always)");
 }
 
 void test_yoshi_fast_profile() {
@@ -1523,6 +1543,7 @@ int main() {
     test_discard_fragdepth();
     test_alpha_fold();
     test_metalfx_default();
+    test_pad_popup_word();
     test_user_values_win();
     return 0;
 }

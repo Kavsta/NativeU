@@ -1,0 +1,24 @@
+# The same mapping at a docked / TV size (1920x1080; a Mac window on a TV): the panel is 1536 x 863.3 at
+# (192, 108.3). Docked there is no touch screen, so the "finger" here is the Mac's mouse.
+words popup=X:2000 pointer=auto
+window 1920 1080
+screen mouse=1 diag=55 full=1
+at 0 buttons=X
+at 2100 buttons=none
+expect popped=1 pointer=1 cursor=1
+at 2200 screen_touch=960,540
+expect touch=1 u=0.5 v=0.5 gx=2048 gy=2048 from_cursor=0
+at 2300 screen_touch=up
+at 2400 screen_touch=576,755.8
+expect touch=1 u=0.25 v=0.75 gx=1024 gy=1025
+at 2500 screen_touch=up
+at 2600 screen_touch=100,540
+expect touch=0 touches=2
+at 2700 screen_touch=up
+# a mouse drag across the panel: every poll's position reaches the guest
+at 2800 screen_touch=576,540
+at 2900 screen_touch=960,540
+at 3000 screen_touch=1344,540
+expect touch=1 u=0.75 v=0.5 gx=3071 touches=3
+at 3100 screen_touch=up
+expect touch=0
