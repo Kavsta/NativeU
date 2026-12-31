@@ -79,8 +79,8 @@ Two settings that the hardware tests ran with, off unless `env.txt` sets them. B
 
 | Setting | Effect |
 | --- | --- |
-| `NX_WII_SMOOTH=1` | When a step of the game's fixed-step loop runs late, the next draw pass is left out (at most a few in a row), so the game keeps full speed instead of slowing down |
-| `NX_WII_CPU_BOOST=stage` | The CPU runs at 1224 MHz in the stages the title profile lists as `boost_stages` (for Kirby's Epic Yarn the boss stages, `configs/wii-epic-yarn/goto.txt`) and at the stock 1020 MHz elsewhere; the clocks are put back when the program leaves or crashes |
+| `NX_WII_SMOOTH=1` | When a step of the game's fixed-step loop runs late, the next draw pass is left out (at most a few in a row), so the game keeps full speed instead of slowing down; `NX_WII_SMOOTH_MAX_SKIP=1`..`3` sets how many in a row (default 1) |
+| `NX_WII_CPU_BOOST=stage` | The CPU runs at 1224 MHz in the stages the title profile lists as `boost_stages` (for Kirby's Epic Yarn the boss stages, `configs/wii-epic-yarn/goto.txt`) and at the clock it had otherwise (stock 1020 MHz, or `NX_WII_CPU_MHZ`); the clocks are put back when the program leaves or crashes |
 
 The native-function profile (`configs/wii-epic-yarn/native.txt`) also turns on `batch spline1`: the yarn's spline point as native code.
 

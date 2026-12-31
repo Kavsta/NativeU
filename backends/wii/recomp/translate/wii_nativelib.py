@@ -43,7 +43,8 @@ Words:
   WII_RECOMP_NATIVELIB_BATCH=gx1,gx2 (or `all`, `none`): the batches on, in place of the profile's `batch` lines;
 - run time (runtime/wii_nativelib.c): WII_NATIVE=0 all rows off, WII_NATIVE_OFF=row,batch,..., WII_NATIVE_<ROW>=0|1 one row,
   WII_NATIVE_COUNT=1 calls + fallbacks per row at the exit and every 262144 calls of a row ("[native] rows: ...");
-  WII_NATIVE_BSPLINE_CHECK=1 (dev runs) every call of bspline2_eval both ways in the real game, compared and timed.
+  WII_NATIVE_BSPLINE_CHECK=1 (dev runs) calls of bspline2_eval both ways in the real game, compared and timed (calls
+  with an interrupt pending or polled, and unfilled weights words, are not compared).
 - per-title rows: configs/<title>/native.txt lines `ADDR row` (where the title expects a row; a row the scan does not
   place there is reported as MISSING, so a profile notices when its code is not the expected one).
 

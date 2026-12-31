@@ -12,7 +12,8 @@
 //                            the three channels side by side (swhd/wii_nativelib.h nl_reverb_frame_f32: the same bytes)
 //   WII_RECOMP_AX_FX_FAST=2  a check for dev runs: both loops on every frame of the real game, the double loop's
 //                            result kept, the two compared ("[native] ax fx check: ..." every 1000 frames and at exit)
-//   WII_NATIVE_BSPLINE_CHECK=1  (kirbyyarnnative) a check for dev runs: every call of the row bspline2_eval both ways,
+//   WII_NATIVE_BSPLINE_CHECK=1  (kirbyyarnnative) a check for dev runs: calls of the row bspline2_eval both ways (not those
+//                            with an interrupt pending or polled, or an unfilled weights word),
 //                            the game's code and the body, compared and timed ("[native] bspline check: ..." lines)
 // Titles without rows never call in here.
 #include <ctype.h>
