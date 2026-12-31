@@ -49,6 +49,8 @@ class Brand(unittest.TestCase):
         card = (RUNTIME / "gx_metal.m").read_text()
         self.assertIn("wii_title(title, sizeof title);", card)
         self.assertIn("[heading drawAtPoint:", card)
+        self.assertIn("card_title(vk.frame->staging.mapped + at, (int)width, (int)height, title);",
+                      (RUNTIME / "gx_vulkan.c").read_text())
         for source in ("window.c", "controllers.c"):
             self.assertNotRegex((RUNTIME / source).read_text(), r'"[^"\n]*Wii Recomp')
 

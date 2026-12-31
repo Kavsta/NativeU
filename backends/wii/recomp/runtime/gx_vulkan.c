@@ -12,6 +12,7 @@
 
 #include "gx_vulkan.h"
 #include "card.h"
+#include "window_title.h"
 #include "debug.h"
 #include "timeline.h"
 
@@ -1792,6 +1793,9 @@ static void prepare_progress(unsigned done, unsigned total) {
   VkDeviceSize at = vk_ring_take(&vk.frame->staging, (VkDeviceSize)width * height * BYTES_PER_PIXEL, BYTES_PER_PIXEL);
   if (at == (VkDeviceSize)-1) return;  // No room this frame: the next batch shows it.
   card_draw(vk.frame->staging.mapped + at, (int)width, (int)height, done, total);
+  char title[WII_TITLE_BYTES];
+  wii_title(title, sizeof title);
+  card_title(vk.frame->staging.mapped + at, (int)width, (int)height, title);
   record_reads();
   give_up_layer();
   leave_strip();

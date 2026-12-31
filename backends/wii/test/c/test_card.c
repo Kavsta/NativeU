@@ -112,6 +112,27 @@ int main(void) {
   card_draw(untouched, 0, 2, 1, 2);
   card_draw(untouched, 2, -1, 1, 2);
   CHECK(untouched[0] == 1);
+  // The title: white text above the progress line, nothing else changed, every letter of a title drawn.
+  uint8_t *titled = drawn(W, H, 49, 147);
+  card_title(titled + GUARD, W, H, "NativeU - Boom Blox");
+  int scale = H / 28 / 7, line_top = bar.top - bar.height - 9 * scale;
+  CHECK(text_pixels(titled + GUARD, W, H) > text_pixels(third + GUARD, W, H) + 100);
+  CHECK(memcmp(titled + GUARD + (size_t)line_top * W * 4, third + GUARD + (size_t)line_top * W * 4,
+               (size_t)(H - line_top) * W * 4) == 0);
+  for (const char *c = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-':.&!|/"; *c; c++) {
+    char one[2] = {*c, 0};
+    uint8_t *letter = drawn(W, H, 0, 0);
+    int before = text_pixels(letter + GUARD, W, H);
+    card_title(letter + GUARD, W, H, one);
+    CHECK(text_pixels(letter + GUARD, W, H) > before);
+    free(letter);
+  }
+  card_title(titled + GUARD, W, H, 0);
+  card_title(0, W, H, "x");
+  uint8_t tiny[16] = {1};
+  card_title(tiny, 0, 2, "x");
+  CHECK(tiny[0] == 1);
+  free(titled);
   free(none), free(third), free(all), free(past), free(empty);
   return finish();
 }

@@ -9,6 +9,9 @@
 // with the card for `done` of `total`. `done` past `total` counts as all of it.
 void card_draw(uint8_t *rgba, int width, int height, unsigned done, unsigned total);
 
+// Adds the title (window_title.h) on a line of its own above the progress line.
+void card_title(uint8_t *rgba, int width, int height, const char *title);
+
 // Where the bar goes in such a picture, for drawing and for tests.
 typedef struct { int left, top, width, height; } CardBar;
 CardBar card_bar(int width, int height);
