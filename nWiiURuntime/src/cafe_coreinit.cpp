@@ -6475,6 +6475,18 @@ runtime.register_handler(
     if (image_.tls_size != 0) {
         memory_.map(kTlsArea, kTlsAreaSize, {true, true, false});
     }
+    // OSGetSystemMessageQueue (Cemu: a coreinit-owned queue the system posts
+    // to; nothing posts here, so receivers see it empty). Initialised on first use.
+    memory_.map(kSystemQueuePage, 0x1000, {true, true, false});
+    runtime.register_handler(
+        "coreinit", "OSGetSystemMessageQueue",
+        [this](CPUContext& cpu, GuestMemory&) {
+            if (!message_queues_.contains(kSystemQueue)) {
+                init_message_queue(kSystemQueue, kSystemQueueBuffer, kSystemQueueCount, 0, cpu.pc);
+            }
+            cpu.gpr[3] = kSystemQueue;
+            return HleAction::return_to_lr;
+        });
     runtime.register_handler(
         "coreinit", "__tls_get_addr",
         [this](CPUContext& cpu, GuestMemory& memory) {

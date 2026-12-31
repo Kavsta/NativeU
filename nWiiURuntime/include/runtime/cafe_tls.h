@@ -19,6 +19,12 @@ namespace nwii::runtime {
 // stack, below MEM2; mapped by the Machine only when the RPX has TLS).
 inline constexpr uint32_t kTlsArea = 0x01050000;
 inline constexpr uint32_t kTlsAreaSize = 0x00010000;
+// asa: coreinit's system message queue (OSGetSystemMessageQueue), one page after
+// the TLS area: the queue object, then its 16-message buffer. Always mapped.
+inline constexpr uint32_t kSystemQueuePage = 0x01060000;
+inline constexpr uint32_t kSystemQueue = kSystemQueuePage;
+inline constexpr uint32_t kSystemQueueBuffer = kSystemQueuePage + 0x40;
+inline constexpr uint32_t kSystemQueueCount = 16;
 
 class TlsBlocks {
 public:

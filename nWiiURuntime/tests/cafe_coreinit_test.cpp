@@ -2187,6 +2187,32 @@ void test_wait_timeout_and_swap64_use_the_r5_r6_pair() {
     unsetenv("NWIIU_WAIT_TIMEOUT_ABI");
 }
 
+// asa: Unity polls coreinit's system message queue; it is a real, empty queue at a fixed address.
+void test_system_message_queue() {
+    constexpr uint32_t get = kImportBase;
+    constexpr uint32_t receive = kImportBase + 4;
+    auto image = make_image();
+    image.imports.emplace(get, nwii::runtime::ImportTarget{"coreinit", "OSGetSystemMessageQueue"});
+    image.imports.emplace(receive, nwii::runtime::ImportTarget{"coreinit", "OSReceiveMessage"});
+    image.memory.map(kData, 0x100, {true, true, false});
+    Machine machine(image);
+    test::require(invoke(machine, get, {}).category == StopCategory::instruction_budget &&
+                      machine.main_context().gpr[3] == nwii::runtime::kSystemQueue &&
+                      image.memory.read32(nwii::runtime::kSystemQueue, 0) == abi::kOsMessageQueueTag &&
+                      image.memory.read32(nwii::runtime::kSystemQueue + 0x2C, 0) ==
+                          nwii::runtime::kSystemQueueBuffer &&
+                      image.memory.read32(nwii::runtime::kSystemQueue + 0x30, 0) ==
+                          nwii::runtime::kSystemQueueCount,
+                  "OSGetSystemMessageQueue returns an initialised queue");
+    test::require(invoke(machine, get, {}).category == StopCategory::instruction_budget &&
+                      machine.main_context().gpr[3] == nwii::runtime::kSystemQueue,
+                  "the same queue on every call");
+    test::require(invoke(machine, receive, {nwii::runtime::kSystemQueue, kData, 0}).category ==
+                          StopCategory::instruction_budget &&
+                      machine.main_context().gpr[3] == 0,
+                  "a non-blocking receive on the empty system queue returns FALSE");
+}
+
 void test_os_init_message_queue() {
     constexpr uint32_t init = kImportBase;
     constexpr uint32_t queue = kData;
@@ -3295,6 +3321,7 @@ void test_os_test_thread_cancel_honors_pending_request() {
 
 int main() {
     test_os_test_thread_cancel_honors_pending_request();
+    test_system_message_queue();
     // Gate read once per process: on for every memcpy test below (legacy
     // memories keep the bounce path, so the older tests are unaffected).
     setenv("NWIIU_MEMCPY_FAST", "1", 1);
