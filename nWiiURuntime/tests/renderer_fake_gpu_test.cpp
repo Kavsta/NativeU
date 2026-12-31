@@ -867,6 +867,12 @@ int main(int argc, char** argv) {
                               bad.err.find("color target 64x64") == std::string::npos &&
                               bad.err.find("RT-FORMAT unknown") == std::string::npos,
                           t + ": no target is built from a null colour buffer's words");
+            {  // review: both null passes (f62 64x64 words, f63 0x0 words) ran depth only at 48x48
+                size_t n = 0;
+                for (size_t at = 0; (at = bad.err.find("DEPTH-ONLY-PASS swap=6", at)) != std::string::npos; ++at) ++n;
+                test::require(n == 2 && bad.err.find("DEPTH-ONLY-PASS swap=63 ") != std::string::npos,
+                              t + ": both null-buffer frames ran as depth-only passes");
+            }
             test::require((" " + bad.widths + " ").find(" 48 ") != std::string::npos &&
                               (" " + ref.widths + " ").find(" 48 ") == std::string::npos,
                           t + ": the null buffer's draws run at the depth buffer's size (48)");

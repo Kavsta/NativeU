@@ -1157,7 +1157,12 @@ private:
         rd32census::Scope rd32_scope(rd32census::kTarget);  // nxsnapspan census tag
         if (!descriptor) return {};
         const auto dw = desc_words(descriptor, 0x80);  // nxsnapspan: view words in one lookup
-        auto value = surface_level(descriptor, rt_mip_on_ ? dw(0x74) : 0);
+        const uint32_t level = rt_mip_on_ ? dw(0x74) : 0;
+        auto value = surface(descriptor);
+        // asa-mac-popup2 (gx2_null_color.h): judged on the base surface, so a garbage viewMip cannot make one up
+        if (nullcb::is_null(value.image, value.width, value.height, value.format)) [[unlikely]]
+            return null_color_surface(descriptor, value);
+        if (level != 0) value = surface_level(descriptor, level);
         const auto dim = dw(0);
         if (color_array_on_ && dim == kGx2SurfaceDim2DArray) {
             const auto slice = dw(0x78);
@@ -8895,12 +8900,27 @@ private:
         std::vector<WiiUGpu::Texture>& mrt_targets =
             draw_scratch_on_ ? draw_scratch_.mrt_targets : mrt_targets_local;
         mrt_targets.clear();
+        // asa-mac-popup2 (review): a null colour buffer 0 beside a real slot 1..7: slot 0 gets a never-read stand-in
+        // of that slot's size (the 1x1 null target would clip the pass), and the holes take that size too
+        uint32_t hole_w = output.width, hole_h = output.height;
+        std::optional<WiiUGpu::Texture> null0_stand_in;
+        if (cb0_null && rt_formats_on_ && (mrt_active_on_ || color_writes)) {
+            for (size_t i = 1; i < state.color_buffers.size() && !null0_stand_in; ++i) {
+                const auto& buffer = state.color_buffers[i];
+                if (!buffer.valid || buffer.args[0] == 0) continue;
+                if (mrt_active_on_ && ((mrt_plan.active >> i) & 1u) == 0) continue;
+                const auto real = color_surface(buffer.args[0]);
+                if (is_null_surface(real)) continue;
+                hole_w = real.width, hole_h = real.height;
+                null0_stand_in = mrt_placeholder(hole_w, hole_h, 0);
+            }
+        }
         if (rt_formats_on_ && mrt_active_on_) {
             // SDL limits the pass to its smallest attachment. Preserve slot
             // indices with distinct, output-sized targets for masked holes.
             for (unsigned i = 1; i < mrt_plan.count; ++i) {
                 if (((mrt_plan.active >> i) & 1u) == 0) {
-                    mrt_targets.push_back(mrt_placeholder(output.width, output.height, i));
+                    mrt_targets.push_back(mrt_placeholder(hole_w, hole_h, i));
                     continue;
                 }
                 const auto descriptor = state.color_buffers[i].args[0];
@@ -8923,10 +8943,11 @@ private:
         // wwhd4 NWIIU_DEPTH_ONLY_PASS: a draw that writes no colour renders at
         // the depth buffer's size (colour placeholder, MRT slots dropped);
         // `pass_output` replaces `output` as the pass target from here on.
-        WiiUGpu::Texture pass_output = output;
-        // asa-mac-popup2: a null colour buffer 0 (gx2_null_color.h) takes this path with or without the word
+        WiiUGpu::Texture pass_output = null0_stand_in ? *null0_stand_in : output;
+        // asa-mac-popup2: a null colour buffer 0 (gx2_null_color.h) with no real slot beside it takes this path with
+        // or without the word
         if (raster_on_ && gpu_->depth_supported() && state.depth_buffer_address != 0 &&
-            (cb0_null || (mrt_active_on_ && depth_only_pass_enabled()))) {
+            ((cb0_null && !null0_stand_in) || (mrt_active_on_ && depth_only_pass_enabled()))) {
             const auto ds = depth_view_surface(state.depth_buffer_address);
             if (depth_only_pass_resize(true, mrt_active_on_ ? mrt_plan.active : uint8_t{0}, ds.image != 0, output.width,
                                        output.height, ds.width, ds.height)) {
