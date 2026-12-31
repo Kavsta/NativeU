@@ -1562,6 +1562,13 @@ add_test(NAME mem_budget_test COMMAND mem_budget_test)
 add_executable(pad_popup_test tests/pad_popup_test.cpp)
 target_include_directories(pad_popup_test PRIVATE include)
 add_test(NAME pad_popup_test COMMAND pad_popup_test)
+# input-lib: padkit, the shared input library (include/runtime/padkit; the same files as the SWHD fork's
+# runtime/src/platform/padkit): unit + property / fuzz tests and the golden input replays both platforms share.
+# include/runtime/padkit/tests/run.sh --mutate is the mutation check (not a ctest: minutes).
+add_executable(padkit_test include/runtime/padkit/tests/padkit_test.cpp)
+add_test(NAME padkit_test COMMAND padkit_test)
+add_executable(padkit_replay_test include/runtime/padkit/tests/padkit_replay_test.cpp)
+add_test(NAME padkit_replay_test COMMAND padkit_replay_test ${CMAKE_CURRENT_SOURCE_DIR}/include/runtime/padkit/tests/replays)
 add_executable(stick_dpad_test tests/stick_dpad_test.cpp)
 target_include_directories(stick_dpad_test PRIVATE include ../nWiiUAnalyzer/tests)
 target_link_libraries(stick_dpad_test PRIVATE ZLIB::ZLIB)

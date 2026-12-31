@@ -1,0 +1,30 @@
+# The builds before the pointer: only the pop-up word. Nothing else may change: A, B, the D-pad and the sticks are
+# the game's whether the panel is up or not; a short X press reaches the game late as a 100 ms pulse.
+words popup=X:2000
+screen touch=1 diag=6.2 full=1
+at 0 buttons=A+B+Up stick=1,0
+expect buttons=A+B+Up cursor=0 touch=0 popped=0 stick_taken=0
+# a short X press: withheld while down, a pulse after the release
+at 100 buttons=A+X
+at 200 buttons=A
+run 250
+expect buttons=A+X toggles=0
+run 320
+expect buttons=A toggles=0
+# the hold: toggles once at 2 s, sends nothing
+at 1000 buttons=X+B
+run 2900
+expect buttons=B toggles=0 popped=0
+run 3020
+expect buttons=B toggles=1 popped=1
+at 3500 buttons=A+B+Right stick=0,1
+expect buttons=A+B+Right cursor=0 touch=0 popped=1 stick_taken=0
+# the finger on the popped panel: the centre of a 1280x720 handheld screen is the centre of the GamePad
+at 3600 screen_touch=640,360
+expect touch=1 u=0.5 v=0.5 gx=2048 gy=2048 from_cursor=0 mark=1
+at 3700 screen_touch=up
+expect touch=0 touches=1
+# the same hold puts it back
+at 4000 buttons=X
+run 6100
+expect toggles=2 popped=0 buttons=none

@@ -1,0 +1,70 @@
+# Odd orders. Every touch must end; nothing of the pointer's may reach the game half pressed.
+words popup=X:300 pointer=auto,smooth=0,dead=0
+screen touch=1 docked=1
+at 0 buttons=X hasgyro=1
+at 400 buttons=none
+expect popped=1 toggles=1
+# 1. close (B) in the middle of a drag: the touch ends, A and B stay withheld until let go
+at 500 buttons=A
+at 600 gyro=0.02,0
+at 700 buttons=A+B
+run 750
+expect popped=0 toggles=2 touch=0 buttons=none touches=1
+at 800 buttons=A
+expect buttons=none
+at 900 buttons=none
+at 1000 buttons=A gyro=0,0
+expect buttons=A touch=0
+at 1100 buttons=none
+# 2. the pop-up button's own hold in the middle of a drag
+at 1200 buttons=X
+at 1600 buttons=none
+expect popped=1 toggles=3
+at 1700 buttons=A
+expect touch=1
+at 1800 buttons=A+X
+run 2200
+expect popped=0 toggles=4 touch=0 buttons=none
+at 2300 buttons=none
+# 3. the owner's controller unplugged in the middle of a drag, then back with A still held
+at 2400 buttons=X
+at 2800 buttons=none
+at 2900 buttons=A
+expect touch=1 touches=3
+at 3000 owner=0
+expect touch=0 cursor=0
+at 3100 owner=1
+expect touch=0 cursor=1 buttons=none
+at 3200 buttons=none
+at 3300 buttons=A
+expect touch=1 touches=4
+at 3400 buttons=none
+# 4. undocked in the middle of a drag: after the 500 ms settle the touch is dropped until A is let go
+at 3500 buttons=A
+expect touch=1 gyro_used=1
+run 3600
+screen docked=0
+run 4000
+expect touch=1 pointer=1
+run 4200
+expect touch=0 pointer=0 gyro_used=0 cursor=1 buttons=none
+at 4300 buttons=none
+at 4400 buttons=A
+expect touch=1 from_cursor=1 touches=6
+at 4500 buttons=none
+# 5. a finger and the click at once: the finger (first) keeps the panel; the click's press is dropped
+at 4600 screen_touch=640,360
+at 4700 buttons=A
+expect touch=1 from_cursor=0 u=0.5 touches=7
+at 4800 screen_touch=up
+expect touch=0
+at 4900 buttons=none
+# 6. a menu opens in the middle of a drag
+at 5000 buttons=A
+expect touch=1 touches=8
+at 5100 blocked=1
+expect touch=0 cursor=0 buttons=none
+at 5200 blocked=0
+expect touch=0 cursor=1
+at 5300 buttons=none
+expect touch=0 touches=8
