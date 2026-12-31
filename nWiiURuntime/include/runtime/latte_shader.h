@@ -151,6 +151,9 @@ struct LatteGsShape {
     uint32_t vert_dwords{};   // SQ_GS_VERT_ITEMSIZE
     uint32_t max_verts{};     // GSVS ring item size / vert_dwords
     uint32_t pos_dword{};     // the position's dword in a record (copy shader)
+    // Reference form only (tests, the offline compare): indexed MEM_RING writes are read as plain ones, the way
+    // Cemu's decompiler does (it drops the index and trusts the write order). Never set by the runtime.
+    bool ring_index_ignored{};
 };
 struct LatteGsKernel {
     std::vector<uint32_t> spirv;
@@ -160,6 +163,9 @@ struct LatteGsKernel {
     uint32_t es_vec4{}, prim_verts{}, vert_dwords{}, max_verts{}, index_slots{}, pos_dword{};
     // vec4 per fetch block (fbN / gfbN) in the one 32 KiB image both stages share
     uint32_t fetch_vectors{};
+    // gsfur: the GS has an indexed MEM_RING write (a loop that emits): its writes go to the invocation's GSVS
+    // ring by address (element = array base / 4 + index register), EMIT_VERTEX only counts.
+    bool ring_addressed{};
 };
 LatteGsKernel translate_gs_expand(std::span<const uint8_t> es_program, std::span<const uint32_t> es_regs,
                                   std::span<const LatteVertexInput> es_inputs,
