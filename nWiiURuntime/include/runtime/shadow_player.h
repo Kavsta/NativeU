@@ -71,7 +71,8 @@
 //     leash=24         optional (decimal, world units, 0 = off): a shadow
 //                      further than this from player 1 on x or y (off screen,
 //                      fallen) is put back at player 1, at most every 60
-//                      frames (the camera follows player 1 only)
+//                      frames (the camera follows player 1 only); held while
+//                      set_hold_leash(true) (runtime/shadow_bubble.h)
 //     slot=10C         with join: stage + slot = the source's join slot
 //     slot_bytes=14    with join: its size (at most 64)
 //     colour_fn=028F2DDC  optional: guest setColour(body, colour id); the
@@ -291,6 +292,11 @@ public:
     }
     // Controller id 1..4 the third player asked for; 0 = none. Kept across reset().
     void set_preferred(uint32_t device) { preferred_ = device; }
+    // true = the leash does not act (the body is in the game's own bubble /
+    // death / revive acts, or waiting to be bubbled: runtime/shadow_bubble.h).
+    // Set before each on_frame; kept across reset().
+    void set_hold_leash(bool hold) { hold_leash_ = hold; }
+    bool hold_leash() const { return hold_leash_; }
     uint32_t preferred() const { return preferred_; }
 
     struct Frame {
@@ -366,7 +372,8 @@ public:
                     ++activations_;
                     return f;
                 }
-                if (spec_.leash != 0 && cooldown_ == 0 && f.bodies.first != 0 && off_leash(memory, f.bodies)) {
+                if (spec_.leash != 0 && cooldown_ == 0 && !hold_leash_ && f.bodies.first != 0 &&
+                    off_leash(memory, f.bodies)) {
                     if (place_call(memory, f)) {
                         ++teleports_;
                         cooldown_ = 60;
@@ -518,8 +525,10 @@ public:
         const Spec spec = spec_;
         const uint64_t spawns = spawns_, fixes = device_fixes_, partners = partner_sets_, colours = colour_sets_;
         const uint32_t preferred = preferred_;
+        const bool hold = hold_leash_;
         *this = Shadow(spec);
         preferred_ = preferred;
+        hold_leash_ = hold;
         colour_sets_ = colours;
         spawns_ = spawns;
         device_fixes_ = fixes;
@@ -642,6 +651,7 @@ private:
     uint32_t last_source_device_ = 0;
     uint32_t last_shadow_device_ = 0;
     uint32_t preferred_ = 0;
+    bool hold_leash_ = false;
     uint32_t cooldown_ = 0;
     uint64_t teleports_ = 0;
     uint32_t source_seen_ = 0;

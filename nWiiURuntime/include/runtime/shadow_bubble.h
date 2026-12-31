@@ -1,0 +1,268 @@
+#pragma once
+
+// Shadow bubble (yoshi3p lane B, 2026-12-31): the extra player body of
+// runtime/shadow_player.h goes into the game's own "bubble" (the revive
+// float a co-op player gets when it leaves the screen) like the game's
+// second player does. Title-neutral: every address and offset comes from the
+// spec.
+//
+// Why it is needed: the game's off-screen check walks its two player numbers
+// only (the camera loop asks the stage list for positions 0 and 1), so a third
+// body that leaves the screen or falls into a pit is never bubbled. Death is
+// handled by the game itself (its "dead" act looks up a living player by
+// number and starts the bubble next to it), and the bubble's float, steering
+// and pop-out run in the body's own act code. So this module only (1) starts
+// the bubble when the shadow has been off screen for `out` frames, through the
+// same virtual the game's camera calls for its own players, and (2) tells the
+// shadow's leash to hold off while the body is in the bubble / death / revive
+// acts or waiting to be bubbled (the leash teleported the floating bubble back
+// to player 1 every second: USER playtest 12-31 "the egg does not float").
+// The leash stays as the fallback: a body that is off screen for `out + grace`
+// frames without reaching a bubble act (transformations, a refused call) is
+// still put back next to player 1.
+//
+//   NWIIU_SHADOW_BUBBLE=0          off (default on when the spec is given)
+//   NWIIU_SHADOW_BUBBLE_SPEC=...   the title's layout ("k=v,k=v", hex unless noted):
+//
+//     actobj=4FC     body + actobj = pointer to the body's action owner;
+//     actctrl=28     owner + actctrl = the action controller ("act ctrl")
+//     act=1D4        act ctrl + act = the current act id (word)
+//     vt=20          act ctrl + vt = its vtable; vtable + bubble = the
+//     bubble=4B4     game's "start the bubble" virtual(act ctrl, bubble_arg)
+//     bubble_arg=1   (the camera's own call passes 1)
+//     calm=26+27+6B  acts ('+'-separated) in which the body is the game's own:
+//                    bubble float, revive flight, death, ... (no count, the
+//                    leash holds)
+//     skip=1F+20     acts in which off screen does not count (pipes, section
+//                    changes, being carried) and the leash holds
+//     ride=564       optional: body + ride = a word that is non-zero while the
+//                    body is transformed / riding; then no bubble (the leash
+//                    is the fallback)
+//     cam=3C         body + cam = pointer to the view; view + cam2 = the
+//     cam2=24        camera object
+//     cam_pos=14     camera + cam_pos = eye x, y, z (floats)
+//     cam_at=20      camera + cam_at = look-at x, y, z (the screen centre)
+//     half_x=..      decimal, per mille of the eye-to-target distance: the
+//     half_y=..      half width / half height of the visible plane
+//     pos=A0         body + pos = the body's x, y, z (floats)
+//     out=..         decimal frames off screen before the bubble starts
+//     grace=120      decimal frames after `out` before the leash may act
+//     retry=60       decimal frames between two bubble calls that did not take
+//
+// Each frame the runtime calls Bubble::step with the shadow body (0 = none).
+
+#include "runtime/memory.h"
+
+#include <bitset>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+
+namespace nwii::runtime::sbubble {
+
+struct Spec {
+    uint32_t actobj = 0, actctrl = 0, act = 0, vt = 0x20, bubble = 0, bubble_arg = 1;
+    uint32_t ride = 0, cam = 0, cam2 = 0, cam_pos = 0x14, cam_at = 0x20;
+    uint32_t half_x = 0, half_y = 0, pos = 0xA0;
+    uint32_t out = 0, grace = 120, retry = 60;
+    std::bitset<256> calm, skip;
+};
+
+// Throws std::runtime_error naming the problem.
+inline Spec parse_spec(std::string_view text) {
+    Spec s;
+    unsigned seen = 0;
+    auto num = [](std::string_view key, std::string_view v, int base) -> uint32_t {
+        if (v.empty()) throw std::runtime_error("bubble spec: empty value for " + std::string(key));
+        std::string tmp(v);
+        char* end = nullptr;
+        const unsigned long n = std::strtoul(tmp.c_str(), &end, base);
+        if (end == nullptr || *end != '\0' || n > 0xFFFFFFFFul || tmp[0] == '-')
+            throw std::runtime_error("bubble spec: bad value for " + std::string(key) + ": " + tmp);
+        return static_cast<uint32_t>(n);
+    };
+    auto acts = [&](std::string_view key, std::string_view v, std::bitset<256>& set) {
+        while (!v.empty()) {
+            const size_t plus = v.find('+');
+            const uint32_t a = num(key, v.substr(0, plus), 16);
+            if (a > 255) throw std::runtime_error("bubble spec: act id above FF in " + std::string(key));
+            set.set(a);
+            v = plus == std::string_view::npos ? std::string_view{} : v.substr(plus + 1);
+        }
+    };
+    while (!text.empty()) {
+        const size_t comma = text.find(',');
+        std::string_view item = text.substr(0, comma);
+        text = comma == std::string_view::npos ? std::string_view{} : text.substr(comma + 1);
+        while (!item.empty() && item.front() == ' ') item.remove_prefix(1);
+        while (!item.empty() && item.back() == ' ') item.remove_suffix(1);
+        if (item.empty()) continue;
+        const size_t eq = item.find('=');
+        if (eq == std::string_view::npos) throw std::runtime_error("bubble spec: no '=' in " + std::string(item));
+        const std::string_view k = item.substr(0, eq), v = item.substr(eq + 1);
+        if (k == "calm") { acts(k, v, s.calm); continue; }
+        if (k == "skip") { acts(k, v, s.skip); continue; }
+        struct Key { std::string_view name; uint32_t Spec::*field; unsigned bit; int base; };
+        static constexpr Key keys[] = {
+            {"actobj", &Spec::actobj, 1, 16}, {"actctrl", &Spec::actctrl, 2, 16}, {"act", &Spec::act, 4, 16},
+            {"bubble", &Spec::bubble, 8, 16}, {"cam", &Spec::cam, 16, 16},     {"cam2", &Spec::cam2, 32, 16},
+            {"half_x", &Spec::half_x, 64, 10}, {"half_y", &Spec::half_y, 128, 10}, {"out", &Spec::out, 256, 10},
+            {"vt", &Spec::vt, 0, 16},         {"bubble_arg", &Spec::bubble_arg, 0, 16},
+            {"ride", &Spec::ride, 0, 16},     {"cam_pos", &Spec::cam_pos, 0, 16}, {"cam_at", &Spec::cam_at, 0, 16},
+            {"pos", &Spec::pos, 0, 16},       {"grace", &Spec::grace, 0, 10},     {"retry", &Spec::retry, 0, 10},
+        };
+        bool known = false;
+        for (const Key& key : keys) {
+            if (key.name != k) continue;
+            s.*key.field = num(k, v, key.base);
+            seen |= key.bit;
+            known = true;
+        }
+        if (!known) throw std::runtime_error("bubble spec: unknown key " + std::string(k));
+    }
+    if (seen != 511)
+        throw std::runtime_error("bubble spec: needs actobj, actctrl, act, bubble, cam, cam2, half_x, half_y and out");
+    if (s.bubble == 0 || s.act == 0) throw std::runtime_error("bubble spec: act and bubble must be offsets");
+    if (s.half_x == 0 || s.half_y == 0) throw std::runtime_error("bubble spec: half_x and half_y must be > 0");
+    if (s.retry == 0) throw std::runtime_error("bubble spec: retry must be > 0");
+    return s;
+}
+
+// NWIIU_SHADOW_BUBBLE: unset = on (the spec decides), "0" = off.
+inline bool enabled_in(const char* env) {
+    return env == nullptr || std::strtol(env, nullptr, 10) != 0;
+}
+
+enum class Screen { unknown, on, off };
+
+class Bubble {
+public:
+    explicit Bubble(Spec spec) : spec_(spec) {}
+    const Spec& spec() const { return spec_; }
+
+    struct Frame {
+        uint32_t call_fn = 0, call_a0 = 0, call_a1 = 0;  // one guest call now (fn 0 = none)
+        bool hold_leash = false;  // the shadow's leash must not act this frame
+        uint32_t act = 0xFFFFFFFFu;  // the body's act (all ones = unreadable)
+        Screen screen = Screen::unknown;
+        uint32_t count = 0;  // consecutive frames off screen
+    };
+
+    // The body's act ctrl (0 = none / unreadable). Throws nothing.
+    uint32_t act_ctrl(const GuestMemory& memory, uint32_t body) const {
+        try {
+            const uint32_t owner = memory.read32(body + spec_.actobj, 0);
+            return owner != 0 ? memory.read32(owner + spec_.actctrl, 0) : 0;
+        } catch (const GuestFault&) {
+            return 0;
+        }
+    }
+
+    // On / off screen for a body (unknown: no camera, a degenerate view).
+    Screen screen(const GuestMemory& memory, uint32_t body) const {
+        try {
+            const uint32_t view = memory.read32(body + spec_.cam, 0);
+            if (view == 0) return Screen::unknown;
+            const uint32_t camera = memory.read32(view + spec_.cam2, 0);
+            if (camera == 0) return Screen::unknown;
+            float eye[3], at[3], p[3];
+            for (uint32_t i = 0; i < 3; ++i) {
+                eye[i] = f32(memory.read32(camera + spec_.cam_pos + 4 * i, 0));
+                at[i] = f32(memory.read32(camera + spec_.cam_at + 4 * i, 0));
+                p[i] = f32(memory.read32(body + spec_.pos + 4 * i, 0));
+            }
+            const float dx = eye[0] - at[0], dy = eye[1] - at[1], dz = eye[2] - at[2];
+            const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+            if (!(dist > 1e-3f) || !std::isfinite(dist)) return Screen::unknown;
+            if (!std::isfinite(p[0]) || !std::isfinite(p[1])) return Screen::off;
+            const float hx = dist * static_cast<float>(spec_.half_x) / 1000.0f;
+            const float hy = dist * static_cast<float>(spec_.half_y) / 1000.0f;
+            return (std::fabs(p[0] - at[0]) > hx || std::fabs(p[1] - at[1]) > hy) ? Screen::off : Screen::on;
+        } catch (const GuestFault&) {
+            return Screen::unknown;
+        }
+    }
+
+    // Once per game frame with the shadow body (0 = none).
+    Frame step(const GuestMemory& memory, uint32_t body) {
+        Frame f;
+        if (body != body_) {  // another body (respawn, state load): nothing carries over
+            body_ = body;
+            count_ = wait_ = 0;
+        }
+        if (body == 0) return f;
+        if (wait_ > 0) --wait_;
+        const uint32_t ctrl = act_ctrl(memory, body);
+        uint32_t act = 0xFFFFFFFFu;
+        if (ctrl != 0) {
+            try {
+                act = memory.read32(ctrl + spec_.act, 0);
+            } catch (const GuestFault&) {
+                act = 0xFFFFFFFFu;
+            }
+        }
+        f.act = act;
+        if (act < 256 && (spec_.calm.test(act) || spec_.skip.test(act))) {
+            count_ = 0;
+            f.hold_leash = true;  // the game moves the body (bubble, death, pipe ...)
+            return f;
+        }
+        f.screen = screen(memory, body);
+        if (f.screen == Screen::off) {
+            if (count_ < 0xFFFFFFFFu) ++count_;
+        } else if (f.screen == Screen::on) {
+            count_ = 0;
+        }  // unknown: keep counting where it was
+        f.count = count_;
+        if (count_ == 0) return f;
+        // waiting to be bubbled: the leash waits too, until the fallback time
+        f.hold_leash = count_ < static_cast<uint64_t>(spec_.out) + spec_.grace;
+        if (count_ < spec_.out || wait_ > 0 || ctrl == 0 || act >= 256) return f;
+        if (spec_.ride != 0) {
+            try {
+                if (memory.read32(body + spec_.ride, 0) != 0) return f;  // transformed: leash fallback
+            } catch (const GuestFault&) {
+                return f;
+            }
+        }
+        uint32_t fn = 0;
+        try {
+            const uint32_t vtable = memory.read32(ctrl + spec_.vt, 0);
+            if (vtable != 0) fn = memory.read32(vtable + spec_.bubble, 0);
+        } catch (const GuestFault&) {
+            fn = 0;
+        }
+        if (fn == 0) return f;
+        f.call_fn = fn;
+        f.call_a0 = ctrl;
+        f.call_a1 = spec_.bubble_arg;
+        wait_ = spec_.retry;
+        ++bubbles_;
+        return f;
+    }
+
+    void reset() {
+        const uint64_t b = bubbles_;
+        *this = Bubble(spec_);
+        bubbles_ = b;
+    }
+    uint64_t bubbles() const { return bubbles_; }
+
+private:
+    static float f32(uint32_t w) {
+        float v;
+        std::memcpy(&v, &w, sizeof v);
+        return v;
+    }
+    Spec spec_;
+    uint32_t body_ = 0;
+    uint32_t count_ = 0;
+    uint32_t wait_ = 0;
+    uint64_t bubbles_ = 0;
+};
+
+} // namespace nwii::runtime::sbubble
