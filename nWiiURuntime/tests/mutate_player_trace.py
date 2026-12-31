@@ -34,7 +34,7 @@ MUTANTS = [
     ("last offset", "const uint32_t at = base + p.offsets.back();", "const uint32_t at = base + p.offsets.front();"),
     ("byte as word", "if (p.kind == 'b') {", "if (false) {"),
     ("float as hex", "if (p.kind == 'f') {", "if (false) {"),
-    ("fault not caught", '    } catch (const GuestFault&) {\n        return "?";\n    }\n    return buf;', '    } catch (const GuestFault&) {\n        throw;\n    }\n    return buf;'),
+    ("fault not caught", '    } catch (const GuestFault&) {\n        return "?";\n    } catch (...) {', '    } catch (const GuestFault&) {\n        throw;\n    } catch (...) {'),
     ("missing body", "out += '-';", "out += '?';"),
     ("field separator", "if (k) out += ',';", "if (k) out += ';';"),
     ("player number", "out += static_cast<char>('1' + i);", "out += static_cast<char>('0' + i);"),
