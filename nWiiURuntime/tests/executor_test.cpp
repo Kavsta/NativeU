@@ -2308,6 +2308,47 @@ void test_startup_control_and_faults() {
         test::require(cpu.pc == kCode + 4 && cpu.gpr[3] == 123,
                       "sync, lwsync and eieio advance without modifying registers");
     }
+    // asa: XO-form OE variants (Mono checked arithmetic) set XER[OV] and sticky SO; Rc copies SO.
+    {
+        constexpr uint32_t kOv = 1u << 30, kSo = 1u << 31, kCa = 1u << 29;
+        const auto run = [&](uint32_t word, uint32_t a, uint32_t b, uint32_t xer) {
+            auto image = make_image({word});
+            CPUContext cpu{};
+            cpu.pc = kCode;
+            cpu.gpr[4] = a;
+            cpu.gpr[5] = b;
+            cpu.xer = xer;
+            Executor(image).step(cpu);
+            test::require(cpu.pc == kCode + 4, "OE form advances");
+            return cpu;
+        };
+        auto c = run(x_form(31, 3, 4, 5, 512 + 266), 0x7FFFFFFF, 1, 0);
+        test::require(c.gpr[3] == 0x80000000u && (c.xer & (kOv | kSo)) == (kOv | kSo), "addo overflows");
+        c = run(x_form(31, 3, 4, 5, 512 + 266), 5, 6, kSo);
+        test::require(c.gpr[3] == 11 && (c.xer & kOv) == 0 && (c.xer & kSo) != 0, "addo clears OV, SO sticks");
+        c = run(x_form(31, 3, 4, 5, 512 + 10), 0x80000000u, 0x80000000u, 0);
+        test::require(c.gpr[3] == 0 && (c.xer & kOv) && (c.xer & kCa), "addco: OV and CA");
+        c = run(x_form(31, 3, 4, 5, 512 + 138), 0x7FFFFFFE, 1, kCa);
+        test::require(c.gpr[3] == 0x80000000u && (c.xer & kOv), "addeo counts the carry in");
+        c = run(x_form(31, 3, 4, 5, 512 + 40), 1, 0x80000000u, 0);
+        test::require(c.gpr[3] == 0x7FFFFFFF && (c.xer & kOv), "subfo: INT_MIN - 1 overflows");
+        c = run(x_form(31, 3, 4, 5, 512 + 40), 1, 5, 0);
+        test::require(c.gpr[3] == 4 && !(c.xer & kOv), "subfo in range");
+        c = run(x_form(31, 3, 4, 5, 512 + 8), 1, 0x80000000u, 0);
+        test::require(c.gpr[3] == 0x7FFFFFFF && (c.xer & kOv) && (c.xer & kCa), "subfco: OV and CA");
+        c = run(x_form(31, 3, 4, 5, 512 + 136), 0, 0x80000000u, 0);
+        test::require(c.gpr[3] == 0x7FFFFFFF && (c.xer & kOv), "subfeo without carry in subtracts one more");
+        c = run(x_form(31, 3, 4, 0, 512 + 104), 0x80000000u, 0, 0);
+        test::require(c.gpr[3] == 0x80000000u && (c.xer & kOv), "nego of INT_MIN overflows");
+        c = run(x_form(31, 3, 4, 5, 512 + 235), 0x10000, 0x10000, 0);
+        test::require(c.gpr[3] == 0 && (c.xer & kOv), "mullwo overflows");
+        c = run(x_form(31, 3, 4, 5, 512 + 235), 0xFFFFFFFFu, 7, 0);
+        test::require(c.gpr[3] == 0xFFFFFFF9u && !(c.xer & kOv), "mullwo signed in range");
+        c = run(x_form(31, 3, 4, 5, 512 + 459, true), 7, 0, 0);
+        test::require(c.gpr[3] == 0 && (c.xer & kOv) && (c.cr[0] & 1) != 0, "divwuo. by zero: OV, CR0.SO");
+        c = run(x_form(31, 3, 4, 5, 512 + 459, true), 7, 2, 0);
+        test::require(c.gpr[3] == 3 && !(c.xer & kOv) && c.cr[0] == 0x4, "divwuo. in range: CR0 GT");
+    }
     // asa: icbi (Unity Mono's icache flush) is a pc-advancing no-op; the Rc form is reserved.
     {
         auto image = make_image({0x7C001FACu});

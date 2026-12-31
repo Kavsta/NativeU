@@ -61,6 +61,39 @@ void so_static_violation(uint32_t pc) {
 }
 
 namespace {
+// asa (Mono checked arithmetic): XO-form OE variants run as their base form after XER[OV]
+// (and sticky SO) is set from the operands, so a record form copies the new SO into CR0.
+// Returns the base extended opcode, or `xo` unchanged for forms handled elsewhere
+// (addze/addme/subfze/subfme/divw carry their own OE argument).
+uint32_t apply_overflow_enable(CPUContext& cpu, const PpcInstruction& instruction, uint32_t xo) {
+    if ((xo & 0x200) == 0) return xo;
+    const uint32_t base = xo & 0x1FF;
+    const uint32_t a = cpu.gpr[instruction.ra()];
+    const uint32_t b = cpu.gpr[instruction.rb()];
+    const uint32_t ca = (cpu.xer & ppc::kXerCa) != 0 ? 1u : 0u;
+    const auto sum_ov = [](uint32_t x, uint32_t y, uint32_t carry) {
+        const int64_t r = int64_t{static_cast<int32_t>(x)} + static_cast<int32_t>(y) + carry;
+        return r < INT32_MIN || r > INT32_MAX;
+    };
+    bool ov = false;
+    switch (base) {
+    case 266: case 10: ov = sum_ov(a, b, 0); break;             // addo, addco
+    case 138: ov = sum_ov(a, b, ca); break;                     // addeo
+    case 40: case 8: ov = sum_ov(~a, b, 1); break;              // subfo, subfco: b + ~a + 1
+    case 136: ov = sum_ov(~a, b, ca); break;                    // subfeo
+    case 104: ov = a == 0x80000000u; break;                     // nego
+    case 235: {                                                 // mullwo
+        const int64_t p = int64_t{static_cast<int32_t>(a)} * static_cast<int32_t>(b);
+        ov = p < INT32_MIN || p > INT32_MAX;
+        break;
+    }
+    case 459: ov = b == 0; break;                               // divwuo
+    default: return xo;
+    }
+    ppc::set_ov(cpu, ov);
+    return base;
+}
+
 inline bool native_patch_overlap(uint32_t pc, uint32_t count) {
     return g_patch_any && range_has_patch(pc, count);
 }
@@ -687,7 +720,7 @@ void Executor::step(CPUContext& cpu) {
         }
         break;
     case 31:
-        switch (xo) {
+        switch (apply_overflow_enable(cpu, instruction, xo)) {
         case 0:
         case 4:
         case 23:
@@ -769,6 +802,17 @@ void Executor::step(CPUContext& cpu) {
         case 1003:
         case 922:
         case 954:
+        // asa: OE forms (apply_overflow_enable): addo, addco, addeo, subfo, subfco, subfeo,
+        // nego, mullwo, divwuo.
+        case 778:
+        case 522:
+        case 650:
+        case 552:
+        case 520:
+        case 648:
+        case 616:
+        case 747:
+        case 971:
             break;
         case 598:  // sync, lwsync
         case 854:  // eieio
