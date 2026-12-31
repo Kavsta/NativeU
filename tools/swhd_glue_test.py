@@ -77,6 +77,12 @@ def main():
     src = "r9 = 0u + 0xC1000000u; r7 = 0u + 0xC1000000u; st32(r9 + 0x00001000u, r0); st32(r7 + 0x00001000u, r6);"
     out, n = swhd_glue.rewrite_data_addresses(src, rows)
     check(n == 2 and out.count("+ 0x%08Xu" % want) == 2, "overlapping sites: %r" % out)
+    # negative displacement: high half rounded up (0xC1010000 - 0x8000 = page 8)
+    rows8 = rows + [(0xC0000040, 0xC1008000, "coreinit", "_iob", 0, None)]
+    out, n = swhd_glue.rewrite_data_addresses("r3 = 0u + 0xC1010000u; r3 = r3 + 0xFFFF8000u;", rows8)
+    check(n == 1 and out.endswith("r3 = r3 + 0x%08Xu;" % ((0xC0000040 - 0xC1010000) & 0xFFFFFFFF)), "negative displacement: %r" % out)
+    out, n = swhd_glue.rewrite_data_addresses("r3 = r11 + 0xC1010000u; r3 = r3 + 0xFFFF8000u;", rows8)
+    check(n == 1 and out.startswith("r3 = r11 + 0xC1010000u;"), "addis form: %r" % out)
     # the CLI writes the file and leaves an identical one untouched
     with tempfile.TemporaryDirectory() as d:
         with open(os.path.join(d, "table.c"), "w") as f:
