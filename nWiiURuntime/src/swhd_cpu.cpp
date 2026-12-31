@@ -713,6 +713,10 @@ void nwii_swhd_rt_dynamic(Cpu* c) {
     CPUContext& ctx = *tf->ctx;
     from_cpu(c, ctx);
     const uint32_t real_lr = c->lr;  // the call's return address (bctrl): lr after the callee's blr
+    if (c->pc < 0x01000000u) [[unlikely]] {  // a null / garbage function pointer: say where it came from
+        std::fprintf(stderr, "SWHD-CPU dynamic call to %08X from lr %08X (ctr %08X r3 %08X r12 %08X thread %08X)\n",
+                     c->pc, real_lr, c->ctr, c->r[3], c->r[12], tf->thread);
+    }
     const uint32_t ret = kDynamicBase + 4u * (tf->depth & 0x3FFFu);
     ctx.pc = c->pc;
     ctx.lr = ret;
