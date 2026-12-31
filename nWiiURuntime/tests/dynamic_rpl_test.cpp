@@ -1,3 +1,4 @@
+#include "runtime/cafe_coreinit.h"
 #include "runtime/dynamic_rpl.h"
 #include "runtime/machine.h"
 #include "test_support.h"
@@ -160,6 +161,37 @@ void test_compact_export_table_preserves_absolute_symbols() {
                   "WUT export table keeps absolute and rebases local addresses");
 }
 
+// asa: a Unity plugin RPL imports coreinit data (_iob, MEMAllocFromDefaultHeapEx). Such an import is bound
+// to the RPX's own data-import slot (system_data_providers), so all modules share one variable.
+void test_system_data_import_binds_to_the_rpx_slot() {
+    namespace analyzer = nwiiu::analyzer;
+    auto image = make_image();
+    constexpr uint32_t kDimport = 0xC0001000;
+    constexpr uint32_t kRpxSlot = 0x10203040;
+    image.sections.push_back(
+        {5, ".dimport_coreinit", analyzer::kShtRplImports, analyzer::kShfAlloc, kDimport, 16, 16,
+         0, 0, 4, 0, std::vector<uint8_t>(16)});
+    image.symbols.push_back({4, "_iob", kDimport + 8, 0, 0x11, 0, 5});
+    image.imports.push_back({"coreinit", {}, {4}});
+    image.relocations[2] = {1, kOldText + 8, analyzer::kRppcAddr32, 4, "_iob", 0, kDimport + 8};
+    test::require_throws(
+        [&] { (void)nwii::runtime::link_rpl_image(image, "plugin", {}, make_layout()); },
+        "unresolved RPL data import coreinit::_iob",
+        "without a provider the system data import is refused");
+
+    nwii::runtime::ExecutionImage rpx;
+    rpx.data_imports[{"coreinit", "_iob"}] = kRpxSlot;
+    rpx.data_imports[{"nn_act", "other"}] = kRpxSlot + 0x40;
+    const auto providers = nwii::runtime::system_data_providers(rpx);
+    test::require(providers.at("coreinit").data.at("_iob") == kRpxSlot &&
+                      providers.at("coreinit").functions.empty() &&
+                      providers.at("nn_act").data.at("other") == kRpxSlot + 0x40,
+                  "providers carry the RPX data slots per module, no functions");
+    const auto linked = nwii::runtime::link_rpl_image(image, "plugin", providers, make_layout());
+    test::require(read_be32(segment_at(linked, kCodeBase).initial_data, 8) == kRpxSlot,
+                  "the plugin's reference resolves to the RPX's _iob slot");
+}
+
 void test_cafe_libs_lifecycle() {
     namespace runtime = nwii::runtime;
     test::TempDir dir;
@@ -226,5 +258,6 @@ int main() {
     test_cross_section_anchors_and_undefined_zeros();
     test_detached_target_and_unresolved_strong_symbol_are_rejected();
     test_compact_export_table_preserves_absolute_symbols();
+    test_system_data_import_binds_to_the_rpx_slot();
     test_cafe_libs_lifecycle();
 }

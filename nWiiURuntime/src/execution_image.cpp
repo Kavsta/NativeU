@@ -325,6 +325,7 @@ case nwiiu::analyzer::kRppcRel16Ha:
                 continue;
             }
             image.memory.patch32(symbol.value, symbol.value);
+            image.data_imports.emplace(std::pair{module.name, symbol.name}, symbol.value);
             if (!image.imports
                      .emplace(symbol.value,
                               ImportTarget{module.name, symbol.name})

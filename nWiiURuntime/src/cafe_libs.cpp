@@ -31,6 +31,14 @@ std::string read_name(const GuestMemory& memory, uint32_t address, uint32_t pc) 
 }
 }
 
+RplProviderMap system_data_providers(const ExecutionImage& image) {
+    RplProviderMap providers;
+    for (const auto& [key, address] : image.data_imports) {
+        providers[key.first].data.emplace(key.second, address);
+    }
+    return providers;
+}
+
 std::map<uint32_t, uint32_t> CafeCoreinit::mount_cafe_libs(
     const std::filesystem::path& directory) {
     std::map<uint32_t, uint32_t> guest_imports;
@@ -49,7 +57,9 @@ std::map<uint32_t, uint32_t> CafeCoreinit::mount_cafe_libs(
         .loader_base = 0x0C000000, .loader_limit = 0x10000000,
         .occupied_ranges = {},
     };
-    RplProviderMap providers;
+    // asa: system data variables an RPL imports (coreinit _iob, MEMAllocFromDefaultHeapEx, ...) are the
+    // RPX's own data-import slots, so a guest allocator installed through one module is seen by all.
+    RplProviderMap providers = system_data_providers(image_);
     for (const auto& name : names) {
         auto module = load_rpl_module({directory, name, layout}, providers);
         layout = std::move(module.next_layout);

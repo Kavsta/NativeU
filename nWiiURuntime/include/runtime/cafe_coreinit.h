@@ -33,6 +33,10 @@ struct CafeLocale;
 class Machine;
 struct TaskRow;
 
+// asa: the providers for dynamic RPL data imports of system modules: the RPX's data-import slots
+// (ExecutionImage::data_imports). Function imports of system modules stay HLE imports.
+RplProviderMap system_data_providers(const ExecutionImage& image);
+
 class CafeCoreinit {
 public:
     // pmcpu: incremental expanded-heap mirroring (default on;
