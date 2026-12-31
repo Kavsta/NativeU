@@ -397,7 +397,7 @@ public:
     }
     const mac_players::Players<SdlPlayersBackend>* players() const { return players_.get(); }
 
-    // NWIIU_PLAYERS (1..4); the scripted player 2 (NWIIU_P2_SYNTH=1) plugs in
+    // NWIIU_PLAYERS (1..4); the scripted players 2.. (NWIIU_P2_SYNTH=1..3) plug in
     // NWIIU_P2_SYNTH_START_S (default 20) seconds after the start.
     void start_players(uint64_t now_ms) {
         const int count = mac_players::players_from(NWII_CACHED_GETENV("NWIIU_PLAYERS"));
@@ -410,14 +410,17 @@ public:
         for (uint32_t id : players_backend_->list()) players_backend_->log_event(true, id);
         if (pin && *pin) std::fprintf(stderr, "[players] NWIIU_P1_PAD=%s: only a pad whose name contains it is player 1\n", pin);
         int64_t synth_at = -1;
-        if (const char* synth = NWII_CACHED_GETENV("NWIIU_P2_SYNTH"); synth && synth[0] == '1') {
+        int synth_count = 0;  // input-lib2: NWIIU_P2_SYNTH=1..3 scripted players (P2..)
+        if (const char* synth = NWII_CACHED_GETENV("NWIIU_P2_SYNTH");
+            synth && synth[0] >= '1' && synth[0] <= '3' && synth[1] == '\0') {
+            synth_count = synth[0] - '0';
             const char* start_s = NWII_CACHED_GETENV("NWIIU_P2_SYNTH_START_S");
             const long seconds = start_s && *start_s ? std::strtol(start_s, nullptr, 10) : 20;
             synth_at = static_cast<int64_t>(now_ms) + (seconds < 0 ? 0 : seconds) * 1000;
         }
         std::fprintf(stderr, "[players] NWIIU_PLAYERS=%d: controllers join in connection order (P1 = GamePad + keyboard, P2-4 = Pro Controllers)%s\n",
-                     count, synth_at >= 0 ? ", scripted P2 (NWIIU_P2_SYNTH)" : "");
-        players_->start(now_ms, synth_at);
+                     count, synth_at >= 0 ? ", scripted players from P2 (NWIIU_P2_SYNTH)" : "");
+        players_->start(now_ms, synth_at, synth_count);
         controller_.follow(players_->p1_device());
         if (!bindings_.device.empty()) {
             std::fprintf(stderr, "[players] the controller chosen in the Input menu is not used with NWIIU_PLAYERS > 1: "

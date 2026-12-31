@@ -258,6 +258,52 @@ void test_glue_fake_sdl() {
     synth.tick(3500);
     test::require(synth.read(1, in) && in.buttons == 0, "A released between presses");
     test::require(none.open_count.empty(), "the scripted player opens no device");
+
+    // input-lib2: NWIIU_P2_SYNTH=2: two scripted players (P2, P3; ASA's pilot + navigator), one a second apart,
+    // each its own phase; never P1; a third would wait with 3 players max
+    {
+        FakeBackend none3;
+        mp::Players<FakeBackend> two(none3, 3);
+        two.start(1000, 3000, 2);
+        two.tick(3000);
+        VpadInput p2, p3;
+        test::require(two.read(1, p2) && !two.read(2, p3), "P2 at its time, P3 not yet");
+        two.tick(3999);
+        test::require(!two.read(2, p3), "P3 not before a second later");
+        two.tick(4000);
+        test::require(two.read(1, p2) && two.read(2, p3), "P3 a second later");
+        test::require(two.assigner().device(1) == mp::kSynthId && two.assigner().device(2) == mp::kSynthId + 1 &&
+                          two.p1_device() == 0,
+                      "P2 = synth 1, P3 = synth 2, P1 stays the keyboard");
+        test::require((p3.buttons & nwii::runtime::vpad_button::a) == 0 && p3.sticks[0] == 1.0f,
+                      "P3 starts 1.2 s into the script (walking right, between A presses)");
+        two.tick(4400);  // P2 1.4 s (right), P3 0.4 + 1.2 = 1.6 s (right)
+        two.read(1, p2), two.read(2, p3);
+        test::require(p2.sticks[0] == 1.0f && p3.sticks[0] == 1.0f, "both walk right early on");
+        two.tick(5000);  // P2 2.0 s (left), P3 1.0 + 1.2 = 2.2 s (left)
+        two.read(1, p2), two.read(2, p3);
+        test::require(p2.sticks[0] == -1.0f && p3.sticks[0] == -1.0f, "then left");
+        two.tick(7000);  // P2 4.0 s -> 0.4 (right), P3 3.0 + 1.2 = 4.2 -> 0.6 (right); A: P2 at 4000 % 1000 = 0 (down)
+        two.read(1, p2), two.read(2, p3);
+        test::require((p2.buttons & nwii::runtime::vpad_button::a) != 0 && (p3.buttons & nwii::runtime::vpad_button::a) == 0,
+                      "their A presses differ (1.2 s apart)");
+        test::require(none3.open_count.empty(), "scripted players open no device");
+        mp::Players<FakeBackend> many(none3, 2);
+        many.start(0, 0, 3);
+        many.tick(5000);
+        test::require(many.assigner().device(1) == mp::kSynthId && many.assigner().waiting() == 2,
+                      "3 scripted with 2 players max: one plays, two wait");
+        mp::Players<FakeBackend> clamp(none3, 4);
+        clamp.start(0, 0, 9);
+        clamp.tick(9000);
+        test::require(clamp.assigner().device(3) == mp::kSynthId + 2 && clamp.p1_device() == 0,
+                      "the count is clamped to 3 (P2-P4)");
+        test::require(mp::is_synth(mp::kSynthId + 2) && !mp::is_synth(mp::kSynthId + 3) && !mp::is_synth(5),
+                      "synth ids");
+        test::require(mp::synth_input(1200, 0).sticks[0] == mp::synth_input(0, 1).sticks[0] &&
+                          mp::synth_input(1200, 0).buttons == mp::synth_input(0, 1).buttons,
+                      "index 1 = the same script 1.2 s on");
+    }
 }
 
 // Playtest 12-30 (log of the USER's TV session): a virtual "Xbox Series X

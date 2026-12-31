@@ -399,7 +399,8 @@ void pointer_case() {
     guest.cafe->queue_vpad_touch(3000, 1000, false, false);
     r = pad_read(guest, a);
     test::require(!r.down, "the mouse lets go: A pressed meanwhile is nobody's until let go");
-    r = pad_read(guest, 0);
+    // (the A pressed behind the mouse is a click the guest never got; it still runs out its 50 ms minimum)
+    for (int i = 0; i < 40; ++i) SDL_DelayNS(2000000), r = pad_read(guest, 0);
     r = pad_read(guest, a);
     test::require(r.down && std::abs(int(r.x) - 3000) <= 1 && std::abs(int(r.y) - 1000) <= 1,
                   "A again: the cursor is where the mouse was");
