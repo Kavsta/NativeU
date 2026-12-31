@@ -2295,6 +2295,21 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
         file->second.stream.clear();
         return success(client);
     });
+    // asa: FSFlushFile(client, block, file, mask). Writes reach the host stream
+    // directly; flushing it is the whole command.
+    bind("coreinit", "FSFlushFile", [this](CPUContext& cpu) {
+        const auto client = cpu.gpr[3];
+        const auto mask = cpu.gpr[6];
+        if (const auto failure = command_failure(client, cpu.gpr[4], mask)) {
+            return *failure;
+        }
+        const auto file = files_.find(cpu.gpr[5]);
+        if (file == files_.end() || file->second.client != client) {
+            return finish(client, kErrorInvalidFile, mask);
+        }
+        if (file->second.write) file->second.stream.flush();
+        return success(client);
+    });
     bind("coreinit", "FSGetPosFile", [this](CPUContext& cpu) {
         const auto client = cpu.gpr[3];
         const auto mask = cpu.gpr[7];
@@ -2682,6 +2697,16 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
     bind_async("FSReadFileAsync", "FSReadFile", -2);
     bind_async("FSWriteFileAsync", "FSWriteFile", -2);
     bind_async("FSWriteFileWithPosAsync", "FSWriteFileWithPos", -1);
+    // asa (Unity): path / directory / position twins (Cemu argument order: the
+    // FSAsyncData* follows the error mask).
+    bind_async("FSGetStatAsync", "FSGetStat", 8);
+    bind_async("FSChangeDirAsync", "FSChangeDir", 7);
+    bind_async("FSGetPosFileAsync", "FSGetPosFile", 8);
+    bind_async("FSMakeDirAsync", "FSMakeDir", 7);
+    bind_async("FSOpenDirAsync", "FSOpenDir", 8);
+    bind_async("FSReadDirAsync", "FSReadDir", 8);
+    bind_async("FSRewindDirAsync", "FSRewindDir", 7);
+    bind_async("FSFlushFileAsync", "FSFlushFile", 7);
     // nn_save async twins: same FSAsyncData completion as the FS commands.
     bind_async("SAVEFlushQuotaAsync", "SAVEFlushQuota", 7, "nn_save");
     bind_async("SAVERollbackQuotaAsync", "SAVERollbackQuota", 7, "nn_save");
