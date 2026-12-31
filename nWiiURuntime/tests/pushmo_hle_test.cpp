@@ -159,6 +159,8 @@ const Names kPushmoNew = {
     {"nn_olv", "DownloadCommunityDataList__Q2_2nn3olvFPQ3_2nn3olv23DownloadedCommunityDataPUiUiPCQ3_2nn3olv30DownloadCommunityDataListParam"},
     {"nn_olv", "UploadPostData__Q2_2nn3olvFPQ3_2nn3olv16UploadedPostDataPCQ3_2nn3olv19UploadPostDataParam"},
     {"nn_act", "GetDeviceHash__Q2_2nn3actFPUL"}, {"nn_ac", "GetAssignedAddress__Q2_2nn2acFPUl"},
+    {"nn_olv", "SetFlags__Q3_2nn3olv19StartPortalAppParamFUi"}, {"gx2", "GX2DrawStreamOut"},
+    {"camera", "CAMGetState"}, {"camera", "CAMSetState"}, {"coreinit", "FSAppendFile"},
 };
 
 void test_every_new_import_is_bound() {
@@ -345,11 +347,127 @@ void test_fs_remove_rename() {
     test::require(static_cast<int32_t>(rig.r3()) < 0 &&
                       std::filesystem::exists(dirs.title / "content" / "data.bin"),
                   "content is read-only: FSRemove fails and the file stays");
+    const uint32_t permission = [&] {
+        rig.call("FSRemove", {client, block, ro, 0xFFFFFFFF});
+        return rig.r3();
+    }();
+    rig.call("FSRemove", {client, block, c, 0xFFFFFFFF});
+    test::require(rig.r3() == 0 && std::filesystem::is_empty(dirs.save / "slot-0"),
+                  "setup: the save slot is empty, so only the guard protects it");
+    for (const char* spelling : {"/vol/save", "/vol/save/", "/vol/save/."}) {
+        rig.str(root, spelling);
+        rig.call("FSRemove", {client, block, root, 0xFFFFFFFF});
+        test::require(static_cast<int32_t>(rig.r3()) < 0 && std::filesystem::exists(dirs.save / "slot-0"),
+                      "the save root itself is never removed");
+    }
+    rig.str(root, "/vol/save");
     rig.call("FSRemove", {client, block, root, 0xFFFFFFFF});
-    test::require(static_cast<int32_t>(rig.r3()) < 0 && std::filesystem::exists(dirs.save),
-                  "the save root itself is never removed");
+    test::require(rig.r3() == permission, "removing the slot root is a permission error");
+    rig.call("FSRename", {client, block, root, b, 0xFFFFFFFF});
+    test::require(rig.r3() == permission && std::filesystem::exists(dirs.save / "slot-0"),
+                  "the slot root is never renamed");
+
+    // Nothing outside the save slot is reachable.
+    const auto outside = dirs.tree.path() / "outside.bin";
+    std::ofstream(outside) << "keep";
+    constexpr uint32_t escape = kData + 0x14500;
+    rig.str(escape, "/vol/save/../../outside.bin");
+    rig.call("FSRemove", {client, block, escape, 0xFFFFFFFF});
+    test::require(static_cast<int32_t>(rig.r3()) < 0 && std::filesystem::exists(outside),
+                  "FSRemove cannot climb out of the save volume");
+    rig.call("FSRename", {client, block, escape, b, 0xFFFFFFFF});
+    test::require(static_cast<int32_t>(rig.r3()) < 0 && std::filesystem::exists(outside),
+                  "FSRename cannot climb out of the save volume");
     const auto stop = rig.call("FSCancelAllCommands", {client});
     test::require(stop.category != StopCategory::missing_hle, "FSCancelAllCommands bound");
+}
+
+void test_fs_append_file() {
+    Dirs dirs;
+    Rig rig({{"coreinit", "FSInit"}, {"coreinit", "FSAddClient"}, {"coreinit", "FSInitCmdBlock"},
+             {"coreinit", "FSOpenFile"}, {"coreinit", "FSAppendFile"}, {"coreinit", "FSCloseFile"},
+             {"coreinit", "FSMakeDir"}, {"coreinit", "FSRemove"}, {"coreinit", "FSRename"},
+             {"nn_save", "SAVEInit"}, {"nn_save", "SAVEInitSaveDir"}},
+            dirs.title, dirs.save);
+    constexpr uint32_t client = kData + 0x10000, block = kData + 0x12000;
+    constexpr uint32_t path = kData + 0x14000, ro = kData + 0x14100, mode = kData + 0x14200,
+                       handle = kData + 0x14300, ro_mode = kData + 0x14400, dir = kData + 0x14500,
+                       other = kData + 0x14600;
+    rig.call("FSInit");
+    rig.call("FSAddClient", {client, 0});
+    rig.call("FSInitCmdBlock", {block});
+    rig.call("SAVEInit");
+    rig.call("SAVEInitSaveDir", {0});
+    rig.str(dir, "/vol/save/d");
+    rig.str(path, "/vol/save/d/new.bin");
+    rig.str(other, "/vol/save/moved");
+    rig.str(ro, "/vol/content/data.bin");
+    rig.str(mode, "w");
+    rig.str(ro_mode, "r");
+    rig.call("FSMakeDir", {client, block, dir, 0xFFFFFFFF});
+    rig.call("FSOpenFile", {client, block, path, mode, handle, 0xFFFFFFFF});
+    test::require(rig.r3() == 0, "setup: open a save file for writing");
+    const uint32_t file = rig.rd(handle);
+    const auto host = dirs.save / "slot-0" / "d" / "new.bin";
+    rig.call("FSAppendFile", {client, block, 4, 25, file, 0xFFFFFFFF});
+    test::require(rig.r3() == 25, "FSAppendFile returns the element count");
+    rig.call("FSAppendFile", {client, block, 4, 25, file + 100, 0xFFFFFFFF});
+    test::require(static_cast<int32_t>(rig.r3()) < 0, "FSAppendFile on an unknown handle fails");
+    for (const uint32_t target : {path, dir}) {
+        rig.call("FSRemove", {client, block, target, 0xFFFFFFFF});
+        test::require(static_cast<int32_t>(rig.r3()) < 0, "an open file (or its directory) is not removed");
+        rig.call("FSRename", {client, block, target, other, 0xFFFFFFFF});
+        test::require(static_cast<int32_t>(rig.r3()) < 0 && std::filesystem::exists(host),
+                      "an open file (or its directory) is not renamed");
+    }
+    rig.call("FSCloseFile", {client, block, file, 0xFFFFFFFF});
+    test::require(std::filesystem::file_size(host) == 0,
+                  "FSAppendFile reserves only: the file length is unchanged");
+    rig.call("FSRename", {client, block, dir, other, 0xFFFFFFFF});
+    test::require(rig.r3() == 0, "once closed the directory can be renamed");
+    rig.call("FSOpenFile", {client, block, ro, ro_mode, handle, 0xFFFFFFFF});
+    test::require(rig.r3() == 0, "setup: open content read-only");
+    rig.call("FSAppendFile", {client, block, 1, 1, rig.rd(handle), 0xFFFFFFFF});
+    test::require(static_cast<int32_t>(rig.r3()) < 0, "FSAppendFile on a read-only file fails");
+}
+
+void test_offline_social_outputs() {
+    Rig rig({{"nn_boss", "__ct__Q3_2nn4boss8DataNameFv"}, {"nn_boss", "Read__Q3_2nn4boss6NsDataFPLPvUi"},
+             {"nn_boss", "GetDataList__Q3_2nn4boss7StorageCFPQ3_2nn4boss8DataNameUiPUiT2"},
+             {"nn_olv", "DownloadCommunityDataList__Q2_2nn3olvFPQ3_2nn3olv23DownloadedCommunityDataPUiUiPCQ3_2nn3olv30DownloadCommunityDataListParam"},
+             {"nn_olv", "GetAppData__Q3_2nn3olv23DownloadedCommunityDataCFPUcPUiUi"},
+             {"nn_olv", "GetTitleText__Q3_2nn3olv23DownloadedCommunityDataCFPwUi"}});
+    constexpr uint32_t obj = kData + 0x600, out = kData + 0x700;
+    const auto junk = [&] {
+        for (uint32_t i = 0; i < 40; i += 4) rig.wr(obj + i, 0x41414141);
+        rig.wr(out, 0x77777777);
+        rig.wr(out + 4, 0x66666666);
+    };
+    junk();
+    rig.call("__ct__Q3_2nn4boss8DataNameFv", {obj});
+    test::require(rig.r3() == obj && rig.rd(obj) == 0 && rig.rd(obj + 28) == 0 &&
+                      rig.rd(obj + 32) == 0x41414141,
+                  "DataName: an empty 32-byte string, nothing past it");
+    junk();
+    rig.call("Read__Q3_2nn4boss6NsDataFPLPvUi", {obj, out, obj, 64});
+    test::require(rig.rd(out) == 0 && rig.rd(out + 4) == 0, "NsData::Read: the s64 read count is 0");
+    junk();
+    rig.call("GetDataList__Q3_2nn4boss7StorageCFPQ3_2nn4boss8DataNameUiPUiT2", {obj, obj, 8, out, 0});
+    test::require(rig.r3() == 0 && rig.rd(out) == 0 && rig.rd(out + 4) == 0x66666666,
+                  "GetDataList: count 0");
+    junk();
+    rig.call("DownloadCommunityDataList__Q2_2nn3olvFPQ3_2nn3olv23DownloadedCommunityDataPUiUiPCQ3_2nn3olv30DownloadCommunityDataListParam",
+             {obj, out, 4, obj});
+    test::require(rig.r3() == 0xA1103000u && rig.rd(out) == 0, "community list: zero entries, failure");
+    junk();
+    rig.call("GetAppData__Q3_2nn3olv23DownloadedCommunityDataCFPUcPUiUi", {obj, obj, out, 64});
+    test::require(rig.r3() == 0xA1103000u && rig.rd(out) == 0, "community app data: size 0, failure");
+    junk();
+    rig.call("GetTitleText__Q3_2nn3olv23DownloadedCommunityDataCFPwUi", {obj, out, 8});
+    test::require(rig.r3() == 0xA1103000u && rig.rd(out) == 0x00007777, "title text: empty string, failure");
+    junk();
+    rig.call("GetTitleText__Q3_2nn3olv23DownloadedCommunityDataCFPwUi", {obj, out, 0});
+    test::require(rig.rd(out) == 0x77777777, "title text: a zero-length buffer is not written");
 }
 
 void test_offline_social() {
@@ -424,6 +542,8 @@ int main() {
     test_fs_user_data_free_space_calendar();
     test_fs_remove_rename();
     test_offline_social();
+    test_offline_social_outputs();
+    test_fs_append_file();
     test_zlib_one_shot();
     std::puts("pushmo_hle_test ok");
     return 0;

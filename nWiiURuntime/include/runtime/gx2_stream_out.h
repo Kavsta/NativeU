@@ -29,7 +29,7 @@ inline constexpr uint32_t kGx2StreamOutBufferSize = 0x20;  // GX2StreamOutBuffer
 // calls: the struct may live on the caller's stack, while the replay runs later.
 inline bool stream_out_payload_command(std::string_view name) {
     return name == "GX2SetStreamOutBuffer" || name == "GX2SetStreamOutContext" ||
-           name == "GX2SaveStreamOutContext";
+           name == "GX2SaveStreamOutContext" || name == "GX2DrawStreamOut";
 }
 
 struct Gx2StreamOutState {
@@ -58,6 +58,13 @@ inline Gx2StreamOutBufferDesc gx2_stream_out_buffer(uint32_t size, uint32_t data
                                                     uint32_t rbuffer_ptr) {
     if (data_ptr != 0) return {data_ptr, size};
     return {rbuffer_ptr, element_size * element_count};
+}
+
+// GX2DrawStreamOut(mode, buf): the vertex count is the bytes written so far
+// (the context word GX2SaveStreamOutContext stored) over the buffer's vertex
+// stride (VGT_STRMOUT_DRAW_OPAQUE_*), bounded by the buffer size.
+inline uint32_t gx2_stream_out_draw_count(uint32_t filled, uint32_t size, uint32_t stride) {
+    return stride == 0 ? 0u : std::min(filled, size) / stride;
 }
 
 // Plans the draw's writes; `write_mask` = the VS MEM_STREAM buffers,

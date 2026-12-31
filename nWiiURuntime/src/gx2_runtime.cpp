@@ -7426,6 +7426,29 @@ runtime.register_handler(
             gx2_stream_out_advance(state_.stream_out);
             return HleAction::return_to_lr;
         });
+    // pushmo 12-31: GX2DrawStreamOut(mode, GX2StreamOutBuffer*): a non-indexed,
+    // one-instance draw of as many vertices as stream-out wrote into the buffer.
+    runtime.register_handler(
+        "gx2", "GX2DrawStreamOut",
+        [this, queries](CPUContext& cpu, GuestMemory&) {
+            if (queries->suppress || cpu.gpr[4] == 0) return HleAction::return_to_lr;
+            const uint32_t buffer = cpu.gpr[4];
+            const uint32_t context = memory_.read32(buffer + 0x1C, cpu.pc);
+            if (context == 0) return HleAction::return_to_lr;
+            const auto desc = gx2_stream_out_buffer(
+                memory_.read32(buffer, cpu.pc), memory_.read32(buffer + 4, cpu.pc),
+                memory_.read32(buffer + 0x10, cpu.pc), memory_.read32(buffer + 0x14, cpu.pc),
+                memory_.read32(buffer + 0x18, cpu.pc));
+            const uint32_t count = gx2_stream_out_draw_count(
+                memory_.read32(context, cpu.pc), desc.size, memory_.read32(buffer + 8, cpu.pc));
+            if (count == 0) return HleAction::return_to_lr;
+            state_.last_draw = {true, false, cpu.gpr[3], count, 0, 0, 0, 1};
+            ++state_.draw_count;
+            plan_stream_out(count, 1);
+            notify(Gx2Event::draw);
+            gx2_stream_out_advance(state_.stream_out);
+            return HleAction::return_to_lr;
+        });
     for (const bool extended : {false, true}) {
         runtime.register_handler(
             "gx2", extended ? "GX2DrawIndexedEx2" : "GX2DrawIndexedEx",

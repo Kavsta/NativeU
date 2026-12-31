@@ -2223,6 +2223,24 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
     bind("coreinit", "FSWriteFileWithPos", [write_file](CPUContext& cpu) {
         return write_file(cpu, true);
     });
+    // pushmo 12-31: FSAppendFile(client, block, size, count, handle, mask)
+    // reserves space past the end of a file. Cemu (iosu_fsa appendFile) only
+    // returns `count` and leaves the file as it is; the writes that follow grow it.
+    bind("coreinit", "FSAppendFile", [this](CPUContext& cpu) {
+        const auto client = cpu.gpr[3];
+        const auto mask = cpu.gpr[8];
+        if (const auto failure = command_failure(client, cpu.gpr[4], mask)) {
+            return *failure;
+        }
+        const auto found = files_.find(cpu.gpr[7]);
+        if (found == files_.end() || found->second.client != client) {
+            return finish(client, kErrorInvalidFile, mask);
+        }
+        if (!found->second.write || !found->second.namespace_writable) {
+            return finish(client, kErrorPermission, mask);
+        }
+        return success(client, static_cast<int32_t>(cpu.gpr[6]));
+    });
     bind("coreinit", "FSFlushQuota", [this](CPUContext& cpu) {
         const auto client = cpu.gpr[3];
         const auto mask = cpu.gpr[6];
@@ -2420,18 +2438,29 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
         }
         return resolved->path;
     };
-    bind("coreinit", "FSRemove", [this, save_path](CPUContext& cpu) {
+    // An open handle keeps its path (savestates reopen by path), so an entry
+    // that is open, or holds an open file, is not removed or renamed.
+    const auto in_use = [this](const std::filesystem::path& target) {
+        const auto root = canonical_root(target);
+        for (const auto& [handle, file] : files_) {
+            const auto path = canonical_root(file.path);
+            if (path == root || contains(root, path)) return true;
+        }
+        return false;
+    };
+    bind("coreinit", "FSRemove", [this, save_path, in_use](CPUContext& cpu) {
         const auto client = cpu.gpr[3], mask = cpu.gpr[6];
         if (const auto failure = command_failure(client, cpu.gpr[4], mask)) return *failure;
         int32_t detail{};
         const auto target = save_path(cpu.gpr[5], cpu.pc, false, detail);
         if (!target) return finish(client, detail, mask);
+        if (in_use(*target)) return finish(client, kErrorAlreadyOpen, mask);
         std::error_code error;
         const bool removed = std::filesystem::remove(*target, error);
         if (error) return finish(client, error_from_code(error), mask);
         return removed ? success(client) : finish(client, kErrorNotFound, mask);
     });
-    bind("coreinit", "FSRename", [this, save_path](CPUContext& cpu) {
+    bind("coreinit", "FSRename", [this, save_path, in_use](CPUContext& cpu) {
         const auto client = cpu.gpr[3], mask = cpu.gpr[7];
         if (const auto failure = command_failure(client, cpu.gpr[4], mask)) return *failure;
         int32_t detail{};
@@ -2439,6 +2468,7 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
         if (!from) return finish(client, detail, mask);
         const auto to = save_path(cpu.gpr[6], cpu.pc, true, detail);
         if (!to) return finish(client, detail, mask);
+        if (in_use(*from)) return finish(client, kErrorAlreadyOpen, mask);
         std::error_code error;
         if (!std::filesystem::exists(*from, error)) return finish(client, kErrorNotFound, mask);
         if (std::filesystem::exists(*to, error)) return finish(client, kErrorExists, mask);

@@ -2,6 +2,9 @@
 // LatteStreamoutGPU semantics) and the MEM_STREAM translation
 // (latte_shader.h). Synthetic data.
 #include "runtime/gx2_stream_out.h"
+#include "runtime/cafe_runtime.h"
+#include "runtime/executor.h"
+#include "runtime/gx2_runtime.h"
 #include "runtime/latte_shader.h"
 #include "runtime/msl_convert.h"
 #include "runtime/so_spirv.h"
@@ -194,11 +197,66 @@ void test_two_fetch_blocks() {
                   "index clamp follows the declared size; compiles");
 }
 
+void test_draw_stream_out() {
+    test::require(gx2_stream_out_draw_count(96, 0x100, 16) == 6, "filled / stride");
+    test::require(gx2_stream_out_draw_count(0x1000, 0x100, 16) == 16, "bounded by the buffer size");
+    test::require(gx2_stream_out_draw_count(96, 0x100, 0) == 0, "no stride: no draw");
+    test::require(gx2_stream_out_draw_count(15, 0x100, 16) == 0, "less than one vertex");
+
+    constexpr uint32_t data = 0x10000000, buffer = data + 0x100, context = data + 0x200;
+    constexpr uint32_t import = 0xC0010000, resume = 0x02000000;
+    ExecutionImage image;
+    image.memory.map(data, 0x1000, {true, true, false});
+    const uint8_t blr[] = {0x4e, 0x80, 0x00, 0x20};
+    image.memory.map(resume, 4, {true, false, true}, blr);
+    image.imports.emplace(import, ImportTarget{"gx2", "GX2DrawStreamOut"});
+    CafeRuntime runtime(image);
+    Executor executor(image);
+    runtime.register_imports(executor);
+    auto& memory = image.memory;
+    auto call = [&](uint32_t mode, uint32_t address) {
+        CPUContext cpu;
+        cpu.pc = import;
+        cpu.lr = resume;
+        cpu.gpr[3] = mode;
+        cpu.gpr[4] = address;
+        executor.run(cpu, 1);
+        test::require(cpu.pc == resume, "GX2DrawStreamOut returns");
+    };
+    memory.write32(buffer, 0x100, 0);             // size
+    memory.write32(buffer + 4, data + 0x400, 0);  // dataPtr
+    memory.write32(buffer + 8, 16, 0);            // vertexStride
+    memory.write32(buffer + 0x1C, context, 0);
+    memory.write32(context, 96, 0);
+    const auto& state = runtime.gx2().state();
+    call(4, buffer);
+    test::require(state.draw_count == 1 && state.last_draw.valid && !state.last_draw.indexed &&
+                      state.last_draw.mode == 4 && state.last_draw.count == 6 &&
+                      state.last_draw.instances == 1,
+                  "one non-indexed draw of the vertices written");
+    memory.write32(context, 0, 0);
+    call(4, buffer);
+    call(4, 0);
+    memory.write32(buffer + 0x1C, 0, 0);
+    call(4, buffer);
+    test::require(state.draw_count == 1, "nothing written, no buffer or no context: no draw");
+    memory.write32(buffer + 0x1C, context, 0);
+    memory.write32(buffer + 4, 0, 0);       // GX2RBuffer form
+    memory.write32(buffer + 0x10, 16, 0);   // elementSize
+    memory.write32(buffer + 0x14, 4, 0);    // elementCount
+    memory.write32(buffer + 0x18, data + 0x400, 0);
+    memory.write32(context, 0x1000, 0);
+    call(5, buffer);
+    test::require(state.draw_count == 2 && state.last_draw.count == 4 && state.last_draw.mode == 5,
+                  "GX2R buffer: size = elementSize * elementCount");
+}
+
 void test_display_list_payload() {
     test::require(stream_out_payload_command("GX2SetStreamOutBuffer") &&
                       stream_out_payload_command("GX2SetStreamOutContext") &&
-                      stream_out_payload_command("GX2SaveStreamOutContext"),
-                  "the three GX2StreamOutBuffer calls snapshot their struct");
+                      stream_out_payload_command("GX2SaveStreamOutContext") &&
+                      stream_out_payload_command("GX2DrawStreamOut"),
+                  "the GX2StreamOutBuffer calls snapshot their struct");
     test::require(!stream_out_payload_command("GX2SetStreamOutEnable") &&
                       !stream_out_payload_command("GX2SetColorBuffer"),
                   "other calls keep their payload rules");
@@ -208,6 +266,7 @@ void test_display_list_payload() {
 
 int main() {
     test_display_list_payload();
+    test_draw_stream_out();
     test_buffer_desc();
     test_plan_and_advance();
     test_translation();

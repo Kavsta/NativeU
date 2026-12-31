@@ -2222,9 +2222,16 @@ void CafeRuntime::register_offline_social_extras() {
           "__ct__Q3_2nn4boss5TitleFUiQ3_2nn4boss7TitleID", "__dt__Q3_2nn4boss5TitleFv",
           "__ct__Q3_2nn4boss6NsDataFRCQ3_2nn4boss7StoragePCc", "__dt__Q3_2nn4boss6NsDataFv",
           "__ct__Q3_2nn4boss7StorageFv", "__dt__Q3_2nn4boss7StorageFv",
-          "__ct__Q3_2nn4boss8DataNameFv", "__opPCc__Q3_2nn4boss8DataNameCFv"}) {
+          "__opPCc__Q3_2nn4boss8DataNameCFv"}) {
         register_handler("nn_boss", symbol, keep_this);
     }
+    // DataName is a 32-byte string and operator const char* returns this: an
+    // untouched object would be read as an unterminated string.
+    register_handler("nn_boss", "__ct__Q3_2nn4boss8DataNameFv",
+                     [](CPUContext& cpu, GuestMemory& memory) {
+                         for (uint32_t i = 0; i < 32; i += 4) memory.write32(cpu.gpr[3] + i, 0, cpu.pc);
+                         return HleAction::return_to_lr;
+                     });
     // TitleID(u64): this in r3, the id in the r5:r6 pair; kept in the object.
     register_handler("nn_boss", "__ct__Q3_2nn4boss7TitleIDFUL",
                      [](CPUContext& cpu, GuestMemory& memory) {
@@ -2260,11 +2267,14 @@ void CafeRuntime::register_offline_social_extras() {
             return HleAction::return_to_lr;
         });
     }
-    // NsData::Read(this, s32* read, void* buffer, size): nothing to read.
+    // NsData::Read(this, s64* read, void* buffer, size): nothing to read.
     register_handler("nn_boss", "Read__Q3_2nn4boss6NsDataFPLPvUi",
                      [](CPUContext& cpu, GuestMemory& memory) {
-                         if (cpu.gpr[4] != 0) memory.write32(cpu.gpr[4], 0, cpu.pc);
-                         cpu.gpr[3] = 0xA0A0F400u;  // failure: no such data
+                         if (cpu.gpr[4] != 0) {
+                             memory.write32(cpu.gpr[4], 0, cpu.pc);
+                             memory.write32(cpu.gpr[4] + 4, 0, cpu.pc);
+                         }
+                         cpu.gpr[3] = 0xA0A0F400u;  // any failed nn::Result (top bit): no such data
                          return HleAction::return_to_lr;
                      });
 
@@ -2281,12 +2291,10 @@ void CafeRuntime::register_offline_social_extras() {
     }
     for (const char* symbol :
          {"AddStampData__Q3_2nn3olv28UploadPostDataByPostAppParamFPCUcUi",
-          "GetAppData__Q3_2nn3olv23DownloadedCommunityDataCFPUcPUiUi",
           "GetCommentId__Q3_2nn3olv21DownloadedCommentDataCFv",
           "GetCommunityId__Q3_2nn3olv23DownloadedCommunityDataCFv",
           "GetFeeling__Q3_2nn3olv18DownloadedDataBaseCFv",
           "GetPostId__Q3_2nn3olv18DownloadedPostDataCFv",
-          "GetTitleText__Q3_2nn3olv23DownloadedCommunityDataCFPwUi",
           "SetBodyMemo__Q3_2nn3olv15UploadParamBaseFPCUcUi",
           "SetBodyTextMaxLength__Q3_2nn3olv31UploadCommentDataByPostAppParamFUi",
           "SetBodyText__Q3_2nn3olv15UploadParamBaseFPCw",
@@ -2311,9 +2319,24 @@ void CafeRuntime::register_offline_social_extras() {
           "SetPostId__Q3_2nn3olv25DownloadPostDataListParamFPCcUi",
           "SetPostId__Q3_2nn3olv28DownloadCommentDataListParamFPCc",
           "SetSearchPid__Q3_2nn3olv25DownloadPostDataListParamFUi",
-          "SetTopicTag__Q3_2nn3olv19StartPortalAppParamFPCw"}) {
+          "SetTopicTag__Q3_2nn3olv19StartPortalAppParamFPCw",
+          "SetFlags__Q3_2nn3olv19StartPortalAppParamFUi"}) {
         register_handler("nn_olv", symbol, zero);
     }
+    // Accessors with out-parameters: empty them, then fail.
+    // GetAppData(this, u8* buffer, u32* size, max); GetTitleText(this, wchar* out, length).
+    register_handler("nn_olv", "GetAppData__Q3_2nn3olv23DownloadedCommunityDataCFPUcPUiUi",
+                     [](CPUContext& cpu, GuestMemory& memory) {
+                         if (cpu.gpr[5] != 0) memory.write32(cpu.gpr[5], 0, cpu.pc);
+                         cpu.gpr[3] = 0xA1103000u;
+                         return HleAction::return_to_lr;
+                     });
+    register_handler("nn_olv", "GetTitleText__Q3_2nn3olv23DownloadedCommunityDataCFPwUi",
+                     [](CPUContext& cpu, GuestMemory& memory) {
+                         if (cpu.gpr[4] != 0 && cpu.gpr[5] != 0) memory.write16(cpu.gpr[4], 0, cpu.pc);
+                         cpu.gpr[3] = 0xA1103000u;
+                         return HleAction::return_to_lr;
+                     });
     // Server lists: (data*, u32* count, max, param*): zero entries, then fail.
     for (const char* symbol :
          {"DownloadCommentDataList__Q2_2nn3olvFPQ3_2nn3olv21DownloadedCommentDataPUiUiPCQ3_2nn3olv28DownloadCommentDataListParam",
