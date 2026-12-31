@@ -151,6 +151,14 @@ const Names kPushmoNew = {
     {"coreinit", "FSGetUserData"}, {"coreinit", "FSGetFreeSpaceSize"},
     {"coreinit", "FSTimeToCalendarTime"}, {"zlib125", "compress"}, {"zlib125", "uncompress"},
     {"coreinit", "FSRemove"}, {"coreinit", "FSRename"}, {"coreinit", "FSCancelAllCommands"},
+    {"nn_boss", "__ct__Q3_2nn4boss7TitleIDFUL"}, {"nn_boss", "__ct__Q3_2nn4boss7StorageFv"},
+    {"nn_boss", "Wait__Q3_2nn4boss4TaskFUiQ3_2nn4boss13TaskWaitState"},
+    {"nn_boss", "GetDataList__Q3_2nn4boss7StorageCFPQ3_2nn4boss8DataNameUiPUiT2"},
+    {"nn_boss", "Read__Q3_2nn4boss6NsDataFPLPvUi"},
+    {"nn_olv", "SetTopicTag__Q3_2nn3olv19StartPortalAppParamFPCw"},
+    {"nn_olv", "DownloadCommunityDataList__Q2_2nn3olvFPQ3_2nn3olv23DownloadedCommunityDataPUiUiPCQ3_2nn3olv30DownloadCommunityDataListParam"},
+    {"nn_olv", "UploadPostData__Q2_2nn3olvFPQ3_2nn3olv16UploadedPostDataPCQ3_2nn3olv19UploadPostDataParam"},
+    {"nn_act", "GetDeviceHash__Q2_2nn3actFPUL"}, {"nn_ac", "GetAssignedAddress__Q2_2nn2acFPUl"},
 };
 
 void test_every_new_import_is_bound() {
@@ -344,6 +352,40 @@ void test_fs_remove_rename() {
     test::require(stop.category != StopCategory::missing_hle, "FSCancelAllCommands bound");
 }
 
+void test_offline_social() {
+    Rig rig({{"nn_boss", "__ct__Q3_2nn4boss7TitleIDFUL"}, {"nn_boss", "__ct__Q3_2nn4boss7StorageFv"},
+             {"nn_boss", "Wait__Q3_2nn4boss4TaskFUiQ3_2nn4boss13TaskWaitState"},
+             {"nn_boss", "GetUnreadDataList__Q3_2nn4boss7StorageCFPQ3_2nn4boss8DataNameUiPUiT2"},
+             {"nn_boss", "Read__Q3_2nn4boss6NsDataFPLPvUi"},
+             {"nn_olv", "DownloadCommentDataList__Q2_2nn3olvFPQ3_2nn3olv21DownloadedCommentDataPUiUiPCQ3_2nn3olv28DownloadCommentDataListParam"},
+             {"nn_act", "GetDeviceHash__Q2_2nn3actFPUL"}, {"nn_ac", "GetAssignedAddress__Q2_2nn2acFPUl"}});
+    constexpr uint32_t obj = kData + 0x600, out = kData + 0x700;
+    rig.call("__ct__Q3_2nn4boss7TitleIDFUL", {obj, 0, 0x00050000, 0x10171F00});
+    test::require(rig.r3() == obj && rig.rd(obj) == 0x00050000 && rig.rd(obj + 4) == 0x10171F00,
+                  "TitleID(u64): returns this, keeps the r5:r6 id");
+    rig.call("__ct__Q3_2nn4boss7StorageFv", {obj});
+    test::require(rig.r3() == obj, "constructors return this");
+    rig.call("Wait__Q3_2nn4boss4TaskFUiQ3_2nn4boss13TaskWaitState", {obj, 100, 1});
+    test::require(rig.r3() == 1, "Task::Wait is over at once");
+    rig.wr(out, 77);
+    rig.call("GetUnreadDataList__Q3_2nn4boss7StorageCFPQ3_2nn4boss8DataNameUiPUiT2", {obj, kData + 0x800, 8, out, 0});
+    test::require(rig.r3() == 0 && rig.rd(out) == 0, "SpotPass storage: zero entries");
+    rig.wr(out, 77);
+    rig.call("Read__Q3_2nn4boss6NsDataFPLPvUi", {obj, out, kData + 0x800, 64});
+    test::require(rig.r3() != 0 && rig.rd(out) == 0, "NsData::Read: nothing read, failure");
+    rig.wr(out, 77);
+    rig.call("DownloadCommentDataList__Q2_2nn3olvFPQ3_2nn3olv21DownloadedCommentDataPUiUiPCQ3_2nn3olv28DownloadCommentDataListParam",
+             {kData + 0x800, out, 4, obj});
+    test::require(rig.r3() == 0xA1103000u && rig.rd(out) == 0, "Miiverse list: zero entries and a failure");
+    rig.wr(out, 1);
+    rig.wr(out + 4, 2);
+    rig.call("GetDeviceHash__Q2_2nn3actFPUL", {out});
+    test::require(rig.r3() == 0 && rig.rd(out) == 0 && rig.rd(out + 4) == 0, "device hash 0");
+    rig.wr(out, 5);
+    rig.call("GetAssignedAddress__Q2_2nn2acFPUl", {out});
+    test::require(rig.r3() != 0 && rig.rd(out) == 0, "offline: no address, failure");
+}
+
 void test_zlib_one_shot() {
     Rig rig({{"zlib125", "compress"}, {"zlib125", "uncompress"}});
     constexpr uint32_t src = kData + 0x2000, packed = kData + 0x3000, len = kData + 0x4000,
@@ -381,6 +423,7 @@ int main() {
     test_ghs_ftrylock_contended();
     test_fs_user_data_free_space_calendar();
     test_fs_remove_rename();
+    test_offline_social();
     test_zlib_one_shot();
     std::puts("pushmo_hle_test ok");
     return 0;

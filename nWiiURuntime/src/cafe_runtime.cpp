@@ -2203,6 +2203,155 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                              return HleAction::return_to_lr;
                          });
     }
+    register_offline_social_extras();
+}
+
+// pushmo 12-31: the rest of the offline SpotPass (nn_boss), Miiverse (nn_olv)
+// and account / network surface Pushmo World imports. Same rules as above:
+// constructors and destructors leave r3 (= this) alone; setters and accessors
+// answer 0 / nothing; anything that would talk to a server fails, after
+// clearing its documented count out-parameter; no data ever exists.
+void CafeRuntime::register_offline_social_extras() {
+    const auto zero = [](CPUContext& cpu, GuestMemory&) {
+        cpu.gpr[3] = 0;
+        return HleAction::return_to_lr;
+    };
+    const auto keep_this = [](CPUContext&, GuestMemory&) { return HleAction::return_to_lr; };
+    for (const char* symbol :
+         {"__ct__Q3_2nn4boss15NbdlTaskSettingFv", "__dt__Q3_2nn4boss15NbdlTaskSettingFv",
+          "__ct__Q3_2nn4boss5TitleFUiQ3_2nn4boss7TitleID", "__dt__Q3_2nn4boss5TitleFv",
+          "__ct__Q3_2nn4boss6NsDataFRCQ3_2nn4boss7StoragePCc", "__dt__Q3_2nn4boss6NsDataFv",
+          "__ct__Q3_2nn4boss7StorageFv", "__dt__Q3_2nn4boss7StorageFv",
+          "__ct__Q3_2nn4boss8DataNameFv", "__opPCc__Q3_2nn4boss8DataNameCFv"}) {
+        register_handler("nn_boss", symbol, keep_this);
+    }
+    // TitleID(u64): this in r3, the id in the r5:r6 pair; kept in the object.
+    register_handler("nn_boss", "__ct__Q3_2nn4boss7TitleIDFUL",
+                     [](CPUContext& cpu, GuestMemory& memory) {
+                         memory.write32(cpu.gpr[3], cpu.gpr[5], cpu.pc);
+                         memory.write32(cpu.gpr[3] + 4, cpu.gpr[6], cpu.pc);
+                         return HleAction::return_to_lr;
+                     });
+    for (const char* symbol :
+         {"Cancel__Q3_2nn4boss4TaskFQ3_2nn4boss10CancelMode",
+          "ErrorCode__Q3_2nn4boss10TaskResultCFv", "Finalize__Q3_2nn4boss4TaskFv",
+          "Finalize__Q3_2nn4boss6NsDataFv", "GetErrorCode__Q2_2nn4bossFQ2_2nn6Result",
+          "GetReadFlag__Q3_2nn4boss6NsDataCFv",
+          "Initialize__Q3_2nn4boss15NbdlTaskSettingFPCcLT1",
+          "Initialize__Q3_2nn4boss7StorageFPCcUiQ3_2nn4boss11StorageKind",
+          "RestoreLifeTime__Q3_2nn4boss4TaskFv",
+          "SetHttpTimeout__Q3_2nn4boss14NetTaskSettingFUi",
+          "SetReadFlag__Q3_2nn4boss6NsDataFb"}) {
+        register_handler("nn_boss", symbol, zero);
+    }
+    // Task::Wait(timeout, state): nothing runs, so the wait is over at once (TRUE).
+    register_handler("nn_boss", "Wait__Q3_2nn4boss4TaskFUiQ3_2nn4boss13TaskWaitState",
+                     [](CPUContext& cpu, GuestMemory&) {
+                         cpu.gpr[3] = 1;
+                         return HleAction::return_to_lr;
+                     });
+    // Storage::Get(Unread)DataList(this, DataName*, max, u32* count, offset): no data.
+    for (const char* symbol :
+         {"GetDataList__Q3_2nn4boss7StorageCFPQ3_2nn4boss8DataNameUiPUiT2",
+          "GetUnreadDataList__Q3_2nn4boss7StorageCFPQ3_2nn4boss8DataNameUiPUiT2"}) {
+        register_handler("nn_boss", symbol, [](CPUContext& cpu, GuestMemory& memory) {
+            if (cpu.gpr[6] != 0) memory.write32(cpu.gpr[6], 0, cpu.pc);
+            cpu.gpr[3] = 0;
+            return HleAction::return_to_lr;
+        });
+    }
+    // NsData::Read(this, s32* read, void* buffer, size): nothing to read.
+    register_handler("nn_boss", "Read__Q3_2nn4boss6NsDataFPLPvUi",
+                     [](CPUContext& cpu, GuestMemory& memory) {
+                         if (cpu.gpr[4] != 0) memory.write32(cpu.gpr[4], 0, cpu.pc);
+                         cpu.gpr[3] = 0xA0A0F400u;  // failure: no such data
+                         return HleAction::return_to_lr;
+                     });
+
+    for (const char* symbol :
+         {"__ct__Q3_2nn3olv21DownloadedCommentDataFv",
+          "__ct__Q3_2nn3olv23DownloadedCommunityDataFv",
+          "__ct__Q3_2nn3olv28DownloadCommentDataListParamFv",
+          "__ct__Q3_2nn3olv30DownloadCommunityDataListParamFv",
+          "__ct__Q3_2nn3olv31UploadCommentDataByPostAppParamFv",
+          "__ct__Q3_2nn3olv19UploadPostDataParamFv",
+          "__ct__Q3_2nn3olv22UploadCommentDataParamFv",
+          "__ct__Q3_2nn3olv16UploadedPostDataFv",
+          "__ct__Q3_2nn3olv19UploadedCommentDataFv"}) {
+        register_handler("nn_olv", symbol, keep_this);
+    }
+    for (const char* symbol :
+         {"AddStampData__Q3_2nn3olv28UploadPostDataByPostAppParamFPCUcUi",
+          "GetAppData__Q3_2nn3olv23DownloadedCommunityDataCFPUcPUiUi",
+          "GetCommentId__Q3_2nn3olv21DownloadedCommentDataCFv",
+          "GetCommunityId__Q3_2nn3olv23DownloadedCommunityDataCFv",
+          "GetFeeling__Q3_2nn3olv18DownloadedDataBaseCFv",
+          "GetPostId__Q3_2nn3olv18DownloadedPostDataCFv",
+          "GetTitleText__Q3_2nn3olv23DownloadedCommunityDataCFPwUi",
+          "SetBodyMemo__Q3_2nn3olv15UploadParamBaseFPCUcUi",
+          "SetBodyTextMaxLength__Q3_2nn3olv31UploadCommentDataByPostAppParamFUi",
+          "SetBodyText__Q3_2nn3olv15UploadParamBaseFPCw",
+          "SetCommentDataMaxNum__Q3_2nn3olv28DownloadCommentDataListParamFUi",
+          "SetCommentId__Q3_2nn3olv28DownloadCommentDataListParamFPCc",
+          "SetCommunityDataMaxNum__Q3_2nn3olv30DownloadCommunityDataListParamFUi",
+          "SetCommunityId__Q3_2nn3olv19StartPortalAppParamFUi",
+          "SetCommunityId__Q3_2nn3olv19UploadPostDataParamFUi",
+          "SetCommunityId__Q3_2nn3olv25DownloadPostDataListParamFUi",
+          "SetCommunityId__Q3_2nn3olv30DownloadCommunityDataListParamFUi",
+          "SetFeeling__Q3_2nn3olv15UploadParamBaseFQ3_2nn3olv7Feeling",
+          "SetFlags__Q3_2nn3olv19UploadPostDataParamFUi",
+          "SetFlags__Q3_2nn3olv22UploadCommentDataParamFUi",
+          "SetFlags__Q3_2nn3olv28DownloadCommentDataListParamFUi",
+          "SetFlags__Q3_2nn3olv28UploadEmpathyToPostDataParamFUi",
+          "SetFlags__Q3_2nn3olv30DownloadCommunityDataListParamFUi",
+          "SetFlags__Q3_2nn3olv31UploadCommentDataByPostAppParamFUi",
+          "SetLanguageId__Q3_2nn3olv28DownloadCommentDataListParamFUc",
+          "SetPostDate__Q3_2nn3olv25DownloadPostDataListParamFL",
+          "SetPostDate__Q3_2nn3olv28DownloadCommentDataListParamFL",
+          "SetPostId__Q3_2nn3olv22UploadCommentDataParamFPCc",
+          "SetPostId__Q3_2nn3olv25DownloadPostDataListParamFPCcUi",
+          "SetPostId__Q3_2nn3olv28DownloadCommentDataListParamFPCc",
+          "SetSearchPid__Q3_2nn3olv25DownloadPostDataListParamFUi",
+          "SetTopicTag__Q3_2nn3olv19StartPortalAppParamFPCw"}) {
+        register_handler("nn_olv", symbol, zero);
+    }
+    // Server lists: (data*, u32* count, max, param*): zero entries, then fail.
+    for (const char* symbol :
+         {"DownloadCommentDataList__Q2_2nn3olvFPQ3_2nn3olv21DownloadedCommentDataPUiUiPCQ3_2nn3olv28DownloadCommentDataListParam",
+          "DownloadCommunityDataList__Q2_2nn3olvFPQ3_2nn3olv23DownloadedCommunityDataPUiUiPCQ3_2nn3olv30DownloadCommunityDataListParam"}) {
+        register_handler("nn_olv", symbol, [](CPUContext& cpu, GuestMemory& memory) {
+            if (cpu.gpr[4] != 0) memory.write32(cpu.gpr[4], 0, cpu.pc);
+            cpu.gpr[3] = 0xA1103000u;
+            return HleAction::return_to_lr;
+        });
+    }
+    for (const char* symbol :
+         {"UploadCommentDataByPostApp__Q2_2nn3olvFPCQ3_2nn3olv31UploadCommentDataByPostAppParam",
+          "UploadCommentData__Q2_2nn3olvFPQ3_2nn3olv19UploadedCommentDataPCQ3_2nn3olv22UploadCommentDataParam",
+          "UploadPostData__Q2_2nn3olvFPQ3_2nn3olv16UploadedPostDataPCQ3_2nn3olv19UploadPostDataParam"}) {
+        register_handler("nn_olv", symbol, [](CPUContext& cpu, GuestMemory&) {
+            cpu.gpr[3] = 0xA1103000u;
+            return HleAction::return_to_lr;
+        });
+    }
+    // nn_act::GetDeviceHash(u64*): no console identity here (0); GetErrorCode -> 0.
+    register_handler("nn_act", "GetDeviceHash__Q2_2nn3actFPUL",
+                     [](CPUContext& cpu, GuestMemory& memory) {
+                         if (cpu.gpr[3] != 0) {
+                             memory.write32(cpu.gpr[3], 0, cpu.pc);
+                             memory.write32(cpu.gpr[3] + 4, 0, cpu.pc);
+                         }
+                         cpu.gpr[3] = 0;
+                         return HleAction::return_to_lr;
+                     });
+    register_handler("nn_act", "GetErrorCode__Q2_2nn3actFRCQ2_2nn6Result", zero);
+    // nn_ac::GetAssignedAddress(u32*): offline, no address (0) and a failure result.
+    register_handler("nn_ac", "GetAssignedAddress__Q2_2nn2acFPUl",
+                     [](CPUContext& cpu, GuestMemory& memory) {
+                         if (cpu.gpr[3] != 0) memory.write32(cpu.gpr[3], 0, cpu.pc);
+                         cpu.gpr[3] = 0xA0A0F400u;
+                         return HleAction::return_to_lr;
+                     });
 }
 
 CafeRuntime::AxVoice& CafeRuntime::ax_voice(uint32_t address) {
