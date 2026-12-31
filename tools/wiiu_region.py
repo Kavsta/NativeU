@@ -104,6 +104,7 @@ VARIANTS = {
                                  preset="yoshi", fast_preset="yoshi-fast"),
     "wwhd-eu-v0.toml": Variant("Wind Waker HD EU", "0005000010143600", "WUP-P-BCZP", 4, 0, require_hook=True,
                                preset="wwhd", fast_preset="wwhd-fast"),
+    "pushmo-us-v0.toml": Variant("Pushmo World USA", "0005000010171f00", "WUP-P-WKEE", 2, 0, preset="pushmo"),
 }
 _LUIGI = Variant("Dr. Luigi USA", "0005000010152a00", "WUP-P-WAQE", 2, 0)
 

@@ -1,0 +1,29 @@
+# Pushmo World (Wii U, US, WUP-P-WKEE) game profile, base v0 (no update was released).
+#
+# Built from code/Cotton3.rpx of title 0005000010171F00 v0:
+#   python3 tools/native_build.py "<dump>" --config configs/pushmo-us-v0.toml --wiiu-fast --app <out.app>
+# Started from configs/_template-bringup.toml (docs/bringup.md). Game-specific behaviour belongs here or in
+# the runtime environment, not hard-coded in the runtime.
+project_name  = "Pushmo World"
+target_prefix = "pushmo"
+
+[target]
+product_code = "WUP-P-WKEE"
+title_id     = "0005000010171F00"
+sha256       = "2f074eeaa5e8b384e3dae84920e27a3e1e9ce64fc4ebfc91844e4f5a49816221"
+
+[hle_hooks]
+# Only verified guest-address mappings for native replacements.
+
+[generator]
+chain_blocks     = true
+batch_accounting = true
+lean_guard       = true
+
+# [shader_list]
+# list       = "configs/pushmo-us-v0/pushmo-us-v0.nwpl"
+# signatures = "configs/pushmo-us-v0/pushmo-us-v0.nwsg"
+# gates      = "raster,formats"
+
+[env_profile.pushmo]
+base = "bringup-fast"
