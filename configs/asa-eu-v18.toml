@@ -74,6 +74,9 @@ NWIIU_GUEST_CORES = "3"
 # A-B-A level 1 swaps 6300-7100: 23.90 -> 44.42 -> 23.83 fps (main thread 38.6 -> 20.5 -> 38.9 ms), 0 live shader
 # stalls. Does nothing in a build without the generated unit (<export>.companion.cpp).
 NWIIU_COMPANION_NATIVE = "1"
+# What still runs on the interpreter (module code outside the blocks) chains through import-free spans instead of
+# the full dispatch per instruction. box8 A-B-A level 1 without the companion row: 25.82 -> 34.04 -> 26.80 fps.
+NWIIU_INTERP_CHAIN = "2"
 # The game imports system calls with no HLE yet and calls some of them in normal play (padscore::WPADEnableWBC at
 # boot stopped the installed app). "1" = each missing import is a stub returning 0 that logs its first call
 # ("STUB-HLE ...") instead of ending the game. It was only in the bring-up run scripts before.

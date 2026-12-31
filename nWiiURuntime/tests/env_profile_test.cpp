@@ -896,6 +896,8 @@ void test_asa_profile() {
     test::require(asa.found && asa.error.empty(), "asa profile parses");
     test::require(has(asa.vars, "NWIIU_STUB_MISSING_HLE", "1"), "asa stubs missing imports");
     test::require(has(asa.vars, "NWIIU_TEX_R16", "2"), "asa reads R16 little-endian");
+    test::require(has(asa.vars, "NWIIU_COMPANION_NATIVE", "1") && has(asa.vars, "NWIIU_INTERP_CHAIN", "2"),
+                  "asa module code: companion blocks + interpreter chain");
 }
 
 void test_yoshi_fast_profile() {
