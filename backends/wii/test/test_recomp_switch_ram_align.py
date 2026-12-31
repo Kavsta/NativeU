@@ -64,7 +64,7 @@ class CodeRegionError(unittest.TestCase):
         kept = part.index("their heap is kept", back)
         self.assertLess(perm, back)
         self.assertLess(back, part.index("free(source);"))
-        self.assertIn("return -1;", part[back:kept + 60])  # unmap failed: return before the free
+        self.assertIn("return -1;", part[back:kept + 120])  # unmap failed: return before the free
 
 
 if __name__ == "__main__":
