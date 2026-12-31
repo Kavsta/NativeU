@@ -19,14 +19,15 @@ class ProfileTests(unittest.TestCase):
             lines = (HERE / (name + ".env.example")).read_text().splitlines()
             values = dict(line.split("=", 1) for line in lines)
             self.assertEqual(len(values), len(lines))
+            self.assertTrue(all(key.startswith("NATIVEU_") for key in values))
             return values
         native = settings("native720")
         dynamic = settings("handheld")
-        self.assertEqual(native["WWHD_DK_UF_CACHE"], "1")
-        self.assertEqual(native["WWHD_DYNAMIC_RES"], "0")
-        self.assertEqual(dynamic["WWHD_DYNAMIC_RES"], "0.75")
-        self.assertEqual(dynamic["YEXP_HANDHELD_FILTER"], "phase")
-        self.assertNotIn("WWHD_DK_UF_CACHE", dynamic)
+        self.assertEqual(native["NATIVEU_DK_UF_CACHE"], "1")
+        self.assertEqual(native["NATIVEU_DYNAMIC_RES"], "0")
+        self.assertEqual(dynamic["NATIVEU_DYNAMIC_RES"], "0.75")
+        self.assertEqual(dynamic["NATIVEU_HANDHELD_FILTER"], "phase")
+        self.assertNotIn("NATIVEU_DK_UF_CACHE", dynamic)
 
     def test_variants_require_matching_inputs(self):
         self.assertEqual(len(CAMERA_SHA256), 7)

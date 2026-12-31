@@ -18,6 +18,7 @@
 #include "recomp_table.h"
 #include "runtime.h"
 #include "hle/yexp_cpak_fs.h"
+#include "nativeu_settings.h"
 #include "yexp_home.h"
 #include "yexp_code_blocks.h"
 #include "yexp_word_defaults.h"  // (base/p6) the Yoshi build's best words as defaults
@@ -148,7 +149,7 @@ __attribute__((constructor(101))) static void read_env_txt() {
             *e = 0;
             char* v = e + 1;
             v[strcspn(v, "\r\n")] = 0;
-            setenv(line, v, 1);
+            setenv(nativeu::runtime_key(line).c_str(), v, 1);
             words += std::string("[env] ") + line + "=" + v + "\n";
             count++;
         }
@@ -156,7 +157,7 @@ __attribute__((constructor(101))) static void read_env_txt() {
     }
     for (const std::string& w : launch_args())  // --set=KEY=VALUE: single words over the file's (rig runs, comparisons)
         if (const size_t e = w.find('=', 6); w.compare(0, 6, "--set=") == 0 && e != std::string::npos) {
-            setenv(w.substr(6, e - 6).c_str(), w.c_str() + e + 1, 1);
+            setenv(nativeu::runtime_key(w.substr(6, e - 6)).c_str(), w.c_str() + e + 1, 1);
             words += "[env] argument " + w.substr(6) + "\n";
         }
     const auto env_get = [](const char* k) -> const char* { return getenv(k); };

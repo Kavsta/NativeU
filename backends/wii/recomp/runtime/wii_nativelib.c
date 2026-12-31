@@ -143,7 +143,8 @@ void wii_nl_bs_counts(unsigned long long out[8]) {
   for (int i = 0; i < 5; i++) out[i] = bs_n[i];
   out[5] = bs_timed; out[6] = bs_game_ticks; out[7] = bs_row_ticks;
 }
-static void bs_report(void) {
+void wii_nl_bs_report(void) {
+  if (!(bs_n[0] || bs_n[1] || bs_n[2] || bs_n[3] || bs_n[4] || bs_interrupted)) return;
   double hz = 0;
 #if defined(__aarch64__)
   uint64_t f; __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f)); hz = (double)f;
@@ -160,7 +161,7 @@ void wii_nl_bs_detail(int where, uint32_t game, uint32_t body, uint32_t word) {
 }
 void wii_nl_bs_note(int what, uint64_t game_ticks, uint64_t row_ticks, uint32_t span, double t) {
   static int first = 1;
-  if (first) { first = 0; atexit(bs_report); }
+  if (first) { first = 0; atexit(wii_nl_bs_report); }
   if (what < 0 || what > 5) return;
   if (what == 5) bs_interrupted++, what = 4;  // an interrupt inside the game's code's run: not compared
   bs_n[what]++;
@@ -171,7 +172,7 @@ void wii_nl_bs_note(int what, uint64_t game_ticks, uint64_t row_ticks, uint32_t 
     if (game_ticks > 4096 || row_ticks > 4096) bs_long++;
     else { bs_timed++; bs_game_ticks += game_ticks; bs_row_ticks += row_ticks; }
   }
-  if (what != 4 && ((bs_n[0] + bs_n[1] + bs_n[2] + bs_n[3]) & 0xFFFFu) == 0) bs_report();
+  if (what != 4 && ((bs_n[0] + bs_n[1] + bs_n[2] + bs_n[3]) & 0xFFFFu) == 0) wii_nl_bs_report();
 }
 
 // WII_RECOMP_AX_FX_FAST=2: the reverb frame both ways (swhd/wii_nativelib.h). Interrupts run on the game's thread

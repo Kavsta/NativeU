@@ -54,13 +54,15 @@ class FountainTests(unittest.TestCase):
         lines = (ROOT / "variants/player/player.env.example").read_text().splitlines()
         cfg = dict(line.split("=", 1) for line in lines)
         self.assertEqual(len(lines), len(cfg))
-        self.assertEqual(cfg["YEXP_SAVE_DIR"], "sdmc:/switch/pmcs-eu/save")
-        self.assertEqual(cfg["SCBL_GAMEPAD"], "1")
-        self.assertEqual(cfg["YEXP_PMCS_SKIP_MOVIE"], "0")
-        self.assertEqual(cfg["WWHD_DK_UF_CACHE"], "1")
+        self.assertTrue(all(key.startswith("NATIVEU_") for key in cfg))
+        self.assertEqual(cfg["NATIVEU_FPS"], "0")
+        self.assertEqual(cfg["NATIVEU_SAVE_DIR"], "sdmc:/switch/pmcs-eu/save")
+        self.assertEqual(cfg["NATIVEU_GAMEPAD"], "1")
+        self.assertEqual(cfg["NATIVEU_SKIP_MOVIE"], "0")
+        self.assertEqual(cfg["NATIVEU_DK_UF_CACHE"], "1")
         for key in cfg:
-            self.assertFalse(key.startswith(("YEXP_ROUTE", "YEXP_EXIT", "YEXP_REMOTE",
-                                             "PMCS_PORT_SWAPS", "PMCS_RUN_SHOTS", "YEXP_READY_CLOCK")))
+            self.assertFalse(key.startswith(("NATIVEU_ROUTE", "NATIVEU_EXIT", "NATIVEU_REMOTE",
+                                             "NATIVEU_PORT_SWAPS", "NATIVEU_RUN_SHOTS", "NATIVEU_READY_CLOCK")))
 
 
 if __name__ == "__main__":

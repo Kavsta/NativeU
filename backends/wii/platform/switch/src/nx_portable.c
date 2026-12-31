@@ -54,7 +54,7 @@ static int env_line(char *line, int cut, int number, const char *path) {
     if (cuts == 1) snprintf(cut_note, sizeof cut_note, "%.80s (line %d of %.120s)", start, number, path);
     return 0;
   }
-  setenv(start, equals + 1, 0);
+  setenv(nx_env_runtime_name(start), equals + 1, 0);
   return 1;
 }
 

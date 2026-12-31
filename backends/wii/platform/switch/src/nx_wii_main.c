@@ -9,6 +9,10 @@
 //   log.txt      everything the console prints
 //   saves/, shader-cache/, title-data/, gaps.txt, controllers.ini   as beside the Mac program
 //   glsl/        shader texts the game asked for (src/gx_nx.c)
+#ifndef NX_WII_NRO_FILE
+#define NX_WII_NRO_FILE "nativeu_wii.nro"
+#endif
+
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -139,7 +143,7 @@ int main(int count, char **arguments) {
   char rig_note[64] = "";
   int rig_found = !NX_WII_DEV || launch.overlay || launch.remote_home ? 0 : nx_remote_env_value(NX_WII_ROOT "/env.txt", "NX_WII_RIG_ARGV", rig_text, sizeof rig_text);
   if (rig_found > 0) {
-    rig_words[0] = count > 0 && arguments[0] ? arguments[0] : (char *)"kirby_nx.nro";
+    rig_words[0] = count > 0 && arguments[0] ? arguments[0] : (char *)NX_WII_NRO_FILE;
     int n = 1 + nx_remote_split_words(rig_text, rig_words + 1, 22);
     count = n, arguments = rig_words;
     nx_wii_launch_words(count, arguments, &launch);
@@ -228,7 +232,7 @@ int main(int count, char **arguments) {
                linear && !(pipe_fast && !strcmp(pipe_fast, "1")) ? " (ignored: the pipe's fast path is off)" : "", mix, fx);
   }
   // NX_WII_PROF_SPLIT=1 (dev builds): the zones for the "[prof]" split lines (gx_deko.c prints them).
-  if (nx_wii_prof_split()) setenv("WII_RECOMP_GX_ZONES", "1", 1);
+  if (nx_wii_prof_split()) setenv("WII_RECOMP_GX_ZONES", "1", 0);
   nx_wii_log("switch: Wii runtime on Horizon, %d settings from env.txt, %d from the title's preset", read, preset);
   // Game code from SWHD's translator: its interrupt ticker, now that env.txt's words are set
   // (NX_WII_TICK_CORE, WII_SWHD_TICK_US). Emit-form builds have none: "code: emit form".
@@ -281,7 +285,7 @@ int main(int count, char **arguments) {
     nx_remote_leave(NX_END_PREFLIGHT, 3, "no disc");
     return 1;
   }
-  char *program = count > 0 && arguments[0] ? arguments[0] : (char *)NX_WII_ROOT "/wii_recomp_nx.nro";
+  char *program = count > 0 && arguments[0] ? arguments[0] : (char *)NX_WII_ROOT "/" NX_WII_NRO_FILE;
   char *console_arguments[] = {program, (char *)disc, 0};
   int result = wii_console_main(2, console_arguments);
   nx_wii_log("switch: the console returned %d", result);

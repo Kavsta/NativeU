@@ -1,0 +1,220 @@
+--- a/runtime/src/gfx/deko/backend.cpp
++++ b/runtime/src/gfx/deko/backend.cpp
+@@ -183,10 +183,32 @@
+     else if (n == 200) LOG("[dk] deko3d: more messages, not logged");
+ }
+ 
++} // unnamed namespace
++// First driver fault only. Do not log under the queue mutex.
++namespace {
++struct QueueFault { unsigned code, kind, words[5]; } faultData{};
++std::atomic<unsigned> faultReady{0};
++}
++extern "C" void pmcs_queue_diagnostic(unsigned code,unsigned kind,const unsigned* words) {
++    unsigned expected=0;
++    if(!faultReady.compare_exchange_strong(expected,1))return;
++    faultData.code=code; faultData.kind=kind;
++    if(words) for(int i=0;i<5;++i) faultData.words[i]=words[i];
++    faultReady.store(2,std::memory_order_release);
++}
++void log_queue_failure(){
++    if(faultReady.load(std::memory_order_acquire)==2){
++        const auto& f=faultData;
++        LOG("[queue-fault] notify=%u kind=%u detail=%08x %08x %08x %08x %08x",
++            f.code,f.kind,f.words[0],f.words[1],f.words[2],f.words[3],f.words[4]);
++    }
++}
++namespace {
+ // deko3d aborts on any call that touches a queue in an error state (a GPU fault: submit, acquire, present,
+ // flush): checked before each, the error ends the process with the frame and the counts in the log
+ void check_queue(const char* before, uint64_t frame) {
+     if (!dkQueueIsInErrorState(R.queue)) return;
++    log_queue_failure();
+     const Renderer::Counts& c = R.counts;
+     fatal("[dk] the deko3d queue is in an error state (a GPU fault) before %s of frame %llu; deko3d messages %d; "
+           "GX2 so far: %llu draws (%llu executed), %llu clears, %llu surface copies, %llu scan copies",
+--- a/runtime/src/gfx/deko/memory.cpp
++++ b/runtime/src/gfx/deko/memory.cpp
+@@ -21,6 +21,8 @@
+ 
+ #include "dk_shcap.h"  // (yexpshbench)
+ #include "runtime.h"
++#include "../../queue_safety.h"
++namespace gfxdk { void log_queue_failure(); }
+ 
+ namespace gfxdk {
+ namespace {
+@@ -251,7 +253,11 @@
+         Slot& older = g_slots[(frame - ahead) % kFrames];
+         if (older.fenced) {
+             Stage stage("deko3d: waiting for the GPU (frames ahead)");
+-            dkFenceWait(&older.fence, 2'000'000'000ll);
++            const auto waited = dkFenceWait(&older.fence, 2'000'000'000ll);
++            if (waited != DkResult_Success || dkQueueIsInErrorState(R.queue)) {
++                log_queue_failure();
++                fatal("[dk] frame %llu could not retire the outstanding GPU work", (unsigned long long)frame);
++            }
+         }
+     }
+     Slot& s = g_slots[g_slot];
+@@ -264,13 +270,14 @@
+         } lap{waitStart};
+         for (int waited = 0;; waited++) {
+             const DkResult r = dkFenceWait(&s.fence, 2'000'000'000ll);
+-            if (r == DkResult_Success) break;
++            const auto action = queue_safety::decide(r==DkResult_Success,dkQueueIsInErrorState(R.queue),waited);
++            if (action == queue_safety::Action::retire) break;
+             LOG("[dk] frame %llu: the GPU has not finished frame %llu after %d s (result %d)%s",
+                 (unsigned long long)frame, (unsigned long long)(frame - kFrames), (waited + 1) * 2, int(r),
+                 dkQueueIsInErrorState(R.queue) ? "; the queue is in an error state" : "");
+-            if (waited >= 4) {
+-                LOG("[dk] giving up on the fence: continuing (the slot's memory may still be in use)");
+-                break;
++            if (action == queue_safety::Action::fail) {
++                log_queue_failure();
++                fatal("[dk] frame %llu stopped before recycling an unretired GPU slot", (unsigned long long)frame);
+             }
+         }
+     }
+@@ -313,7 +320,7 @@
+ StreamAlloc stream_alloc(uint32_t size, uint32_t alignment) {
+     Slot& s = g_slots[g_slot];
+     const uint32_t offset = align_up(s.streamUsed, std::max<uint32_t>(alignment, 4));
+-    if (!g_inFrame || offset + size > kStreamSliceSize) {
++    if (!g_inFrame || !queue_safety::fits(offset,size,0,kStreamSliceSize)) {
+         static int logged = 0;
+         if (logged++ < 20)
+             LOG("[dk] stream: %u bytes do not fit in frame %llu's %u MiB slice (%u used)%s", size,
+@@ -335,6 +342,7 @@
+ }
+ 
+ StreamSlice stream_upload(const void* data, uint32_t size, uint32_t alignment, uint32_t zeroTail) {
++    if (!queue_safety::fits(0,size,zeroTail,kStreamSliceSize)) return {};
+     const StreamAlloc a = stream_alloc(size + zeroTail, alignment);
+     if (!a) return {};
+     {
+@@ -510,7 +518,8 @@
+     const uint64_t key = uint64_t(addr) | uint64_t(alignment) << 32 | uint64_t(zeroTail) << 48;
+     const uint64_t stamp = R.frame + 1;  // the frame being recorded
+     const UploadEntry* e = g_uploads.find(key, stamp);
+-    if (e->stamp == stamp && e->gen == R.streamGen && e->size >= size) {
++    if (e->stamp == stamp && e->gen == R.streamGen && e->size >= size &&
++        (!zeroTail || e->size == size)) {
+         R.perf.reusedBytes += size;
+         return e->slice;
+     }
+--- /dev/null
++++ b/runtime/src/queue_safety.h
+@@ -0,0 +1,21 @@
++#pragma once
++#include <cstdint>
++#include <limits>
++#include <string_view>
++
++namespace queue_safety {
++enum class Action { retire, retry, fail };
++constexpr Action decide(bool signalled, bool fault, unsigned attempt) {
++    // A failed deko queue signals the CPU semaphore to release waiters.
++    // Successful waits on it confer no ownership of the previous frame.
++    return fault ? Action::fail : signalled ? Action::retire :
++        attempt >= 4 ? Action::fail : Action::retry;
++}
++constexpr bool restart_blocked(bool remote, bool restarting, bool dry, bool guarded,
++                               std::string_view outcome) {
++    return !dry && (remote || restarting) && (!guarded || outcome != "ok");
++}
++constexpr bool fits(uint32_t at,uint32_t size,uint32_t pad,uint32_t total) {
++    return at <= total && size <= total-at && pad <= total-at-size;
++}
++}
+--- a/runtime/src/yexp/yexp_exit_switch.cpp
++++ b/runtime/src/yexp/yexp_exit_switch.cpp
+@@ -35,6 +35,7 @@
+ #include "yexp_code_blocks.h"
+ #include "../scbl/pgo_scbl.h"
+ #include "yexp_fresh.h"
++#include "../queue_safety.h"
+ #include "yexp_goal.h"
+ #include "yexp_route.h"
+ #include "yexp_stats.h"
+@@ -119,7 +120,8 @@
+ void guard_main(void*) {
+     for (int i = 0; i < 200 && !g_left.load(); i++) svcSleepThread(50'000'000ll);
+     if (!g_left.load()) {
+-        say("[exit] the teardown hangs: ending the process");
++        // The timed-out thread might hold the filesystem lock. Never wait
++        // on that lock in the last-resort guard.
+         svcExitProcess();
+     }
+ }
+@@ -213,6 +215,14 @@
+         yexp_exit_reports();
+         log_flush();
+     }
++    // The return IPC itself can stop responding after a GPU fault. Protect it
++    // with the same independent ten-second guard as teardown. The receipt
++    // has already been written. Never restart an aborted remote process.
++    static Thread guard;
++    static bool guarded = false;
++    if (R_SUCCEEDED(__real_threadCreate(&guard, guard_main, nullptr, guard_stack, sizeof guard_stack, 0x2B, -2)))
++        guarded = R_SUCCEEDED(threadStart(&guard));
++
+     // (yexp30fix) the way home: a fresh process (yexp_fresh.h) or the old next load. appletRestartProgram is asked HERE,
+     // while every service still runs, as NativeU does: on the console (run b9de753e) the call made after the teardown
+     // below (window, GPU driver, heap closed; threads paused) never came back. After a good call the teardown goes on
+@@ -228,6 +238,11 @@
+     say("[exit] way home: %s (agent %s, next-load %d, word %d, kit %d, applet type %d%s)", plan.why,
+         g_next.empty() ? "-" : g_next.c_str(), int(in.has_next_load), int(in.word), int(in.kit), in.applet_type,
+         dry ? ", DRY RUN" : "");
++    if (queue_safety::restart_blocked(in.remote,plan.how == fresh::Exit::restart,dry,guarded,status)) {
++        if (guarded) say("[exit] remote error: ending test process without restart");
++        svcExitProcess();
++        for (;;) {}
++    }
+     Result next_rc = 0;
+     const char* next = "(the loader's own)";
+     bool restarted = false;
+@@ -250,11 +265,6 @@
+                 say("[exit] fresh restart FAILED rc 0x%x: the old next load at the end", rc);
+         }
+     }
+-
+-    static Thread guard;
+-    static bool guarded = false;
+-    if (R_SUCCEEDED(__real_threadCreate(&guard, guard_main, nullptr, guard_stack, sizeof guard_stack, 0x2B, -2)))
+-        guarded = R_SUCCEEDED(threadStart(&guard));
+ 
+     // Nobody may be paused inside malloc: it is needed below. The lock is taken here and never given back: a thread that
+     // waits for it while it is paused would be handed it by the unlock, and the next free (nvExit's, of its transfer memory)
+--- a/runtime/third_party/deko3d/source/gpu_error.cpp
++++ b/runtime/third_party/deko3d/source/gpu_error.cpp
+@@ -2,6 +2,7 @@
+ #include "dk_queue.h"
+ 
+ using namespace dk::detail;
++extern "C" void pmcs_queue_diagnostic(unsigned code, unsigned kind, const unsigned* words);
+ 
+ void Device::checkQueueErrors() noexcept
+ {
+@@ -25,13 +26,18 @@
+ 	DK_WARNING("  info16: %u", notif.info16);
+ 	DK_WARNING("  status: %u", notif.status);
+ 
+-	NvError error;
++	NvError error{};
+ 	if (R_FAILED(nvGpuChannelGetErrorInfo(&m_gpuChannel, &error)))
+-		DK_WARNING("  (Failed to retrieve error info)");
++    {
++        pmcs_queue_diagnostic(notif.info32, ~0u, nullptr);
++        DK_WARNING("  (Failed to retrieve error info)");
++    }
+ 	else
+ 	{
+ 		DK_WARNING("  --");
+-		switch (error.type)
++        const unsigned data[5] = {error.info[0],error.info[1],error.info[2],error.info[3],error.info[4]};
++        pmcs_queue_diagnostic(notif.info32,error.type,data);
++        switch (error.type)
+ 		{
+ 			case 0:
+ 				DK_WARNING("  No error information available");

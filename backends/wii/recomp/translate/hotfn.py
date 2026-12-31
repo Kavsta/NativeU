@@ -31,11 +31,11 @@ MUTANT = os.environ.get("WII_SWHD_MFCR_BIT_MUTANT", "")
 
 
 def wb_clean():
-    return os.environ.get("WII_SWHD_WB_CLEAN", "0") == "1"
+    return os.environ.get("NATIVEU_WII_SWHD_WB_CLEAN", os.environ.get("WII_SWHD_WB_CLEAN", "0")) == "1"
 
 
 def mfcr_bit():
-    return os.environ.get("WII_SWHD_MFCR_BIT", "0") == "1"
+    return os.environ.get("NATIVEU_WII_SWHD_MFCR_BIT", os.environ.get("WII_SWHD_MFCR_BIT", "0")) == "1"
 
 
 def checking():

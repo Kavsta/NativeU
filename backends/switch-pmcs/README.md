@@ -1,6 +1,6 @@
 # Color Splash EU on Switch 1
 
-[Single-screen player](docs/PLAYER.md) · [Fountain results](docs/FOUNTAIN.md) · [Build instructions](docs/BUILDING-switch-pmcs.md) · [Hardware measurements](docs/PMCS-HANDHELD.md#physical-results) · [Profiles and route](../switch-swhd/tools/swhdbase/pmcs-handheld/) · [Credits](NOTICE.md)
+[Single-screen player](docs/PLAYER.md) · [Fountain results and lab testing](docs/FOUNTAIN-RETEST.md) · [Build instructions](docs/BUILDING-switch-pmcs.md) · [Hardware measurements](docs/PMCS-HANDHELD.md#physical-results) · [Profiles and route](../switch-swhd/tools/swhdbase/pmcs-handheld/) · [Credits](NOTICE.md)
 
 This independent backend runs the opening film with audio and reaches Port Prisma on a physical Switch 1. The original [shared NativeU runtime](../../platform/switch/) remains available. Each backend has its own recompiler output, configuration and shader format.
 
@@ -17,6 +17,10 @@ The camera and uniform test covered the opening and dialogue. The incoming camer
 
 The native preset now keeps changed shader values in separate memory. The [dialogue regression check](docs/PMCS-HANDHELD.md#check-dialogue-and-character-rendering) found no more flashes in the sampled frames. Both hardware repeats showed normal character colours. The earlier white streaks were intermittent, so keep checking them. The source tools reproduce the private packs locally from matching inputs.
 
+## Reproduce the Switch 1 fountain comparison
+
+Add `--fountain` to the lab or player preparation command for the [Ruddy Road and frame pacing fixes](docs/FOUNTAIN-RETEST.md). The fixed 720p lab comparison averaged **23.82 FPS** at the fountain with the pacing change enabled and **17.49 FPS** with it disabled. The updated shared backend averaged **23.15 FPS** at the fountain and **23.62 FPS** with rectangle handling enabled. See the [hardware comparison and test steps](docs/FOUNTAIN-RETEST.md#shared-backend-hardware-comparison).
+
 ## Prepare a local source tree
 
 From the NativeU repository root, use Python 3.11 or later and Git. Choose a new directory outside this checkout with an existing parent.
@@ -30,12 +34,12 @@ python3 backends/switch-pmcs/prepare.py "$PMCS_SOURCE"
 The script fetches the pinned scbl-nx base and assembles the shared Switch tree from [the Switch sources included in NativeU](../switch-swhd/). Woolly World and Color Splash EU build from the same tree; the title is chosen at configure time (`-DYEXP_TITLE=pmcs`). For offline preparation use `--cache /path/to/local/scbl-nx`. The default title is `pmcs`. Use a fresh destination and `--title yoshi` for Woolly World. It refuses an existing destination. It makes no changes to your console or to the existing NativeU runtime. Build inside the new directory after the script prints the tree ID below.
 
 ```text
-7b93cd2e23309254ecbf6f022fb0b615a01112ec
+d6deba214b18594dc883374c8fd9e5f2d7db5df5
 ```
 
-This ID is for the default lab. Choose [`--variant player`](docs/PLAYER.md) for manual play or [`--variant clock-test`](docs/FOUNTAIN.md) to reproduce the timing experiment. Each variant layer (`variants/<name>/`) applies on the verified shared tree and has its own tree check (player `a1062f8e465ee64191bd918eb4526b41a29e0bf0`, clock-test `2524077d639c44a2b0d6f432442187eca8d79651`). The player excludes the experimental clock. Woolly World uses the unchanged default path.
+This ID is for the default lab. Choose [`--variant player`](docs/PLAYER.md) for manual play or [`--variant clock-test`](docs/FOUNTAIN.md) to reproduce the timing experiment. Each variant layer (`variants/<name>/`) applies on the verified shared tree and has its own tree check (player `e0269a7695dd1384e8a88e146bd826b7b15b7934`, clock-test `4821bc2904009a579d55c804e012adf03384de10`). The player excludes the experimental clock. Woolly World uses the unchanged default path.
 
-**Hardware check of this tree (stock 307.2 MHz GPU, automated opening route, A-B-A):** the Color Splash build from this tree held 30.0 FPS (median frame 33.31 ms, render thread 13.16 ms, main thread 10.26 ms), the same as both runs of the previous Color Splash tree (30.0 FPS, 33.31–33.34 ms, 13.33–13.37 ms, 10.25–10.27 ms). No shaders compiled during play. The unhandled command-buffer packets that the previous tree logged during the movie and preload are gone. The only remaining gaps are the clear rectangles at boot, which stay off for Color Splash.
+**Hardware check of this tree (stock 307.2 MHz GPU, automated opening route, A-B-A):** the Color Splash build from this tree held 30.0 FPS (median frame 33.31 ms, render thread 13.16 ms, main thread 10.26 ms), the same as both runs of the previous Color Splash tree (30.0 FPS, 33.31–33.34 ms, 13.33–13.37 ms, 10.25–10.27 ms). No shaders compiled during play. The unhandled command-buffer packets that the previous tree logged during the movie and preload are gone. Rectangle handling stays off by default for Color Splash. A separate fountain run confirmed that enabling it handled the skipped rectangle draws.
 
 The Color Splash movie, audio and renderer units that this backend first shipped as 36 additions and a 23-file patch are now part of [the shared Switch sources](../switch-swhd/source-paths.txt), behind title hooks so a Woolly World build leaves them out. `tools/test_switch_swhd_sync.py` checks that every one of those paths is still carried. The checkout intentionally shows the changes against the detached scbl-nx base. Keep private build outputs outside version control.
 

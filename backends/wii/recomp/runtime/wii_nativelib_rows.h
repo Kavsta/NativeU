@@ -86,4 +86,5 @@ int wii_nl_row_id(const char *name, size_t n);
 int wii_nl_decide(unsigned char *state, const char *all_word, const char *off_word, const char *(*row_word)(int row));
 // WII_NATIVE_COUNT=1: the calls / fallbacks line (atexit, and console_power_off, which ends with _exit).
 void wii_nl_report(void);
+void wii_nl_bs_report(void);
 void wii_nl_fx_report(void);  // The WII_RECOMP_AX_FX_FAST=2 check's totals (power-off and exit).

@@ -2,9 +2,11 @@
 
 ![NativeU — Wii U Recompilation](.github/branding/banner.png)
 
-> **Switch 1** · [Backend source](backends/switch-swhd/) · [Woolly World](backends/switch-swhd/#yoshis-woolly-world) · [Color Splash EU](backends/switch-pmcs/) · [Hardware results](backends/switch-pmcs/docs/PMCS-HANDHELD.md#physical-results)
+> **Switch 1** · [Backend source](backends/switch-swhd/) · [Woolly World](backends/switch-swhd/#yoshis-woolly-world) · [Color Splash EU](backends/switch-pmcs/) · [Hardware results](backends/switch-pmcs/docs/FOUNTAIN-RETEST.md#shared-backend-hardware-comparison)
 >
-> On stock Switch 1 hardware, Color Splash EU played the opening movie with sound. The fixed 720p camera profile averaged **29.82 FPS in dialogue** and **28.21 FPS approaching the cut**. An earlier build held **30 FPS for a minute of movement**. The later [Red District fountain](backends/switch-pmcs/docs/FOUNTAIN.md) averaged **17.5 FPS**. The [single-screen player](backends/switch-pmcs/docs/PLAYER.md) has passed emulator checks. Touch battles still need hardware verification.
+> **Switch settings** · New [Color Splash profiles](backends/switch-pmcs/docs/PLAYER.md) use `NATIVEU_FPS=1` for the overlay and `NATIVEU_FPS=0` to disable it. Older binaries still need `WWHD_FPS`. [Wii on Switch](backends/wii/docs/switch.md#the-card) uses the separate `NATIVEU_WII_` prefix. Updated loaders accept existing profiles. Keep only one spelling per setting.
+
+> On stock Switch 1 hardware, Color Splash EU played the opening movie with sound. The fixed 720p camera profile averaged **29.82 FPS in dialogue** and **28.21 FPS approaching the cut**. An earlier build held **30 FPS for a minute of movement**. The current backend averaged **23.15 FPS at the Red District fountain**, or **23.62 FPS with rectangle handling enabled**. Both remain below the native 30 FPS target. The [single-screen player](backends/switch-pmcs/docs/PLAYER.md) has passed emulator checks. Touch battles still need hardware verification.
 
 Build native macOS apps from your own **Wii and Wii U games** on Apple silicon. One command identifies the platform, recompiles PowerPC code and packages a local app. Both backends are included.
 

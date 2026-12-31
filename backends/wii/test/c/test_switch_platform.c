@@ -65,6 +65,17 @@ static void environment(const char *folder) {
   snprintf(path, sizeof path, "%s/missing.txt", folder);
   CHECK(nx_wii_load_env(path) == 0);
   // The title's built-in settings (NX_WII_ENV_PRESET): the same lines from a text, read after env.txt.
+  unsetenv("WII_RECOMP_TEST_ALIAS");
+  CHECK(nx_wii_load_env_text("NATIVEU_WII_ENGINE_TEST_ALIAS=first=kept\nWII_RECOMP_TEST_ALIAS=second") == 2);
+  CHECK(getenv("WII_RECOMP_TEST_ALIAS") && !strcmp(getenv("WII_RECOMP_TEST_ALIAS"), "first=kept"));
+  unsetenv("WII_RECOMP_TEST_ALIAS");
+  CHECK(nx_wii_load_env_text("WII_RECOMP_TEST_ALIAS=old\nNATIVEU_WII_ENGINE_TEST_ALIAS=other") == 2);
+  CHECK(!strcmp(getenv("WII_RECOMP_TEST_ALIAS"), "old"));
+  unsetenv("WII_RECOMP_TEST_ALIAS");
+  unsetenv("NX_WII_TEST_ALIAS");
+  CHECK(nx_wii_load_env_text("NATIVEU_WII_TEST_ALIAS=x=y\nNX_WII_TEST_ALIAS=old") == 2);
+  CHECK(getenv("NX_WII_TEST_ALIAS") && !strcmp(getenv("NX_WII_TEST_ALIAS"), "x=y"));
+  unsetenv("NX_WII_TEST_ALIAS");
   CHECK(nx_wii_load_env_text(0) == 0 && nx_wii_load_env_text("") == 0);
   unsetenv("NXT_P1"), unsetenv("NXT_P2"), unsetenv("NXT_P3");
   CHECK(nx_wii_load_env_text("# preset\r\n\n NXT_P1=1\r\nNXT_P2=x=y\nNXT_KEPT=preset\n=no\nnone\nNXT_P3=last") == 4);

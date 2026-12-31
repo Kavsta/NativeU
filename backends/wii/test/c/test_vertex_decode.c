@@ -45,6 +45,16 @@ int main(void) {
 
   static uint8_t stream[MOST * 64];
   static Vertex planned[MOST], general[MOST];
+  // XF-only matrix changes need to reach the next draw even with an unchanged VAT.
+  gx.cp[CP_MATRIX_INDEX] = 12;
+  gx_cp_written++;
+  CHECK(gx_read_vertices(stream, 0, 1, planned) == 1);
+  gx.xf[XF_MATRIX_INDEX_A] = (17u << 6) | 2u;
+  gx.xf[XF_MATRIX_INDEX_B] = 23;
+  CHECK(gx_read_vertices(stream, 0, 1, planned) == 1);
+  CHECK(planned[0].matrix[VERTEX_MATRIX_POSITION] == 12);
+  CHECK(planned[0].matrix[VERTEX_MATRIX_COORDINATE] == 17);
+  CHECK(planned[0].matrix[VERTEX_MATRIX_COORDINATE + 4] == 23);
   int fast_draws = 0;
   for (int draw = 0; draw < DRAWS; draw++) {
     int format = (int)(next() % 8);
@@ -55,6 +65,13 @@ int main(void) {
       gx.cp[CP_DESCRIPTOR_LOW] = next() & 0x1ffffu, gx.cp[CP_DESCRIPTOR_HIGH] = next() & 0xffffu;
     }
     gx.cp[CP_FORMAT_A + format] = next(), gx.cp[CP_FORMAT_B + format] = next(), gx.cp[CP_FORMAT_C + format] = next();
+    if (draw % 8 == 0) {
+      gx.cp[CP_DESCRIPTOR_LOW] = (KIND_INDEX16 << 9) | (KIND_INDEX16 << 11) | (KIND_INDEX8 << 13);
+      gx.cp[CP_DESCRIPTOR_HIGH] = draw & 16 ? KIND_INDEX16 : KIND_INDEX8;
+      gx.cp[CP_FORMAT_A + format] = 1u | ((draw & 8 ? COMPONENT_FLOAT : COMPONENT_S16) << 1) |
+          (COMPONENT_S16 << 10) | (COLOR_RGBA8 << 14) | (1u << 21) | (COMPONENT_S16 << 22) |
+          (1u << DEQUANTIZE_BIT) | ((next() & 31) << 4) | ((next() & 31) << 25);
+    }
     gx.cp[CP_MATRIX_INDEX] = next(), gx.cp[CP_MATRIX_INDEX + 0x10] = next();
     for (int a = 0; a < ARRAYS; a++) some_array(a);
     gx_cp_written++;
@@ -68,6 +85,7 @@ int main(void) {
     memset(general, 0x5a, sizeof general);
     float normals[CACHED_NORMALS][4];
     int kept_planned = gx_read_vertices(stream, format, count, planned);
+    if (draw % 8 == 0) CHECK(plans[format].indexed_mesh);
     memcpy(normals, gx_cached_normals, sizeof normals);
     int kept_general = read_vertices_general(stream, format, count, general);
     fast_draws += plans[format].ready;

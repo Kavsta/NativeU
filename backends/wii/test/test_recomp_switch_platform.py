@@ -421,7 +421,9 @@ class RemoteRuns(unittest.TestCase):
         dev = (PLATFORM / "nx_dev.h").read_text()
         self.assertIn('X("NX_WII_PROF_SPLIT")', dev)
         main = (PLATFORM / "nx_wii_main.c").read_text()
-        self.assertIn('if (nx_wii_prof_split()) setenv("WII_RECOMP_GX_ZONES", "1", 1);', main)
+        # Split profiling defaults to coarse zones. Respect explicit fine-grained overrides.
+        self.assertIn('if (nx_wii_prof_split()) setenv("WII_RECOMP_GX_ZONES", "1", 0);', main)
+        self.assertIn('if (gx_zones_on >= 2)', deko)
 
     def test_periodic_lines_and_recipes_stay_off_hot_threads(self):
         """kirbyhitch-1231: the 5 s statistics at present and the route steps never flush the log on their thread;
@@ -586,12 +588,12 @@ class TitleDefaults(unittest.TestCase):
         return values[0]
 
     def test_mix_worker_on_by_default(self):
-        self.assertEqual(self.preset_value("NX_WII_MIX_WORKER"), "1")
+        self.assertEqual(self.preset_value("NATIVEU_WII_MIX_WORKER"), "1")
         self.assertIn('mix = nx_wii_word_on(getenv("NX_WII_MIX_WORKER"))', self.main)  # Exactly "1": "0" is off.
         self.assertIn('if (mix) setenv("WII_RECOMP_MIX_WORKER", "1", 1);', self.main)
 
     def test_ax_fx_fast_on_by_default(self):
-        self.assertEqual(self.preset_value("NX_WII_AX_FX_FAST"), "1")
+        self.assertEqual(self.preset_value("NATIVEU_WII_AX_FX_FAST"), "1")
         self.assertIn('int fx = nx_wii_word_on(getenv("NX_WII_AX_FX_FAST"));', self.main)
         self.assertIn('if (fx) setenv("WII_RECOMP_AX_FX_FAST", "1", 1);', self.main)
 
@@ -599,9 +601,10 @@ class TitleDefaults(unittest.TestCase):
         dev = set(re.findall(r'X\("(\w+)"\)', (PLATFORM / "nx_dev.h").read_text()))
         for line in self.lines:
             word, _, value = line.partition("=")
-            self.assertNotIn(word, dev)
+            self.assertTrue(word.startswith("NATIVEU_WII_"))
+            self.assertNotIn("NX_WII_" + word.removeprefix("NATIVEU_WII_"), dev)
             self.assertNotIn("sdmc:", value)
-        self.assertEqual(sorted(l.split("=")[0] for l in self.lines), ["NX_WII_AX_FX_FAST", "NX_WII_MIX_WORKER"])
+        self.assertEqual(sorted(l.split("=")[0] for l in self.lines), ["NATIVEU_WII_AX_FX_FAST", "NATIVEU_WII_MIX_WORKER"])
 
     def test_preset_read_after_env_txt_and_before_the_engine_words(self):
         env = self.main.index("int read = nx_wii_load_env(env_file);")
