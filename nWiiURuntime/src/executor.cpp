@@ -1,5 +1,6 @@
 #include "runtime/slice_inline.h"
 #include "runtime/executor.h"
+#include "runtime/swhd_cpu.h"  // macyoshi-swhdcpu
 #include "runtime/code_patch_cover.h"
 #include "runtime/fault_table.h"
 #include "runtime/native_lookup.h"
@@ -1875,6 +1876,90 @@ bool Executor::direct_import(CPUContext& cpu) {
     return tls.bypass.cpu == nullptr;
 }
 
+int Executor::swhd_call_import(CPUContext& cpu, uint32_t active_thread, std::optional<ExecutionStop>& stop) {
+    (void)active_thread;
+    cpu.import_tls = tls_cache_enabled() ? static_cast<void*>(&t_import_tls) : nullptr;
+    ImportTls& tls = import_tls(cpu);
+    if ((cpu.pc & 3) != 0) return 0;
+    // The lean loop's import path (GX2 lean bindings, hot fast handlers, mutex thin, small copies, leaf imports),
+    // with the same per-thread decisions as lean_dispatch.
+    const bool imports = lean_import_enabled() && !trace_enabled_ && lean_import_diag_clear();
+    if (imports) {
+        const bool leaf_imports = leafimport::enabled() && !startup_trace::enabled();
+        const bool mem_ungated = memfree::enabled() && !startup_trace::enabled();
+        const bool mutex_thin = mutexthin::enabled() && !startup_trace::enabled();
+        tls.pending = 0;
+        bool handled = false;
+        try {
+            handled = lean_import_one(cpu, leaf_imports, mem_ungated, mutex_thin, tls);
+        } catch (const GuestFault& fault) {
+            tls.pending = 0;
+            stop = with_faulting_word(make_guest_fault_stop(fault, cpu));
+            return 3;
+        }
+        if (handled) {
+            ++execcount::local().exits[execcount::kImport];
+            return 1;
+        }
+        const uint8_t pending = tls.pending;
+        tls.pending = 0;
+        if (pending == 1) {
+            stop = make_stop(StopCategory::guest_exit, "guest requested exit", cpu);
+            return 3;
+        }
+        if (pending == 2) return 2;
+    }
+    // The full path (no lean binding, or the lean path is off).
+    const ImportTarget* import_target = nullptr;
+    const HleHandler* import_handler = nullptr;
+    lookup_import_cached(cpu.pc, import_target, import_handler);  // also the import's GX2 gate kind (nxgate)
+    if (import_target == nullptr || import_handler == nullptr) return 0;
+    cpu.current_instruction.reset();
+    struct Gate {
+        HleGate* gate;
+        explicit Gate(HleGate* g) : gate(g) {
+            if (gate != nullptr) gate->enter();
+        }
+        ~Gate() {
+            if (gate != nullptr) gate->leave();
+        }
+    };
+    HleAction action;
+    {
+        Gate gate{hle_gate_};
+        framecost::census_hit(cpu.lr);
+        try {
+            action = (*import_handler)(cpu, image_.memory);
+        } catch (const GuestFault& fault) {
+            stop = with_faulting_word(make_guest_fault_stop(fault, cpu));
+            return 3;
+        }
+    }
+    ++execcount::local().exits[execcount::kImport];
+    if (!cpu.running || action == HleAction::exit) {
+        cpu.running = false;
+        stop = make_stop(StopCategory::guest_exit, "guest requested exit", cpu);
+        return 3;
+    }
+    if (action == HleAction::reschedule) return 2;
+    if (action != HleAction::resume) cpu.pc = cpu.lr;
+    return 1;
+}
+
+int Executor::swhd_step(CPUContext& cpu, std::optional<ExecutionStop>& stop) {
+    try {
+        step(cpu);
+    } catch (const GuestFault& fault) {
+        stop = with_faulting_word(make_guest_fault_stop(fault, cpu));
+        return 3;
+    }
+    if (!cpu.running) {
+        stop = make_stop(StopCategory::guest_exit, "guest requested exit", cpu);
+        return 3;
+    }
+    return 1;
+}
+
 // cschain F1 (NWIIU_NATIVE_CHAIN): the next transfer after a native dispatch,
 // without the diagnostic preamble of a full run_slice iteration. Every test the
 // full iteration makes before a native dispatch is made here in the same order
@@ -1989,6 +2074,11 @@ ExecutionSlice Executor::run_slice(
 ExecutionSlice Executor::run_slice(
     CPUContext& cpu, uint64_t absolute_instruction_endpoint,
     uint32_t active_thread) {
+    // macyoshi-swhdcpu NWIIU_SWHD_CPU=1 (runtime/swhd_cpu.h): the thread runs the SWHD translation on its fiber.
+    if (swhd::maybe() && active_thread != 0) [[unlikely]] {
+        if (swhd::on(*this, image_.memory))
+            return swhd::run_slice(*this, cpu, absolute_instruction_endpoint, active_thread);
+    }
     static std::unordered_map<uint32_t, uint64_t> opening_profile;
     const bool profile_opening =
         NWII_CACHED_GETENV("NWIIU_OPEN_PROFILE") != nullptr;
