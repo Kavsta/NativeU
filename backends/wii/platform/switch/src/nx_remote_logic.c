@@ -110,6 +110,7 @@ int nx_remote_env_value(const char *path, const char *key, char *out, size_t siz
   while (nx_env_read_line(file, &line, &capacity, &cut) >= 0) {
     char *start = line;
     while (*start == ' ' || *start == '\t') start++;
+    start = nx_env_runtime_name(start);
     if (strncmp(start, key, key_length) || start[key_length] != '=') continue;
     // The first one wins, as nx_wii_load_env keeps a set value. Cut, or too long for `out`: -1, nothing written.
     const char *value = start + key_length + 1;

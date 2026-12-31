@@ -5,6 +5,17 @@
 #pragma once
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+
+// Both env readers operate on mutable lines. Reuse the space freed by
+// shortening the prefix so the value and the end of the line stay put.
+static inline char *nx_env_runtime_name(char *start) {
+  if (strncmp(start, "NATIVEU_WII_", 12) == 0) {
+    start += 5;
+    memcpy(start, "NX", 2);
+  }
+  return start;
+}
 
 #define NX_ENV_LINE_MAX (64 << 10)  // the same as a route file (NX_WII_INPUT_FILE, nx_pads.c)
 

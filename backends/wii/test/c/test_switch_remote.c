@@ -116,8 +116,9 @@ static void env_value(const char *folder) {
   char path[512], out[64];
   snprintf(path, sizeof path, "%s/env.txt", folder);
   FILE *file = fopen(path, "w");
-  fputs("# a comment\nNX_WII_RIG_ARGVX=no\n  NX_WII_RIG_ARGV=--overlay=a b\r\nNX_WII_RIG_ARGV=second\n", file);
+  fputs("NATIVEU_WII_TEST_ALIAS=ok\n# a comment\nNX_WII_RIG_ARGVX=no\n  NX_WII_RIG_ARGV=--overlay=a b\r\nNX_WII_RIG_ARGV=second\n", file);
   fclose(file);
+  CHECK(nx_remote_env_value(path, "NX_WII_TEST_ALIAS", out, sizeof out) == 1 && !strcmp(out, "ok"));
   CHECK(nx_remote_env_value(path, "NX_WII_RIG_ARGV", out, sizeof out) && !strcmp(out, "--overlay=a b"));
   CHECK(!nx_remote_env_value(path, "NX_WII", out, sizeof out));
   CHECK(!nx_remote_env_value("/no/such/file", "X", out, sizeof out));

@@ -40,29 +40,37 @@ The translation words (`WII_SWHD_WB_CLEAN`, `WII_SWHD_MFCR_BIT`) and the speed o
 python3 -m unittest discover test -p 'test_recomp_switch_platform.py'
 ```
 
+## New Super Mario Bros. Wii (USA revision 2)
+
+The SMNE01 revision 2 translation linked as a Switch NRO with the generic Wii runtime. The uncompressed disc pack verified all 1,189 files. These checks cover packaging and linking only. The performance target is 60 presented frames per second (16.67 ms per frame). Measure gameplay separately from menus and record missing shaders and skipped draws.
+
+Use a separate `NX_WII_ROOT` such as `sdmc:/nativeu-smne01` and set `NATIVEU_WII_DISC_PACK=sdmc:/nativeu-smne01/disc.cpak` in that folder. Copy the index and all its parts together. Start with a sideways Wii Remote without an attachment. Omit the Kirby entry hooks, stage list and title-specific optimisations. Collect fresh recipes for this disc revision before assessing rendering.
+
 ## The card
 
-The NRO reads its folder `sdmc:/wii_recomp/` (CMake `NX_WII_ROOT`): `env.txt`, the disc (`NX_WII_DISC_PACK=<card path>/disc.cpak`, or an extracted `disc/sys` folder), `shaders.dkp`, and the saves and title data it makes itself. `env.txt` holds one `KEY=VALUE` a line. These settings are the ones the hardware play tests used:
+Use `NATIVEU_WII_` for Switch Wii runtime settings. The loader accepts legacy `NX_WII_` keys too. The first value wins across both spellings, with card settings taking priority over title presets. CMake options retain their existing names.
+
+The NRO reads its folder `sdmc:/wii_recomp/` (CMake `NX_WII_ROOT`): `env.txt`, the disc (`NATIVEU_WII_DISC_PACK=<card path>/disc.cpak`, or an extracted `disc/sys` folder), `shaders.dkp`, and the saves and title data it makes itself. `env.txt` holds one `KEY=VALUE` a line. These settings are the ones the hardware play tests used:
 
 ```ini
-NX_WII_DISC_PACK=sdmc:/wii_recomp/disc.cpak
-NX_WII_GX_THREAD=1
-NX_WII_GX_CORE=2
-NX_WII_AUDIO_CORE=0
-NX_WII_LOG_CORE=0
-NX_WII_LINEAR_PIPE=1
-NX_WII_ASYNC_IO=1
-NX_WII_TEX_FAST=1
-NX_WII_TEX_WORKER=1
-NX_WII_RAM_ALIGN_2M=1
-NX_WII_SHADER_FALLBACK=1
+NATIVEU_WII_DISC_PACK=sdmc:/wii_recomp/disc.cpak
+NATIVEU_WII_GX_THREAD=1
+NATIVEU_WII_GX_CORE=2
+NATIVEU_WII_AUDIO_CORE=0
+NATIVEU_WII_LOG_CORE=0
+NATIVEU_WII_LINEAR_PIPE=1
+NATIVEU_WII_ASYNC_IO=1
+NATIVEU_WII_TEX_FAST=1
+NATIVEU_WII_TEX_WORKER=1
+NATIVEU_WII_RAM_ALIGN_2M=1
+NATIVEU_WII_SHADER_FALLBACK=1
 WII_RECOMP_FAST_HASH=1
 WII_RECOMP_FAST_KEYS=1
 WII_RECOMP_COPIES_ON_CARD=1
 WII_RECOMP_HASH_PLACES=128
 ```
 
-To leave, hold **Plus and D-pad Up** for 2 seconds (or L, R, Plus and Minus for 1 second); `NX_WII_EXIT_CHORD=0` turns the chord off.
+To leave, hold **Plus and D-pad Up** for 2 seconds (or L, R, Plus and Minus for 1 second); `NATIVEU_WII_EXIT_CHORD=0` turns the chord off.
 
 ### Title defaults
 
@@ -70,8 +78,8 @@ A title's profile can carry default settings (`configs/<title>/env.txt`, built i
 
 | Setting | Effect | Off |
 | --- | --- | --- |
-| `NX_WII_MIX_WORKER=1` | The AX sound mix runs on a worker thread (core `NX_WII_MIX_CORE`, default 0) beside the game | `NX_WII_MIX_WORKER=0` |
-| `NX_WII_AX_FX_FAST=1` | The AX reverb's samples in single precision | `NX_WII_AX_FX_FAST=0` |
+| `NATIVEU_WII_MIX_WORKER=1` | The AX sound mix runs on a worker thread (core `NATIVEU_WII_MIX_CORE`, default 0) beside the game | `NATIVEU_WII_MIX_WORKER=0` |
+| `NATIVEU_WII_AX_FX_FAST=1` | The AX reverb's samples in single precision | `NATIVEU_WII_AX_FX_FAST=0` |
 
 ### Smoother boss stages
 
@@ -79,8 +87,8 @@ Two settings that the hardware tests ran with, off unless `env.txt` sets them. B
 
 | Setting | Effect |
 | --- | --- |
-| `NX_WII_SMOOTH=1` | When a step of the game's fixed-step loop runs late, the next draw pass is left out (at most a few in a row), so the game keeps full speed instead of slowing down; `NX_WII_SMOOTH_MAX_SKIP=1`..`3` sets how many in a row (default 1) |
-| `NX_WII_CPU_BOOST=stage` | The CPU runs at 1224 MHz in the stages the title profile lists as `boost_stages` (for Kirby's Epic Yarn the boss stages, `configs/wii-epic-yarn/goto.txt`) and at the clock it had otherwise (stock 1020 MHz, or `NX_WII_CPU_MHZ`); the clocks are put back when the program leaves or crashes |
+| `NATIVEU_WII_SMOOTH=1` | When a step of the game's fixed-step loop runs late, the next draw pass is left out (at most a few in a row), so the game keeps full speed instead of slowing down; `NATIVEU_WII_SMOOTH_MAX_SKIP=1`..`3` sets how many in a row (default 1) |
+| `NATIVEU_WII_CPU_BOOST=stage` | The CPU runs at 1224 MHz in the stages the title profile lists as `boost_stages` (for Kirby's Epic Yarn the boss stages, `configs/wii-epic-yarn/goto.txt`) and at the clock it had otherwise (stock 1020 MHz, or `NATIVEU_WII_CPU_MHZ`); the clocks are put back when the program leaves or crashes |
 
 The native-function profile (`configs/wii-epic-yarn/native.txt`) also turns on `batch spline1`: the yarn's spline point as native code.
 
@@ -90,15 +98,15 @@ The title's controller preset plays the Wii Remote held sideways on any controll
 
 Tilting the controller tilts the remote. The six-axis sensor (handheld, Pro Controller, the right Joy-Con of a pair, or a single Joy-Con) feeds the remote's accelerometer and gyro.
 
-- On by default. `NX_WII_MOTION=0` turns it off, and the remote then reads flat and still. If the sensor stops, the remote also reads flat.
-- Held sideways, the remote's front points to the **left**, as the sideways D-pad layout has it. `NX_WII_TILT_INVERT=1` puts the front at the right.
+- On by default. `NATIVEU_WII_MOTION=0` turns it off, and the remote then reads flat and still. If the sensor stops, the remote also reads flat.
+- Held sideways, the remote's front points to the **left**, as the sideways D-pad layout has it. `NATIVEU_WII_TILT_INVERT=1` puts the front at the right.
 - A single Joy-Con is held flat.
 
 ## Your shader pack
 
 A Wii game has no shaders on its disc: the runtime builds each one from graphics state the game sets while it runs. The console has no shader compiler, so its shaders come from a pack built on your computer, from recipes your own play recorded:
 
-1. Play on the console (or in the Mac build). The runtime records every new shader recipe in its title data, `title-data/.../shaders.bin` under the card folder. A draw whose shader the pack lacks is drawn with a close stand-in where one exists (`NX_WII_SHADER_FALLBACK=1`), and its shader text is written to `glsl/` on the card.
+1. Play on the console (or in the Mac build). The runtime records every new shader recipe in its title data, `title-data/.../shaders.bin` under the card folder. A draw whose shader the pack lacks is drawn with a close stand-in where one exists (`NATIVEU_WII_SHADER_FALLBACK=1`), and its shader text is written to `glsl/` on the card.
 2. Copy `shaders.bin` (and `glsl/`, if it has files) to your computer. Merge the files of several sessions or machines with `platform/switch/tools/wii_recipe_harvest.py <out shaders.bin> --base <first shaders.bin> --base <second shaders.bin>`; each recipe is kept once, and a file from another title is refused.
 3. Build the pack with the NRO: add `-DNX_WII_RECIPES=<shaders.bin>` (and `-DNX_WII_SHADER_TEXTS=<glsl folder>`) to the CMake line. The build runs `wii_recipe_texts` and `uam` and writes `build-nx/shaders.dkp`. Copy it to the card folder.
 

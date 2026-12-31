@@ -27,35 +27,35 @@ shot still exceed the 33.33 ms budget. Both profiles are opt-in test configurati
    ```
 
 3. Choose a [profile](../tools/swhdbase/pmcs-handheld/), copy it to a separate
-   `env.txt` and supply your own `YEXP_GAME_DIR`, empty private `YEXP_SAVE_DIR`,
-   `YEXP_DKSH_PACK` and `YEXP_ROUTE` pointing to the provided `route.txt`.
+   `env.txt` and supply your own `NATIVEU_GAME_DIR`, empty private `NATIVEU_SAVE_DIR`,
+   `NATIVEU_DKSH_PACK` and `NATIVEU_ROUTE` pointing to the provided `route.txt`.
    These examples automate input, capture frames and exit after the measurement.
    Keep them separate from normal play and from any existing save or shader cache.
-   For emulator checks use `YEXP_NO_PCV=1` and verify that a real 3D scene follows the movie.
+   For emulator checks use `NATIVEU_NO_PCV=1` and verify that a real 3D scene follows the movie.
 
 ## What changed
 
 - H.264 decoding, callback buffer ownership, DSP audio and backpressure handling
-  support the full opening movie. `YEXP_AX_ELASTIC` adjusts feedback under severe
-  overfill. `YEXP_MOVIE_QOS` and `YEXP_MOVIE_ASSETS` address contention while the
+  support the full opening movie. `NATIVEU_AX_ELASTIC` adjusts feedback under severe
+  overfill. `NATIVEU_MOVIE_QOS` and `NATIVEU_MOVIE_ASSETS` address contention while the
   film plays. The latter uses the existing guest asset worker and yields ownership
   to the guest when requested.
-- `YEXP_PMCS_LZ` accelerates recognised LZ11 members, with the original guest loop
-  available on rejection. `YEXP_EXP_INDEX` accelerates aligned heap searches while
+- `NATIVEU_LZ` accelerates recognised LZ11 members, with the original guest loop
+  available on rejection. `NATIVEU_EXP_INDEX` accelerates aligned heap searches while
   retaining the allocator's address order.
-- `YEXP_SINGLE_CHANNEL_REPLICATE` addresses the water colour error.
+- `NATIVEU_SINGLE_CHANNEL_REPLICATE` addresses the water colour error.
   `handheld.env.example` sets the phase filter at detail 90. The heavy samples
   rendered at 960 × 540 and output at 1280 × 720.
 - `native720.env.example` locks the scale to 1.0 and bypasses reconstruction.
-  `WWHD_DK_UF_CACHE=1` keeps the existing uniform cache and allocates a fresh
+  `NATIVEU_DK_UF_CACHE=1` keeps the existing uniform cache and allocates a fresh
   slice when a shader’s values change. This keeps earlier draws’ values intact.
   Existing native 720p installations can add this line to their own `env.txt`
   and restart. Check for `ufBlock mode 1` in the log. The shader pack and
   executable can stay in place. The dynamic preset is unchanged.
-  `YEXP_Z24` uses the native depth/stencil layout for guest D24S8.
-  `YEXP_FEEDBACK_REUSE` reuses a compatible same-frame snapshot only when the
+  `NATIVEU_Z24` uses the native depth/stencil layout for guest D24S8.
+  `NATIVEU_FEEDBACK_REUSE` reuses a compatible same-frame snapshot only when the
   source and destination versions, dimensions, format and bindings permit it.
-  `YEXP_GPU_DETAIL` labels groups of draws. The first shader in a label does
+  `NATIVEU_GPU_DETAIL` labels groups of draws. The first shader in a label does
   not account for every draw in that group.
 
 ## Private shader conversion
@@ -82,7 +82,7 @@ shader-list tools and EU .nwsg/.nwpl files. Keep the base pack intact.
 For the earlier three-program lighting comparison, add `--variant lighting` to
 the first-visit command. For the latest seven-program camera test use
 `--variant camera` instead. Each command expects a new private directory.
-Point `YEXP_DKSH_PACK` at the resulting `lighting.bin` or `camera.bin`. Keep
+Point `NATIVEU_DKSH_PACK` at the resulting `lighting.bin` or `camera.bin`. Keep
 `shadercache_dksh.bin` alongside it as the unmodified control. All three
 packs share lookup keys. Keep each test's writable cache separate.
 

@@ -16,9 +16,9 @@ python3 "$pmcs/prepare.py" "$work/player" --variant player --fountain
 
 | Source | Verified Git tree before private inputs |
 |---|---|
-| Current shared lab | `7b93cd2e23309254ecbf6f022fb0b615a01112ec` |
-| Lab with fixes | `2a2ef69824761f0884a7d470143f1dcf53500271` |
-| Player with fixes | `d9cfa4f7b8273b92e5e75d08c3f56b314a9ca6e5` |
+| Current shared lab | `69da2a9f5a38f93826d061a0a8b46c8b1427fc4c` |
+| Lab with fixes | `6fd736a0604f061bcac704422f464ce58aca4610` |
+| Player with fixes | `79d270ea97ed81334a14ffe9019a7a516cba3a38` |
 
 Continue with the [build instructions](BUILDING-switch-pmcs.md) or [player instructions](PLAYER.md) using the directory already prepared. Use your own EU inputs, shader pack and a disposable copy of your save. Keep the wireless launcher, test saves and HOME saves separate. The patches contain no game data, shaders, save files, device configuration or binaries.
 
@@ -83,8 +83,8 @@ The combined lab completed the title, world map and Ruddy Road route in Ryujinx.
 
 ## Run a repeatable lab comparison
 
-1. Prepare the lab with `--fountain` and build with `YEXP_DEV_TOOLS=ON`. Fix the output at 1280 × 720 with `WWHD_DYNAMIC_RES=0` and `WWHD_RES_SCALE=1.0`. Use the [fixed fountain route](../tests/fountain_fixed.route), preserve audio and GamePad display settings, and start each run from a fresh copy of the same save. Use the same shader pack and cache policy. Compare one candidate setting or build change at a time.
-2. Use the same scene marks and screenshot offsets. Keep screenshots outside timing windows. Qualify the exact executable in Ryujinx first. For the fountain route use the existing `PMCS_PORT_SWAPS` stop. For new routes, developer builds can stop once all `YEXP_EXIT_WHEN` clauses are true or any `YEXP_EXIT_FAIL_WHEN` clause is true. A `level` mark enables the `level_swaps` counter. For a route that writes five captures, `YEXP_EXIT_WHEN=level_swaps>=1030,shots>=5` waits for both. Keep a time cap for a route that misses its mark.
+1. Prepare the lab with `--fountain` and build with `YEXP_DEV_TOOLS=ON`. Fix the output at 1280 × 720 with `NATIVEU_DYNAMIC_RES=0` and `NATIVEU_RES_SCALE=1.0`. Use the [fixed fountain route](../tests/fountain_fixed.route), preserve audio and GamePad display settings, and start each run from a fresh copy of the same save. Use the same shader pack and cache policy. Compare one candidate setting or build change at a time.
+2. Use the same scene marks and screenshot offsets. Keep screenshots outside timing windows. Qualify the exact executable in Ryujinx first. For the fountain route use the existing `NATIVEU_PORT_SWAPS` stop. For new routes, developer builds can stop once all `NATIVEU_EXIT_WHEN` clauses are true or any `NATIVEU_EXIT_FAIL_WHEN` clause is true. A `level` mark enables the `level_swaps` counter. For a route that writes five captures, `NATIVEU_EXIT_WHEN=level_swaps>=1030,shots>=5` waits for both. Keep a time cap for a route that misses its mark.
 3. Repeat on stock Switch hardware, ideally in both run orders. Record the build, route and input hashes privately. Require the expected scene marks, clean receipt, matching capture count and verified restoration of the test slot. Recheck the actual clocks from the log. Run the coverage and timing readers on every result.
 
 ```sh

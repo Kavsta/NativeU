@@ -29,14 +29,20 @@ cmake -S . -B build/switch -G Ninja \
 cmake --build build/switch --target scbl_nro --parallel 5
 ~~~
 
-The prepared source tree ID is `a1062f8e465ee64191bd918eb4526b41a29e0bf0`. The variant supplies the player sources. The CMake option enables the player in this build. Keep both settings. You can supply your own 256×256 JPEG through `SCBL_ICON`.
+The prepared source tree ID is `28fb43e987035c33519764b2f4d690a91c94193a`. The variant supplies the player sources. The CMake option enables the player in this build. Keep both settings. You can supply your own 256×256 JPEG through `SCBL_ICON`.
 
 ## Use a private installation
 
 1. Back up an existing player, its settings and its entire save directory before changing anything. Preserve any existing launcher path. An existing HOME shortcut can target the same NRO after an update. Copying an NRO alone does not register a HOME icon.
 2. For a new setup, place your own `build/switch/scbl.nro` at `sdmc:/switch/pmcs-eu/pmcs-eu.nro`. Use [player.env.example](../variants/player/player.env.example) as `env.txt` alongside it. Leave all scripted input, timeouts and remote commands out of this file. Keep the lab launcher separate.
-3. Point `YEXP_GAME_DIR` at the extracted EU root containing `code/main.rpx`. Follow the [host tool steps](BUILDING-switch-pmcs.md#host-shaders-and-test-settings) and [private camera pack instructions](PMCS-HANDHELD.md#optional-lighting-and-camera-packs). Point `YEXP_DKSH_PACK` at your own matching pack. The reference configuration uses fixed 720p, the 1,836-entry camera pack and uniform cache mode 1.
-4. Keep `YEXP_SAVE_DIR` at `sdmc:/switch/pmcs-eu/save`. The player uses `logs/player.log` and rotates the preceding session into `logs/previous.log`. Archive both before repeated launches. Launcher arguments and old lab argument files are ignored.
+3. Point `NATIVEU_GAME_DIR` at the extracted EU root containing `code/main.rpx`. Follow the [host tool steps](BUILDING-switch-pmcs.md#host-shaders-and-test-settings) and [private camera pack instructions](PMCS-HANDHELD.md#optional-lighting-and-camera-packs). Point `NATIVEU_DKSH_PACK` at your own matching pack. The reference configuration uses fixed 720p, the 1,836-entry camera pack and uniform cache mode 1.
+4. Keep `NATIVEU_SAVE_DIR` at `sdmc:/switch/pmcs-eu/save`. The player uses `logs/player.log` and rotates the preceding session into `logs/previous.log`. Archive both before repeated launches. Launcher arguments and old lab argument files are ignored.
+
+## Frame counter and settings
+
+The player reads `sdmc:/switch/pmcs-eu/env.txt` at launch. Set `NATIVEU_FPS=1` for FPS and average frame time in the upper left, `2` for extra load details or `0` to hide it. The rate updates every half second.
+
+New builds accept the NativeU names in the supplied examples and the original keys. The last assignment wins. Developer launch overrides use the same names and take precedence over the file. When using an older executable, keep its existing settings and change `WWHD_FPS` to enable its counter. The [key mapping](../../switch-swhd/runtime/src/yexp/nativeu_settings.h) lists equivalent names.
 
 ## Which screen should I see?
 
@@ -51,7 +57,7 @@ On first boot in the dedicated save directory, the player creates a missing EU d
 | Send touch input | Touch the visible GamePad picture in handheld mode. The TV picture does not receive touch. |
 | Request exit | Once saving finishes, hold **Plus and Minus** together for two seconds. |
 
-For troubleshooting, `PMCS_SINGLE_SCREEN=0` disables first-boot preference creation. `PMCS_FOLLOW_SCREEN=0` disables automatic display selection. `PMCS_TV=1` selects the initial view before fresh display information arrives. None of these switches deletes a saved preference.
+For troubleshooting, `NATIVEU_SINGLE_SCREEN=0` disables first-boot preference creation. `NATIVEU_FOLLOW_SCREEN=0` disables automatic display selection. `NATIVEU_TV=1` selects the initial view before fresh display information arrives. None of these switches deletes a saved preference.
 
 ## Check the controls
 
