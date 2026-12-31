@@ -68,6 +68,12 @@ NWIIU_SYSTEM_QUEUE = "1"
 # validated live-render-thread combination): box8 A-B-A level 1 swaps 6300-7100: 22.31 -> 26.38 -> 22.17 fps
 # (frame 44.8 -> 36.7 ms), 0 live shader stalls, same picture. `NWIIU_GUEST_CORES=1` = the cooperative scheduler.
 NWIIU_GUEST_CORES = "3"
+# The game's scripts are Mono AOT modules (code/*_dll.rpl) that ran on the interpreter: ~650k interpreted
+# instructions per frame = 19-20 ms of the Unity main thread's 34-38 ms (asa-unityperf-1231). Recompiled blocks for
+# their hot code (docs/wiiu-performance.md "Companion module blocks"; 3,504 blocks from a level 1 profile). box8
+# A-B-A level 1 swaps 6300-7100: 23.90 -> 44.42 -> 23.83 fps (main thread 38.6 -> 20.5 -> 38.9 ms), 0 live shader
+# stalls. Does nothing in a build without the generated unit (<export>.companion.cpp).
+NWIIU_COMPANION_NATIVE = "1"
 # Unity's deferred lights read a 1024x1 R16 attenuation ramp (CPU data, little-endian texels like every GPU
 # texture). The base row's "1" reads R16 big-endian: its low byte made a sawtooth = concentric rings round the
 # ship's lamp and light far past its range (level 1 too bright). "2" = little-endian (asa-light-1231, laptop l1d).
