@@ -85,7 +85,16 @@ static int map_part(uint32_t at, uint32_t bytes) {
   Result rc;
   if (in_code_region) {
     rc = svcMapProcessCodeMemory(self, (u64)(guest_window + at), (u64)source, rounded);
-    if (R_SUCCEEDED(rc)) rc = svcSetProcessMemoryPermission(self, (u64)(guest_window + at), rounded, Perm_Rw);
+    if (R_SUCCEEDED(rc)) {
+      rc = svcSetProcessMemoryPermission(self, (u64)(guest_window + at), rounded, Perm_Rw);
+      // (review 12-31) The pages are still moved away: give them back before the heap block is freed, and keep
+      // (leak) the block if even that fails, rather than free memory the window still maps.
+      if (R_FAILED(rc) && R_FAILED(svcUnmapProcessCodeMemory(self, (u64)(guest_window + at), (u64)source, rounded))) {
+        nx_wii_log("guest memory: code-region permission %08x +%u KiB failed (%#x) and the pages can't be moved back: "
+                   "their heap is kept", at, rounded >> 10, rc);
+        return -1;
+      }
+    }
   } else {
     rc = svcMapMemory(guest_window + at, source, rounded);
   }
