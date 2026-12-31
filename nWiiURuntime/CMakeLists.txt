@@ -2403,13 +2403,15 @@ endif()
 
 # macyoshi-swhdcpu: the SWHD CPU tier (fibers, conversion, dispatch loop) on synthetic generator-form code.
 # swhd/swhd_rt.c is the module side (in the real module it is built by tools/swhd_lib.sh with the game code).
-enable_language(C)
-add_executable(swhd_cpu_test tests/swhd_cpu_test.cpp swhd/swhd_rt.c)
-set_source_files_properties(swhd/swhd_rt.c PROPERTIES COMPILE_DEFINITIONS NWIIU_SWHD=1)
-target_include_directories(swhd_cpu_test PRIVATE swhd)
-target_link_libraries(swhd_cpu_test PRIVATE nwiiu_runtime)
-target_include_directories(swhd_cpu_test PRIVATE ../nWiiUAnalyzer/tests)
-add_test(NAME swhd_cpu_test COMMAND swhd_cpu_test)
+if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")  # the tier is macOS arm64 only
+    enable_language(C)
+    add_executable(swhd_cpu_test tests/swhd_cpu_test.cpp swhd/swhd_rt.c)
+    set_source_files_properties(swhd/swhd_rt.c PROPERTIES COMPILE_DEFINITIONS NWIIU_SWHD=1)
+    target_include_directories(swhd_cpu_test PRIVATE swhd)
+    target_link_libraries(swhd_cpu_test PRIVATE nwiiu_runtime)
+    target_include_directories(swhd_cpu_test PRIVATE ../nWiiUAnalyzer/tests)
+    add_test(NAME swhd_cpu_test COMMAND swhd_cpu_test)
+endif()
 if(Python3_Interpreter_FOUND)
     add_test(NAME swhd_glue_test COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/swhd_glue_test.py")
 endif()
