@@ -49,6 +49,8 @@
 //     out=..         decimal frames off screen before the bubble starts
 //     grace=120      decimal frames after `out` before the leash may act
 //     retry=60       decimal frames between two bubble calls that did not take
+//     calm_cap=1800  decimal frames a body may stay in calm / skip acts with the
+//                    leash held (a body stuck there gets the leash back)
 //
 // Each frame the runtime calls Bubble::step with the shadow body (0 = none).
 
@@ -69,7 +71,7 @@ struct Spec {
     uint32_t actobj = 0, actctrl = 0, act = 0, vt = 0x20, bubble = 0, bubble_arg = 1;
     uint32_t ride = 0, view = 0, view1 = 0, view2 = 0, planes = 0, nplanes = 6;
     uint32_t margin = 0, pos = 0xAC;
-    uint32_t out = 0, grace = 120, retry = 60;
+    uint32_t out = 0, grace = 120, retry = 60, calm_cap = 1800;
     std::bitset<256> calm, skip;
 };
 
@@ -116,6 +118,7 @@ inline Spec parse_spec(std::string_view text) {
             {"vt", &Spec::vt, 0, 16},         {"bubble_arg", &Spec::bubble_arg, 0, 16},
             {"ride", &Spec::ride, 0, 16},     {"nplanes", &Spec::nplanes, 0, 10}, {"margin", &Spec::margin, 0, 10},
             {"pos", &Spec::pos, 0, 16},       {"grace", &Spec::grace, 0, 10},     {"retry", &Spec::retry, 0, 10},
+            {"calm_cap", &Spec::calm_cap, 0, 10},
         };
         bool known = false;
         for (const Key& key : keys) {
@@ -197,9 +200,16 @@ public:
     // Once per game frame with the shadow body (0 = none).
     Frame step(const GuestMemory& memory, uint32_t body) {
         Frame f;
-        if (body != body_) {  // another body (respawn, state load): nothing carries over
+        uint32_t level = 0;  // the stage object: a new level starts from zero even at the same body address
+        try {
+            level = memory.read32(spec_.view, 0);
+        } catch (const GuestFault&) {
+            level = 0;
+        }
+        if (body != body_ || level != level_) {  // another body / level (respawn, state load): nothing carries over
             body_ = body;
-            count_ = wait_ = 0;
+            level_ = level;
+            count_ = wait_ = calm_ = 0;
         }
         if (body == 0) return f;
         if (wait_ > 0) --wait_;
@@ -215,20 +225,26 @@ public:
         f.act = act;
         if (act < 256 && (spec_.calm.test(act) || spec_.skip.test(act))) {
             count_ = 0;
-            f.hold_leash = true;  // the game moves the body (bubble, death, pipe ...)
+            if (calm_ < 0xFFFFFFFFu) ++calm_;
+            // the game moves the body (bubble, death, pipe ...); a body stuck
+            // there longer than calm_cap frames gets the leash back
+            f.hold_leash = calm_ <= spec_.calm_cap;
             return f;
         }
+        calm_ = 0;
         f.screen = screen(memory, body);
         if (f.screen == Screen::off) {
             if (count_ < 0xFFFFFFFFu) ++count_;
         } else if (f.screen == Screen::on) {
             count_ = 0;
-        }  // unknown: keep counting where it was
+        } else if (count_ > 0 && count_ < 0xFFFFFFFFu) {
+            ++count_;  // unknown while waiting: the clock runs (the hold ends), but no call without a view
+        }
         f.count = count_;
         if (count_ == 0) return f;
         // waiting to be bubbled: the leash waits too, until the fallback time
         f.hold_leash = count_ < static_cast<uint64_t>(spec_.out) + spec_.grace;
-        if (count_ < spec_.out || wait_ > 0 || ctrl == 0 || act >= 256) return f;
+        if (f.screen != Screen::off || count_ < spec_.out || wait_ > 0 || ctrl == 0 || act >= 256) return f;
         if (spec_.ride != 0) {
             try {
                 if (memory.read32(body + spec_.ride, 0) != 0) return f;  // transformed: leash fallback
@@ -252,6 +268,15 @@ public:
         return f;
     }
 
+    // The runtime did not issue the call step() asked for (another guest
+    // call had this frame): ask again next frame.
+    void not_taken() {
+        if (wait_ != 0 && bubbles_ > 0) {
+            wait_ = 0;
+            --bubbles_;
+        }
+    }
+
     void reset() {
         const uint64_t b = bubbles_;
         *this = Bubble(spec_);
@@ -267,6 +292,8 @@ private:
     }
     Spec spec_;
     uint32_t body_ = 0;
+    uint32_t level_ = 0;
+    uint32_t calm_ = 0;
     uint32_t count_ = 0;
     uint32_t wait_ = 0;
     uint64_t bubbles_ = 0;

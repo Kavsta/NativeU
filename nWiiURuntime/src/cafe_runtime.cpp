@@ -489,6 +489,7 @@ bool shadow_frame(CPUContext& cpu, GuestMemory& memory, Machine& machine, CafePa
     if (padscore.load_generation() != run.load_generation) {  // a savestate load: another guest world
         run.load_generation = padscore.load_generation();
         sh.reset();
+        run.body = 0;  // the old world's body: the bubble step must not read it
         if (auto& b = bubble_run(owner).bubble) b->reset();
     }
     uint32_t connected = 0;
@@ -500,8 +501,14 @@ bool shadow_frame(CPUContext& cpu, GuestMemory& memory, Machine& machine, CafePa
     BubbleRun& br = bubble_run(owner);
     sbubble::Bubble* bub = bubble_for(br, memory);
     sbubble::Bubble::Frame bf;
+    const uint32_t prev_body = run.body;
+    uint32_t prev_stage = 0;
+    try {
+        prev_stage = memory.read32(sh.spec().stage, 0);
+    } catch (const GuestFault&) {
+    }
     if (bub != nullptr) {
-        bf = bub->step(memory, run.body);  // the shadow body of the last frame
+        bf = bub->step(memory, prev_body);  // the shadow body of the last frame
         sh.set_hold_leash(bf.hold_leash);
         if (run.body != 0 && (bf.act != br.last_act || bf.screen != br.last_screen)) {
             if (NWII_CACHED_GETENV("NWIIU_SHADOW_PLAYER_LOG") != nullptr || bf.act != br.last_act)
@@ -519,7 +526,17 @@ bool shadow_frame(CPUContext& cpu, GuestMemory& memory, Machine& machine, CafePa
         const long every = std::strtol(tr, nullptr, 10);
         if (every > 0 && run.frames % static_cast<uint64_t>(every) == 0) shadow_trace(memory, sh, bub, run.frames);
     }
-    if (f.call_fn == 0 && !f.spawn && bf.call_fn != 0 && bf.call_a0 != 0) {
+    uint32_t stage_now = 0;
+    try {
+        stage_now = memory.read32(sh.spec().stage, 0);
+    } catch (const GuestFault&) {
+    }
+    // the request was made for last frame's body: issue it only when this
+    // frame's scan still has that body in the same level and the shadow
+    // module has no call of its own; otherwise ask again next frame
+    const bool same_body = prev_body != 0 && f.bodies.shadow == prev_body && stage_now == prev_stage;
+    if (bf.call_fn != 0 && (f.call_fn != 0 || f.spawn || !same_body)) bub->not_taken();
+    if (f.call_fn == 0 && !f.spawn && same_body && bf.call_fn != 0 && bf.call_a0 != 0) {
         std::fprintf(stderr, "SBUBBLE bubble: %08X(%08X, %u) body=%08X after %u frames off screen (bubble #%llu)\n",
                      bf.call_fn, bf.call_a0, bf.call_a1, run.body, bf.count,
                      static_cast<unsigned long long>(bub->bubbles()));

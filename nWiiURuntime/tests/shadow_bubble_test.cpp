@@ -100,6 +100,9 @@ void test_parse() {
     test::require_throws([] { sb::parse_spec("actobj=1,actctrl=2,act=3,bubble=4,view=5,view1=6,view2=7,planes=8,out=-1"); },
                          "bad value", "negative");
     test::require_throws([] { sb::parse_spec("actobj"); }, "no '='", "no equals");
+    test::require_throws(
+        [] { sb::parse_spec("actobj=1,actctrl=2,act=3,bubble=4,view=5,view1=6,view2=7,planes=8,out=-0"); },
+        "bad value", "minus zero");
 }
 
 void test_enabled() {
@@ -133,6 +136,9 @@ void test_screen() {
         r.pos(44.5f, 10);
         test::require(m.screen(r.mem, kBody) == sb::Screen::off, "beyond the margin");
     }
+    r.pos(140, 35);
+    r.putf(kBody + 0xB4, 2000);  // behind the far plane (the last one)
+    test::require(b.screen(r.mem, kBody) == sb::Screen::off, "every plane counts, the last one too");
     r.plane(2, 0, 0, 0, 0);  // an unset plane is skipped
     r.pos(100, -500);
     test::require(b.screen(r.mem, kBody) == sb::Screen::on, "unset plane ignored");
@@ -222,6 +228,11 @@ void test_calm_and_skip() {
     }
     r.act(0x21);  // not listed: counts
     test::require(b.step(r.mem, kBody).count == 1, "an unlisted act counts");
+    for (int i = 0; i < 49; ++i) b.step(r.mem, kBody);
+    r.act(0x26);
+    b.step(r.mem, kBody);
+    r.act(0x21);
+    test::require(b.step(r.mem, kBody).count == 1, "a calm frame restarts the count");
 }
 
 void test_ride_blocks() {
@@ -244,6 +255,8 @@ void test_unreadable() {
     r.mem.write32(kCtrl + 0x20, 0x10013000, 0);
     r.mem.write32(0x10013000 + 0x4B4, 0, 0);
     for (int i = 0; i < 10; ++i) test::require(b.step(r.mem, kBody).call_fn == 0, "no slot: no call");
+    test::require(b.bubbles() == 0, "no call, nothing counted");
+    r.mem.write32(0x10013000 + 0x4B4, kFn, 0);
     r.mem.write32(kBody + 0x4FC, 0, 0);  // no owner: act unreadable
     const auto f = b.step(r.mem, kBody);
     test::require(f.call_fn == 0 && f.act == 0xFFFFFFFFu, "no act ctrl: no call, act unreadable");
@@ -256,15 +269,73 @@ void test_unreadable() {
     test::require(b.step(r.mem, 0).call_fn == 0 && b.step(r.mem, 0).count == 0, "no body: nothing");
 }
 
-void test_unknown_keeps_count() {
+void test_unknown_while_waiting() {
+    Rig r;
+    sb::Bubble b(sb::parse_spec(kSpec));
+    r.mem.write32(0x10016000 + 0x1D0, 0, 0);  // no camera
+    test::require(b.step(r.mem, kBody).count == 0, "unknown from on screen: no count");
+    r.mem.write32(0x10016000 + 0x1D0, kCam, 0);
+    r.pos(80, 0);
+    for (int i = 0; i < 50; ++i) b.step(r.mem, kBody);
+    r.mem.write32(0x10016000 + 0x1D0, 0, 0);  // no camera for a while (cut, load)
+    test::require(b.step(r.mem, kBody).count == 51, "unknown while waiting: the clock runs");
+    for (uint32_t c = 52; c < 210; ++c) {
+        const auto f = b.step(r.mem, kBody);
+        test::require(f.call_fn == 0 && f.count == c, "no call without a view");
+    }
+    test::require(!b.step(r.mem, kBody).hold_leash, "a long unknown run ends the hold");
+}
+
+void test_release_frame_pinned() {
+    Rig r;
+    sb::Bubble b(sb::parse_spec(kSpec));
+    r.mem.write32(0x10013000 + 0x4B4, 0, 0);  // the bubble never takes (no slot)
+    r.pos(80, 0);
+    for (uint32_t c = 1; c < 210; ++c) test::require(b.step(r.mem, kBody).hold_leash, "held up to out + grace - 1");
+    test::require(!b.step(r.mem, kBody).hold_leash, "released at exactly out + grace");
+}
+
+void test_calm_cap() {
+    Rig r;
+    sb::Bubble b(sb::parse_spec(std::string(kSpec) + ",calm_cap=100"));
+    r.act(0x6B);  // dead, and the game never revives it
+    for (int i = 0; i < 100; ++i) test::require(b.step(r.mem, kBody).hold_leash, "calm: held up to the cap");
+    test::require(!b.step(r.mem, kBody).hold_leash, "stuck past the cap: the leash is back");
+    r.act(0x14);
+    b.step(r.mem, kBody);
+    r.act(0x6B);
+    test::require(b.step(r.mem, kBody).hold_leash, "a new calm stretch starts again");
+    test::require(sb::parse_spec(kSpec).calm_cap == 1800, "default cap 30 s");
+}
+
+void test_not_taken() {
     Rig r;
     sb::Bubble b(sb::parse_spec(kSpec));
     r.pos(80, 0);
-    for (int i = 0; i < 50; ++i) b.step(r.mem, kBody);
-    r.mem.write32(0x10016000 + 0x1D0, 0, 0);  // no camera for a moment (cut, load)
-    test::require(b.step(r.mem, kBody).count == 50, "unknown keeps the count");
-    r.mem.write32(0x10016000 + 0x1D0, kCam, 0);
-    test::require(b.step(r.mem, kBody).count == 51, "and goes on");
+    for (int i = 0; i < 89; ++i) b.step(r.mem, kBody);
+    test::require(b.step(r.mem, kBody).call_fn == kFn && b.bubbles() == 1, "asked");
+    b.not_taken();
+    test::require(b.bubbles() == 0, "not issued: not counted");
+    test::require(b.step(r.mem, kBody).call_fn == kFn, "asked again the next frame");
+    b.not_taken();
+    b.not_taken();  // twice: no underflow, no effect
+    test::require(b.bubbles() == 0, "not_taken twice");
+    test::require(b.step(r.mem, kBody).call_fn == kFn, "and again");
+    test::require(b.step(r.mem, kBody).call_fn == 0, "issued: the retry wait holds");
+    r.act(0x26);  // taken: the bubble; the wait runs out
+    for (int i = 0; i < 70; ++i) b.step(r.mem, kBody);
+    b.not_taken();  // nothing pending: no effect
+    test::require(b.bubbles() == 1, "not_taken without a pending call changes nothing");
+}
+
+void test_level_change() {
+    Rig r;
+    sb::Bubble b(sb::parse_spec(kSpec));
+    r.pos(80, 0);
+    for (int i = 0; i < 89; ++i) b.step(r.mem, kBody);
+    r.mem.write32(0x10000000, 0x10018000, 0);  // a new stage object (new level), same body address
+    r.mem.write32(0x10018000 + 0xE4, 0x10016000, 0);
+    test::require(b.step(r.mem, kBody).count == 1, "a new level counts from zero");
 }
 
 void test_new_body_and_reset() {
@@ -272,7 +343,10 @@ void test_new_body_and_reset() {
     sb::Bubble b(sb::parse_spec(kSpec));
     r.pos(80, 0);
     for (int i = 0; i < 89; ++i) b.step(r.mem, kBody);
-    test::require(b.step(r.mem, kBody + 0x1000).count == 0, "another body starts from zero");
+    const uint32_t other = kBody + 0x1000;  // a second body: same act ctrl, also off screen
+    r.mem.write32(other + 0x4FC, 0x10011000, 0);
+    r.putf(other + 0xAC, 80);
+    test::require(b.step(r.mem, other).count == 1, "another body starts from zero");
     for (int i = 0; i < 89; ++i) b.step(r.mem, kBody);
     test::require(b.step(r.mem, kBody).call_fn == kFn, "first bubble");
     b.reset();
@@ -293,7 +367,11 @@ int main() {
     test_calm_and_skip();
     test_ride_blocks();
     test_unreadable();
-    test_unknown_keeps_count();
+    test_unknown_while_waiting();
+    test_release_frame_pinned();
+    test_calm_cap();
+    test_not_taken();
+    test_level_change();
     test_new_body_and_reset();
     std::puts("shadow_bubble_test: ok");
     return 0;
