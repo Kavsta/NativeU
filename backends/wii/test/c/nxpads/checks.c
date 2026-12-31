@@ -566,6 +566,16 @@ static void t_meter_p1(void) {
   check(!throw_meter_view().hint, "the hint never comes back once used");
 }
 
+// NX_PLAYERS=1: the controller goes mid-hold: no throw, the bar goes, and A (the meter's hold) is let go.
+static void t_meter_p1_gone(void) {
+  start_meter(1);
+  plug(HANDHELD, HELD), polls(2), press(HANDHELD, HidNpadButton_R), polls(6);
+  check(g_buttons[0] & BUTTON_A, "held: A down");
+  size_t m = mark();
+  plug(HANDHELD, 0), polls(3);
+  check(g_buttons[0] == 0 && !throw_meter_view().visible && count(m, "swing") == 0, "gone mid-hold: A let go, no bar, no throw");
+}
+
 // A Classic Controller has no meter: R is the Classic's own, and nothing shows.
 static void t_meter_classic(void) {
   start_meter(1);
@@ -689,7 +699,7 @@ static const struct { const char *name; void (*run)(void); } kTests[] = {
   {"exit_and_home", t_exit_and_home}, {"script_is_p1", t_script_is_p1}, {"stop_on", t_stop_on}, {"stop_off", t_stop_off},
   {"stuck_tilt", x_stuck_tilt}, {"handheld_sensor_for_pro", x_handheld_sensor_for_pro}, {"stop_quiet", t_stop_quiet},
   {"meter_p1", t_meter_p1}, {"meter_classic", t_meter_classic}, {"meter_off", t_meter_off}, {"meter_waits_for_swing", t_meter_waits_for_swing},
-  {"meter_players", t_meter_players}, {"meter_route", t_meter_route}, {"meter_hint", t_meter_hint},
+  {"meter_players", t_meter_players}, {"meter_route", t_meter_route}, {"meter_hint", t_meter_hint}, {"meter_p1_gone", t_meter_p1_gone},
 };
 
 int main(int argc, char **argv) {

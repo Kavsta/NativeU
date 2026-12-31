@@ -85,6 +85,7 @@ MUTATIONS = [
     ("no P1 join line", "  nxmeter_join_log(0, controllers_motion());", "  (void)0;"),
     ("no other join line", "      if (p->connected) nxmeter_join_log(player, controllers_motion());", "      ;"),
     ("route rstick ignored", "  if (script_rstick_on) state.right[0] = script_rstick[0], state.right[1] = script_rstick[1];", "  ;"),
+    ("P1 gone keeps A held", "      nxmeter_leave(&meters[0], 0);\n      input_pad_buttons(0, 0);", "      nxmeter_leave(&meters[0], 0);"),
     ("route rstick never centred", "    script_rstick_on = x != 0 || y != 0;", "    script_rstick_on = 1;"),
 ]
 

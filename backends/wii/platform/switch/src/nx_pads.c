@@ -536,7 +536,10 @@ static void poll_players(void) {
       nxp_single_now[0] = p1->single;
     }
   } else if (!padIsConnected(&pad)) {
-    if (meters[0].meter.held || meters[0].meter.shown_for > 0) nxmeter_leave(&meters[0], 0);
+    if (meters[0].meter.held || meters[0].meter.shown_for > 0) {  // gone mid-throw: the meter's A let go too (review)
+      nxmeter_leave(&meters[0], 0);
+      input_pad_buttons(0, 0);
+    }
     return;
   }
   int player = 0;
