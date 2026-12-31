@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "cpu.h"
+#include "gx_tint.h"
 #include "gx.h"
 #include "gx_hash.h"
 #include "memory_watch.h"
@@ -289,6 +290,7 @@ DecodedTexture gx_decode_texture(int map, TextureMemo *memo) {
   uint64_t identity = hash_texture_bytes((address << 5) | 0x80000000u, source, bytes, memo) ^ ((uint64_t)image << 20) ^ ((uint64_t)address << 40) ^ palette_offset ^ ((uint64_t)levels << 60);
   // The same image can be drawn with new colors, so the palette is part of what it is.
   identity ^= gx_palette_identity(image, palette);
+  identity ^= gx_tint_identity();  // (gx_tint.h) 0 with no tint on
   if (memo && memo->key == identity) return texture;
   if (memo) memo->key = identity;
   if (pixel_count * RGBA_BYTES > pixels_size) {
@@ -304,6 +306,7 @@ DecodedTexture gx_decode_texture(int map, TextureMemo *memo) {
     source += image_bytes(format, level_width, level_height);
     out += level_width * level_height * RGBA_BYTES;
   }
+  if (gx_tint_on()) gx_tint_pixels(pixels, pixel_count);
   texture.width = width;
   texture.height = height;
   texture.levels = levels;

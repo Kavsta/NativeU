@@ -31,6 +31,7 @@
 #include "gx_zones.h"
 #include "debug.h"
 #include "title.h"
+#include "gx_tint.h"
 #include "gx.h"
 #include "gx_backend.h"
 #include "gaps.h"
@@ -306,6 +307,10 @@ static void hold_for_field(uint32_t address) {
 
 static void write_bp(uint32_t value) {
   uint32_t reg = value >> 24, data = value & 0xffffff;
+  if (reg == GX_TINT_REGISTER) {  // The runtime's own mark (gx_tint.h): no register of the chip's, nothing is stored.
+    gx_tint_marked(data);
+    return;
+  }
   gx_settings_written++;
   if (reg == BP_MASK) {
     gx.bp[BP_MASK] = data;

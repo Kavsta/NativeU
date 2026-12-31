@@ -1,0 +1,314 @@
+// This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
+// distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+//
+// A shadow player in the running game (kirby3p, 2026-12-31): see shadow_player_logic.h for the idea and the profile.
+// WII_RECOMP_SHADOW_PLAYERS=1 (or NX_WII_SHADOW_PLAYERS=1) turns it on; default off, and off the game runs exactly as
+// before (no pointer is set, no memory is touched). It needs a title translated with the players' profile
+// (--entry-hooks-extra configs/<title>/players3.txt): without one it says so and stays off.
+// WII_RECOMP_SHADOW_PLAYER_LOG=1 adds a line every few seconds (body, tinted draws, drawables).
+// WII_RECOMP_SHADOW_PLAYER_PROFILE=<file> reads the `sp` lines from a file (trying values without a new translation);
+// WII_RECOMP_SHADOW_PLAYER_TINT_ALL=1 tints every draw of the frame (a test of the tint alone).
+//
+// How it reaches the game, all at the entries the profile names:
+//   - the title's two entry pointers (swhd_ppc.h: the watcher's and the skip's) are taken after their other users
+//     (smooth.c), which are called first, so both keep working;
+//   - a guest function is called from an entry by dispatch(), with the register file saved round it: the entry is
+//     the hooked function's first line, so nothing of the caller is in flight but its saved registers, which the
+//     callee keeps as any function does;
+//   - a function is wrapped (the shadow's update, a drawable's draw) by leaving its entry (`skip`) after running it
+//     from here: dispatch() comes back to the same entry, which this time lets it through.
+#include "shadow_player.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "cpu.h"
+#include "gx_tint.h"
+#include "shadow_player_logic.h"
+#include "title.h"
+
+enum { PIPE = 0xcc008000u, COMMAND_BP = 0x61, TINT_NUMBER = 1 };
+
+static SpSpec spec;
+static SpState state;
+static SpMachine machine;
+static void (*before_watch)(Cpu *, uint32_t);
+static int (*before_skip)(Cpu *, uint32_t);
+static int log_on, in_update, in_draw, running;
+static uint32_t pass_address, pass_object;  // The wrapped call on its way back to its own entry.
+static int pass_armed;
+static unsigned long long tinted_draws, shadow_updates, frames, draws_by[SP_DRAWS];
+static int machine_read(void *context, uint32_t address, int bytes, uint32_t *value);
+
+// Test words. tint_all 1: every draw of the frame is tinted (does the tint reach this game's colours at all?);
+// 2: every object's draw through the profile's draw entries is, the shadow's or not (do the entries cover the body?).
+static int tint_all;
+static struct { uint32_t table; unsigned long long draws; } kinds[24];  // What was tinted, by the object's function table.
+
+static void note_kind(uint32_t object) {
+  uint32_t table = 0;
+  machine_read(0, object, 4, &table);
+  for (size_t i = 0; i < sizeof kinds / sizeof kinds[0]; i++) {
+    if (kinds[i].table == table || !kinds[i].draws) {
+      kinds[i].table = table, kinds[i].draws++;
+      return;
+    }
+  }
+}
+
+static const char *word(const char *name) {
+  char full[64];
+  snprintf(full, sizeof full, "NX_WII_%s", name);
+  const char *value = getenv(full);
+  if (!value || !*value) {
+    snprintf(full, sizeof full, "WII_RECOMP_%s", name);
+    value = getenv(full);
+  }
+  return value && *value ? value : 0;
+}
+
+// Guest memory a profile may name: the two main memories by their usual addresses. Anything else (0, a register's
+// address, a pointer not yet set) is refused, so a step stops instead of touching what it shouldn't.
+static uint8_t *memory(uint32_t address, uint32_t bytes) {
+  if (!bytes || address + bytes < address) return 0;
+  uint32_t top = address >> 28;
+  if (top != 8 && top != 9) return 0;
+  uint8_t *first = host(address);
+  return first && host(address + bytes - 1) ? first : 0;
+}
+
+static uint32_t machine_reg(void *context, int number) { return ((Cpu *)context)->r[number & 31]; }
+
+static int machine_read(void *context, uint32_t address, int bytes, uint32_t *value) {
+  (void)context;
+  uint8_t *at = memory(address, (uint32_t)bytes);
+  if (!at) return 0;
+  *value = bytes == 1 ? at[0] : bytes == 2 ? (uint32_t)(at[0] << 8 | at[1]) : (uint32_t)at[0] << 24 | (uint32_t)at[1] << 16 | (uint32_t)at[2] << 8 | at[3];
+  return 1;
+}
+
+static int machine_write(void *context, uint32_t address, int bytes, uint32_t value) {
+  (void)context;
+  uint8_t *at = memory(address, (uint32_t)bytes);
+  if (!at) return 0;
+  for (int i = 0; i < bytes; i++) at[i] = (uint8_t)(value >> (8 * (bytes - 1 - i)));
+  return 1;
+}
+
+// The condition register as the rest of the runtime keeps it, from the translated code's byte-a-bit form: dispatch()
+// moves it the other way on the way in, so the callee starts with the caller's.
+static void condition_out(Cpu *c) {
+  for (int f = 0; f < 8; f++)
+    c->cr[f] = (uint8_t)((c->crb[4 * f] & 1) << 3 | (c->crb[4 * f + 1] & 1) << 2 | (c->crb[4 * f + 2] & 1) << 1 | (c->crb[4 * f + 3] & 1));
+}
+
+typedef struct {
+  uint32_t r[32], lr, ctr, ca, so, ov, xer_string;
+  double f[32], p[32];
+  uint8_t cr[8], crb[32];
+} Saved;
+
+static void save(const Cpu *c, Saved *s) {
+  memcpy(s->r, c->r, sizeof s->r), memcpy(s->f, c->f, sizeof s->f), memcpy(s->p, c->p, sizeof s->p);
+  memcpy(s->cr, c->cr, sizeof s->cr), memcpy(s->crb, c->crb, sizeof s->crb);
+  s->lr = c->lr, s->ctr = c->ctr, s->ca = c->ca, s->so = c->so, s->ov = c->ov, s->xer_string = c->xer_string;
+}
+
+static void restore(Cpu *c, const Saved *s) {
+  memcpy(c->r, s->r, sizeof s->r), memcpy(c->f, s->f, sizeof s->f), memcpy(c->p, s->p, sizeof s->p);
+  memcpy(c->cr, s->cr, sizeof s->cr), memcpy(c->crb, s->crb, sizeof s->crb);
+  c->lr = s->lr, c->ctr = s->ctr, c->ca = s->ca, c->so = s->so, c->ov = s->ov, c->xer_string = s->xer_string;
+}
+
+static int machine_call(void *context, uint32_t function, const uint32_t *arguments, int count, uint32_t *result) {
+  Cpu *c = context;
+  if ((function & 3) || !memory(function, 4) || !translated_at(function)) return 0;
+  // A stack pointer that isn't one would take the callee's frame anywhere.
+  if (!memory(c->r[1] - 0x4000, 0x4000)) return 0;
+  static Saved saved[4];
+  static int depth;
+  if (depth >= 4) return 0;
+  Saved *s = &saved[depth++];
+  save(c, s);
+  for (int i = 0; i < count; i++) c->r[3 + i] = arguments[i];
+  condition_out(c);
+  dispatch(function);
+  *result = c->r[3];
+  restore(c, s);
+  depth--;
+  return 1;
+}
+
+static uint8_t *machine_span(void *context, uint32_t address, uint32_t bytes) {
+  (void)context;
+  return memory(address, bytes);
+}
+
+static void machine_say(void *context, const char *line) {
+  (void)context;
+  fprintf(stderr, "shadow: %s\n", line);
+}
+
+// The function whose entry this is, run from here: its own entry lets this one call through.
+static void run_wrapped(Cpu *c, uint32_t address) {
+  pass_address = address, pass_object = c->r[3], pass_armed = 1;
+  uint8_t kept[12];
+  memcpy(kept, c->crb + 8, sizeof kept);  // Fields 2 to 4 are the caller's to keep; the callee keeps them too.
+  condition_out(c);
+  dispatch(address);
+  memcpy(c->crb + 8, kept, sizeof kept);
+  pass_armed = 0;
+}
+
+static void mark(int tint) {
+  hw_write(PIPE, COMMAND_BP, 1);
+  hw_write(PIPE, gx_tint_mark_word(tint), 4);
+}
+
+static void log_line(void) {
+  uint32_t x = 0, y = 0;
+  float fx = 0, fy = 0;
+  if (state.body && spec.has_leash && sp_evaluate(&state, &spec, &machine, spec.leash_a.text, 0, &x) && machine_read(0, x + 4, 4, &y) && machine_read(0, x, 4, &x))
+    memcpy(&fx, &x, 4), memcpy(&fy, &y, 4);
+  fprintf(stderr, "shadow: body %08x owner %08x at %.2f %.2f updates %llu tinted draws %llu (by entry %llu %llu %llu %llu) drawables %d spawns %llu ends %llu leashes %llu held %d; tint: %llu textures, %llu colour sets, %llu changes\n",
+          state.body, state.owner, fx, fy, shadow_updates, tinted_draws, draws_by[0], draws_by[1], draws_by[2], draws_by[3], state.owned_count,
+          (unsigned long long)state.spawns, (unsigned long long)state.ends, (unsigned long long)state.leashes, state.held, gx_tint_stats.textures,
+          gx_tint_stats.colors, gx_tint_stats.changes);
+  char kind_text[600];
+  int kind_at = 0;
+  for (size_t i = 0; i < sizeof kinds / sizeof kinds[0] && kinds[i].draws && kind_at < (int)sizeof kind_text - 40; i++)
+    kind_at += snprintf(kind_text + kind_at, sizeof kind_text - (size_t)kind_at, " %08x:%llu", kinds[i].table, kinds[i].draws);
+  if (kind_at) fprintf(stderr, "shadow: tinted by table:%s; binds %llu, copies %llu\n", kind_text, gx_tint_stats.binds, gx_tint_stats.copies);
+  if (spec.show_count) {
+    char shown[500];
+    int at = 0;
+    for (int i = 0; i < spec.show_count && at < (int)sizeof shown - 80; i++) {
+      uint32_t v = 0;
+      float f = 0;
+      if (!sp_evaluate(&state, &spec, &machine, spec.shows[i].text, 0, &v)) at += snprintf(shown + at, sizeof shown - (size_t)at, " %s=?", spec.shows[i].text);
+      else memcpy(&f, &v, 4), at += snprintf(shown + at, sizeof shown - (size_t)at, " %s=%x(%.2f)", spec.shows[i].text, v, f);
+    }
+    fprintf(stderr, "shadow: show:%s\n", shown);
+  }
+  if (state.body) return;
+  // No shadow: what each `when` line reads now, so the log says which one it waits for.
+  char line[400];
+  int used = 0;
+  for (int i = 0; i < spec.when_count && used < (int)sizeof line - 60; i++) {
+    uint32_t a = 0, b = 0;
+    int known = sp_evaluate(&state, &spec, &machine, spec.when[i].a.text, 0, &a) && sp_evaluate(&state, &spec, &machine, spec.when[i].b.text, 0, &b);
+    used += snprintf(line + used, sizeof line - (size_t)used, known ? " [%s = %x]" : " [%s can't be read]", spec.when[i].a.text, a);
+  }
+  fprintf(stderr, "shadow: waiting:%s\n", line);
+}
+
+static void watch_hook(Cpu *c, uint32_t address) {
+  if (before_watch) before_watch(c, address);
+  if (running) {  // One of this module's own calls reached an entry: only the drawables are followed.
+    if (address == spec.obj_new && state.owning) sp_own_add(&state, c->r[3]);
+    else if (address == spec.obj_del) sp_own_remove(&state, c->r[3]);
+    return;
+  }
+  machine.context = c;
+  if (address == spec.obj_new) {
+    if (state.owning) sp_own_add(&state, c->r[3]);
+  } else if (address == spec.obj_del) {
+    sp_own_remove(&state, c->r[3]);
+  } else if (address == spec.frame) {
+    sp_frame(&state, &spec, &machine, c->r[3]);
+    if (tint_all == 1) mark(TINT_NUMBER);
+    if (log_on && ++frames % 300 == 0) log_line();
+  } else if (address == spec.tick) {
+    running = 1;
+    SpEvent event = sp_tick(&state, &spec, &machine, c->r[3]);
+    running = 0;
+    if (event == SP_SPAWNED) fprintf(stderr, "shadow: spawn #%llu: body %08x, %d drawables\n", (unsigned long long)state.spawns, state.body, state.owned_count);
+    else if (event == SP_FAILED) fprintf(stderr, "shadow: the spawn failed (try %d, next after %d frames)\n", state.failures, spec.delay * state.backoff);
+  } else if (address == spec.end) {
+    running = 1;
+    sp_end(&state, &spec, &machine, c->r[3]);
+    running = 0;
+  }
+}
+
+static int skip_hook(Cpu *c, uint32_t address) {
+  if (before_skip && before_skip(c, address)) return 1;
+  if (pass_armed && address == pass_address && c->r[3] == pass_object) {
+    pass_armed = 0;
+    return 0;
+  }
+  if (address == spec.update) {
+    if (!state.body || c->r[3] != state.body || in_update) return 0;
+    machine.context = c;
+    sp_alias_enter(&state, &spec, &machine);
+    in_update = 1, state.owning++;
+    run_wrapped(c, address);
+    in_update = 0, state.owning--;
+    sp_alias_leave(&state, &machine);
+    shadow_updates++;
+    return 1;
+  }
+  if (in_draw || tint_all == 1 || !sp_draw_pass(&spec, c->r[4])) return 0;
+  if (tint_all != 2 && (!state.owned_count || !sp_own_has(&state, c->r[3]))) return 0;
+  for (int i = 0; i < spec.draws; i++) {
+    if (address != spec.draw[i]) continue;
+    in_draw = 1;
+    mark(TINT_NUMBER);
+    run_wrapped(c, address);
+    mark(0);
+    in_draw = 0;
+    tinted_draws++, draws_by[i]++;
+    if (log_on) note_kind(c->r[3]);
+    return 1;
+  }
+  return 0;
+}
+
+int shadow_player_start(void) {
+  const char *on = word("SHADOW_PLAYERS");
+  if (!on || strcmp(on, "1")) {
+    if (on && strcmp(on, "0")) fprintf(stderr, "shadow: refused: SHADOW_PLAYERS=%s (want 0 or 1)\n", on);
+    return 0;
+  }
+  void (*volatile *watch_at)(Cpu *, uint32_t) = title_symbol("wii_entry_watch");
+  int (*volatile *skip_at)(Cpu *, uint32_t) = title_symbol("wii_entry_skip");
+  const char *text = title_symbol("wii_entry_extra_profile");
+  char why[160];
+  // A profile from a file, for trying `sp` lines without a new translation: its hook and skip lines must still be
+  // the title's (an entry the title wasn't translated with never calls in).
+  const char *file = word("SHADOW_PLAYER_PROFILE");
+  static char from_file[32768];
+  if (text && file) {
+    FILE *in = fopen(file, "r");
+    size_t got = in ? fread(from_file, 1, sizeof from_file - 1, in) : 0;
+    if (in) fclose(in);
+    if (!got) {
+      fprintf(stderr, "shadow: refused: SHADOW_PLAYER_PROFILE=%s can't be read\n", file);
+      return 0;
+    }
+    from_file[got] = 0;
+    text = from_file;
+    fprintf(stderr, "shadow: the profile is read from %s\n", file);
+  }
+  if (!text || !watch_at || !skip_at || !sp_spec_parse(text, &spec, why, sizeof why)) {
+    fprintf(stderr, "shadow: refused: %s\n", !text || !watch_at || !skip_at ? "this title was translated without a players' profile (--entry-hooks-extra)" : why);
+    return 0;
+  }
+  if (spec.has_tint) {
+    GxTint tint = {spec.hue_low, spec.hue_high, spec.hue_to, spec.tint_value, spec.tint_saturation};
+    if (!gx_tint_define(TINT_NUMBER, &tint)) {
+      fprintf(stderr, "shadow: refused: the tint is out of range\n");
+      return 0;
+    }
+  }
+  sp_state_init(&state);
+  machine = (SpMachine){0, machine_reg, machine_read, machine_write, machine_call, machine_say, machine_span};
+  log_on = word("SHADOW_PLAYER_LOG") != 0;
+  tint_all = spec.has_tint && word("SHADOW_PLAYER_TINT_ALL") ? atoi(word("SHADOW_PLAYER_TINT_ALL")) : 0;
+  before_watch = *watch_at, before_skip = *skip_at;
+  *watch_at = watch_hook, *skip_at = skip_hook;
+  fprintf(stderr, "shadow: on: tick %08x end %08x update %08x frame %08x, %d steps, %d aliases, %d draw entries, tint %s, leash %s\n", spec.tick, spec.end,
+          spec.update, spec.frame, spec.step_count, spec.alias_count, spec.draws, spec.has_tint ? "on" : "none", spec.has_leash ? "on" : "none");
+  return 1;
+}

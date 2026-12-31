@@ -562,7 +562,7 @@ def main():
         hotfn.apply(generated)
     hooks_profile = entryhooks.profile_path(sys.argv)  # (kirbygoto) last: the bodies as every pass left them
     if hooks_profile:
-        entryhooks.apply(generated, hooks_profile)
+        entryhooks.apply(generated, hooks_profile, entryhooks.extra_paths(sys.argv))
 
 
 def write_title(generated, swhd_out, r, bodies, kept):

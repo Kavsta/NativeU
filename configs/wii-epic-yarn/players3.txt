@@ -1,0 +1,79 @@
+# Kirby's Epic Yarn (Wii, RK5E01): a third player (kirby3p, 2026-12-31).
+# Read by recomp/translate/entryhooks.py (--entry-hooks-extra: the hook and skip lines) and by
+# recomp/runtime/shadow_player.c (WII_RECOMP_SHADOW_PLAYERS=1; the rest). Format: runtime/shadow_player_logic.h.
+# Addresses and offsets only; no game code or data.
+#
+# The game has two player slots, so the third player is a shadow of player 2: one more body made by the game's own
+# builder with player 2's number (its bead counter and panel are player 2's), driven by remote 3 and drawn with the
+# blue yarn turned dark green. It appears when two players are in a stage and remote 3 is connected.
+
+hook 8063B958 sp_frame     # the controllers' per-frame read
+hook 8001007C sp_tick      # the stage manager's update, r3 = the manager
+hook 8000EAE0 sp_end       # the stage manager's destructor
+skip 8009CA74 sp_update    # a player's update
+hook 80769F10 sp_obj_new   # a scene object's constructor
+hook 8076A000 sp_obj_del   # and destructor
+skip 8065D3A0 sp_draw0     # the scene objects' draw entries (r4 = the pass)
+skip 8076D7E0 sp_draw1
+skip 807709A0 sp_draw2
+skip 807720C0 sp_draw3
+
+sp sda 13
+sp let mgr = [sda-0x26A8]
+sp let p1 = [mgr+0x74]
+sp let p2 = [mgr+0x78]
+sp owner mgr
+
+# Remote 3 is let in (the game turns channels 2 and 3 away) and held sideways as remote 2 is.
+sp poke b sda-0x16EA = 1
+sp poke b sda-0x16E2 = [sda-0x16E3]b
+
+# Two players in the stage, the stage loaded, remote 3 connected: for one second.
+sp when [mgr+0x54] == 2
+sp when [mgr+0x34] == 5
+sp when [sda-0x16EE]b != 0
+sp when p2 != 0
+sp delay 60
+
+# The shadow reads remote 3 where player 2 reads remote 2: the two channels' state changes places for its update.
+sp alias 0x808FC5B0 0x808FC6A0 240
+
+# Made as the game makes player 2 and lets it join beside player 1.
+sp spawn call scene = 0x80044CA4 [sda-0x2630] 6
+sp spawn call body = 0x8009AA28 mgr+0x84 1 scene 0
+sp spawn call 0x80080DB0 body 0
+sp spawn call 0x800A0A84 [body+0x50C]
+sp spawn call 0x800871A8 body 1
+sp spawn call 0x80080868 body 0 1 0 10
+sp spawn vcall [body+0x50C] 0xC 0 5 1
+sp spawn call 0x8009C184 body
+sp spawn call 0x8009D644 body p1+0xC
+sp spawn call 0x8008E408 body 1
+sp spawn call 0x80080DB0 body 1
+sp spawn set w body+0x74 = [p1+0x74]
+sp spawn if [p1+0xF4D]b != 0 set w body+0x5F4 = [p1+0x5F4]
+sp spawn if [p1+0xF4D]b != 0 set w body+0x5F8 = [p1+0x5F8]
+sp spawn if [p1+0xF4D]b != 0 set b body+0xF4D = 1
+sp spawn if [p1+0x75C] == 1 call 0x8008CC78 body
+sp spawn call form = 0x80085658 p1
+sp spawn if form != 0 call 0x80083F78 body [p1+0xC0C]
+sp spawn call 0x8009DBB4 body
+
+# Removed by its own destructor, before the manager's.
+sp end vcall body 8 1
+
+# Out of the picture for a second and a half: put back at player 1.
+sp leash body+0xC p1+0xC 9.0 6.0 90 120
+sp leash call 0x8009D644 body p1+0xC
+
+# What it draws (passes 6 and 7: the opaque and the see-through draw; 5 only gathers): blue yarn turned dark green.
+sp draw_pass 6 7
+sp tint hue 170 280 135 0.55 1.0
+
+# For the log (WII_RECOMP_SHADOW_PLAYER_LOG=1): where the three are.
+sp show [p1+0xC]
+sp show [p1+0x10]
+sp show [p2+0xC]
+sp show [p2+0x10]
+sp show [body+0xC]
+sp show [body+0x10]

@@ -16,6 +16,11 @@ On, after every other pass (swhd_wii.py main):
   - the last glue part defines the hook pointer (runtime/swhd/swhd_ppc.h: wii_entry_hook, 0 until the runtime sets
     it) and wii_entry_hook_profile, the profile's text without comments, for the runtime to read.
 Cost when the pointer is 0: one load and a branch at each hooked entry (functions called once per scene).
+
+(kirby3p) More profiles: --entry-hooks-extra FILE[,FILE...] (or WII_SWHD_ENTRY_HOOKS_EXTRA), default none. Their
+`hook` and `skip` lines are applied with the first profile's (an address or a role named twice anywhere is refused);
+their other lines are exported as wii_entry_extra_profile, a second text, so the first profile's readers (which
+refuse a role they don't know) never see them. runtime/shadow_player.c reads it.
 """
 import os
 import re
@@ -32,6 +37,18 @@ def profile_path(argv):
             raise SystemExit("entry hooks: --entry-hooks needs a profile file")
         return argv[at]
     return os.environ.get("WII_SWHD_ENTRY_HOOKS", "") or None
+
+
+def extra_paths(argv):
+    """The extra profiles' files (--entry-hooks-extra A,B or WII_SWHD_ENTRY_HOOKS_EXTRA), in order; [] for none."""
+    if "--entry-hooks-extra" in argv:
+        at = argv.index("--entry-hooks-extra") + 1
+        if at >= len(argv):
+            raise SystemExit("entry hooks: --entry-hooks-extra needs a profile file")
+        text = argv[at]
+    else:
+        text = os.environ.get("WII_SWHD_ENTRY_HOOKS_EXTRA", "")
+    return [part for part in text.split(",") if part]
 
 
 def read_profile(text, skips=None):
@@ -78,12 +95,25 @@ def c_string(lines):
     return "".join('"%s\\n"\n' % line.replace("\\", "\\\\").replace('"', '\\"') for line in lines) or '""'
 
 
-def apply(generated, profile_file):
+def apply(generated, profile_file, extra_files=()):
     generated = Path(generated)
     skips = []
     hooks, lines = read_profile(Path(profile_file).read_text(), skips)
     if not hooks and not skips:
         raise SystemExit("entry hooks: %s names no `hook ADDR ROLE` or `skip ADDR ROLE` line" % profile_file)
+    extra_lines = []
+    for extra in extra_files:  # (kirby3p) their hooks join the first profile's; their text is exported apart
+        more_skips = []
+        more_hooks, more_lines = read_profile(Path(extra).read_text(), more_skips)
+        if not more_hooks and not more_skips:
+            raise SystemExit("entry hooks: %s names no `hook ADDR ROLE` or `skip ADDR ROLE` line" % extra)
+        for address, role in more_hooks + more_skips:
+            if any(a == address for a, _ in hooks + skips):
+                raise SystemExit("entry hooks: %s: %08X is named in another profile too" % (extra, address))
+            if any(r == role for _, r in hooks + skips):
+                raise SystemExit("entry hooks: %s: role %s is named in another profile too" % (extra, role))
+            (hooks if (address, role) in more_hooks else skips).append((address, role))
+        extra_lines += more_lines
     leaves = generated / "swhd_inline_leaves.h"
     leaf_text = leaves.read_text() if leaves.exists() else ""
     every = [(a, r, False) for a, r in hooks] + [(a, r, True) for a, r in skips]
@@ -116,7 +146,9 @@ def apply(generated, profile_file):
                     "__attribute__((visibility(\"default\"))) void (*volatile wii_entry_hook)(Cpu* c, uint32_t address);\n"
                     "__attribute__((visibility(\"default\"))) void (*volatile wii_entry_watch)(Cpu* c, uint32_t address);\n"
                     "__attribute__((visibility(\"default\"))) int (*volatile wii_entry_skip)(Cpu* c, uint32_t address);\n"
-                    "__attribute__((visibility(\"default\"))) const char wii_entry_hook_profile[] =\n%s;\n" % c_string(lines))
+                    "__attribute__((visibility(\"default\"))) const char wii_entry_hook_profile[] =\n%s;\n" % c_string(lines) +
+                    ("__attribute__((visibility(\"default\"))) const char wii_entry_extra_profile[] =\n%s;\n" % c_string(extra_lines)
+                     if extra_files else ""))
     print("entry hooks: %s: %d (%s)%s" % (profile_file, len(hooks), ", ".join("%08X %s" % (a, r) for a, r in hooks),
                                           "; skips: %d (%s)" % (len(skips), ", ".join("%08X %s" % (a, r) for a, r in skips))
                                           if skips else ""))

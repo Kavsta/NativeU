@@ -16,6 +16,7 @@ extern const char wii_recomp_title_cpu_crb_at __attribute__((weak));
 extern const char wii_entry_watch __attribute__((weak));
 extern const char wii_entry_skip __attribute__((weak));
 extern const char wii_entry_hook_profile __attribute__((weak));
+extern const char wii_entry_extra_profile __attribute__((weak));  // (kirby3p) translate/entryhooks.py --entry-hooks-extra
 
 static int linked_in;
 static const char *last_error = "no title is linked into this build";
@@ -39,6 +40,7 @@ void *dlsym(void *library, const char *name) {
   if (!strcmp(name, "wii_entry_watch")) return (void *)&wii_entry_watch;
   if (!strcmp(name, "wii_entry_skip")) return (void *)&wii_entry_skip;
   if (!strcmp(name, "wii_entry_hook_profile")) return (void *)&wii_entry_hook_profile;
+  if (!strcmp(name, "wii_entry_extra_profile")) return (void *)&wii_entry_extra_profile;
   last_error = "symbol not linked in";
   return NULL;
 }

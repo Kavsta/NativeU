@@ -12,6 +12,7 @@
 #include "gx_zones.h"
 #include "debug.h"
 #include "debug.h"
+#include "gx_tint.h"
 #include "gx_backend.h"
 #include "gx_hash.h"
 #include "gx_inspect.h"
@@ -153,11 +154,13 @@ static void bind_texture(int map) {
   uint32_t image = gx.bp[map < 4 ? BP_TEXTURE_IMAGE + map : BP_TEXTURE_IMAGE_HIGH + map - 4];
   uint32_t palette = gx.bp[map < 4 ? BP_TEXTURE_PALETTE + map : BP_TEXTURE_PALETTE_HIGH + map - 4];
   GxTexture *copied = gx_copy_find(map);
+  if (gx_tint_on()) gx_tint_stats.binds++, gx_tint_stats.copies += copied != 0;
   if (copied) {
     use_texture(map, copied, 0);
     return;
   }
-  CacheEntry *entry = &cache[cache_slot(address, image, palette, gx_palette_identity(image, palette))];
+  // A tinted texture (gx_tint.h) is a texture of its own, as a paletted one with other colors is.
+  CacheEntry *entry = &cache[cache_slot(address, image, palette, gx_palette_identity(image, palette) ^ gx_tint_identity())];
   if (!entry->texture) entry->texture = gx_backend->texture_create();
   use_texture(map, entry->texture, 1);
   // Checking for changed pictures once a frame is plenty.
