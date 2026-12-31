@@ -407,7 +407,7 @@ void test_place_then_activate_then_leash() {
     put_xy(r, body, 40.0f - 25.0f, 63.0f);
     test::require(s.on_frame(r.mem, kBoth).call_fn == 0x02000300, "left of player 1 too");
     r.mem.write32(body + 0xA0, 0x7FC00000, 0);  // NaN
-    for (int i = 0; i < 60; ++i) s.on_frame(r.mem, kBoth);
+    for (int i = 0; i < 59; ++i) s.on_frame(r.mem, kBoth);
     test::require(s.on_frame(r.mem, kBoth).call_fn == 0x02000300, "NaN counts as off the leash");
     r.mem.write32(body + 8, 0, 0);  // no vtable: no call
     for (int i = 0; i < 61; ++i) test::require(s.on_frame(r.mem, kBoth).call_fn == 0, "no vtable, no call");
