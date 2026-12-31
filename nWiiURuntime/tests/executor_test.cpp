@@ -2320,6 +2320,7 @@ void test_startup_control_and_faults() {
             cpu.gpr[5] = b;
             cpu.xer = xer;
             Executor(image).step(cpu);
+            if (cpu.pc != kCode + 4) std::fprintf(stderr, "OE form %08X pc=%08X\n", word, cpu.pc);
             test::require(cpu.pc == kCode + 4, "OE form advances");
             return cpu;
         };
