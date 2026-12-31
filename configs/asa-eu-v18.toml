@@ -32,13 +32,14 @@ containers = ["unity_assets"]
 roots = ["content/Data"]
 key_path = "gx2_struct"
 
-# Shipped pipeline list (tools: docs/games/bringup-shader-list.md). Keep it commented until the first
-# harvest; the list switches (SHADER_LIST, SHADER_OPT_CACHE, prewarm) are already in the template and are
-# no-ops without a list.
-# [shader_list]
-# list       = "configs/<title>/<title>.nwpl"
-# signatures = "configs/<title>/<title>.nwsg"
-# gates      = "raster,formats"
+# Shipped pipeline list: keys + pipeline state only, no shader data (docs/games/bringup-shader-list.md).
+# Harvest: box8 level 1 route (boot, pad3, swap 7150), asa-unityscan-1231; grows with
+# tools/pm_harvest_pipelines.sh (PM_PROFILE=asa, PM_SCAN_PROFILE = this file). The first launch scans the
+# dump's Unity assets and builds the list behind the compile card.
+[shader_list]
+list       = "configs/asa-eu-v18/asa-eu-v18.nwpl"
+signatures = "configs/asa-eu-v18/asa-eu-v18.nwsg"
+gates      = "raster,formats"
 
 # Pad: the stick-emulation hold bits and the lock-free pad thread are runtime defaults
 # (NWIIU_STICK_EMU, NWIIU_PAD_THREAD) once the nu/pad PR (computerguy526/NativeU#4) is in the line;
@@ -63,3 +64,8 @@ NWIIU_SYSTEM_QUEUE = "1"
 # validated live-render-thread combination): box8 A-B-A level 1 swaps 6300-7100: 22.31 -> 26.38 -> 22.17 fps
 # (frame 44.8 -> 36.7 ms), 0 live shader stalls, same picture. `NWIIU_GUEST_CORES=1` = the cooperative scheduler.
 NWIIU_GUEST_CORES = "3"
+# Shipped list + startup prewarm behind the compile card (needs NWIIU_TITLE_CONFIG; the app sets it).
+NWIIU_SHADER_LIST = "1"
+NWIIU_SHADER_OPT_CACHE = "1"
+NWIIU_SHADER_PREWARM = "1"
+NWIIU_SHADER_PREWARM_THREADS = "auto"
