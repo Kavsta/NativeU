@@ -1271,6 +1271,9 @@ void test_pushmo_shader_list() {
     test::require(has(p.vars, "NWIIU_AUDIO_WALL_CLOCK", "1") && has(p.vars, "NWIIU_AUDIO_CUSHION_MS", "60"),
                   "pushmo: wall-clock audio with a host cushion");
     test::require(has(p.vars, "NWIIU_DRC_TV_TOUCH", "1"), "pushmo: TV click is GamePad touch (mirror title)");
+    test::require(has(p.vars, "NWIIU_HEAP_FAST", "1") && has(p.vars, "NWIIU_HEAP_MIRROR_DELTA", "1") &&
+                      has(p.vars, "NWIIU_HEAP_MIRROR_DEFER", "1"),
+                  "pushmo: cheap expanded-heap mirroring (load screens)");
     const auto scan = nwii::runtime::scan::load_profile(path);
     test::require(scan.profile && nwii::runtime::scan::validate_profile(*scan.profile).empty() &&
                       std::find(scan.profile->containers.begin(), scan.profile->containers.end(), "fsha_gx2") !=

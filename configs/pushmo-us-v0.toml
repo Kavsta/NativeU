@@ -58,3 +58,9 @@ NWIIU_DRC_TV_TOUCH = "1"
 # in play, only the multi-second load stalls remain).
 NWIIU_AUDIO_WALL_CLOCK = "1"
 NWIIU_AUDIO_CUSHION_MS = "60"
+# Expanded-heap HLE: rewrite only touched block headers, on chunked lists (identical results,
+# heap_fast_test / heap_defer_test). Without these every guest allocation rewrote every header of
+# the heap: screen loads stalled 3-5 s (box8 profile 12-31, mirror_expanded on the guest thread).
+NWIIU_HEAP_FAST = "1"
+NWIIU_HEAP_MIRROR_DELTA = "1"
+NWIIU_HEAP_MIRROR_DEFER = "1"
