@@ -19,12 +19,14 @@ FLAGS=(-O3 -ffp-contract=off -fno-strict-aliasing -fwrapv -w -fPIC -DNWIIU_SWHD=
 export CC SWHD GEN; export FLAGS_STR="${FLAGS[*]}"
 srcs=("$GEN"/code_*.c "$GEN/table.c" "$OBJ/swhd_glue.c" "$SWHD/swhd_rt.c")
 t0=$(date +%s)
-printf '%s\n' "${srcs[@]}" | xargs -P "$JOBS" -I{} bash -c '
-  s="{}"; o="'"$OBJ"'/$(basename "$s" .c).o"
+export OBJ
+# one source per call: the file comes as $1 (macOS xargs -I caps the command at 255 bytes)
+printf '%s\n' "${srcs[@]}" | xargs -P "$JOBS" -n 1 bash -c '
+  s="$1"; o="$OBJ/$(basename "$s" .c).o"
   read -r -a F <<< "$FLAGS_STR"
-  if [ ! -f "$o" ] || [ "$s" -nt "$o" ] || [ "$SWHD/ppc.h" -nt "$o" ] || [ "$SWHD/recomp_table.h" -nt "$o" ] || [ "$SWHD/guest_addr.h" -nt "$o" ] || [ "$GEN/funcs.h" -nt "$o" ] || [ "$0" -nt "$o" ]; then
+  if [ ! -f "$o" ] || [ "$s" -nt "$o" ] || [ "$SWHD/ppc.h" -nt "$o" ] || [ "$SWHD/recomp_table.h" -nt "$o" ] || [ "$SWHD/guest_addr.h" -nt "$o" ] || [ "$GEN/funcs.h" -nt "$o" ]; then
     "$CC" "${F[@]}" -c "$s" -o "$o.tmp" && mv "$o.tmp" "$o" || { echo "swhd_lib: compile failed: $s" >&2; exit 255; }
-  fi'
+  fi' _
 objs=(); for s in "${srcs[@]}"; do objs+=("$OBJ/$(basename "$s" .c).o"); done
 "$CC" -dynamiclib -undefined dynamic_lookup -o "$OUT.tmp" "${objs[@]}" && mv "$OUT.tmp" "$OUT"
 echo "swhd_lib: $OUT ($(du -h "$OUT" | cut -f1)) from ${#srcs[@]} sources in $(( $(date +%s) - t0 )) s"
