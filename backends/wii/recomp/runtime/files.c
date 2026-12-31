@@ -76,6 +76,9 @@ void files_make_parents(const char *full) {
 int files_find(const char *path, char *out, unsigned long size) {
   struct stat info;
   files_save_path(path, out, size);
+#ifdef NX_WII_RENAME_RECOVER
+  nx_wii_rename_recover(out);  // Switch: a save cut mid-replace gets its last whole copy back.
+#endif
   if (!stat(out, &info)) return 1;
   if (!storage) return 0;
   snprintf(out, size, "%s%s", storage, path);

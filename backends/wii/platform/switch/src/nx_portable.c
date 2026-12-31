@@ -144,21 +144,51 @@ int nx_wii_input_due(const char *script, double before, double now, void (*run)(
   return ran;
 }
 
-// rename() that replaces `to` (include/stdio.h maps rename to it). Horizon's FAT answers EEXIST when
-// `to` exists: then the old file goes first. Not atomic like POSIX: a power cut between the two
-// steps leaves only the temporary file, which the next save writes again.
+// rename() that replaces `to` (include/stdio.h maps rename to it). Horizon's FAT refuses a rename
+// onto an existing name (EEXIST). Then the old file is moved aside to a hidden backup beside it
+// (".<name>.old"), the new one takes its name, and only then is the backup removed. If the second
+// step fails the backup is put back, so a failed save never loses the old one; a power cut between
+// the steps leaves the backup, which nx_wii_rename_recover() (files_find) puts back on the next read.
 #undef rename
+int nx_wii_backup_name(const char *to, char *out, size_t size) {
+  const char *slash = strrchr(to, '/');
+  int folder = slash ? (int)(slash - to) + 1 : 0;
+  int n = snprintf(out, size, "%.*s.%s.old", folder, to, to + folder);
+  return n > 0 && (size_t)n < size;
+}
+
 int nx_wii_rename_with(const char *from, const char *to, int (*do_rename)(const char *, const char *),
                        int (*do_unlink)(const char *)) {
   if (!do_rename(from, to)) return 0;
   int error = errno;
   struct stat info;
-  if (stat(from, &info) || stat(to, &info) || S_ISDIR(info.st_mode)) {
+  char backup[1024];
+  if (!strcmp(from, to) || stat(from, &info) || stat(to, &info) || S_ISDIR(info.st_mode) ||
+      !nx_wii_backup_name(to, backup, sizeof backup)) {
     errno = error;
     return -1;
   }
-  if (do_unlink(to)) return -1;
-  return do_rename(from, to);
+  do_unlink(backup);  // A stale one: `to` exists, so it is not the only copy.
+  if (do_rename(to, backup)) return -1;
+  if (do_rename(from, to)) {
+    error = errno;
+    do_rename(backup, to);  // The old file keeps its name; the temporary stays for the caller.
+    errno = error;
+    return -1;
+  }
+  do_unlink(backup);
+  return 0;
+}
+
+// A save whose name is missing while its backup exists was cut between the two renames above:
+// the backup is the last whole save, so it takes the name back. 1 when one was put back.
+int nx_wii_rename_recover(const char *path) {
+  struct stat info;
+  char backup[1024];
+  if (!stat(path, &info) || !nx_wii_backup_name(path, backup, sizeof backup) || stat(backup, &info) ||
+      S_ISDIR(info.st_mode))
+    return 0;
+  return !rename(backup, path);
 }
 
 int nx_wii_rename(const char *from, const char *to) { return nx_wii_rename_with(from, to, rename, unlink); }

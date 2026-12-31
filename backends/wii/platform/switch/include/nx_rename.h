@@ -6,3 +6,7 @@
 
 int nx_wii_rename(const char *from, const char *to);
 #define rename(from, to) nx_wii_rename(from, to)
+
+// A save cut between the two steps of a replacing rename is put back before it is looked for (files.c).
+int nx_wii_rename_recover(const char *path);
+#define NX_WII_RENAME_RECOVER 1
