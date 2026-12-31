@@ -1,5 +1,6 @@
 """kirbysmooth: full game speed when over budget (runtime/smooth_logic.c, smooth.c), the `skip` entry lines
 (translate/entryhooks.py) and the CPU boost's wiring. Synthetic data only."""
+import re
 import shutil
 import subprocess
 import sys
@@ -81,6 +82,9 @@ class SmoothLogic(unittest.TestCase):
         self.assertIn('"smooth: SMOOTH_HOLD=%s refused: 0 or 1, with SMOOTH=1 only\\n"', glue)
         self.assertIn('"hold: every other picture from here" : "hold ended: every picture again"', glue)
         self.assertIn('smooth.locked ? " locked" : smooth.held ? " held" : ""', glue)
+        logic_h = (RUNTIME / "smooth_logic.h").read_text()
+        rate = re.search(r'#define SMOOTH_HOLD_RATE ([0-9.]+)', logic_h).group(1)
+        self.assertIn('#define SMOOTH_HOLD_RATE_TEXT "%d"' % float(rate), logic_h)
         # the test burn is not in a Switch build
         burn = glue.index('getenv("WII_RECOMP_SMOOTH_TEST_BURN")')
         self.assertEqual(glue.count('getenv("WII_RECOMP_SMOOTH_TEST_BURN")'), 1)

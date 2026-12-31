@@ -28,10 +28,11 @@ SWAPS = [(" < ", " <= "), (" <= ", " < "), (" > ", " >= "), (" >= ", " > "), (" 
          ("s->last_skipped ? &s->step_cost : &s->draw_cost", "s->last_skipped ? &s->draw_cost : &s->step_cost"),
          ("used - step", "took - step"),
          ("SMOOTH_HOLD_RATE", "40.0"), ("SMOOTH_HOLD_ENTER_AFTER", "(SMOOTH_HOLD_ENTER_AFTER + 1)"), ("SMOOTH_HOLD_LEAVE_RATE", "45.0"),
-         ("SMOOTH_HOLD_LEAVE_AFTER", "(SMOOTH_HOLD_LEAVE_AFTER + 1)"), ("SMOOTH_HOLD_LEAVE_BELOW", "0.85"), ("s->held", "s->locked"),
+         ("SMOOTH_HOLD_LEAVE_AFTER", "(SMOOTH_HOLD_LEAVE_AFTER + 1)"), ("s->held", "s->locked"), ("hold_leave_run--", "hold_leave_run = 0"),
+         ("hold_leave_run > 0", "hold_leave_run >= 0"),
          ("!s->last_skipped ||", "s->last_skipped ||"), ("(step - left) / (drawn - left)", "(step - left) / drawn"),
          ("max_skip + 1", "max_skip + 2"), ("f / step", "f"), ("drawn <= step", "drawn < step"), ("left >= step", "left > step"),
-         ("f < least", "f > least"), ("f > 1", "f > 2"), ("mode == 1 && s->cfg.hold", "mode >= 1 && s->cfg.hold"),
+         ("f < least", "f > least"), ("mode == 1 && s->cfg.hold", "mode >= 1 && s->cfg.hold"),
          ("on && s->cfg.mode != 1", "on && s->cfg.mode == 2"), ("on != 0 && on != 1", "on != 0 && on != 2"), ("max_skip + 1", "max_skip"), ("v[1]", "v[0]"), ("v[3]", "v[1]"), ("words[2]", "words[1]"),
          ("words[4]", "words[3]"), ("continue;", ";"), ("skip = 0", "skip = 1"), ("= wall;", "= 0;"), ("= work;", "= 0;")]
 
