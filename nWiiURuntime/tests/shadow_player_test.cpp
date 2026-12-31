@@ -989,6 +989,18 @@ void test_fresh_side_zero_and_no_p1_offset() {
     test::require(getf(st.r, b + 0xA0) == 42.5f, "side=0: the source's own spot");
 }
 
+void test_fresh_without_steps() {
+    // a level start without intro steps: spawned at once, then the old place + activate
+    sh::Shadow s(sh::parse_spec(std::string(kSpec) + ",place=13C,vtable=8,pos=A0,fresh=5,start_delay=360"));
+    Start st(s);
+    const auto f = s.on_frame(st.r.mem, kBoth);
+    test::require(f.spawn, "spawned at once");
+    const uint32_t b = st.body();
+    test::require(s.after_spawn(st.r.mem, f.stage, b) && !s.intro_pending(), "no intro without steps");
+    const auto g = s.on_frame(st.r.mem, kBoth);
+    test::require(g.call_fn == 0x02000300 && g.call_a1 == st.p1 + 0xA0, "placed at player 1 as before");
+}
+
 void test_join_is_not_a_level_start() {
     sh::Shadow s(sh::parse_spec(fresh_spec() + ",start_delay=10"));
     Rig r;
@@ -1155,6 +1167,7 @@ void test_follow() {
     const auto g = s.on_frame(st.r.mem, kBoth);
     test::require(g.call_fn == 0x02000300 && s.follows() == 1 && std::string(g.call_what) == "follow", "follow");
     test::require(getf(st.r, b + 0xA0) == 302.5f, "next to P2 with the start offset");
+    test::require(s.on_frame(st.r.mem, kBoth).call_fn == 0 && s.follows() == 1, "P2 stays there: no second follow");
     put_xyz(st.r, st.p2, 300.0f, 63.0f - 12.5f, 1.0f);
     test::require(s.on_frame(st.r.mem, kBoth).call_fn == 0x02000300 && s.follows() == 2, "y jumps too");
     put_xyz(st.r, st.p2, 300.0f, 63.0f + 12.5f, 1.0f);
@@ -1196,6 +1209,166 @@ void test_follow_without_start_offset() {
     test::require(s.on_frame(r.mem, kBoth).call_fn == 0, "new source body: no follow");
 }
 
+void test_leash_beside_player1() {
+    // with a level-start offset the leash puts the shadow next to player 1, away from P2, not onto P1
+    sh::Shadow s(sh::parse_spec(fresh_spec(",leash=24")));
+    Start st(s);
+    const auto f = s.on_frame(st.r.mem, kBoth);
+    const uint32_t b = st.body();
+    test::require(f.spawn && s.after_spawn(st.r.mem, f.stage, b), "spawn");
+    while (s.intro_next(st.r.mem, 0).fn != 0) {
+    }
+    put_xyz(st.r, b, 45.0f - 30.0f, 70.0f, 7.0f);  // off the leash; y, z elsewhere
+    put_xyz(st.r, st.p2, 30.0f, 60.0f, 1.0f);       // P2 left of P1
+    const auto g = s.on_frame(st.r.mem, kBoth);
+    test::require(g.call_fn == 0x02000300 && g.call_a0 == b && g.call_a1 == b + 0xA0 && s.teleports() == 1, "leash call");
+    test::require(getf(st.r, b + 0xA0) == 42.5f && getf(st.r, b + 0xA4) == 63.0f && getf(st.r, b + 0xA8) == 1.0f,
+                  "P1 + 2.5 (the start distance), on the right: P2 is left");
+    for (int i = 0; i < 60; ++i) s.on_frame(st.r.mem, kBoth);
+    put_xyz(st.r, st.p2, 50.0f, 60.0f, 1.0f);  // P2 right of P1
+    put_xyz(st.r, b, -100.0f, 63.0f, 1.0f);
+    test::require(s.on_frame(st.r.mem, kBoth).call_fn == 0x02000300 && getf(st.r, b + 0xA0) == 37.5f, "left side");
+    // gap only (no level start)
+    sh::Shadow t(sh::parse_spec(std::string(kSpec) + ",place=13C,vtable=8,pos=A0,leash=24,gap=40"));
+    Rig r;
+    const uint32_t p1 = r.add(0, 5);
+    r.add(1, 1);
+    const uint32_t c = r.add(1, 2);
+    r.mem.write32(c + 8, 0x10030000, 0);
+    r.mem.write32(0x10030000 + 0x13C, 0x02000300, 0);
+    put_xyz(r, p1, 10.0f, 5.0f, 0.0f);
+    put_xyz(r, c, 100.0f, 5.0f, 0.0f);
+    const auto h = t.on_frame(r.mem, kBoth);
+    test::require(h.call_fn == 0x02000300 && getf(r, c + 0xA0) == 14.0f && getf(r, c + 0xA4) == 5.0f, "gap 4.0, P2 at 0 = left");
+}
+
+void test_follow_gap() {
+    sh::Shadow s(sh::parse_spec(std::string(kSpec) + ",place=13C,vtable=8,pos=A0,follow=12,gap=40"));
+    Rig r;
+    const uint32_t p1 = r.add(0, 5);
+    const uint32_t p2 = r.add(1, 1);
+    const uint32_t b = r.add(1, 2);
+    r.mem.write32(b + 8, 0x10030000, 0);
+    r.mem.write32(0x10030000 + 0x13C, 0x02000300, 0);
+    put_xyz(r, p1, 10.0f, 0.0f, 0.0f);
+    put_xyz(r, p2, 30.0f, 0.0f, 0.0f);
+    for (int i = 0; i < 3; ++i) s.on_frame(r.mem, kBoth);
+    put_xyz(r, p1, 100.0f, 0.0f, 0.0f);
+    put_xyz(r, p2, 90.0f, 2.0f, 0.0f);  // P2 left of P1 after the pipe
+    test::require(s.on_frame(r.mem, kBoth).call_fn == 0x02000300 && getf(r, b + 0xA0) == 86.0f && getf(r, b + 0xA4) == 2.0f,
+                  "gap on the P1 -> P2 side, not the (large) P1 -> P2 distance");
+}
+
+void test_lock_sync_and_mirror() {
+    sh::Shadow s(sh::parse_spec(fresh_spec(",lock=5F4,face_fn=02000500,face_at=D0")));
+    Start st(s);
+    const auto f = s.on_frame(st.r.mem, kBoth);
+    const uint32_t b = st.body();
+    test::require(f.spawn && s.after_spawn(st.r.mem, f.stage, b), "spawn");
+    while (s.intro_next(st.r.mem, 0).fn != 0) {
+    }
+    st.r.mem.write32(b + 0xD0, 2, 0);  // facing as P2 (the intro step)
+    st.r.mem.write8(st.p2 + 0x5F4, 1, 0);  // P2 held by the intro
+    auto g = s.on_frame(st.r.mem, kBoth);
+    test::require(st.r.mem.read8(b + 0x5F4, 0) == 1 && s.lock_syncs() == 1, "the shadow is held with P2");
+    test::require(g.call_fn == 0, "at its place: no mirror call");
+    put_xyz(st.r, st.p2, 50.0f, 60.0f, 1.0f);  // the script moves P2
+    g = s.on_frame(st.r.mem, kBoth);
+    test::require(g.call_fn == 0x02000300 && g.call_a1 == b + 0xA0 && std::string(g.call_what) == "mirror" && s.mirrors() == 1,
+                  "mirror: setPosition");
+    test::require(getf(st.r, b + 0xA0) == 52.5f && getf(st.r, b + 0xA4) == 60.0f, "P2 + the side offset");
+    test::require(s.on_frame(st.r.mem, kBoth).call_fn == 0, "in place: nothing");
+    put_xyz(st.r, st.p2, 50.0f, 60.0f, 1.5f);
+    test::require(s.on_frame(st.r.mem, kBoth).call_fn == 0x02000300, "z counts");
+    st.r.mem.write32(st.p2 + 0xD0, 1, 0);  // P2 turns
+    g = s.on_frame(st.r.mem, kBoth);
+    test::require(g.call_fn == 0x02000500 && g.call_a0 == b && g.call_a1 == 1 && std::string(g.call_what) == "face", "facing");
+    st.r.mem.write32(b + 0xD0, 1, 0);
+    {
+        // held far from player 1: the leash stays out of it
+        sh::Shadow u(sh::parse_spec(fresh_spec(",lock=5F4,leash=24")));
+        Start s2(u);
+        const auto k = u.on_frame(s2.r.mem, kBoth);
+        const uint32_t c = s2.body();
+        test::require(k.spawn && u.after_spawn(s2.r.mem, k.stage, c), "spawn (leash)");
+        while (u.intro_next(s2.r.mem, 0).fn != 0) {
+        }
+        s2.r.mem.write8(s2.p2 + 0x5F4, 1, 0);
+        put_xyz(s2.r, s2.p2, 140.0f, 63.0f, 1.0f);
+        put_xyz(s2.r, c, 142.5f, 63.0f, 1.0f);
+        for (int i = 0; i < 5; ++i) test::require(u.on_frame(s2.r.mem, kBoth).call_fn == 0 && u.teleports() == 0, "no leash while held");
+        s2.r.mem.write8(s2.p2 + 0x5F4, 0, 0);
+        test::require(u.on_frame(s2.r.mem, kBoth).call_fn == 0x02000300 && u.teleports() == 1, "leash again after the release");
+        // held, then the source goes away: the hold is not remembered
+        for (int i = 0; i < 61; ++i) u.on_frame(s2.r.mem, kBoth);
+        s2.r.mem.write8(s2.p2 + 0x5F4, 1, 0);
+        put_xyz(s2.r, s2.p2, 140.0f, 63.0f, 1.0f);
+        put_xyz(s2.r, c, 142.5f, 63.0f, 1.0f);
+        u.on_frame(s2.r.mem, kBoth);
+        s2.r.remove(s2.p2);
+        const uint64_t tp = u.teleports();
+        for (int i = 0; i < 3; ++i) u.on_frame(s2.r.mem, kBoth);
+        test::require(u.teleports() == tp + 1, "no source: the leash works again");
+    }
+    // P2 released: the shadow too, and no more mirroring
+    st.r.mem.write8(st.p2 + 0x5F4, 0, 0);
+    put_xyz(st.r, st.p2, 70.0f, 60.0f, 1.5f);
+    g = s.on_frame(st.r.mem, kBoth);
+    test::require(st.r.mem.read8(b + 0x5F4, 0) == 0 && s.lock_syncs() == 2 && g.call_fn == 0, "released with P2");
+    // the shadow's own hold (its own reasons) is left alone while P2's byte does not change
+    st.r.mem.write8(b + 0x5F4, 1, 0);
+    s.on_frame(st.r.mem, kBoth);
+    test::require(st.r.mem.read8(b + 0x5F4, 0) == 1 && s.lock_syncs() == 2, "no edge: untouched");
+    s.reset();
+    test::require(s.lock_syncs() == 2 && s.mirrors() == 2, "counts kept across reset");
+}
+
+void test_lock_new_source_copied() {
+    // a new source (level start) is copied at once even when its byte equals the last one seen
+    sh::Shadow s(sh::parse_spec(std::string(kSpec) + ",place=13C,vtable=8,pos=A0,lock=5F4,gap=40"));
+    Rig r;
+    r.add(0, 5);
+    const uint32_t p2 = r.add(1, 1);
+    const uint32_t b = r.add(1, 2);
+    r.mem.write32(b + 8, 0x10030000, 0);
+    r.mem.write32(0x10030000 + 0x13C, 0x02000300, 0);
+    r.mem.write8(p2 + 0x5F4, 1, 0);
+    s.on_frame(r.mem, kBoth);
+    test::require(r.mem.read8(b + 0x5F4, 0) == 1, "first frame copies");
+    r.mem.write8(b + 0x5F4, 0, 0);
+    r.remove(p2);
+    const uint32_t q = r.add(1, 1);
+    r.mem.write8(q + 0x5F4, 1, 0);
+    s.on_frame(r.mem, kBoth);
+    test::require(r.mem.read8(b + 0x5F4, 0) == 1, "a new source is copied at once");
+    // no level-start offset: the gap, on the P1 -> P2 side
+    put_xyz(r, q, 20.0f, 0.0f, 0.0f);
+    const auto g = s.on_frame(r.mem, kBoth);
+    test::require(g.call_fn == 0x02000300 && getf(r, b + 0xA0) == 24.0f, "mirror with the gap (P2 right of P1 at 0)");
+    {
+        sh::Shadow t(sh::parse_spec(std::string(kSpec) + ",place=13C,vtable=8,pos=A0,lock=5F4"));
+        Rig r2;
+        const uint32_t a1 = r2.add(0, 5);
+        const uint32_t a2 = r2.add(1, 1);
+        const uint32_t a3 = r2.add(1, 2);
+        r2.mem.write32(a3 + 8, 0x10030000, 0);
+        r2.mem.write32(0x10030000 + 0x13C, 0x02000300, 0);
+        put_xyz(r2, a1, 0.0f, 0.0f, 0.0f);
+        put_xyz(r2, a2, 20.0f, 0.0f, 0.0f);
+        put_xyz(r2, a3, 24.0f, 0.0f, 0.0f);
+        r2.mem.write8(a2 + 0x5F4, 1, 0);
+        for (int i = 0; i < 40; ++i) {
+            const auto k = t.on_frame(r2.mem, kBoth);
+            test::require(std::string(k.call_what) != "mirror" && t.mirrors() == 0, "no offset at all: no mirror");
+        }
+        test::require(r2.mem.read8(a3 + 0x5F4, 0) == 1, "the lock byte still copied (t ran)");
+    }
+    const std::string base = kSpec;
+    test::require_throws([&] { sh::parse_spec(base + ",lock=5F4"); }, "lock needs place", "lock needs place");
+    test::require_throws([&] { sh::parse_spec(base + ",place=13C,face_fn=1"); }, "face_fn and face_at", "face pair");
+    test::require_throws([&] { sh::parse_spec(base + ",place=13C,face_at=D0"); }, "face_fn and face_at", "face pair 2");
+}
+
 void test_laneC_counters_survive_reset() {
     sh::Shadow s(sh::parse_spec(fresh_spec(",fall=1,drop=4,follow=12")));
     Start st(s);
@@ -1205,7 +1378,8 @@ void test_laneC_counters_survive_reset() {
     while (s.intro_next(st.r.mem, 0).fn != 0) {
     }
     put_xyz(st.r, b, 0.0f, 0.0f, 0.0f);
-    s.on_frame(st.r.mem, kBoth);
+    s.on_frame(st.r.mem, kBoth);  // fall check fires
+    s.on_frame(st.r.mem, kBoth);  // follow sees P2
     put_xyz(st.r, st.p2, 300.0f, 63.0f, 1.0f);
     s.on_frame(st.r.mem, kBoth);
     test::require(s.fresh_starts() == 1 && s.intros() == 1 && s.fallbacks() == 1 && s.follows() == 1, "counts");
@@ -1258,6 +1432,7 @@ int main() {
     test_fresh_start_spawns_at_once_and_runs_steps();
     test_fresh_side_zero_and_no_p1_offset();
     test_join_is_not_a_level_start();
+    test_fresh_without_steps();
     test_fresh_window();
     test_first_frame_primes_only();
     test_fresh_expires_without_controller();
@@ -1267,6 +1442,10 @@ int main() {
     test_follow();
     test_follow_without_start_offset();
     test_laneC_counters_survive_reset();
+    test_leash_beside_player1();
+    test_follow_gap();
+    test_lock_sync_and_mirror();
+    test_lock_new_source_copied();
     std::puts("shadow_player_test: ok");
     return 0;
 }

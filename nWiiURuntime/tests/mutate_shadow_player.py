@@ -2,6 +2,7 @@
 """yoshi3p: mutants of runtime/shadow_player.h; each must make shadow_player_test fail.
 
   mutate_shadow_player.py BUILD_TOOLS_DIR [CXX]
+  MUT_LIBS="memory.o ..." mutate_shadow_player.py - [CXX]   (link these instead of a build tree's libraries)
 
 The header is mutated in a private copy of the include tree (the repo is never written); only the
 test TU is compiled per mutant and linked against BUILD_TOOLS_DIR's existing libraries (the shadow
@@ -29,9 +30,9 @@ MUTANTS = [
     ("device not re-asserted", "if (f.device != 0 && set_body_device(memory, f.bodies.shadow, f.device)) ++device_fixes_;",
      "(void)device_fixes_;"),
     ("no partner each frame", "                set_partner(memory, f.bodies.shadow, f.bodies.first);\n", ""),
-    ("no start delay", "|| source_age_ < spec_.start_delay", ""),
-    ("age not reset", "            source_age_ = 0;\n        } else", "        } else"),
-    ("no delay", "if (++wait_ < need) return f;", "++wait_;"),
+    ("no start delay", " || (!fresh && source_age_ < spec_.start_delay)", ""),
+    ("age not reset", "            source_age_ = 0;\n            last_held_", "            last_held_"),
+    ("no delay", "if (!fresh && ++wait_ < need) return f;", "++wait_;"),
     ("no backoff", "spec_.delay << (fails_ < 5 ? fails_ : 5)", "spec_.delay"),
     ("call_failed keeps pending", "        pending_ = false;\n        ++fails_;\n    }", "        ++fails_;\n    }"),
     ("call_failed no restore", "        if (saved_.armed) {\n            finish_join(memory);\n        }", ""),
@@ -94,6 +95,74 @@ MUTANTS = [
     ("colour: not counted", "            ++colour_sets_;\n", ""),
     ("colour: reset drops the count", "        colour_sets_ = colours;\n", ""),
     ("join: finish twice", "        if (!saved_.armed) return 0;\n        saved_.armed = false;", "        saved_.armed = false;"),
+    # yoshi3p-laneC: level start (fresh), intro steps, side place, fall + follow
+    ("fresh: no priming", "if (spec_.fresh != 0 && primed_ && source_new", "if (spec_.fresh != 0 && source_new"),
+    ("fresh: window short", "first_age_ <= spec_.fresh) {", "first_age_ < spec_.fresh) {"),
+    ("fresh: P1 need not be new", "first_age_ <= spec_.fresh) {", "true) {"),
+    ("fresh: never expires", "if (fresh_due_ && (f.bodies.source == 0 || source_age_ > spec_.fresh)) fresh_due_ = false;  // too late", ""),
+    ("fresh: start_delay applies", "(!fresh && source_age_ < spec_.start_delay)", "source_age_ < spec_.start_delay"),
+    ("fresh: delay applies", "if (!fresh && ++wait_ < need) return f;", "if (++wait_ < need) return f;"),
+    ("fresh: intro without steps", "spawn_fresh_ = fresh && spec_.step_count != 0;", "spawn_fresh_ = fresh;"),
+    ("fresh: after_spawn no intro", "        if (spawn_fresh_) {\n", "        if (false) {\n"),
+    ("fresh: kept shadow no intro", "if (fresh_due_ && spec_.step_count != 0 && intro_body_ == 0) {", "if (false) {"),
+    ("fresh: kept shadow intro repeats", "                    fresh_due_ = false;\n                    arm_intro", "                    arm_intro"),
+    ("side: flag ignored", "if (spec_.side != 0 && intro_first_ != 0) off =", "if (intro_first_ != 0) off ="),
+    ("side: z not set", "for (uint32_t i = 0; i < 3; ++i) {\n            const float src", "for (uint32_t i = 0; i < 2; ++i) {\n            const float src"),
+    ("side: offset not doubled", "wrf(memory, intro_body_ + spec_.pos + 4 * i, src + off);", "wrf(memory, intro_body_ + spec_.pos + 4 * i, src);"),
+    ("steps: copy skipped", "memory.write32(intro_body_ + st.fn, memory.read32(intro_src_ + st.fn, 0), 0);", ""),
+    ("steps: virtual as address", "c.fn = st.virt ? memory.read32(memory.read32(intro_body_ + spec_.vtable, 0) + st.fn, 0) : st.fn;", "c.fn = st.fn;"),
+    ("steps: 0 virtual called", "                if (c.fn == 0) {\n                    fault = true;", "                if (false) {\n                    fault = true;"),
+    ("steps: ret lost", "case Spec::kRet: return ret;", "case Spec::kRet: return 0;"),
+    ("steps: src word from me", "case Spec::kSrcWord: return memory.read32(intro_src_ + a.value, 0);", "case Spec::kSrcWord: return memory.read32(intro_body_ + a.value, 0);"),
+    ("steps: me word from src", "case Spec::kMeWord: return memory.read32(intro_body_ + a.value, 0);", "case Spec::kMeWord: return memory.read32(intro_src_ + a.value, 0);"),
+    ("steps: me address", "case Spec::kMeAddr: return intro_body_ + a.value;", "case Spec::kMeAddr: return a.value;"),
+    ("steps: p1 is src", "case Spec::kP1: return intro_first_;", "case Spec::kP1: return intro_src_;"),
+    ("steps: const lost", "case Spec::kConst: return a.value;", "case Spec::kConst: return 1;"),
+    ("steps: A0 default none", "Arg a0{kMe, 0}, a1{kNone, 0};", "Arg a0{kNone, 0}, a1{kNone, 0};"),
+    ("steps: done not counted", "        ++intros_;\n        fall_wait_ = spec_.fall;", "        fall_wait_ = spec_.fall;"),
+    ("steps: fault not counted", "        if (fault) {\n            ++intro_faults_;", "        if (fault) {\n"),
+    ("fall: never armed", "        ++intros_;\n        fall_wait_ = spec_.fall;", "        ++intros_;"),
+    ("fall: one frame early", "--fall_wait_ != 0", "--fall_wait_ > 1"),
+    ("fall: fallback is the side spot", "place_at_source(memory, f, -0.5f)", "place_at_source(memory, f, 1.0f)"),
+    ("fall: y only", "for (uint32_t i = 0; i < 2; ++i) {\n            const float d", "for (uint32_t i = 1; i < 2; ++i) {\n            const float d"),
+    ("fall: NaN ok", "            if (!(d <= lim && d >= -lim)) {\n                if (!place_at_source", "            if (d > lim || d < -lim) {\n                if (!place_at_source"),
+    ("fall: not counted", "                ++fallbacks_;\n", ""),
+    ("follow: new body follows", "if (spec_.follow == 0 || !same) return false;", "if (spec_.follow == 0) return false;"),
+    ("follow: x only", "if (dx <= lim && dx >= -lim && dy <= lim && dy >= -lim) return false;", "if (dx <= lim && dx >= -lim) return false;"),
+    ("follow: one side", "if (dx <= lim && dx >= -lim && dy <= lim && dy >= -lim) return false;", "if (dx <= lim && dy <= lim && dy >= -lim) return false;"),
+    ("follow: no offset without a start", "        if (!have_side_) {  // no level-start", "        if (false) {  // no level-start"),
+    ("follow: last position kept", "        last_src_[0] = x;\n", ""),
+    ("follow: not counted", "        ++follows_;\n", ""),
+    ("reset: follows lost", "        follows_ = fls;\n", ""),
+    ("reset: fresh starts lost", "        fresh_starts_ = starts;\n", ""),
+    ("parse: fall needs place", "if ((s.fall != 0 || s.follow != 0) && s.place == 0)", "if (s.follow != 0 && s.place == 0)"),
+    ("parse: follow needs place", "if ((s.fall != 0 || s.follow != 0) && s.place == 0)", "if (s.fall != 0 && s.place == 0)"),
+    ("parse: fall needs drop", "if (s.fall != 0 && s.drop == 0)", "if (false)"),
+    ("parse: copy args", "if (st.copy && n != 1)", "if (false)"),
+    ("parse: call to 0", "if (!st.copy && !st.virt && st.fn == 0)", "if (false)"),
+    ("parse: decimal fresh", '{"fresh", &Spec::fresh, 0, 10}', '{"fresh", &Spec::fresh, 0, 16}'),
+    ("gap: leash onto P1", "if (gap_x() > 0.0f ? leash_call(memory, f) : place_call(memory, f)) {", "if (place_call(memory, f)) {"),
+    ("gap: wrong side", "wrf(memory, f.bodies.shadow + spec_.pos, p1x + (src_left ? gap_x() : -gap_x()));", "wrf(memory, f.bodies.shadow + spec_.pos, p1x + gap_x());"),
+    ("gap: tenths", "return static_cast<float>(spec_.gap) / 10.0f;", "return static_cast<float>(spec_.gap);"),
+    ("gap: start distance ignored", "        if (have_side_ && (side_off_[0] >= 0.1f || side_off_[0] <= -0.1f))", "        if (false)"),
+    ("gap: leash y not P1's", "            memory.write32(f.bodies.shadow + spec_.pos + 4 * i, memory.read32(f.bodies.first + spec_.pos + 4 * i, 0), 0);", ""),
+    ("gap: follow uses the P1 -> P2 distance", "        if (!have_side_ && spec_.gap != 0) {", "        if (false) {"),
+    ("gap: follow side", "side_off_[0] = (d < 0.0f ? -1.0f : 1.0f) * static_cast<float>(spec_.gap) / 10.0f;", "side_off_[0] = static_cast<float>(spec_.gap) / 10.0f;"),
+    ("lock: no copy", "                memory.write8(f.bodies.shadow + spec_.lock, held, 0);\n                ++lock_syncs_;", "                ++lock_syncs_;"),
+    ("lock: every frame", "        if (held != last_held_) {\n            last_held_ = held;", "        {\n            last_held_ = held;"),
+    ("lock: new source not reset", "            last_held_ = 0xFF;  // a new source", "            (void)0;  // a new source"),
+    ("lock: mirror while free", "        if (held == 0) return false;\n        if (spec_.face_fn", "        if (spec_.face_fn"),
+    ("lock: no facing", "            if (memory.read32(f.bodies.shadow + spec_.face_at, 0) != want) {", "            if (false) {"),
+    ("lock: facing from the shadow", "            const uint32_t want = memory.read32(f.bodies.source + spec_.face_at, 0);", "            const uint32_t want = memory.read32(f.bodies.shadow + spec_.face_at, 0) ^ 3;"),
+    ("lock: mirror x only", "                            rdf(memory, f.bodies.source + spec_.pos + 4 * i) - side_off_[i];\n            if (!(d <= 0.01f", "                            rdf(memory, f.bodies.source + spec_.pos + 4 * i) - side_off_[i];\n            if (i == 0 && !(d <= 0.01f"),
+    ("lock: mirror not counted", "                ++mirrors_;\n", ""),
+    ("lock: gap side", "            side_off_[0] = (d < 0.0f ? -1.0f : 1.0f) * gap_x();", "            side_off_[0] = -gap_x();"),
+    ("lock: no offset mirrors anyway", "            if (gap_x() <= 0.0f) return false;  // no offset", "            if (false) return false;  // no offset"),
+    ("lock: leash while held", "&& !held_now_ && off_leash", "&& off_leash"),
+    ("lock: held stays", "        held_now_ = false;\n        if (spec_.lock == 0", "        if (spec_.lock == 0"),
+    ("lock: checked after follow", "if (lock_check(memory, f) || fall_check(memory, f) || follow_check(memory, f)) return f;", "if (fall_check(memory, f) || follow_check(memory, f)) return f;"),
+    ("parse: lock needs place", "if (s.lock != 0 && s.place == 0)", "if (false)"),
+    ("parse: face pair", "if ((s.face_fn != 0) != (s.face_at != 0))", "if (s.face_fn != 0 && s.face_at == 0)"),
 ]
 
 
@@ -101,8 +170,10 @@ def main():
     if len(sys.argv) < 2:
         print(__doc__)
         return 2
-    build = pathlib.Path(sys.argv[1]).resolve()
     cxx = sys.argv[2] if len(sys.argv) > 2 else os.environ.get("CXX", "clang++")
+    if os.environ.get("MUT_LIBS"):
+        return run(os.environ["MUT_LIBS"].split(), cxx)
+    build = pathlib.Path(sys.argv[1]).resolve()
     ninja = (build / "build.ninja").read_text()
     m = re.search(r"^build nWiiURuntime/shadow_player_test:.*?\n(?:  .*\n)*?  LINK_LIBRARIES = (.*)\n", ninja, re.M)
     if not m:
@@ -117,6 +188,10 @@ def main():
     for x in m.group(1).split():
         framework = bool(libs) and libs[-1] in ("-framework", "-weak_framework")
         libs.append(x if framework or x.startswith(("/", "-")) else str(build / x))
+    return run(libs, cxx)
+
+
+def run(libs, cxx):
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="shadow_mut_"))
     inc = tmp / "include"
     shutil.copytree(RT / "include", inc)

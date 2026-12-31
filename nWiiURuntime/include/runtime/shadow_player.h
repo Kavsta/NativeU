@@ -115,6 +115,22 @@
 //     follow=12        (decimal units, 0 = off) the source moved more than
 //                      this on x or y in one frame (a door, pipe or warp): the
 //                      shadow is put next to it again (side offset). Needs place.
+//     lock=5F4         optional: the body's "held by a script" byte (the boss
+//                      intro demos, PlayerFreeReady .. PlayerFreeEnd): when the
+//                      source's byte changes the shadow's takes the new value
+//                      (the demo releases the players it knows, list positions
+//                      0 and 1, so a shadow stayed held: yoshi3p-bosses +5F4),
+//                      and while the source is held the shadow mirrors it: its
+//                      x, y, z = the source's + the side offset (setPosition,
+//                      needs place), and with face_fn / face_at its facing:
+//     face_fn=0280E0A0 face_fn(shadow, source's word at face_at) when the two
+//     face_at=D0       facing words differ (while held).
+//     gap=40           (decimal, tenths of a unit, 0 = off) the side distance
+//                      when there is no level-start offset (follow), and the
+//                      leash target: a shadow off the leash goes next to
+//                      player 1 (the level-start x distance, else gap) on the
+//                      side away from the source, not onto player 1 (bodies on
+//                      one spot stack: one rides on the other's head).
 //
 // Each frame (the title's GamePad read on its game thread) the runtime calls
 // Shadow::on_frame. It walks the player list; when the source player is in
@@ -151,7 +167,8 @@ struct Spec {
     bool has_expect = false;
     uint32_t expect = 0;
     // level start (laneC)
-    uint32_t fresh = 0, side = 0, fall = 0, drop = 0, follow = 0;
+    uint32_t fresh = 0, side = 0, fall = 0, drop = 0, follow = 0, gap = 0;
+    uint32_t lock = 0, face_fn = 0, face_at = 0;
     enum ArgKind : uint8_t { kNone, kMe, kSrc, kP1, kRet, kConst, kSrcWord, kMeWord, kMeAddr };
     struct Arg {
         ArgKind kind = kNone;
@@ -276,7 +293,9 @@ inline Spec parse_spec(std::string_view text) {
             {"colour3", &Spec::colour3, 0, 16},
             {"fresh", &Spec::fresh, 0, 10},   {"side", &Spec::side, 0, 10},
             {"fall", &Spec::fall, 0, 10},     {"drop", &Spec::drop, 0, 10},
-            {"follow", &Spec::follow, 0, 10},
+            {"follow", &Spec::follow, 0, 10}, {"gap", &Spec::gap, 0, 10},
+            {"lock", &Spec::lock, 0, 16},     {"face_fn", &Spec::face_fn, 0, 16},
+            {"face_at", &Spec::face_at, 0, 16},
         };
         bool known = false;
         for (const Key& key : keys) {
@@ -306,6 +325,8 @@ inline Spec parse_spec(std::string_view text) {
         throw std::runtime_error("shadow spec: colours need colour_fn and colour_at");
     if ((s.fall != 0 || s.follow != 0) && s.place == 0) throw std::runtime_error("shadow spec: fall and follow need place");
     if (s.fall != 0 && s.drop == 0) throw std::runtime_error("shadow spec: fall needs drop");
+    if (s.lock != 0 && s.place == 0) throw std::runtime_error("shadow spec: lock needs place");
+    if ((s.face_fn != 0) != (s.face_at != 0)) throw std::runtime_error("shadow spec: face_fn and face_at go together");
     return s;
 }
 
@@ -449,6 +470,7 @@ public:
         if (source_new) {
             source_seen_ = f.bodies.source;
             source_age_ = 0;
+            last_held_ = 0xFF;  // a new source: its held byte is copied at once
         } else if (source_age_ < 0xFFFFFFFFu) {
             ++source_age_;
         }
@@ -487,11 +509,10 @@ public:
                 if (fresh_due_ && spec_.step_count != 0 && intro_body_ == 0) {  // it survived the level setup
                     fresh_due_ = false;
                     arm_intro(f.bodies.shadow, f.bodies.source, f.bodies.first);
-                    track_source(memory, f.bodies.source);
                     f.intro = true;
                     return f;
                 }
-                if (fall_check(memory, f) || follow_check(memory, f)) return f;
+                if (lock_check(memory, f) || fall_check(memory, f) || follow_check(memory, f)) return f;
                 if (colour_call(memory, f)) return f;
                 if (place_due_ == f.bodies.shadow) {
                     if (place_call(memory, f)) {
@@ -513,8 +534,8 @@ public:
                     ++activations_;
                     return f;
                 }
-                if (spec_.leash != 0 && cooldown_ == 0 && f.bodies.first != 0 && off_leash(memory, f.bodies)) {
-                    if (place_call(memory, f)) {
+                if (spec_.leash != 0 && cooldown_ == 0 && f.bodies.first != 0 && !held_now_ && off_leash(memory, f.bodies)) {
+                    if (gap_x() > 0.0f ? leash_call(memory, f) : place_call(memory, f)) {
                         ++teleports_;
                         cooldown_ = 60;
                     }
@@ -578,10 +599,6 @@ public:
         if (spawn_fresh_) {
             spawn_fresh_ = false;
             arm_intro(player, spawn_source_, spawn_partner_);  // the runtime runs intro_next now
-            try {
-                track_source(memory, spawn_source_);
-            } catch (const GuestFault&) {
-            }
         } else if (spec_.place != 0) {
             place_due_ = player;
         } else {
@@ -729,6 +746,7 @@ public:
         const Spec spec = spec_;
         const uint64_t spawns = spawns_, fixes = device_fixes_, partners = partner_sets_, colours = colour_sets_;
         const uint64_t starts = fresh_starts_, intros = intros_, ifaults = intro_faults_, fbs = fallbacks_, fls = follows_;
+        const uint64_t locks = lock_syncs_, mirrors = mirrors_;
         const uint32_t preferred = preferred_;
         *this = Shadow(spec);
         preferred_ = preferred;
@@ -741,6 +759,8 @@ public:
         intro_faults_ = ifaults;
         fallbacks_ = fbs;
         follows_ = fls;
+        lock_syncs_ = locks;
+        mirrors_ = mirrors;
     }
 
     uint64_t spawns() const { return spawns_; }
@@ -754,6 +774,8 @@ public:
     uint64_t intro_faults() const { return intro_faults_; }
     uint64_t fallbacks() const { return fallbacks_; }
     uint64_t follows() const { return follows_; }
+    uint64_t lock_syncs() const { return lock_syncs_; }
+    uint64_t mirrors() const { return mirrors_; }
     bool pending() const { return pending_; }
 
     static constexpr int kMaxNodes = 64;
@@ -871,11 +893,6 @@ private:
         }
         have_side_ = true;
     }
-    void track_source(const GuestMemory& memory, uint32_t source) {
-        track_body_ = source;
-        last_src_[0] = rdf(memory, source + spec_.pos);
-        last_src_[1] = rdf(memory, source + spec_.pos + 4);
-    }
     // setPosition(shadow, shadow + pos) after the shadow's pos was set to source + off * scale.
     bool place_at_source(GuestMemory& memory, Frame& f, float scale) {
         const uint32_t vt = memory.read32(f.bodies.shadow + spec_.vtable, 0);
@@ -889,6 +906,72 @@ private:
         f.call_a1 = f.bodies.shadow + spec_.pos;
         f.call_what = "place";
         return true;
+    }
+    // The side distance on x: the level-start one, else gap; 0 = none.
+    float gap_x() const {
+        if (have_side_ && (side_off_[0] >= 0.1f || side_off_[0] <= -0.1f))
+            return side_off_[0] < 0.0f ? -side_off_[0] : side_off_[0];
+        return static_cast<float>(spec_.gap) / 10.0f;
+    }
+    // The leash target next to player 1, on the side away from the source.
+    bool leash_call(GuestMemory& memory, Frame& f) {
+        const uint32_t vt = memory.read32(f.bodies.shadow + spec_.vtable, 0);
+        const uint32_t fn = vt != 0 ? memory.read32(vt + spec_.place, 0) : 0;
+        if (spec_.place == 0 || fn == 0) return false;
+        const float p1x = rdf(memory, f.bodies.first + spec_.pos);
+        const bool src_left = f.bodies.source == 0 || rdf(memory, f.bodies.source + spec_.pos) <= p1x;
+        wrf(memory, f.bodies.shadow + spec_.pos, p1x + (src_left ? gap_x() : -gap_x()));
+        for (uint32_t i = 1; i < 3; ++i)
+            memory.write32(f.bodies.shadow + spec_.pos + 4 * i, memory.read32(f.bodies.first + spec_.pos + 4 * i, 0), 0);
+        f.call_fn = fn;
+        f.call_a0 = f.bodies.shadow;
+        f.call_a1 = f.bodies.shadow + spec_.pos;
+        f.call_what = "place";
+        return true;
+    }
+    // The source's held byte: edges are copied to the shadow; while held the
+    // shadow mirrors the source (position + side offset, facing).
+    bool lock_check(GuestMemory& memory, Frame& f) {
+        held_now_ = false;
+        if (spec_.lock == 0 || f.bodies.source == 0) return false;
+        const uint8_t held = memory.read8(f.bodies.source + spec_.lock, 0);
+        held_now_ = held != 0;
+        if (held != last_held_) {
+            last_held_ = held;
+            if (memory.read8(f.bodies.shadow + spec_.lock, 0) != held) {
+                memory.write8(f.bodies.shadow + spec_.lock, held, 0);
+                ++lock_syncs_;
+            }
+        }
+        if (held == 0) return false;
+        if (spec_.face_fn != 0) {
+            const uint32_t want = memory.read32(f.bodies.source + spec_.face_at, 0);
+            if (memory.read32(f.bodies.shadow + spec_.face_at, 0) != want) {
+                f.call_fn = spec_.face_fn;
+                f.call_a0 = f.bodies.shadow;
+                f.call_a1 = want;
+                f.call_what = "face";
+                return true;
+            }
+        }
+        if (!have_side_) {
+            if (gap_x() <= 0.0f) return false;  // no offset: never mirrored onto the source
+            const float d = f.bodies.first != 0 ? rdf(memory, f.bodies.source + spec_.pos) - rdf(memory, f.bodies.first + spec_.pos) : 0.0f;
+            side_off_[0] = (d < 0.0f ? -1.0f : 1.0f) * gap_x();
+            side_off_[1] = side_off_[2] = 0.0f;
+            have_side_ = true;
+        }
+        for (uint32_t i = 0; i < 3; ++i) {
+            const float d = rdf(memory, f.bodies.shadow + spec_.pos + 4 * i) -
+                            rdf(memory, f.bodies.source + spec_.pos + 4 * i) - side_off_[i];
+            if (!(d <= 0.01f && d >= -0.01f)) {
+                if (!place_at_source(memory, f, 1.0f)) return false;
+                ++mirrors_;
+                f.call_what = "mirror";
+                return true;
+            }
+        }
+        return false;
     }
     // `fall` frames after the intro: off its place next to the source -> the fallback spot.
     bool fall_check(GuestMemory& memory, Frame& f) {
@@ -918,6 +1001,12 @@ private:
         if (spec_.follow == 0 || !same) return false;
         const float lim = static_cast<float>(spec_.follow);
         if (dx <= lim && dx >= -lim && dy <= lim && dy >= -lim) return false;
+        if (!have_side_ && spec_.gap != 0) {  // no level-start offset: gap, on the player 1 -> source side
+            const float d = f.bodies.first != 0 ? x - rdf(memory, f.bodies.first + spec_.pos) : 0.0f;
+            side_off_[0] = (d < 0.0f ? -1.0f : 1.0f) * static_cast<float>(spec_.gap) / 10.0f;
+            side_off_[1] = side_off_[2] = 0.0f;
+            have_side_ = true;
+        }
         if (!have_side_) {  // no level-start offset: player 1 -> source, as at a start
             for (uint32_t i = 0; i < 3; ++i) {
                 const float off = f.bodies.first != 0 ? rdf(memory, f.bodies.source + spec_.pos + 4 * i) -
@@ -991,6 +1080,9 @@ private:
     uint32_t track_body_ = 0;
     float last_src_[2] = {};
     uint64_t fresh_starts_ = 0, intros_ = 0, intro_faults_ = 0, fallbacks_ = 0, follows_ = 0;
+    uint8_t last_held_ = 0xFF;
+    bool held_now_ = false;  // the source is held this frame (no leash: the mirror places)
+    uint64_t lock_syncs_ = 0, mirrors_ = 0;
 };
 
 } // namespace nwii::runtime::shadow

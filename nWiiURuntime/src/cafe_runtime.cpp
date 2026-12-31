@@ -469,13 +469,20 @@ bool shadow_frame(CPUContext& cpu, GuestMemory& memory, Machine& machine, CafePa
                 }
             };
             float x1, y1, x2, y2, x3, y3;
+            unsigned held = 0;  // the source's held byte (spec lock), 0 = none
+            try {
+                if (sh.spec().lock != 0) held = memory.read8(f.bodies.source + sh.spec().lock, 0);
+            } catch (const GuestFault&) {
+            }
             xy(f.bodies.first, x1, y1);
             xy(f.bodies.source, x2, y2);
             xy(f.bodies.shadow, x3, y3);
-            std::fprintf(stderr, "SHADOW-POS frame=%llu p1=%.2f,%.2f p2=%.2f,%.2f p3=%.2f,%.2f players=%u fresh=%llu intros=%llu fallbacks=%llu follows=%llu\n",
+            std::fprintf(stderr, "SHADOW-POS frame=%llu p1=%.2f,%.2f p2=%.2f,%.2f p3=%.2f,%.2f players=%u fresh=%llu intros=%llu fallbacks=%llu follows=%llu held=%u locks=%llu mirrors=%llu\n",
                          static_cast<unsigned long long>(run.frames), x1, y1, x2, y2, x3, y3, f.bodies.players,
                          static_cast<unsigned long long>(sh.fresh_starts()), static_cast<unsigned long long>(sh.intros()),
-                         static_cast<unsigned long long>(sh.fallbacks()), static_cast<unsigned long long>(sh.follows()));
+                         static_cast<unsigned long long>(sh.fallbacks()), static_cast<unsigned long long>(sh.follows()),
+                         held,
+                         static_cast<unsigned long long>(sh.lock_syncs()), static_cast<unsigned long long>(sh.mirrors()));
         }
     }
     if (f.intro) {
@@ -484,7 +491,8 @@ bool shadow_frame(CPUContext& cpu, GuestMemory& memory, Machine& machine, CafePa
         return shadow_intro_chain(cpu, memory, machine, owner, 0);
     }
     if (f.call_fn != 0) {
-        if (log || std::strcmp(f.call_what, "place") != 0 || sh.teleports() == 0)
+        const bool mirror = std::strcmp(f.call_what, "mirror") == 0;  // each frame of a held demo: the first one only
+        if (log || (mirror ? sh.mirrors() == 1 : (std::strcmp(f.call_what, "place") != 0 || sh.teleports() == 0)))
             std::fprintf(stderr, "SHADOW %s: %08X(%08X, %08X) teleports=%llu\n", f.call_what, f.call_fn, f.call_a0,
                          f.call_a1, static_cast<unsigned long long>(sh.teleports()));
         try {
