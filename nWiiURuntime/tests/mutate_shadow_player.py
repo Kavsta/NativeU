@@ -30,7 +30,8 @@ MUTANTS = [
      "if ((connected >> spec_.channel) & 1u) return pref;"),
     ("pick: other channel", "if (((connected >> c) & 1u) && c + 1 != source_device) return c + 1;",
      "if (((connected >> c) & 1u)) return c + 1;"),
-    ("device not re-asserted", "memory.write32(f.bodies.shadow + spec_.device, f.device, 0);\n", ""),
+    ("device not re-asserted", "if (f.device != 0 && set_body_device(memory, f.bodies.shadow, f.device)) ++device_fixes_;",
+     "(void)device_fixes_;"),
     ("no partner each frame", "                set_partner(memory, f.bodies.shadow, f.bodies.first);\n", ""),
     ("no start delay", "|| source_age_ < spec_.start_delay", ""),
     ("age not reset", "            source_age_ = 0;\n        } else", "        } else"),
@@ -44,7 +45,7 @@ MUTANTS = [
     ("count guard", "<= spec_.source", "< spec_.source"),
     ("pending ignored", "if (pending_ || f.device == 0", "if (f.device == 0"),
     ("after_spawn keeps count", "if (n > 0) memory.write32(stage + spec_.count, n - 1, 0);", ""),
-    ("after_spawn no device", "            memory.write32(player + spec_.device, spawn_device_, 0);\n            set_partner(memory, player, spawn_partner_);  // before",
+    ("after_spawn no device", "            set_body_device(memory, player, spawn_device_);\n            set_partner(memory, player, spawn_partner_);  // before",
      "            set_partner(memory, player, spawn_partner_);  // before"),
     ("after_spawn no partner", "set_partner(memory, player, spawn_partner_);", "(void)spawn_partner_;"),
     ("no place", "            place_due_ = player;\n", "            activate_due_ = player;\n"),
@@ -61,6 +62,32 @@ MUTANTS = [
     ("join: count not lowered", "memory.write32(stage + spec_.count, saved_.count - 1, 0);", ""),
     ("join: slot not restored", "                memory.write32(saved_.stage + spec_.slot + 4 * i, saved_.slot[i], 0);", "                (void)i;"),
     ("join: partners not restored", "                    memory.write32(saved_.source + spec_.partner + 4 * w, saved_.source_partner[w], 0);", "                    (void)w;"),
+    # yoshi3p-ui: the input object's controller byte + colours
+    ("parse: input_dev needs input", "if (s.input_dev != 0 && s.input == 0)", "if (false)"),
+    ("parse: colours need setter", "if (s.colour_mask != 0 && (s.colour_fn == 0 || s.colour_at == 0))", "if (false)"),
+    ("parse: colour3 not masked", "            if (k == \"colour3\") s.colour_mask |= 4u;\n", ""),
+    ("parse: colour1 bit", "if (k == \"colour1\") s.colour_mask |= 1u;", "if (k == \"colour1\") s.colour_mask |= 2u;"),
+    ("input: device read from the word", "        if (spec_.input == 0) return memory.read32(body + spec_.device, 0);\n        const uint32_t in = memory.read32(body + spec_.input, 0);\n        return in != 0 ? memory.read8(in + spec_.input_dev, 0) : 0;",
+     "        return memory.read32(body + spec_.device, 0);"),
+    ("input: byte not written", "                memory.write8(in + spec_.input_dev, static_cast<uint8_t>(device), 0);\n                changed = true;", "                changed = true;"),
+    ("input: byte write not counted", "                memory.write8(in + spec_.input_dev, static_cast<uint8_t>(device), 0);\n                changed = true;",
+     "                memory.write8(in + spec_.input_dev, static_cast<uint8_t>(device), 0);"),
+    ("input: wrong byte", "memory.write8(in + spec_.input_dev, static_cast<uint8_t>(device), 0);", "memory.write8(in + spec_.input_dev + 1, static_cast<uint8_t>(device), 0);"),
+    ("input: null object written", "if (in != 0 && memory.read8(in + spec_.input_dev, 0) != static_cast<uint8_t>(device)) {", "if (memory.read8(in + spec_.input_dev, 0) != static_cast<uint8_t>(device)) {"),
+    ("input: null object read", "return in != 0 ? memory.read8(in + spec_.input_dev, 0) : 0;", "return memory.read8(in + spec_.input_dev, 0);"),
+    ("input: word not written", "            memory.write32(body + spec_.device, device, 0);\n            changed = true;", "            changed = true;"),
+    ("input: adoption by the word", "if (last_shadow_device_ != 0 && body_device(memory, b.source) == last_shadow_device_ &&", "if (last_shadow_device_ != 0 && memory.read32(b.source + spec_.device, 0) == last_shadow_device_ &&"),
+    ("input: source device from the word", "if (b.source != 0) b.source_device = body_device(memory, b.source);", "if (b.source != 0) b.source_device = memory.read32(b.source + spec_.device, 0);"),
+    ("join: no device", "            body = b.shadow;\n            set_body_device(memory, body, spawn_device_);", "            body = b.shadow;"),
+    ("colour: without a shadow", "                if (colour_call(memory, f)) return f;\n                if (place_due_", "                if (place_due_"),
+    ("colour: no backoff", "colour_wait_[i] = kColourWait;", "colour_wait_[i] = 0;"),
+    ("colour: short backoff", "static constexpr uint32_t kColourWait = 30;", "static constexpr uint32_t kColourWait = 29;"),
+    ("colour: mask ignored", "if (asked || ((spec_.colour_mask >> i) & 1u) == 0 || bodies[i] == 0) continue;", "if (asked || bodies[i] == 0) continue;"),
+    ("colour: two calls a frame", "if (asked || ((spec_.colour_mask >> i) & 1u) == 0 || bodies[i] == 0) continue;", "if (((spec_.colour_mask >> i) & 1u) == 0 || bodies[i] == 0) continue;"),
+    ("colour: always called", "if (memory.read32(bodies[i] + spec_.colour_at, 0) == want[i]) continue;", ""),
+    ("colour: wrong order", "const uint32_t bodies[3] = {f.bodies.first, f.bodies.source, f.bodies.shadow};", "const uint32_t bodies[3] = {f.bodies.source, f.bodies.first, f.bodies.shadow};"),
+    ("colour: not counted", "            ++colour_sets_;\n", ""),
+    ("colour: reset drops the count", "        colour_sets_ = colours;\n", ""),
     ("join: finish twice", "        if (!saved_.armed) return 0;\n        saved_.armed = false;", "        saved_.armed = false;"),
 ]
 
@@ -73,6 +100,11 @@ def main():
     cxx = sys.argv[2] if len(sys.argv) > 2 else os.environ.get("CXX", "clang++")
     ninja = (build / "build.ninja").read_text()
     m = re.search(r"^build nWiiURuntime/shadow_player_test:.*?\n(?:  .*\n)*?  LINK_LIBRARIES = (.*)\n", ninja, re.M)
+    if not m:
+        # the shared build tree may be configured from a tree without this test: any runtime test links the same
+        # libraries (the code under test is header-only)
+        m = re.search(r"^build nWiiURuntime/mac_pcore_test:.*?\n(?:  .*\n)*?  LINK_LIBRARIES = (.*)\n", ninja, re.M) or \
+            re.search(r"^build nWiiURuntime/alarm_fire_test:.*?\n(?:  .*\n)*?  LINK_LIBRARIES = (.*)\n", ninja, re.M)
     if not m:
         print("no shadow_player_test link rule in build.ninja")
         return 2

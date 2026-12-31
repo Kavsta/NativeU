@@ -568,6 +568,269 @@ void test_partner() {
     none.on_frame(r.mem, kBoth);
     test::require(r.mem.read32(body + 0x9A0, 0) == 0 && none.partner_sets() == 0, "no partner key: untouched");
 }
+
+// yoshi3p-ui (USER playtest 12-31: "the third Yoshi is controlled by the player two joystick"): the body's pad
+// reads use the controller id BYTE of its input object, which the game's SpawnPlayer copies from the source
+// player's spawn record. With spec input= the shadow gets its own controller there.
+constexpr const char* kInputSpec = ",input=4E0,input_dev=394";
+// Gives a body an input object (0x400 apart from 0x10030000) reading controller `device`.
+uint32_t give_input(Rig& r, uint32_t body, uint32_t device) {
+    const uint32_t in = 0x10030000 + ((body - 0x10010000) / 0x1000) * 0x400;
+    r.mem.write32(body + 0x4E0, in, 0);
+    r.mem.write8(in + 0x394, static_cast<uint8_t>(device), 0);
+    r.mem.write8(in + 0x393, 0xEE, 0);  // neighbours must stay untouched
+    r.mem.write8(in + 0x395, 0xDD, 0);
+    return in;
+}
+uint32_t input_device(Rig& r, uint32_t body) { return r.mem.read8(r.mem.read32(body + 0x4E0, 0) + 0x394, 0); }
+
+void test_input_parse() {
+    const std::string base = "stage=1,count=2,objmgr=3,list=4,number=5,device=6,spawn=7";
+    const sh::Spec s = sh::parse_spec(base + ",input=4E0,input_dev=394");
+    test::require(s.input == 0x4E0 && s.input_dev == 0x394, "input keys");
+    test::require(sh::parse_spec(base).input == 0 && sh::parse_spec(base).input_dev == 0, "input is optional");
+    test::require_throws([&] { sh::parse_spec(base + ",input_dev=394"); }, "input_dev needs input",
+                         "a byte offset without the pointer");
+}
+
+// Three devices -> three channels: P1 GamePad (0), P2 KPAD 0 (1), P3 KPAD 1 (2).
+void test_input_three_devices() {
+    Rig r;
+    sh::Shadow s(sh::parse_spec(std::string(kSpec) + kInputSpec));
+    const uint32_t p1 = r.add(0, 5);
+    give_input(r, p1, 0);
+    const uint32_t p2 = r.add(1, 1);
+    give_input(r, p2, 1);
+    s.on_frame(r.mem, kBoth);
+    s.on_frame(r.mem, kBoth);
+    const auto f = s.on_frame(r.mem, kBoth);
+    test::require(f.spawn && f.device == 2 && f.bodies.source_device == 1, "P3 asks for controller id 2");
+    // the guest SpawnPlayer: the new body's input object is built from the source's record = controller 1
+    const uint32_t body = r.add(1, 1);
+    const uint32_t in = give_input(r, body, 1);
+    test::require(s.after_spawn(r.mem, f.stage, body), "after_spawn");
+    test::require(input_device(r, body) == 2, "the shadow's input object reads controller 2, not player 2's");
+    test::require(r.mem.read8(in + 0x393, 0) == 0xEE && r.mem.read8(in + 0x395, 0) == 0xDD, "one byte only");
+    test::require(r.mem.read32(body + 0x574, 0) == 2, "the id word follows");
+    test::require(input_device(r, p1) == 0 && input_device(r, p2) == 1, "P1 and P2 keep their controllers");
+    // the game rebuilds / resets the input device (revive, transformation): put back every frame
+    r.mem.write8(in + 0x394, 1, 0);
+    const auto g = s.on_frame(r.mem, kBoth);
+    test::require(g.bodies.shadow == body && input_device(r, body) == 2 && s.device_fixes() == 1,
+                  "byte restored, counted once");
+    s.on_frame(r.mem, kBoth);
+    test::require(s.device_fixes() == 1, "no write while it holds");
+}
+
+// Player 2 confirmed on the second Pro Controller (its input byte = 2): the shadow takes the other one. The id
+// WORD of player 2 stays 1 (the constructor sets it by number), so only the byte tells.
+void test_input_source_on_other_channel() {
+    Rig r;
+    sh::Shadow s(sh::parse_spec(std::string(kSpec) + kInputSpec));
+    r.add(0, 5);
+    const uint32_t p2 = r.add(1, 1);
+    give_input(r, p2, 2);
+    s.on_frame(r.mem, kBoth);
+    s.on_frame(r.mem, kBoth);
+    const auto f = s.on_frame(r.mem, kBoth);
+    test::require(f.spawn && f.bodies.source_device == 2 && f.device == 1, "the source reads 2: the shadow gets 1");
+    const uint32_t body = r.add(1, 1);
+    give_input(r, body, 2);
+    test::require(s.after_spawn(r.mem, f.stage, body) && input_device(r, body) == 1, "shadow on controller 1");
+    test::require(input_device(r, p2) == 2, "player 2 untouched");
+}
+
+// Hot-plug: the third controller arrives mid-level (join), leaves (the body stays, no fight over player 2's
+// pad) and returns.
+void test_input_hot_plug() {
+    Rig r;
+    sh::Shadow s(sh::parse_spec(std::string(kSpec) + kInputSpec));
+    r.add(0, 5);
+    const uint32_t p2 = r.add(1, 1);
+    give_input(r, p2, 1);
+    for (int i = 0; i < 20; ++i) test::require(!s.on_frame(r.mem, kP2Only).spawn, "two controllers: no third body");
+    s.on_frame(r.mem, kBoth);
+    s.on_frame(r.mem, kBoth);
+    const auto f = s.on_frame(r.mem, kBoth);
+    test::require(f.spawn && f.device == 2, "third controller plugged: join");
+    const uint32_t body = r.add(1, 1);
+    give_input(r, body, 1);
+    test::require(s.after_spawn(r.mem, f.stage, body) && input_device(r, body) == 2, "on its own controller");
+    // unplugged: no controller for the shadow; it must not fall back to player 2's
+    for (int i = 0; i < 5; ++i) {
+        const auto g = s.on_frame(r.mem, kP2Only);
+        test::require(g.device == 0 && g.bodies.shadow == body && input_device(r, body) == 2 && !g.spawn,
+                      "unplugged: keeps its (now silent) controller id");
+    }
+    test::require(input_device(r, p2) == 1, "player 2 never changed");
+    const auto h = s.on_frame(r.mem, kBoth);
+    test::require(h.device == 2 && input_device(r, body) == 2 && s.device_fixes() == 0, "replugged: same slot");
+}
+
+// A body without an input object yet (mid-construction): no fault, no write through a null pointer.
+void test_input_null_object() {
+    Rig r;
+    sh::Shadow s(sh::parse_spec(std::string(kSpec) + kInputSpec));
+    r.add(0, 5);
+    const uint32_t p2 = r.add(1, 1);  // no input object: pointer 0
+    const auto f = s.on_frame(r.mem, kBoth);
+    test::require(f.bodies.source == p2 && f.bodies.source_device == 0, "no input object reads as 0");
+    const uint32_t body = r.add(1, 1);
+    test::require(s.after_spawn(r.mem, 0x10001000, body), "after_spawn without an input object");
+    // a write through the null pointer would fault (address 0x394 is not mapped) and fail after_spawn
+    test::require(r.mem.read32(body + 0x4E0, 0) == 0, "still no input object");
+}
+
+// After a savestate load the shadow is found by the byte (the id word says nothing with input=).
+void test_input_adopt_after_load() {
+    Rig r;
+    sh::Shadow s(sh::parse_spec(std::string(kSpec) + kInputSpec));
+    r.add(0, 5);
+    const uint32_t p2 = r.add(1, 1);
+    give_input(r, p2, 1);
+    const uint32_t old = r.add(1, 1);
+    give_input(r, old, 2);
+    const auto f = s.on_frame(r.mem, kBoth);
+    test::require(!f.spawn && f.bodies.shadow == old && f.bodies.source == p2 && f.bodies.source_device == 1,
+                  "adopted by list order, devices read from the bytes");
+}
+
+// Player 2 respawned after the shadow and nothing is remembered: the earlier body is the shadow when its input
+// BYTE reads the shadow's last controller (the id words say the opposite here and must not be used).
+void test_input_adopt_by_byte() {
+    Rig r;
+    sh::Shadow s(sh::parse_spec(std::string(kSpec) + kInputSpec));
+    r.add(0, 5);
+    const uint32_t old = r.add(1, 1);
+    give_input(r, old, 1);
+    test::require(s.on_frame(r.mem, kBoth).device == 2, "the shadow's controller is known (2)");
+    r.remove(old);
+    const uint32_t shadow = r.add(1, 1);  // word 1, byte 2
+    give_input(r, shadow, 2);
+    const uint32_t p2 = r.add(1, 2);  // word 2, byte 1
+    give_input(r, p2, 1);
+    const auto f = s.on_frame(r.mem, kBoth);
+    test::require(f.bodies.shadow == shadow && f.bodies.source == p2 && f.bodies.source_device == 1,
+                  "the earlier body reads the shadow's controller");
+    test::require(input_device(r, shadow) == 2 && input_device(r, p2) == 1, "both keep their controllers");
+}
+
+// The colour call count is a session counter: a savestate load (reset) keeps it.
+void test_colour_count_survives_reset() {
+    Rig r;
+    sh::Shadow s(sh::parse_spec(std::string(kSpec) + ",colour_fn=02000300,colour_at=570,colour3=C3"));
+    r.add(0, 5);
+    r.add(1, 1);
+    r.add(1, 2);
+    test::require(s.on_frame(r.mem, kBoth).call_fn == 0x02000300 && s.colour_sets() == 1, "one call");
+    s.reset();
+    test::require(s.colour_sets() == 1, "kept across reset");
+}
+
+// Colours: while a shadow is in play each listed body gets the game's setColour once.
+constexpr const char* kColourSpec = ",colour_fn=02000300,colour_at=570,colour1=A1,colour2=B2,colour3=C3";
+void test_colour_parse() {
+    const std::string base = "stage=1,count=2,objmgr=3,list=4,number=5,device=6,spawn=7";
+    const sh::Spec s = sh::parse_spec(base + ",colour_fn=028F2DDC,colour_at=570,colour3=0");
+    test::require(s.colour_fn == 0x028F2DDC && s.colour_at == 0x570 && s.colour_mask == 4 && s.colour3 == 0,
+                  "colour id 0 is a colour (the mask tells)");
+    test::require(sh::parse_spec(base + ",colour_fn=1,colour_at=2,colour1=7,colour2=8").colour_mask == 3, "1 + 2");
+    test::require(sh::parse_spec(base).colour_mask == 0, "none");
+    test::require_throws([&] { sh::parse_spec(base + ",colour3=1"); }, "colours need", "no setter");
+    test::require_throws([&] { sh::parse_spec(base + ",colour_fn=1,colour3=1"); }, "colours need", "no field");
+}
+
+void test_colours() {
+    Rig r;
+    sh::Shadow s(sh::parse_spec(std::string(kSpec) + kColourSpec));
+    const uint32_t p1 = r.add(0, 5);
+    const uint32_t p2 = r.add(1, 1);
+    r.mem.write32(p1 + 0x570, 0x10, 0);
+    r.mem.write32(p2 + 0x570, 0x20, 0);
+    // two players only: the game's colours stay
+    s.on_frame(r.mem, kBoth);
+    s.on_frame(r.mem, kBoth);
+    const auto f = s.on_frame(r.mem, kBoth);
+    test::require(f.spawn && f.call_fn == 0 && s.colour_sets() == 0, "no colour call before a shadow exists");
+    const uint32_t body = r.add(1, 1);
+    r.mem.write32(body + 0x570, 0x20, 0);  // spawned in the source's colour
+    test::require(s.after_spawn(r.mem, f.stage, body), "after_spawn");
+    auto g = s.on_frame(r.mem, kBoth);
+    test::require(g.call_fn == 0x02000300 && g.call_a0 == p1 && g.call_a1 == 0xA1 &&
+                      std::strcmp(g.call_what, "colour") == 0,
+                  "player 1 first");
+    r.mem.write32(p1 + 0x570, 0xA1, 0);  // the guest setter stored it
+    g = s.on_frame(r.mem, kBoth);
+    test::require(g.call_fn == 0x02000300 && g.call_a0 == p2 && g.call_a1 == 0xB2, "then player 2");
+    r.mem.write32(p2 + 0x570, 0xB2, 0);
+    g = s.on_frame(r.mem, kBoth);
+    test::require(g.call_fn == 0x02000300 && g.call_a0 == body && g.call_a1 == 0xC3, "then the shadow");
+    r.mem.write32(body + 0x570, 0xC3, 0);
+    test::require(s.colour_sets() == 3, "three calls");
+    for (int i = 0; i < 100; ++i) test::require(s.on_frame(r.mem, kBoth).call_fn == 0, "all set: no more calls");
+    // the game changes player 2's colour back (a respawn copies the record): set again
+    r.mem.write32(p2 + 0x570, 0x20, 0);
+    g = s.on_frame(r.mem, kBoth);
+    test::require(g.call_a0 == p2 && g.call_a1 == 0xB2 && s.colour_sets() == 4, "re-set");
+}
+
+// A setter that does not take: one call per body every 30 frames, and the other bodies still get theirs.
+void test_colour_backoff() {
+    Rig r;
+    sh::Shadow s(sh::parse_spec(std::string(kSpec) + kColourSpec));
+    const uint32_t p1 = r.add(0, 5);
+    const uint32_t p2 = r.add(1, 1);
+    const uint32_t body = r.add(1, 2);
+    auto g = s.on_frame(r.mem, kBoth);
+    test::require(g.call_a0 == p1, "player 1 asked");
+    g = s.on_frame(r.mem, kBoth);
+    test::require(g.call_a0 == p2, "player 1 waits, player 2 asked");
+    g = s.on_frame(r.mem, kBoth);
+    test::require(g.call_a0 == body, "the shadow asked");
+    int calls = 0;
+    for (int i = 0; i < 26; ++i) calls += s.on_frame(r.mem, kBoth).call_fn != 0;
+    test::require(calls == 0, "nobody asked again inside 30 frames");
+    test::require(s.on_frame(r.mem, kBoth).call_fn == 0 && s.on_frame(r.mem, kBoth).call_fn == 0, "frames 30, 31");
+    g = s.on_frame(r.mem, kBoth);
+    test::require(g.call_a0 == p1 && s.colour_sets() == 4, "player 1 again after its 30 frames");
+}
+
+// Only the listed bodies; the shadow alone is the usual profile row.
+void test_colour_shadow_only() {
+    Rig r;
+    sh::Shadow s(sh::parse_spec(std::string(kSpec) + ",colour_fn=02000300,colour_at=570,colour3=C3"));
+    const uint32_t p1 = r.add(0, 5);
+    const uint32_t p2 = r.add(1, 1);
+    const uint32_t body = r.add(1, 2);
+    r.mem.write32(p1 + 0x570, 0x10, 0);
+    r.mem.write32(p2 + 0x570, 0x20, 0);
+    const auto g = s.on_frame(r.mem, kBoth);
+    test::require(g.call_a0 == body && g.call_a1 == 0xC3, "the shadow only");
+    r.mem.write32(body + 0x570, 0xC3, 0);
+    for (int i = 0; i < 40; ++i) test::require(s.on_frame(r.mem, kBoth).call_fn == 0, "players 1 and 2 keep theirs");
+    test::require(r.mem.read32(p1 + 0x570, 0) == 0x10 && r.mem.read32(p2 + 0x570, 0) == 0x20, "untouched");
+}
+
+// The colour call comes before the placement of a fresh body (the game colours right after it creates).
+void test_colour_before_place() {
+    Rig r;
+    sh::Shadow s(sh::parse_spec(std::string(kSpec) +
+                                ",place=13C,vtable=8,pos=A0,colour_fn=02000300,colour_at=570,colour3=C3"));
+    const uint32_t p1 = r.add(0, 5);
+    r.add(1, 1);
+    s.on_frame(r.mem, kBoth);
+    s.on_frame(r.mem, kBoth);
+    const auto f = s.on_frame(r.mem, kBoth);
+    const uint32_t body = r.add(1, 1);
+    r.mem.write32(body + 8, 0x10020000, 0);
+    r.mem.write32(0x10020000 + 0x13C, 0x02000400, 0);
+    test::require(f.spawn && s.after_spawn(r.mem, f.stage, body), "spawn");
+    auto g = s.on_frame(r.mem, kBoth);
+    test::require(g.call_fn == 0x02000300 && g.call_a0 == body, "colour first");
+    r.mem.write32(body + 0x570, 0xC3, 0);
+    g = s.on_frame(r.mem, kBoth);
+    test::require(g.call_fn == 0x02000400 && g.call_a0 == body && g.call_a1 == p1 + 0xA0, "then the placement");
+}
 } // namespace
 
 int main() {
@@ -593,6 +856,19 @@ int main() {
     test_review_cases();
     test_respawned_p2_adoption();
     test_device_follows_source();
+    test_input_parse();
+    test_input_three_devices();
+    test_input_source_on_other_channel();
+    test_input_hot_plug();
+    test_input_null_object();
+    test_input_adopt_after_load();
+    test_colour_parse();
+    test_colours();
+    test_colour_backoff();
+    test_colour_shadow_only();
+    test_colour_before_place();
+    test_input_adopt_by_byte();
+    test_colour_count_survives_reset();
     std::puts("shadow_player_test: ok");
     return 0;
 }

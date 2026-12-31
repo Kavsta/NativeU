@@ -13,7 +13,16 @@
 //     list=90          objmgr + list = player list: +8 sentinel node, node +0
 //                      next, node +8 object; objects with obj+0xC == 1 count
 //     number=56C       player + number = the player number (0 = P1, 1 = P2)
-//     device=574       player + device = the controller id the body reads
+//     device=574       player + device = the body's controller id word (the
+//                      game's constructor sets it by number; kept in step)
+//     input=4E0        optional: player + input = pointer to the body's input
+//     input_dev=394    object; input object + input_dev = the BYTE with the
+//                      controller id its pad reads use (0 = GamePad, 1-4 =
+//                      KPAD 0-3). This byte is what moves the body: the
+//                      game's SpawnPlayer copies it from the number's spawn
+//                      record, so without it the shadow reads the source
+//                      player's controller (USER playtest 12-31). With
+//                      `input` every controller read / write below uses it.
 //     spawn=02119998   guest SpawnPlayer(stage, number) -> new player (r3)
 //     expect=915E00F4  optional: the guest word at spawn + expect_at (the
 //     expect_at=80     count store; another version installs nothing)
@@ -65,6 +74,13 @@
 //                      frames (the camera follows player 1 only)
 //     slot=10C         with join: stage + slot = the source's join slot
 //     slot_bytes=14    with join: its size (at most 64)
+//     colour_fn=028F2DDC  optional: guest setColour(body, colour id); the
+//     colour_at=570    body's current colour id is the word at body +
+//     colour1=.. colour2=.. colour3=..   colour_at. While a shadow is in play
+//                      a body whose colour is not the listed one (1 = player
+//                      1, 2 = the source player, 3 = the shadow; any may be
+//                      left out) gets one setColour call, at most every 30
+//                      frames per body.
 //
 // Each frame (the title's GamePad read on its game thread) the runtime calls
 // Shadow::on_frame. It walks the player list; when the source player is in
@@ -95,6 +111,9 @@ struct Spec {
     uint32_t source = 1, channel = 1, delay = 30, expect_at = 0, partner = 0, start_delay = 360;
     uint32_t join = 0, slot = 0, slot_bytes = 0, activate = 0, area = 0;
     uint32_t place = 0, vtable = 8, pos = 0xA0, leash = 0;
+    uint32_t input = 0, input_dev = 0;
+    uint32_t colour_fn = 0, colour_at = 0, colour1 = 0, colour2 = 0, colour3 = 0;
+    uint32_t colour_mask = 0;  // bit i = colour(i + 1) was given
     bool has_expect = false;
     uint32_t expect = 0;
 };
@@ -137,6 +156,10 @@ inline Spec parse_spec(std::string_view text) {
             {"activate", &Spec::activate, 0, 16}, {"area", &Spec::area, 0, 16},
             {"place", &Spec::place, 0, 16},   {"vtable", &Spec::vtable, 0, 16},
             {"pos", &Spec::pos, 0, 16},       {"leash", &Spec::leash, 0, 10},
+            {"input", &Spec::input, 0, 16},   {"input_dev", &Spec::input_dev, 0, 16},
+            {"colour_fn", &Spec::colour_fn, 0, 16}, {"colour_at", &Spec::colour_at, 0, 16},
+            {"colour1", &Spec::colour1, 0, 16}, {"colour2", &Spec::colour2, 0, 16},
+            {"colour3", &Spec::colour3, 0, 16},
         };
         bool known = false;
         for (const Key& key : keys) {
@@ -144,6 +167,9 @@ inline Spec parse_spec(std::string_view text) {
             s.*key.field = hex(k, v, key.base);
             seen |= key.bit;
             if (k == "expect") s.has_expect = true;
+            if (k == "colour1") s.colour_mask |= 1u;
+            if (k == "colour2") s.colour_mask |= 2u;
+            if (k == "colour3") s.colour_mask |= 4u;
             known = true;
         }
         if (!known) throw std::runtime_error("shadow spec: unknown key " + std::string(k));
@@ -158,6 +184,9 @@ inline Spec parse_spec(std::string_view text) {
     if (s.stage == 0 || s.objmgr == 0 || s.spawn == 0) throw std::runtime_error("shadow spec: stage, objmgr and spawn must be addresses");
     if (s.source == 0 || s.source >= 0xFFFF) throw std::runtime_error("shadow spec: source must be a non-zero player number");
     if (s.leash != 0 && s.place == 0) throw std::runtime_error("shadow spec: leash needs place");
+    if (s.input_dev != 0 && s.input == 0) throw std::runtime_error("shadow spec: input_dev needs input");
+    if (s.colour_mask != 0 && (s.colour_fn == 0 || s.colour_at == 0))
+        throw std::runtime_error("shadow spec: colours need colour_fn and colour_at");
     return s;
 }
 
@@ -223,18 +252,25 @@ public:
             // the later one does not (player 2 respawned after the shadow)
             if (b.shadow == 0 && second != 0) {
                 b.shadow = second;
-                if (last_shadow_device_ != 0 &&
-                    memory.read32(b.source + spec_.device, 0) == last_shadow_device_ &&
-                    memory.read32(second + spec_.device, 0) != last_shadow_device_) {
+                if (last_shadow_device_ != 0 && body_device(memory, b.source) == last_shadow_device_ &&
+                    body_device(memory, second) != last_shadow_device_) {
                     b.shadow = b.source;
                     b.source = second;
                 }
             }
-            if (b.source != 0) b.source_device = memory.read32(b.source + spec_.device, 0);
+            if (b.source != 0) b.source_device = body_device(memory, b.source);
         } catch (const GuestFault&) {
             return {};
         }
         return b;
+    }
+
+    // The controller id a body's pad reads use: the input object's byte
+    // (spec.input), else the controller id word. Throws GuestFault.
+    uint32_t body_device(const GuestMemory& memory, uint32_t body) const {
+        if (spec_.input == 0) return memory.read32(body + spec_.device, 0);
+        const uint32_t in = memory.read32(body + spec_.input, 0);
+        return in != 0 ? memory.read8(in + spec_.input_dev, 0) : 0;
     }
 
     // The shadow's controller id for this frame: the spec channel unless the
@@ -292,13 +328,11 @@ public:
             // the game may reset the controller id (revive, transformations):
             // the shadow keeps its own controller
             try {
-                if (f.device != 0 && memory.read32(f.bodies.shadow + spec_.device, 0) != f.device) {
-                    memory.write32(f.bodies.shadow + spec_.device, f.device, 0);
-                    ++device_fixes_;
-                }
+                if (f.device != 0 && set_body_device(memory, f.bodies.shadow, f.device)) ++device_fixes_;
                 // the partner handle points at player 1 (revive / carry target)
                 set_partner(memory, f.bodies.shadow, f.bodies.first);
                 if (cooldown_ > 0) --cooldown_;
+                if (colour_call(memory, f)) return f;
                 if (place_due_ == f.bodies.shadow) {
                     if (place_call(memory, f)) {
                         place_due_ = 0;
@@ -367,7 +401,7 @@ public:
             return false;
         }
         try {
-            memory.write32(player + spec_.device, spawn_device_, 0);
+            set_body_device(memory, player, spawn_device_);
             set_partner(memory, player, spawn_partner_);  // before the body's first update
             const uint32_t n = memory.read32(stage + spec_.count, 0);
             if (n > 0) memory.write32(stage + spec_.count, n - 1, 0);  // the game counts its own players only
@@ -443,7 +477,7 @@ public:
                 return 0;
             }
             body = b.shadow;
-            memory.write32(body + spec_.device, spawn_device_, 0);
+            set_body_device(memory, body, spawn_device_);
             set_partner(memory, body, spawn_partner_);
         } catch (const GuestFault&) {
             return 0;
@@ -469,8 +503,9 @@ public:
     // After a savestate load: the guest world is another one.
     void reset() {
         const Spec spec = spec_;
-        const uint64_t spawns = spawns_, fixes = device_fixes_, partners = partner_sets_;
+        const uint64_t spawns = spawns_, fixes = device_fixes_, partners = partner_sets_, colours = colour_sets_;
         *this = Shadow(spec);
+        colour_sets_ = colours;
         spawns_ = spawns;
         device_fixes_ = fixes;
         partner_sets_ = partners;
@@ -481,6 +516,7 @@ public:
     uint64_t teleports() const { return teleports_; }
     uint64_t device_fixes() const { return device_fixes_; }
     uint64_t partner_sets() const { return partner_sets_; }
+    uint64_t colour_sets() const { return colour_sets_; }
     bool pending() const { return pending_; }
 
     static constexpr int kMaxNodes = 64;
@@ -501,6 +537,49 @@ private:
         }
         return false;
     }
+    // Gives the body its controller: the id word and, with spec.input, the
+    // input object's byte. true = something was written.
+    bool set_body_device(GuestMemory& memory, uint32_t body, uint32_t device) {
+        bool changed = false;
+        if (memory.read32(body + spec_.device, 0) != device) {
+            memory.write32(body + spec_.device, device, 0);
+            changed = true;
+        }
+        if (spec_.input != 0) {
+            const uint32_t in = memory.read32(body + spec_.input, 0);
+            if (in != 0 && memory.read8(in + spec_.input_dev, 0) != static_cast<uint8_t>(device)) {
+                memory.write8(in + spec_.input_dev, static_cast<uint8_t>(device), 0);
+                changed = true;
+            }
+        }
+        return changed;
+    }
+    // One setColour(body, id) for the first body (player 1, the source, the
+    // shadow) that does not have its listed colour; each body at most every
+    // kColourWait frames (a setter that does not take must not loop).
+    bool colour_call(GuestMemory& memory, Frame& f) {
+        if (spec_.colour_mask == 0) return false;
+        const uint32_t bodies[3] = {f.bodies.first, f.bodies.source, f.bodies.shadow};
+        const uint32_t want[3] = {spec_.colour1, spec_.colour2, spec_.colour3};
+        bool asked = false;
+        for (uint32_t i = 0; i < 3; ++i) {
+            if (colour_wait_[i] > 0) {
+                --colour_wait_[i];
+                continue;
+            }
+            if (asked || ((spec_.colour_mask >> i) & 1u) == 0 || bodies[i] == 0) continue;
+            if (memory.read32(bodies[i] + spec_.colour_at, 0) == want[i]) continue;
+            f.call_fn = spec_.colour_fn;
+            f.call_a0 = bodies[i];
+            f.call_a1 = want[i];
+            f.call_what = "colour";
+            colour_wait_[i] = kColourWait;
+            ++colour_sets_;
+            asked = true;
+        }
+        return asked;
+    }
+    static constexpr uint32_t kColourWait = 30;
     // setPosition(shadow, &player1.pos) through the body's vtable.
     bool place_call(GuestMemory& memory, Frame& f) const {
         if (spec_.place == 0 || f.bodies.first == 0) return false;
@@ -555,6 +634,8 @@ private:
     uint64_t spawns_ = 0;
     uint64_t device_fixes_ = 0;
     uint64_t partner_sets_ = 0;
+    uint64_t colour_sets_ = 0;
+    uint32_t colour_wait_[3] = {};
 };
 
 } // namespace nwii::runtime::shadow
