@@ -143,7 +143,7 @@ MUTANTS = [
     ("parse: decimal fresh", '{"fresh", &Spec::fresh, 0, 10}', '{"fresh", &Spec::fresh, 0, 16}'),
     ("gap: leash onto P1", "if (gap_x() > 0.0f ? leash_call(memory, f) : place_call(memory, f)) {", "if (place_call(memory, f)) {"),
     ("gap: wrong side", "wrf(memory, f.bodies.shadow + spec_.pos, p1x + (src_left ? gap_x() : -gap_x()));", "wrf(memory, f.bodies.shadow + spec_.pos, p1x + gap_x());"),
-    ("gap: tenths", "return static_cast<float>(spec_.gap) / 10.0f;", "return static_cast<float>(spec_.gap);"),
+    ("gap: tenths", "float g = static_cast<float>(spec_.gap) / 10.0f;", "float g = static_cast<float>(spec_.gap);"),
     ("gap: start distance ignored", "        if (have_side_ && (side_off_[0] >= 0.1f || side_off_[0] <= -0.1f))", "        if (false)"),
     ("gap: leash y not P1's", "            memory.write32(f.bodies.shadow + spec_.pos + 4 * i, memory.read32(f.bodies.first + spec_.pos + 4 * i, 0), 0);", ""),
     ("gap: follow uses the P1 -> P2 distance", "        if (!have_side_ && spec_.gap != 0) {", "        if (false) {"),
@@ -151,8 +151,8 @@ MUTANTS = [
     ("lock: no copy", "                memory.write8(f.bodies.shadow + spec_.lock, held, 0);\n                ++lock_syncs_;", "                ++lock_syncs_;"),
     ("lock: every frame", "        if (held != last_held_) {\n            last_held_ = held;", "        {\n            last_held_ = held;"),
     ("lock: new source not reset", "            last_held_ = 0xFF;  // a new source", "            (void)0;  // a new source"),
-    ("lock: mirror while free", "        if (held == 0) return false;\n        if (spec_.face_fn", "        if (spec_.face_fn"),
-    ("lock: no facing", "            if (memory.read32(f.bodies.shadow + spec_.face_at, 0) != want) {", "            if (false) {"),
+    ("lock: mirror while free", "        if (held == 0) {\n            face_sent_ = 0xFFFFFFFFu;\n            return false;\n        }", ""),
+    ("lock: no facing", "            if (want != face_sent_ && memory.read32(f.bodies.shadow + spec_.face_at, 0) != want) {", "            if (false) {"),
     ("lock: facing from the shadow", "            const uint32_t want = memory.read32(f.bodies.source + spec_.face_at, 0);", "            const uint32_t want = memory.read32(f.bodies.shadow + spec_.face_at, 0) ^ 3;"),
     ("lock: mirror x only", "                            rdf(memory, f.bodies.source + spec_.pos + 4 * i) - side_off_[i];\n            if (!(d <= 0.01f", "                            rdf(memory, f.bodies.source + spec_.pos + 4 * i) - side_off_[i];\n            if (i == 0 && !(d <= 0.01f"),
     ("lock: mirror not counted", "                ++mirrors_;\n", ""),
@@ -163,6 +163,12 @@ MUTANTS = [
     ("lock: checked after follow", "if (lock_check(memory, f) || fall_check(memory, f) || follow_check(memory, f)) return f;", "if (fall_check(memory, f) || follow_check(memory, f)) return f;"),
     ("parse: lock needs place", "if (s.lock != 0 && s.place == 0)", "if (false)"),
     ("parse: face pair", "if ((s.face_fn != 0) != (s.face_at != 0))", "if (s.face_fn != 0 && s.face_at == 0)"),
+    ("review: leash cap", "        return spec_.leash != 0 && g > cap ? cap : g;", "        return g;"),
+    ("review: face every frame", "            if (want != face_sent_ && memory.read32", "            if (memory.read32"),
+    ("review: no release when P2 gone", "                memory.write8(f.bodies.shadow + spec_.lock, 0, 0);\n                ++lock_syncs_;\n            }\n            held_set_ = 0;", "                ++lock_syncs_;\n            }\n            held_set_ = 0;"),
+    ("review: release a hold not ours", "            if (held_set_ == f.bodies.shadow && memory.read8", "            if (memory.read8"),
+    ("review: new shadow not re-copied", "            held_shadow_ = f.bodies.shadow;\n            last_held_ = 0xFF;", "            held_shadow_ = f.bodies.shadow;"),
+    ("review: stage keeps side", "            have_side_ = false;  // review", "            (void)0;  // review"),
 ]
 
 

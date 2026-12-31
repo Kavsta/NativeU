@@ -1369,6 +1369,103 @@ void test_lock_new_source_copied() {
     test::require_throws([&] { sh::parse_spec(base + ",place=13C,face_at=D0"); }, "face_fn and face_at", "face pair 2");
 }
 
+void test_review_fixes() {
+    // face once per new facing: a face_fn that does not take does not starve the mirror
+    {
+        sh::Shadow s(sh::parse_spec(fresh_spec(",lock=5F4,face_fn=02000500,face_at=D0")));
+        Start st(s);
+        const auto f = s.on_frame(st.r.mem, kBoth);
+        const uint32_t b = st.body();
+        test::require(f.spawn && s.after_spawn(st.r.mem, f.stage, b), "spawn");
+        while (s.intro_next(st.r.mem, 0).fn != 0) {
+        }
+        st.r.mem.write32(b + 0xD0, 2, 0);
+        st.r.mem.write32(st.p2 + 0xD0, 1, 0);
+        st.r.mem.write8(st.p2 + 0x5F4, 1, 0);
+        test::require(std::string(s.on_frame(st.r.mem, kBoth).call_what) == "face", "face asked");
+        put_xyz(st.r, st.p2, 50.0f, 60.0f, 1.0f);
+        const auto g = s.on_frame(st.r.mem, kBoth);
+        test::require(std::string(g.call_what) == "mirror", "the facing did not take: the mirror still runs");
+        // P2 goes away while held: the hold we set is released
+        test::require(st.r.mem.read8(b + 0x5F4, 0) == 1, "held");
+        st.r.remove(st.p2);
+        s.on_frame(st.r.mem, kBoth);
+        test::require(st.r.mem.read8(b + 0x5F4, 0) == 0, "released when P2 is gone");
+    }
+    // a hold the game set on the shadow itself is not released when P2 goes
+    {
+        sh::Shadow s(sh::parse_spec(std::string(kSpec) + ",place=13C,vtable=8,pos=A0,lock=5F4"));
+        Rig r;
+        r.add(0, 5);
+        const uint32_t p2 = r.add(1, 1);
+        const uint32_t b = r.add(1, 2);
+        s.on_frame(r.mem, kBoth);
+        s.on_frame(r.mem, kBoth);
+        r.mem.write8(b + 0x5F4, 1, 0);
+        r.remove(p2);
+        for (int i = 0; i < 3; ++i) s.on_frame(r.mem, kBoth);
+        test::require(r.mem.read8(b + 0x5F4, 0) == 1, "not ours: left alone");
+    }
+    // a new shadow while P2 is held gets the hold at once
+    {
+        sh::Shadow s(sh::parse_spec(std::string(kSpec) + ",place=13C,vtable=8,pos=A0,lock=5F4"));
+        Rig r;
+        r.add(0, 5);
+        const uint32_t p2 = r.add(1, 1);
+        const uint32_t b = r.add(1, 2);
+        r.mem.write8(p2 + 0x5F4, 1, 0);
+        for (int i = 0; i < 3; ++i) s.on_frame(r.mem, kBoth);
+        test::require(r.mem.read8(b + 0x5F4, 0) == 1, "first shadow held");
+        r.remove(b);
+        const uint32_t c = r.add(1, 2);
+        for (int i = 0; i < 3; ++i) s.on_frame(r.mem, kBoth);
+        test::require(r.mem.read8(c + 0x5F4, 0) == 1, "a new shadow is held too");
+    }
+    // a new level: the last level's side offset does not carry over (gap again)
+    {
+        sh::Shadow s(sh::parse_spec(fresh_spec(",leash=24,gap=40")));
+        Start st(s);
+        const auto f = s.on_frame(st.r.mem, kBoth);
+        const uint32_t b = st.body();
+        test::require(f.spawn && s.after_spawn(st.r.mem, f.stage, b), "spawn (stage)");
+        while (s.intro_next(st.r.mem, 0).fn != 0) {
+        }
+        st.r.mem.write32(0x10000000, 0x10001800, 0);  // another stage
+        s.on_frame(st.r.mem, kBoth);
+        put_xyz(st.r, b, -200.0f, 63.0f, 1.0f);
+        for (int i = 0; i < 80; ++i) s.on_frame(st.r.mem, kBoth);
+        test::require(getf(st.r, b + 0xA0) == 36.0f, "P1 - gap 4.0 (away from P2), not the old 2.5");
+        // a follow on the new level uses the gap, not a zero offset onto P2
+        sh::Shadow u(sh::parse_spec(fresh_spec(",follow=8,gap=40")));
+        Start s2(u);
+        const auto k = u.on_frame(s2.r.mem, kBoth);
+        const uint32_t c = s2.body();
+        test::require(k.spawn && u.after_spawn(s2.r.mem, k.stage, c), "spawn (stage 2)");
+        while (u.intro_next(s2.r.mem, 0).fn != 0) {
+        }
+        s2.r.mem.write32(0x10000000, 0x10001800, 0);
+        for (int i = 0; i < 3; ++i) u.on_frame(s2.r.mem, kBoth);
+        put_xyz(s2.r, s2.p2, 142.5f, 63.0f, 1.0f);  // a pipe
+        test::require(std::string(u.on_frame(s2.r.mem, kBoth).call_what) == "follow" && getf(s2.r, c + 0xA0) == 146.5f,
+                      "follow: P2 + gap");
+    }
+    // the leash target is kept under half the leash (a wide start offset)
+    {
+        sh::Shadow s(sh::parse_spec(fresh_spec(",leash=24")));
+        Start st(s);
+        put_xyz(st.r, st.p2, 70.0f, 63.0f, 1.0f);  // P2 30 right of P1 at the start
+        const auto f = s.on_frame(st.r.mem, kBoth);
+        const uint32_t b = st.body();
+        test::require(f.spawn && s.after_spawn(st.r.mem, f.stage, b), "spawn (wide)");
+        while (s.intro_next(st.r.mem, 0).fn != 0) {
+        }
+        put_xyz(st.r, b, -200.0f, 63.0f, 1.0f);
+        const auto g = s.on_frame(st.r.mem, kBoth);
+        test::require(g.call_fn == 0x02000300 && getf(st.r, b + 0xA0) == 40.0f - 12.0f,
+                      "P1 - 12 (half the leash, away from P2), not - 30");
+    }
+}
+
 void test_laneC_counters_survive_reset() {
     sh::Shadow s(sh::parse_spec(fresh_spec(",fall=1,drop=4,follow=12")));
     Start st(s);
@@ -1446,6 +1543,7 @@ int main() {
     test_follow_gap();
     test_lock_sync_and_mirror();
     test_lock_new_source_copied();
+    test_review_fixes();
     std::puts("shadow_player_test: ok");
     return 0;
 }

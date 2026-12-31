@@ -463,6 +463,14 @@ public:
             fresh_due_ = false;
             intro_body_ = 0;
             fall_wait_ = 0;
+            have_side_ = false;  // review: the last level's offsets and holds do not carry over
+            side_off_[0] = side_off_[1] = side_off_[2] = 0.0f;
+            last_held_ = 0xFF;
+            held_now_ = false;
+            held_set_ = 0;
+            face_sent_ = 0xFFFFFFFFu;
+            cooldown_ = 0;
+            track_body_ = 0;
         }
         f.bodies = scan(memory);
         if (f.bodies.source != 0 && f.bodies.source_device != 0) last_source_device_ = f.bodies.source_device;
@@ -908,10 +916,13 @@ private:
         return true;
     }
     // The side distance on x: the level-start one, else gap; 0 = none.
+    // Kept under half the leash, so the leash target is never itself off the leash.
     float gap_x() const {
+        float g = static_cast<float>(spec_.gap) / 10.0f;
         if (have_side_ && (side_off_[0] >= 0.1f || side_off_[0] <= -0.1f))
-            return side_off_[0] < 0.0f ? -side_off_[0] : side_off_[0];
-        return static_cast<float>(spec_.gap) / 10.0f;
+            g = side_off_[0] < 0.0f ? -side_off_[0] : side_off_[0];
+        const float cap = static_cast<float>(spec_.leash) / 2.0f;
+        return spec_.leash != 0 && g > cap ? cap : g;
     }
     // The leash target next to player 1, on the side away from the source.
     bool leash_call(GuestMemory& memory, Frame& f) {
@@ -933,7 +944,21 @@ private:
     // shadow mirrors the source (position + side offset, facing).
     bool lock_check(GuestMemory& memory, Frame& f) {
         held_now_ = false;
-        if (spec_.lock == 0 || f.bodies.source == 0) return false;
+        if (spec_.lock == 0) return false;
+        if (f.bodies.shadow != held_shadow_) {  // a new shadow: copy the hold at once
+            held_shadow_ = f.bodies.shadow;
+            last_held_ = 0xFF;
+            held_set_ = 0;
+        }
+        if (f.bodies.source == 0) {  // P2 gone while held: release what we set
+            if (held_set_ == f.bodies.shadow && memory.read8(f.bodies.shadow + spec_.lock, 0) != 0) {
+                memory.write8(f.bodies.shadow + spec_.lock, 0, 0);
+                ++lock_syncs_;
+            }
+            held_set_ = 0;
+            last_held_ = 0xFF;
+            return false;
+        }
         const uint8_t held = memory.read8(f.bodies.source + spec_.lock, 0);
         held_now_ = held != 0;
         if (held != last_held_) {
@@ -942,11 +967,17 @@ private:
                 memory.write8(f.bodies.shadow + spec_.lock, held, 0);
                 ++lock_syncs_;
             }
+            held_set_ = held != 0 ? f.bodies.shadow : 0;
         }
-        if (held == 0) return false;
+        if (held == 0) {
+            face_sent_ = 0xFFFFFFFFu;
+            return false;
+        }
         if (spec_.face_fn != 0) {
             const uint32_t want = memory.read32(f.bodies.source + spec_.face_at, 0);
-            if (memory.read32(f.bodies.shadow + spec_.face_at, 0) != want) {
+            // once per new facing: a turn that takes frames does not starve the mirror
+            if (want != face_sent_ && memory.read32(f.bodies.shadow + spec_.face_at, 0) != want) {
+                face_sent_ = want;
                 f.call_fn = spec_.face_fn;
                 f.call_a0 = f.bodies.shadow;
                 f.call_a1 = want;
@@ -1081,7 +1112,9 @@ private:
     float last_src_[2] = {};
     uint64_t fresh_starts_ = 0, intros_ = 0, intro_faults_ = 0, fallbacks_ = 0, follows_ = 0;
     uint8_t last_held_ = 0xFF;
-    bool held_now_ = false;  // the source is held this frame (no leash: the mirror places)
+    bool held_now_ = false;
+    uint32_t held_shadow_ = 0, held_set_ = 0;  // the shadow last seen; the shadow we set held
+    uint32_t face_sent_ = 0xFFFFFFFFu;         // the facing last asked for while held  // the source is held this frame (no leash: the mirror places)
     uint64_t lock_syncs_ = 0, mirrors_ = 0;
 };
 
