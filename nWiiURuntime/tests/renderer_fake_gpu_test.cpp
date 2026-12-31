@@ -838,10 +838,22 @@ int main(int argc, char** argv) {
         // thread both.
         for (const char* thread : {"1", "0"}) {
             const std::string t = std::string("badcb_rt") + thread;
-            const Run ref = run_mode(argv[0], dir, nullptr, nullptr, {{"NWIIU_RENDER_THREAD", thread}}, t + "_ref");
+            // asa-mac-popup2: immediate submission (NWIIU_GPU_BATCH=0) so the fake counts every draw: under the
+            // batched stream the child's RESULT counts flushed batches only, and the null buffers' extra passes
+            // move the flush points (7 draws were still pending at its end)
+            const Run ref = run_mode(argv[0], dir, nullptr, nullptr,
+                                     {{"NWIIU_RENDER_THREAD", thread}, {"NWIIU_GPU_BATCH", "0"}}, t + "_ref");
             // (expect_visible false: the null buffers' 3 extra draws move the child's per-frame edit check)
             const Run bad = run_mode(argv[0], dir, nullptr, nullptr,
-                                     {{"NWIIU_RENDER_THREAD", thread}, {"NWIIU_RFG_BADCB", "1"}}, t, false);
+                                     {{"NWIIU_RENDER_THREAD", thread}, {"NWIIU_GPU_BATCH", "0"}, {"NWIIU_RFG_BADCB", "1"}},
+                                     t, false);
+            // the batched stream (the profiles' default) as well: no skip, no garbage target, the depth size
+            const Run bat = run_mode(argv[0], dir, nullptr, nullptr,
+                                     {{"NWIIU_RENDER_THREAD", thread}, {"NWIIU_RFG_BADCB", "1"}}, t + "_batched", false);
+            test::require(bat.err.find("color target 64x64") == std::string::npos &&
+                              bat.err.find("RT-FORMAT unknown") == std::string::npos &&
+                              (" " + bat.widths + " ").find(" 48 ") != std::string::npos,
+                          t + ": batched stream: no target from the null buffer, its draws at the depth size");
             test::require(ref.err.find("RENDER-SKIP") == std::string::npos, t + ": no skip without the bad buffers");
             // asa-mac-popup2 (gx2_null_color.h): the 0x64 buffer and the image-0 buffer are null colour buffers now:
             // their 3 draws run (depth only, no colour target), only the 20000x16 one is skipped
