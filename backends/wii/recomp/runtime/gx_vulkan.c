@@ -2505,7 +2505,8 @@ static void poke(int depth, int x, int y, int pixels, uint32_t rgba, float depth
 }
 
 // Fills (the overlays of hud.h): every rectangle from one stretch of staging memory, in one
-// copy between one pair of barriers, so a few hundred cost about what one poke does.
+// copy between one pair of barriers, so a few hundred cost about what one poke does. The
+// rectangles must be inside the picture buffer already (hud_canvas_fills clips them).
 static void fill(const GxFill *fills, int count) {
   enum { REGIONS_MOST = 1024 };
   static VkBufferImageCopy regions[REGIONS_MOST];

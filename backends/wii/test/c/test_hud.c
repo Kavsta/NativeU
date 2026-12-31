@@ -64,20 +64,35 @@ int main(void) {
   // The hint: none until a controller offers the meter, then for THROW_HINT_FIRST seconds,
   // again for THROW_HINT_AGAIN after each press of A, and never once the meter's been held.
   CHECK(!throw_meter_view().hint);
-  throw_meter_offer("r", 0, 0.5f);
+  throw_meter_hint_tick(0.5f);
+  CHECK(!throw_meter_view().hint);
+  throw_meter_offer("r", 0);
   ThrowMeterView view = throw_meter_view();
   CHECK(view.hint && !strcmp(view.button, "r") && !view.visible);
-  throw_meter_offer("r", 0, THROW_HINT_FIRST - 0.5f);
+  throw_meter_hint_tick(THROW_HINT_FIRST - 0.5f);
   CHECK(throw_meter_view().hint);
-  throw_meter_offer("r", 0, 1);
+  throw_meter_offer("r", 0);
+  throw_meter_hint_tick(1);
   CHECK(!throw_meter_view().hint);
-  throw_meter_offer("r", 1, 0.01f);
+  throw_meter_offer("r", 1);
   CHECK(throw_meter_view().hint);
-  throw_meter_offer("r", 0, THROW_HINT_AGAIN - 0.5f);
+  // Two controllers offering it in one poll count its time once.
+  for (int i = 0; i < 11; i++) {
+    throw_meter_offer("r", 0);
+    throw_meter_offer("r", 0);
+    throw_meter_hint_tick(0.5f);
+  }
   CHECK(throw_meter_view().hint);
-  throw_meter_offer("r", 0, 1);
+  throw_meter_offer("r", 0);
+  throw_meter_hint_tick(1);
   CHECK(!throw_meter_view().hint);
-  throw_meter_offer("r", 1, 0.01f);
+  // No controller offering it any more (unplugged during the hint): gone at the next poll.
+  throw_meter_offer("r", 1);
+  throw_meter_hint_tick(0.01f);
+  CHECK(throw_meter_view().hint);
+  throw_meter_hint_tick(0.01f);
+  CHECK(!throw_meter_view().hint);
+  throw_meter_offer("r", 1);
   ThrowMeter let_go = {.shown_for = 0.3f};  // A meter showing but not held doesn't count as used.
   throw_meter_publish(1, &let_go, 1);
   CHECK(throw_meter_view().hint);
@@ -86,7 +101,7 @@ int main(void) {
   CHECK(!throw_meter_view().hint);
   ThrowMeter cleared = {0};
   throw_meter_publish(1, &cleared, 1);
-  throw_meter_offer("r", 1, 0.01f);
+  throw_meter_offer("r", 1);
   CHECK(!throw_meter_view().hint);
 
   GxRectangle from = {0, 0, 640, 448};
@@ -110,6 +125,9 @@ int main(void) {
   CHECK_EQ(at(bar_x + 1, bar_middle + 6), STRONG);
   CHECK_EQ(at(bar_x - 1, bar_middle - quarter), MEDIUM);
   CHECK_EQ(at(bar_x - 1, bar_middle + quarter), MEDIUM);
+  int eighth = (bar_bottom - bar_top) / 8;  // Strength a quarter: still light.
+  CHECK_EQ(at(bar_x - 1, bar_top + eighth), LIGHT);
+  CHECK_EQ(at(bar_x - 1, bar_bottom - eighth), LIGHT);
   // A dark edge around it.
   int left = bar_x - 1;
   while (is_zone(at(left - 1, bar_middle - quarter))) left--;
@@ -176,6 +194,7 @@ int main(void) {
   memset(painted, 0, sizeof painted);
   for (int i = 0; i < count; i++) {
     CHECK(fills[i].width > 0 && fills[i].height > 0 && fills[i].x >= 0 && fills[i].y >= 0);
+    CHECK_EQ(fills[i].rgba >> 24, 0xff);  // The canvas's clear pixels are left out.
     CHECK(fills[i].x + fills[i].width <= 640 && fills[i].y + fills[i].height <= 448);
     for (int y = fills[i].y; y < fills[i].y + fills[i].height; y++)
       for (int x = fills[i].x; x < fills[i].x + fills[i].width; x++) {
@@ -202,6 +221,10 @@ int main(void) {
   count = hud_canvas_fills(&canvas, &narrow, fills, 1024);
   CHECK(count > 0);
   for (int i = 0; i < count; i++) CHECK(fills[i].x + fills[i].width <= canvas.x + 3);
+  GxRectangle short_one = {0, canvas.y + 3, 640, 40};
+  count = hud_canvas_fills(&canvas, &short_one, fills, 1024);
+  CHECK(count > 0);
+  for (int i = 0; i < count; i++) CHECK(fills[i].y >= canvas.y + 3 && fills[i].y + fills[i].height <= canvas.y + 43);
 
   // Drawn through the backend's fills in one call, or its pokes a row each, to the same pixels.
   static GxBackend backend;
@@ -242,6 +265,10 @@ int main(void) {
   int width_r = canvas.width;
   CHECK(hud_hint_canvas(&hinting, &from, &canvas));
   CHECK(canvas.width >= width_r);  // "Hold ZR" is wider than "Hold R" or as wide, never cut.
+  static HudCanvas upper;
+  ThrowMeterView hinting_upper = {.hint = 1, .button = "ZR"};
+  CHECK(hud_hint_canvas(&hinting_upper, &from, &upper));
+  CHECK(!memcmp(upper.rgba, canvas.rgba, (size_t)canvas.width * canvas.height * sizeof *canvas.rgba));  // Named in capitals.
   hinting.visible = 1;
   CHECK(!hud_hint_canvas(&hinting, &from, &canvas));
   ThrowMeterView no_button = {.hint = 1};

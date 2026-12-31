@@ -166,7 +166,7 @@ static void pad_added(SDL_JoystickID id) {
   fprintf(stderr, "controllers: %s%s%s is player %d%s\n", pad->name, pad->serial[0] ? " " : "", pad->serial, pad->player + 1,
           pad->has_gyro ? ", with its gyro as the pointer" : ", with no gyro");
   const MotionSettings *motion = controllers_motion();
-  if (motion->throw_mode == THROW_METER) {
+  if (motion->throw_mode == THROW_METER && input_attachment(pad->player) != ATTACHMENT_CLASSIC) {
     fprintf(stderr, "controllers: player %d throws with the meter: hold %s, let go at the strength wanted\n", pad->player + 1, motion->throw_button);
   }
 }
@@ -306,7 +306,7 @@ static void pass_to_player(Pad *pad, float seconds, uint64_t now_ms) {
       fprintf(stderr, "controllers: player %d throws with the meter at %.2f, strength %.2f, a %.1f g swing\n", player + 1,
               pad->meter.position, pad->meter.strength, peak_g);
     }
-    throw_meter_offer(motion->throw_button, (wii & ~pad->last_wii & motion->throw_hold) != 0, seconds);
+    throw_meter_offer(motion->throw_button, (wii & ~pad->last_wii & motion->throw_hold) != 0);
     pad->last_wii = wii;
     if (pad->meter.held) wii |= motion->throw_hold;
     throw_meter_publish(player, &pad->meter, motion->meter_curve);
@@ -567,5 +567,6 @@ void pads_poll(void) {
   for (int i = 0; i < PADS; i++) {
     if (pads[i].gamepad && pads[i].player >= 0) pass_to_player(&pads[i], seconds, now_ms);
   }
+  throw_meter_hint_tick(seconds);  // Once a poll, after every controller offered the meter or didn't.
   if (stats_on && now_ms - stats_ms >= STATS_EVERY_MS) print_stats(now_ms);
 }

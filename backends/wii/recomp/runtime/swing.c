@@ -102,18 +102,26 @@ int throw_meter_step(ThrowMeter *meter, const MotionSettings *settings, int butt
 
 static pthread_mutex_t view_lock = PTHREAD_MUTEX_INITIALIZER;
 static ThrowMeterView view;
-static int hint_offered, meter_used;
+static int hint_offered, meter_used, offered_since_tick;
 static float hint_left;  // Seconds.
 static char hint_button[16];
 
-void throw_meter_offer(const char *button, int pressed_hold, float seconds) {
+void throw_meter_offer(const char *button, int pressed_hold) {
   pthread_mutex_lock(&view_lock);
   if (!meter_used) {
     if (!hint_offered) hint_offered = 1, hint_left = THROW_HINT_FIRST;
-    else if (seconds > 0) hint_left -= seconds;
     if (pressed_hold && hint_left < THROW_HINT_AGAIN) hint_left = THROW_HINT_AGAIN;
     snprintf(hint_button, sizeof hint_button, "%s", button ? button : "");
+    offered_since_tick = 1;
   }
+  pthread_mutex_unlock(&view_lock);
+}
+
+void throw_meter_hint_tick(float seconds) {
+  pthread_mutex_lock(&view_lock);
+  if (!offered_since_tick) hint_left = 0;  // Unplugged, or a Classic Controller now: no meter to hint at.
+  else if (seconds > 0) hint_left -= seconds;
+  offered_since_tick = 0;
   pthread_mutex_unlock(&view_lock);
 }
 

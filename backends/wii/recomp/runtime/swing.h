@@ -76,9 +76,11 @@ typedef struct {
 void throw_meter_publish(int player, const ThrowMeter *meter, float curve);
 ThrowMeterView throw_meter_view(void);
 
-// The hint: a controller that runs a meter tells, each poll, `seconds` after the last, whether
-// its throw_hold button (A) was just pressed. The hint shows for THROW_HINT_FIRST seconds
-// after the first such poll, and again for THROW_HINT_AGAIN after each press of A, until the
-// meter is first held; then never again.
+// The hint: a controller that runs a meter offers it each poll, saying whether its
+// throw_hold button (A) was just pressed; the controllers' poll ticks the hint's time once,
+// however many offer it. The hint shows for THROW_HINT_FIRST seconds after the first offer,
+// and again for THROW_HINT_AGAIN after each press of A, until the meter is first held; then
+// never again. With no controller offering it any more, it goes at once.
 static const float THROW_HINT_FIRST = 10, THROW_HINT_AGAIN = 6;
-void throw_meter_offer(const char *button, int pressed_hold, float seconds);
+void throw_meter_offer(const char *button, int pressed_hold);
+void throw_meter_hint_tick(float seconds);

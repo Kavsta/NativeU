@@ -97,6 +97,7 @@ class RareRequests(unittest.TestCase):
         self.assertIn("control: virtual controller 1 shows player light 2", result.stderr)
         self.assertIn("control: there's no virtual controller 1", result.stderr)
         self.assertIn("controllers: player 1 throws with the meter at", result.stderr)
+        self.assertIn("throws with the meter: hold r, let go at the strength wanted", result.stderr)
         self.assertIn("control: player 1 swings at 4.00 g", result.stderr)
         self.assertIn("control: there's no virtual controller 3", result.stderr)
 
