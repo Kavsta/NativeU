@@ -1678,7 +1678,38 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
             commands_.insert(cpu.gpr[3]);
             command_priorities_[cpu.gpr[3]] = 16;
         }
+        command_user_data_.erase(cpu.gpr[3]);
         return kStatusOk;
+    });
+    // pushmo 12-31: FSSetUserData(block, data) / FSGetUserData(block): one
+    // guest word kept per command block (0 until set). Not FS commands: no
+    // client, no status; FSInitCmdBlock clears it.
+    runtime.register_handler(
+        "coreinit", "FSSetUserData", [this](CPUContext& cpu, GuestMemory&) {
+            if (cpu.gpr[3] != 0) command_user_data_[cpu.gpr[3]] = cpu.gpr[4];
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "coreinit", "FSGetUserData", [this](CPUContext& cpu, GuestMemory&) {
+            const auto found = command_user_data_.find(cpu.gpr[3]);
+            cpu.gpr[3] = found == command_user_data_.end() ? 0 : found->second;
+            return HleAction::return_to_lr;
+        });
+    // pushmo 12-31: FSGetFreeSpaceSize(client, block, path, u64* out, mask):
+    // a fixed 512 MiB for any path the volume knows (the host disk is not
+    // reported; a save that checks for room before writing proceeds).
+    bind("coreinit", "FSGetFreeSpaceSize", [this](CPUContext& cpu) {
+        const auto client = cpu.gpr[3];
+        const auto mask = cpu.gpr[7];
+        if (const auto failure = command_failure(client, cpu.gpr[4], mask)) {
+            return *failure;
+        }
+        const auto path = guest_string(cpu.gpr[5], kPathLimit, cpu.pc);
+        if (!path || cpu.gpr[6] == 0) {
+            return finish(client, path ? kErrorInvalidBuffer : kErrorInvalidPath, mask);
+        }
+        abi::write_u64(memory_, cpu.gpr[6], 0, uint64_t{512} << 20, cpu.pc);
+        return success(client);
     });
     bind("coreinit", "FSSetCmdPriority", [this](CPUContext& cpu) {
         if (!fs_initialized_ || !commands_.contains(cpu.gpr[3])) {

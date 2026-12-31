@@ -52,6 +52,13 @@ void CafeProcUi::register_handlers(CafeRuntime& runtime) {
             cpu.gpr[3] = 0;
             return HleAction::return_to_lr;
         });
+    // pushmo 12-31: the single-process host is always in the foreground (Cemu: 1).
+    runtime.register_handler(
+        "proc_ui", "ProcUIInForeground",
+        [](CPUContext& cpu, GuestMemory&) {
+            cpu.gpr[3] = 1;
+            return HleAction::return_to_lr;
+        });
     runtime.register_handler(
         "proc_ui", "ProcUIInShutdown",
         [this](CPUContext& cpu, GuestMemory&) {

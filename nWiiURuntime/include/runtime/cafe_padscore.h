@@ -119,5 +119,12 @@ private:
     std::array<cafe_input::VpadParameters, 2> vpad_params_{};
     KpadProHooks pro_hooks_;
     kpad_pro::Reader pro_reader_;
+    // pushmo 12-31: WPADSetConnectCallback registrations (WPAD layer, apart from KPAD's). No
+    // Wii Remote ever connects through this path, so they are only recorded (not in the savestate).
+    std::array<uint32_t, 4> wpad_connect_callback_{};
+public:
+    uint32_t wpad_connect_callback(uint32_t channel) const {
+        return channel < wpad_connect_callback_.size() ? wpad_connect_callback_[channel] : 0;
+    }
 };
 } // namespace nwii::runtime

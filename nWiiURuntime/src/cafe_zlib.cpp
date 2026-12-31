@@ -65,6 +65,41 @@ void CafeZlib::register_handlers(CafeRuntime& runtime) {
             return HleAction::return_to_lr;
         };
     };
+    // pushmo 12-31: one-shot compress(dest, destLen*, source, sourceLen) and
+    // uncompress(...) with the host zlib (same format). *destLen is the guest
+    // buffer size on entry and the produced size on return (big-endian word);
+    // dest is written only on Z_OK.
+    const auto one_shot = [this](bool pack) {
+        return [this, pack](CPUContext& cpu, GuestMemory&) {
+            const uint32_t dest = cpu.gpr[3], dest_len = cpu.gpr[4];
+            const uint32_t source = cpu.gpr[5], source_len = cpu.gpr[6];
+            if (dest_len == 0 || (source == 0 && source_len != 0)) {
+                cpu.gpr[3] = static_cast<uint32_t>(Z_STREAM_ERROR);
+                return HleAction::return_to_lr;
+            }
+            const uint32_t capacity = memory_.read32(dest_len, cpu.pc);
+            if (capacity != 0 && dest == 0) {
+                cpu.gpr[3] = static_cast<uint32_t>(Z_STREAM_ERROR);
+                return HleAction::return_to_lr;
+            }
+            std::vector<uint8_t> in(source_len);
+            if (source_len != 0) memory_.read_bytes(source, in, cpu.pc);
+            std::vector<uint8_t> out(std::max<uint32_t>(capacity, 1));
+            uLongf produced = capacity;
+            const int status = pack ? ::compress(out.data(), &produced, in.data(), source_len)
+                                    : ::uncompress(out.data(), &produced, in.data(), source_len);
+            if (status == Z_OK) {
+                if (produced != 0) {
+                    memory_.write_bytes(dest, std::span<const uint8_t>(out.data(), produced), cpu.pc);
+                }
+                memory_.write32(dest_len, static_cast<uint32_t>(produced), cpu.pc);
+            }
+            cpu.gpr[3] = static_cast<uint32_t>(status);
+            return HleAction::return_to_lr;
+        };
+    };
+    runtime.register_handler("zlib125", "compress", one_shot(true));
+    runtime.register_handler("zlib125", "uncompress", one_shot(false));
     runtime.register_handler("zlib125", "inflateInit2_", init(true));
     runtime.register_handler("zlib125", "inflateInit_", init(false));
     // inflate(strm, flush)

@@ -5347,6 +5347,13 @@ runtime.register_handler(
         cpu.gpr[3] = mode;
         return HleAction::return_to_lr;
     });
+// pushmo 12-31: GX2_DRC_SINGLE (one GamePad), what Cemu reports.
+runtime.register_handler(
+    "gx2", "GX2GetSystemDRCMode",
+    [](CPUContext& cpu, GuestMemory&) {
+        cpu.gpr[3] = 1;
+        return HleAction::return_to_lr;
+    });
 runtime.register_handler(
     "gx2", "GX2GetSystemTVAspectRatio",
     [](CPUContext& cpu, GuestMemory&) {
@@ -5369,6 +5376,13 @@ runtime.register_handler(
         "gx2", "GX2GetLastSubmittedTimeStamp", [this](CPUContext& cpu, GuestMemory&) {
             cpu.gpr[3] = static_cast<uint32_t>(state_.submitted_timestamp >> 32);
             cpu.gpr[4] = static_cast<uint32_t>(state_.submitted_timestamp);
+            return HleAction::return_to_lr;
+        });
+    // pushmo 12-31: GX2GetRetiredTimeStamp() -> u64 in r3:r4, as the submitted one.
+    runtime.register_handler(
+        "gx2", "GX2GetRetiredTimeStamp", [this](CPUContext& cpu, GuestMemory&) {
+            cpu.gpr[3] = static_cast<uint32_t>(state_.retired_timestamp >> 32);
+            cpu.gpr[4] = static_cast<uint32_t>(state_.retired_timestamp);
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
@@ -8473,6 +8487,8 @@ runtime.register_handler(
           "GX2SetGeometryShaderOutputRingBuffer", "GX2SetGeometryTexture",
           "GX2SetLineWidth", "GX2SetPixelSamplerBorderColor",
           "GX2SetPointSize",
+          // pushmo 12-31: the register-struct forms of the three above (same no-op).
+          "GX2SetLineWidthReg", "GX2SetPointLimitsReg", "GX2SetPointSizeReg",
           "GX2SetVertexSampler",
           "GX2SetVertexSamplerBorderColor"}) {
         // wwhd5: real handler registered above when NWIIU_BLEND_CONSTANT is on
@@ -8483,6 +8499,21 @@ runtime.register_handler(
         runtime.register_handler(
             "gx2", symbol,
             [](CPUContext&, GuestMemory&) {
+                return HleAction::return_to_lr;
+            });
+    }
+    // pushmo 12-31: the GX2Perf performance-counter API (debug/profiling only). No counters
+    // exist here: every call returns 0 (FALSE / no passes / no result) and writes nothing.
+    for (const char* symbol :
+         {"GX2PerfInit", "GX2PerfFree", "GX2PerfFrameStart", "GX2PerfFrameEnd",
+          "GX2PerfPassStart", "GX2PerfPassEnd", "GX2PerfTagStart", "GX2PerfTagEnd",
+          "GX2PerfTagEnable", "GX2PerfMetricEnable", "GX2PerfMetricsClear",
+          "GX2PerfSetCollectionMethod", "GX2PerfGetNumPasses",
+          "GX2PerfGetResultByFrame", "GX2PerfGetResultByTagId"}) {
+        runtime.register_handler(
+            "gx2", symbol,
+            [](CPUContext& cpu, GuestMemory&) {
+                cpu.gpr[3] = 0;
                 return HleAction::return_to_lr;
             });
     }
