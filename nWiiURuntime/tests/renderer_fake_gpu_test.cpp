@@ -203,7 +203,7 @@ constexpr uint32_t kSamp = kData + 0x1600;
 constexpr uint32_t kBadEmpty = kData + 0x1800, kBadHuge = kData + 0x1900;
 // asa-mac-popup2-1231 (gx2_null_color.h), same word: ASA's null colour buffer (no image; 64x64 and fmt 1.0f, then
 // 0x0 and fmt 0.36f the next frame) drawn next to a 48x48 depth buffer
-constexpr uint32_t kBadNull = kData + 0x1A00, kDepth = kData + 0x1B00;
+constexpr uint32_t kBadNull = kData + 0x1A00, kDepth = kData + 0x1B00, kDepthNull = kData + 0x1C00;
 bool rfg_badcb() { return std::getenv("NWIIU_RFG_BADCB") != nullptr; }
 constexpr uint32_t kVb0 = kData + 0x10000, kVb1 = kData + 0x11000;  // own pages (generations are per 4 KiB)
 constexpr uint32_t kIb0 = kData + 0x12000, kIb1 = kData + 0x13000;
@@ -254,6 +254,8 @@ struct Scenario {
             m.write32(kBadNull + 0x14, 0x3F800000u, 0);
             surface(kDepth, 48, 48, kImg + 0x10000, 4);
             m.write32(kDepth + 0x14, 0x011, 0);  // D24_S8
+            surface(kDepthNull, 64, 64, 0, 4);   // ASA's null depth buffer (image 0) for colour-only targets
+            m.write32(kDepthNull + 0x14, 0x011, 0);
         }
         for (uint32_t i = 0; i < 16; ++i) m.write32(kSamp + i * 4, 0, 0);
         vertices(kVb0, 1);
@@ -409,6 +411,7 @@ struct Scenario {
                 issue(ColorBuffer, {kBadNull, 0});
                 issue(Call, {list_a, size_a});
                 issue(ColorBuffer, {kColor, 0});
+                issue(DepthBuf, {kDepthNull});  // back to colour only, as ASA does
             }
             if (!rfg_ublock_lag()) issue(DrawDone, {});
             if (rfg_dres()) issue(CopyScan, {kColor, 1});
