@@ -320,19 +320,22 @@ NWIIU_VSYNC_GRACE_RECOVER_US = "1000"
 # body use the controller id BYTE of its input object (Player +0x4E0 -> +0x394, sampler 02946C5C), which SpawnPlayer
 # copies from the number's spawn record (stage +0xF8 + number * 0x14: +8). input= / input_dev= give the shadow its own.
 # colour_fn / colour_at: the body's design setter 028F2DDC(player, id) and the id at Player +0x570 (b1 runs u2/u3: the
-# game gives P1 id 1 green and P2 id 2 red; 3 = light blue, 4 = yellow). While three bodies are in the level they wear
-# their Controller Settings panel colours: P1 red (2), P2 blue (3), P3 green (1). Two players: the game's own colours.
-NWIIU_SHADOW_PLAYER_SPEC = "stage=102A7714,count=F4,objmgr=102B473C,list=90,number=56C,device=574,input=4E0,input_dev=394,spawn=02119998,expect=915E00F4,expect_at=80,source=1,channel=1,delay=30,partner=9A0,place=13C,vtable=8,pos=A0,activate=0280E398,area=D8,leash=24,start_delay=360,colour_fn=028F2DDC,colour_at=570,colour1=2,colour2=3,colour3=1"
+# game gives P1 id 1 green and P2 id 2 red; 3 = light blue, 4 = yellow). USER 12-31: P1 green and P2 red as in the
+# 2-player game (colour1 / colour2 not given = left to the game), P3 light blue (colour3=3). Later, a decorative Yoshi
+# per player: the ids are the game's design ids, so a per-player choice only has to end up in colour1..colour3.
+NWIIU_SHADOW_PLAYER_SPEC = "stage=102A7714,count=F4,objmgr=102B473C,list=90,number=56C,device=574,input=4E0,input_dev=394,spawn=02119998,expect=915E00F4,expect_at=80,source=1,channel=1,delay=30,partner=9A0,place=13C,vtable=8,pos=A0,activate=0280E398,area=D8,leash=24,start_delay=360,colour_fn=028F2DDC,colour_at=570,colour3=3"
 # yoshi3p-ui 2026-12-31 (USER: "update the add player screen to support a third player by shrinking the other two and
 # make the panel green ... only shown when we have 3 controllers connected"): runtime/extra_panel.h. The co-op
 # Controller Settings screen (task EnvPlayStyle, two EnvPlayStyleInfo panels, all children of the EnvManager task at
 # [102A55B4]) gets a third panel built by the game's own panel constructor 02A22F34 (index 1 = player 2's settings,
-# which the shadow shares), the three panels at x -416 / 0 / 416 and 70 %, the third one's blue window textures with
-# green and blue swapped and its "Player 2" title as "Player 3". items= are the panes of the six cursor stops (controls
+# which the shadow shares), the three panels at x -416 / 0 / 416 and 70 %, the third one's "Player 2" title as "Player 3". USER
+# 12-31 colours: P1 green, P2 red, P3 blue like the bodies: while the third panel is on offer panel 1's red window
+# textures get red and green swapped (tint1, sel1) and panel 2's blue ones red and blue (tint2, sel2); the third
+# panel is a player-2 panel, blue as built. items= are the panes of the six cursor stops (controls
 # A / B, throw style patient / hasty / tilt, OK) in the order of the panel's button list, so the cursor ring follows its
 # shrunk panel. Inert unless NWIIU_SHADOW_PLAYERS=1 and two KPAD
 # controllers are connected; NWIIU_EXTRA_PANEL=0 keeps the game's two-panel screen.
-NWIIU_EXTRA_PANEL_SPEC = "root=102A55B4,screen=EnvPlayStyle,panel=EnvPlayStyleInfo,ctor=02A22F34,expect=3884AA44,expect_at=3C,ctx_fn=02B379BC,ctx_obj=1029AA20,ctx_arg=7,prio=91,index=1,claim_fn=02A22EC4,press_fn=0209BE00,press_arg=1,press_mask=20,tint=W_base_blue+W_playerbase_02,title=T_player_02,items=N_concheck_00+N_concheck_01+N_concheck_03+N_concheck_04+N_concheck_05+N_button_ok,x2a=-296,x2b=296,x3a=-416,x3b=0,x3c=416,scale=70"
+NWIIU_EXTRA_PANEL_SPEC = "root=102A55B4,screen=EnvPlayStyle,panel=EnvPlayStyleInfo,ctor=02A22F34,expect=3884AA44,expect_at=3C,ctx_fn=02B379BC,ctx_obj=1029AA20,ctx_arg=7,prio=91,index=1,claim_fn=02A22EC4,press_fn=0209BE00,press_arg=1,press_mask=20,tint1=W_base_red+W_playerbase_01,sel1=01000203,tint2=W_base_blue+W_playerbase_02,sel2=02010003,title=T_player_02,items=N_concheck_00+N_concheck_01+N_concheck_03+N_concheck_04+N_concheck_05+N_button_ok,x2a=-296,x2b=296,x3a=-416,x3b=0,x3c=416,scale=70"
 # macyoshi-speedimpl (12-31) NWIIU_SO_GATHER + NWIIU_SO_LAND (so_cpu.h Op::Gather, so_land.h; active with the launcher's
 # SO_CPU/SO_FAST words): the bone-palette stream-out kernels run on the CPU instead of a GPU job + batch flush per frame,
 # landed with one write + indexed stream-cache invalidate per buffer. b1 A-B-B-A at 1-5 (yoshi-4k): SO GPU jobs 900 -> 0

@@ -28,6 +28,12 @@
 //     tint=A+B           optional: window panes of the third panel whose
 //                        textures get the component map `sel` (00020103 =
 //                        green and blue swapped: a blue panel turns green)
+//     tint1=A+B sel1=    optional: the same for the game's first / second
+//     tint2=A+B sel2=    panel while the third panel is on offer (three
+//                        panel colours of one's choice from the game's two:
+//                        01000203 = red and green swapped, 02010003 = red
+//                        and blue swapped); put back (00010203) with the
+//                        two-panel layout
 //     title=T_player_02  optional: text pane whose first character
 //                        `title_from` becomes `title_to` ("Player 2" -> 3);
 //                        the pane's byte at title_bits gets title_dirty set
@@ -93,7 +99,8 @@ namespace nwii::runtime::xpanel {
 struct Spec {
     uint32_t root = 0, ctor = 0, ctx_fn = 0, ctx_obj = 0, claim_fn = 0, press_fn = 0;
     std::string screen, panel, title;
-    std::vector<std::string> tint;
+    std::vector<std::string> tint, tint1, tint2;
+    uint32_t sel1 = 0x00010203, sel2 = 0x00010203;
     uint32_t state = 0x24, opening = 1, active = 2, mode = 0x38, mode_is = 2, hold = 0x34, panels = 0x70;
     uint32_t ctx_arg = 7, prio = 0x91, index = 1;
     uint32_t p_state = 0x24, p_open = 1, p_close = 2, p_claim = 0x38, p_dev = 0x50, p_layout = 0x70, p_vt = 0x20,
@@ -166,6 +173,7 @@ inline Spec parse_spec(std::string_view text) {
             {"w_n", &Spec::w_n, 0, 16},           {"w_frames", &Spec::w_frames, 0, 16},
             {"w_mat", &Spec::w_mat, 0, 16},       {"m_tex", &Spec::m_tex, 0, 16},
             {"tm_tex", &Spec::tm_tex, 0, 16},     {"tex_sel", &Spec::tex_sel, 0, 16},
+            {"sel1", &Spec::sel1, 0, 16},         {"sel2", &Spec::sel2, 0, 16},
             {"sel", &Spec::sel, 0, 16},           {"title_buf", &Spec::title_buf, 0, 16},
             {"title_from", &Spec::title_from, 0, 16}, {"title_to", &Spec::title_to, 0, 16},
             {"title_bits", &Spec::title_bits, 0, 16}, {"title_dirty", &Spec::title_dirty, 0, 16},
@@ -197,8 +205,8 @@ inline Spec parse_spec(std::string_view text) {
             (k == "screen" ? s.screen : k == "panel" ? s.panel : s.title) = std::string(v);
             known = true;
         }
-        if (k == "tint" || k == "items") {
-            std::vector<std::string>& list = k == "tint" ? s.tint : s.items;
+        if (k == "tint" || k == "tint1" || k == "tint2" || k == "items") {
+            std::vector<std::string>& list = k == "tint" ? s.tint : k == "tint1" ? s.tint1 : k == "tint2" ? s.tint2 : s.items;
             std::string_view rest = v;
             while (!rest.empty()) {
                 const size_t plus = rest.find('+');
@@ -306,12 +314,15 @@ public:
                 ctx_ = 0;
                 claim_dev_ = 0;
                 if (third != 0) return destroy(memory, f, third);  // its controller left
-                restore(memory, p0, spec_.x2a);
-                restore(memory, p1, spec_.x2b);
+                restore(memory, p0, spec_.x2a, spec_.tint1);
+                restore(memory, p1, spec_.x2b, spec_.tint2);
+                tinted_[0] = tinted_[1] = 0;
                 return f;
             }
             place(memory, p0, spec_.x3a, spec_.scale);
             place(memory, p1, spec_.x3b, spec_.scale);
+            if (!spec_.tint1.empty() && tinted_[0] != p0 && tint(memory, p0, spec_.tint1, spec_.sel1)) tinted_[0] = p0;
+            if (!spec_.tint2.empty() && tinted_[1] != p1 && tint(memory, p1, spec_.tint2, spec_.sel2)) tinted_[1] = p1;
             if (third == 0) {
                 dressed_ = 0;
                 if (ctx_ == 0) {
@@ -449,6 +460,7 @@ public:
 
     static constexpr int kMaxTasks = 512;
     static constexpr uint32_t kMaxCreates = 8;  // per screen
+    static constexpr uint32_t kPlain = 0x00010203;  // a texture's own component order
     static constexpr int kMaxPanes = 2048;
     static constexpr float kCursorDrop = 12.5f;  // a cursor target is at most this far below its stop
 
@@ -519,12 +531,13 @@ private:
     }
     // Back to the game's two-panel place and full size: only a panel that is
     // at this code's scale now (anything else is the game's own doing).
-    void restore(GuestMemory& memory, uint32_t panel, int32_t x) {
+    void restore(GuestMemory& memory, uint32_t panel, int32_t x, const std::vector<std::string>& tinted) {
         const uint32_t layout = memory.read32(panel + spec_.p_layout, 0);
         if (layout == 0) return;
         const uint32_t root = root_pane(memory, layout);
         if (root == 0) return;
         if (memory.read32(root + spec_.n_sc, 0) != float_bits(static_cast<float>(spec_.scale) / 100.0f)) return;
+        if (!tinted.empty()) tint(memory, panel, tinted, kPlain);
         place(memory, panel, x, 100);
     }
     // A panel's x position and size.
@@ -683,12 +696,14 @@ private:
         return 0;
     }
     // Tint and title of the third panel. false = not all there yet (retry).
-    bool dress(GuestMemory& memory, uint32_t panel) {
+    // The textures of the window panes `names` of a panel get the component
+    // map `sel`. false = a pane is not there (yet).
+    bool tint(GuestMemory& memory, uint32_t panel, const std::vector<std::string>& names, uint32_t sel) {
         const uint32_t layout = memory.read32(panel + spec_.p_layout, 0);
         if (layout == 0) return false;
         const uint32_t root = root_pane(memory, layout);
         if (root == 0) return false;
-        for (const std::string& name : spec_.tint) {
+        for (const std::string& name : names) {
             const uint32_t pane = find_pane(memory, root, name);
             if (pane == 0) return false;
             const uint32_t frames = memory.read8(pane + spec_.w_n, 0);
@@ -701,12 +716,20 @@ private:
                 if (map == 0) continue;
                 const uint32_t texture = memory.read32(map + spec_.tm_tex, 0);
                 if (texture == 0) continue;
-                if (memory.read32(texture + spec_.tex_sel, 0) != spec_.sel) {
-                    memory.write32(texture + spec_.tex_sel, spec_.sel, 0);
+                if (memory.read32(texture + spec_.tex_sel, 0) != sel) {
+                    memory.write32(texture + spec_.tex_sel, sel, 0);
                     ++tints_;
                 }
             }
         }
+        return true;
+    }
+    bool dress(GuestMemory& memory, uint32_t panel) {
+        if (!tint(memory, panel, spec_.tint, spec_.sel)) return false;
+        const uint32_t layout = memory.read32(panel + spec_.p_layout, 0);
+        if (layout == 0) return false;
+        const uint32_t root = root_pane(memory, layout);
+        if (root == 0) return false;
         if (!spec_.title.empty()) {
             const uint32_t pane = find_pane(memory, root, spec_.title);
             if (pane == 0) return false;
@@ -744,6 +767,7 @@ private:
     Step step_ = Step::none;
     uint32_t third_ = 0, ctx_ = 0, dressed_ = 0;
     uint32_t press_dev_ = 0, claim_dev_ = 0, turn_ = 0, tries_ = 0, joined_dev_ = 0;
+    uint32_t tinted_[2] = {0, 0};  // the game's panels whose textures are tinted (tint1, tint2)
     bool fresh_ = true;  // new or just reset: a third panel found by the task walk is taken over
     uint32_t close_age_ = 0;
     bool closing_ = false;

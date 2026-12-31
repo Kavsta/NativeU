@@ -1001,6 +1001,56 @@ void test_foreign_panel() {
     test::require(std::strcmp(s.on_frame(r.mem, kThree).what, "ctx") == 0, "gone: the third panel is on offer");
 }
 
+// The game's own two panels change colour with the third panel on offer and get their own back with two controllers.
+void test_tint_game_panels() {
+    const std::string spec = std::string(kSpec) + ",tint1=W_label,sel1=01000203,tint2=W_blue,sel2=02010003";
+    const xp::Spec parsed = xp::parse_spec(spec);
+    test::require(parsed.tint1.size() == 1 && parsed.tint1[0] == "W_label" && parsed.tint2.size() == 1 && parsed.tint2[0] == "W_blue" &&
+                      parsed.sel1 == 0x01000203 && parsed.sel2 == 0x02010003 && parsed.tint.size() == 2,
+                  "tint1 / tint2 keys");
+    test::require(xp::parse_spec(kSpec).tint1.empty() && xp::parse_spec(kSpec).sel1 == 0x00010203 && xp::parse_spec(kSpec).sel2 == 0x00010203,
+                  "optional, plain by default");
+    Rig r;
+    r.open_screen();
+    xp::Panel s(parsed);
+    const auto sel = [&](uint32_t panel, uint32_t i) { return r.mem.read32(panel + 0x200 + i * 0x90 + 0x84, 0); };
+    s.on_frame(r.mem, kTwo);
+    test::require(sel(r.p0(), 3) == 0x00010203 && sel(r.p1(), 0) == 0x00010203 && s.tints() == 0, "two controllers: plain");
+    const uint32_t third = create_third(r, s);
+    test::require(sel(r.p0(), 3) == 0x01000203 && sel(r.p0(), 0) == 0x00010203, "panel 1: its label only, sel1");
+    test::require(sel(r.p1(), 0) == 0x02010003 && sel(r.p1(), 1) == 0x02010003 && sel(r.p1(), 2) == 0x02010003 &&
+                      sel(r.p1(), 3) == 0x00010203,
+                  "panel 2: its window (content + two frames), sel2");
+    test::require(s.tints() == 4, "four textures so far");
+    s.on_frame(r.mem, kThree);
+    test::require(sel(third, 0) == 0x00020103 && sel(third, 3) == 0x00020103 && s.tints() == 8, "the third panel keeps tint / sel");
+    // the game repaints a texture: not looked at again while the panel is the same (one pane walk a panel)
+    r.mem.write32(r.p0() + 0x200 + 3 * 0x90 + 0x84, 0x00010203, 0);
+    s.on_frame(r.mem, kThree);
+    test::require(sel(r.p0(), 3) == 0x00010203, "tinted once a panel");
+    r.mem.write32(r.p0() + 0x200 + 3 * 0x90 + 0x84, 0x01000203, 0);
+    // the controller leaves: the third panel goes, the two get their colours back
+    auto f = s.on_frame(r.mem, kTwo);
+    test::require(f.fn == kDtor, "destroy");
+    r.remove_task(third);
+    s.after_call(r.mem, 0);
+    s.on_frame(r.mem, kTwo);
+    test::require(sel(r.p0(), 3) == 0x00010203 && sel(r.p1(), 0) == 0x00010203 && sel(r.p1(), 2) == 0x00010203, "plain again");
+    // and back: tinted again
+    s.on_frame(r.mem, kThree);
+    test::require(sel(r.p0(), 3) == 0x01000203 && sel(r.p1(), 1) == 0x02010003, "three again: tinted again");
+    // a pane that is not there yet: tried again next frame
+    Rig q;
+    q.open_screen();
+    q.mem.write8(q.p0() + 0xF00 + 0x80, 'X', 0);
+    xp::Panel t(parsed);
+    t.on_frame(q.mem, kThree);
+    test::require(q.mem.read32(q.p0() + 0x200 + 3 * 0x90 + 0x84, 0) == 0x00010203, "no such pane");
+    q.mem.write8(q.p0() + 0xF00 + 0x80, 'W', 0);
+    t.on_frame(q.mem, kThree);
+    test::require(q.mem.read32(q.p0() + 0x200 + 3 * 0x90 + 0x84, 0) == 0x01000203, "found the next frame");
+}
+
 }  // namespace
 
 int main() {
@@ -1030,6 +1080,7 @@ int main() {
     test_two_controllers_game_scale();
     test_drop_on_mode_change();
     test_foreign_panel();
+    test_tint_game_panels();
     std::puts("extra_panel_test: ok");
     return 0;
 }
