@@ -74,6 +74,10 @@ NWIIU_GUEST_CORES = "3"
 # A-B-A level 1 swaps 6300-7100: 23.90 -> 44.42 -> 23.83 fps (main thread 38.6 -> 20.5 -> 38.9 ms), 0 live shader
 # stalls. Does nothing in a build without the generated unit (<export>.companion.cpp).
 NWIIU_COMPANION_NATIVE = "1"
+# The game imports system calls with no HLE yet and calls some of them in normal play (padscore::WPADEnableWBC at
+# boot stopped the installed app). "1" = each missing import is a stub returning 0 that logs its first call
+# ("STUB-HLE ...") instead of ending the game. It was only in the bring-up run scripts before.
+NWIIU_STUB_MISSING_HLE = "1"
 # Unity's deferred lights read a 1024x1 R16 attenuation ramp (CPU data, little-endian texels like every GPU
 # texture). The base row's "1" reads R16 big-endian: its low byte made a sawtooth = concentric rings round the
 # ship's lamp and light far past its range (level 1 too bright). "2" = little-endian (asa-light-1231, laptop l1d).

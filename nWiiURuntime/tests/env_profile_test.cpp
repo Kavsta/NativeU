@@ -887,6 +887,17 @@ void test_shared_fast_profiles() {
 
 // Yoshi: the correctness profile stays as validated by the bring-up; yoshi-fast = shared sets + yoshi
 // (the title rows last, so they win).
+// The ASA app launches with no extra env, so the rows it needs to boot and to look right must be in its config
+// (the installed app stopped at boot on padscore::WPADEnableWBC while STUB_MISSING_HLE was only in run scripts).
+void test_asa_profile() {
+    if (!title_config_present("asa-eu-v18.toml")) return;
+    const std::string path = std::string(NWIIU_CONFIGS_DIR) + "/asa-eu-v18.toml";
+    const auto asa = title_profile_vars("asa", path.c_str());
+    test::require(asa.found && asa.error.empty(), "asa profile parses");
+    test::require(has(asa.vars, "NWIIU_STUB_MISSING_HLE", "1"), "asa stubs missing imports");
+    test::require(has(asa.vars, "NWIIU_TEX_R16", "2"), "asa reads R16 little-endian");
+}
+
 void test_yoshi_fast_profile() {
     if (!title_config_present("yoshi-eu-v16.toml")) return;
     const std::string path = std::string(NWIIU_CONFIGS_DIR) + "/yoshi-eu-v16.toml";
@@ -1497,6 +1508,7 @@ int main() {
     test_shared_fast_profiles();
     test_yoshi_frame_pin_rows();
     test_yoshi_frame_pin_gimmick_literals();
+    test_asa_profile();
     test_yoshi_fast_profile();
     test_yoshi_nx_profile();
     test_color_splash_nx_profile();
