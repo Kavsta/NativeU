@@ -7,7 +7,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 namespace nwii::runtime {
@@ -148,8 +150,10 @@ void verify_companion_block(const CPUContext& cpu, GuestMemory& memory, const ui
 namespace {
 std::atomic<Executor*> g_lockstep_executor{nullptr};
 struct LockstepCounters {
-    std::atomic<uint64_t> blocks{}, mismatches{}, bails{}, left{}, unbounded{};
+    std::atomic<uint64_t> blocks{}, mismatches{}, bails{}, left{}, unbounded{}, distinct{};
 } g_lockstep;
+std::mutex g_lockstep_seen_mutex;
+std::unordered_set<uint32_t> g_lockstep_seen;  // block addresses compared at least once
 
 struct StoredBytes {
     uint8_t* at;
@@ -206,6 +210,8 @@ bool lockstep_same(uint32_t pc, uint32_t count, const CPUContext& a, const CPUCo
         {"reservation_valid", a.reservation_valid, b.reservation_valid},
         {"reservation_address", a.reservation_valid ? a.reservation_address : 0,
          b.reservation_valid ? b.reservation_address : 0},
+        {"reservation_value", a.reservation_valid ? a.reservation_value : 0,
+         b.reservation_valid ? b.reservation_value : 0},
         {"running", a.running, b.running},
     };
     for (const auto& scalar : scalars) {
@@ -248,10 +254,20 @@ void lockstep_block(Executor& executor, CPUContext& cpu, GuestMemory& memory, co
                     stored.bytes = length;
                     std::memcpy(stored.before.data(), stored.at, length);
                     stores.push_back(stored);
+                } else {
+                    // The probe is the widest the store can be (a quantized store may write less):
+                    // if the step below succeeds anyway, its bytes were not saved. Interpret only.
+                    bounded = false;
                 }
             }
         }
-        executor.step(cpu);  // a fault propagates: the interpreter's state stands, nothing compared
+        try {
+            executor.step(cpu);
+        } catch (...) {
+            // The interpreter's state stands (nothing was undone yet); nothing is compared.
+            g_lockstep.left.fetch_add(1, std::memory_order_relaxed);
+            throw;
+        }
     }
     if (!bounded) {
         g_lockstep.unbounded.fetch_add(1, std::memory_order_relaxed);
@@ -269,15 +285,28 @@ void lockstep_block(Executor& executor, CPUContext& cpu, GuestMemory& memory, co
     bool faulted = false;
     try {
         thunk(shadow, memory);
-    } catch (const GuestFault&) {
-        faulted = true;
+    } catch (...) {
+        faulted = true;  // reported below; the interpreter's bytes still go back
     }
     if (faulted) {
         lockstep_report(start, count, "block-fault", 0, 1);
     } else if (shadow.native_bail != 0) {
         g_lockstep.bails.fetch_add(1, std::memory_order_relaxed);
     } else {
-        g_lockstep.blocks.fetch_add(1, std::memory_order_relaxed);
+        const uint64_t compared = g_lockstep.blocks.fetch_add(1, std::memory_order_relaxed) + 1;
+        {
+            const std::lock_guard lock(g_lockstep_seen_mutex);
+            if (g_lockstep_seen.insert(start).second) g_lockstep.distinct.fetch_add(1, std::memory_order_relaxed);
+        }
+        if ((compared & ((uint64_t{1} << 22) - 1)) == 0) {  // progress: a killed run has no exit line
+            std::fprintf(stderr, "COMPANION-LOCKSTEP progress blocks=%llu distinct=%llu mismatches=%llu bails=%llu left=%llu unbounded=%llu\n",
+                         static_cast<unsigned long long>(compared),
+                         static_cast<unsigned long long>(g_lockstep.distinct.load()),
+                         static_cast<unsigned long long>(g_lockstep.mismatches.load()),
+                         static_cast<unsigned long long>(g_lockstep.bails.load()),
+                         static_cast<unsigned long long>(g_lockstep.left.load()),
+                         static_cast<unsigned long long>(g_lockstep.unbounded.load()));
+        }
         if (lockstep_same(start, count, cpu, shadow)) {
             for (const auto& stored : stores) {
                 if (std::memcmp(stored.at, stored.after.data(), stored.bytes) != 0) {
@@ -347,7 +376,7 @@ void set_companion_lockstep(Executor* executor) {
 
 CompanionLockstep companion_lockstep_counts() {
     return {g_lockstep.blocks.load(), g_lockstep.mismatches.load(), g_lockstep.bails.load(),
-            g_lockstep.left.load(), g_lockstep.unbounded.load()};
+            g_lockstep.left.load(), g_lockstep.unbounded.load(), g_lockstep.distinct.load()};
 }
 
 void run_companion_checked(CPUContext& cpu, GuestMemory& memory, const uint8_t* bytes, uint32_t count,
