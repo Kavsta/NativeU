@@ -1328,11 +1328,12 @@ void test_startup_opcode31() {
     }
 
 
-    auto reserved_addco = make_image({x_form(31, 4, 4, 11, 522)});
+    // addco is implemented now (asa OE forms); mulhwu has no OE form (bit 21 set = invalid).
+    auto reserved_addco = make_image({x_form(31, 4, 4, 11, 512 + 11)});
     CPUContext reserved_addco_cpu;
     reserved_addco_cpu.pc = kCode;
     require_guest_fault(Executor(reserved_addco).run(reserved_addco_cpu, 1),
-                        "unimplemented addco form rejects");
+                        "mulhwu with the OE bit rejects");
 
     constexpr std::array reserved_rb_cases{
         x_form(31, 4, 3, 1, 26),
