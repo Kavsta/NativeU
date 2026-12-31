@@ -44,10 +44,11 @@ int main() {
     const uint32_t two[] = {0x02B38D7C, 0x02B38D80};
     set_patched_addresses(two, 2);
     require(cp::uncovered(), "one undeclared patch is enough");
+    set_patched_addresses(nullptr, 0);
+    require(!cp::uncovered(), "no patch at all (straight from an uncovered set)");
+    set_patched_addresses(two, 2);
     set_patched_addresses(one, 1);
     require(!cp::uncovered(), "back to the declared patch only");
-    set_patched_addresses(nullptr, 0);
-    require(!cp::uncovered(), "no patch at all");
 
     // Re-declare replaces; reset forgets.
     const uint32_t other[] = {0x02000010};
