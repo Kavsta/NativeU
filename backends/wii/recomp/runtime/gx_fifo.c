@@ -342,9 +342,13 @@ static void load_indexed(int command, uint32_t value) {
 // main memory, through the guard pages and out of the window: Boom Blox did so once.
 static uint8_t *list_memory(uint32_t address, uint32_t bytes) {
   uint8_t *first = host(address);
-  if (!first || bytes <= 1) return first;
-  uint8_t *last = host(address + bytes - 1);
-  return last && last > first && (uint32_t)(last - first) == bytes - 1 ? first : 0;
+  if (!first) return 0;
+  // The end of the one memory it starts in: MEM1, MEM2 or the locked cache. A list may not
+  // cross from one into the next, though both ends would be memory.
+  uint32_t physical = address & 0x3fffffffu;
+  uint32_t end = physical < MEM1_SIZE ? MEM1_SIZE
+               : physical - MEM2_START < MEM2_SIZE ? MEM2_START + MEM2_SIZE : LOCKED_CACHE_PHYSICAL + LOCKED_CACHE_SIZE;
+  return bytes <= end - physical ? first : 0;
 }
 
 // Parses one command, returns its bytes, or 0 if it isn't all here yet.
