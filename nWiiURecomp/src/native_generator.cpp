@@ -459,7 +459,7 @@ if ((xo == 72 || xo == 136 || xo == 264) && instruction.ra() == 0) {
         if (instruction.xo5() == 23) {
             return;
         }
-        if (xo == 0 && (instruction.rt() & 0x3) == 0) {
+        if ((xo == 0 || xo == 32) && (instruction.rt() & 0x3) == 0) {  // fcmpu, fcmpo
             return;
         }
         if ((xo == 136 || xo == 264) && instruction.ra() == 0) {
@@ -1339,7 +1339,7 @@ void emit_instruction(std::ostringstream& output, bool paired,
                    << instruction.rt() << ", " << instruction.ra() << ", "
                    << instruction.frc() << ", " << instruction.rb()
                    << ");\n";
-        } else if (xo == 0) {
+        } else if (xo == 0 || xo == 32) {  // fcmpo = fcmpu for the CR field
             output << "    nwii::runtime::ppc::fcmpu(cpu, "
                    << instruction.bf() << ", " << instruction.ra() << ", "
                    << instruction.rb() << ");\n";

@@ -885,7 +885,7 @@ void Executor::step(CPUContext& cpu) {
         if (instruction.xo5() == 23) {
             break;
         }
-        if (xo == 0) {
+        if (xo == 0 || xo == 32) {  // fcmpu, fcmpo (asa: Mono)
             if ((instruction.rt() & 0x3) != 0) {
                 unsupported(pc, "reserved floating-point compare bits");
             }
@@ -1549,7 +1549,8 @@ void Executor::step(CPUContext& cpu) {
         } else if (instruction.xo5() == 23) {
             ppc::fsel(cpu, instruction.rt(), instruction.ra(),
                       instruction.frc(), instruction.rb());
-        } else if (xo == 0) {
+        } else if (xo == 0 || xo == 32) {
+            // fcmpo = fcmpu for the CR field; VXVC (FPSCR) is not modelled, as for fcmpu.
             ppc::fcmpu(cpu, instruction.bf(), instruction.ra(),
                        instruction.rb());
         } else if (xo == 12) {

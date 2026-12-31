@@ -1344,6 +1344,8 @@ void test_startup_surface_generation() {
         Case{uint32_t{0x7D6900AE}, "::lbzx(", false},
         Case{uint32_t{0xFFC0F01C}, "::fctiw(", false},
         Case{x_form(63, 4, 3, 5, 0), "::fcmpu(", false},
+        // asa: fcmpo cr0,f1,f2 (0xFC011040, Mono) emits the fcmpu CR update.
+        Case{uint32_t{0xFC011040}, "::fcmpu(cpu, 0, 1, 2)", false},
         Case{x_form(63, 3, 0, 5, 12), "::frsp(", false},
         Case{x_form(63, 3, 0, 5, 15), "::fctiwz(", false},
         Case{x_form(63, 3, 4, 5, 20), "::fsub(", false},

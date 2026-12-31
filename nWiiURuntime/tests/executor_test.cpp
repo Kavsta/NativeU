@@ -2115,6 +2115,12 @@ void test_startup_float_forms() {
                   "fneg toggles only the raw sign bit");
     step_word(x_form(63, 8, 6, 7, 0), cpu, image);
     test::require(cpu.cr[2] == 0x1, "fcmpu unordered CR field");
+    step_word(x_form(63, 12, 6, 7, 32), cpu, image);
+    test::require(cpu.cr[3] == 0x1, "fcmpo unordered CR field");
+    step_word(x_form(63, 12, 7, 7, 32), cpu, image);
+    test::require(cpu.cr[3] == 0x2, "fcmpo equal");
+    step_word(x_form(63, 12, 7, 10, 32), cpu, image);
+    test::require(cpu.cr[3] == 0x8, "fcmpo less than (2.0 < 5.25)");
 
     cpu.fpr[13] = {0x1111111111111111, 0x2222222222222222};
     cpu.fpr[14] = {0x3333333333333333, 0x4444444444444444};
