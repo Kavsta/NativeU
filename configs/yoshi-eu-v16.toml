@@ -312,6 +312,13 @@ NWIIU_VSYNC_GRACE_RECOVER_US = "1000"
 # knows it. The game's own drop-in join (join=0211BB4C,slot=10C,slot_bytes=14) also works but leaves the co-op join
 # event waiting for its pull-in, which froze P2 too (yoshi3p c7-c14): not used. No generated-code change.
 NWIIU_SHADOW_PLAYER_SPEC = "stage=102A7714,count=F4,objmgr=102B473C,list=90,number=56C,device=574,spawn=02119998,expect=915E00F4,expect_at=80,source=1,channel=1,delay=30,partner=9A0,place=13C,vtable=8,pos=A0,activate=0280E398,area=D8,leash=24,start_delay=360"
+# macyoshi-speedimpl (12-31) NWIIU_SO_GATHER + NWIIU_SO_LAND (so_cpu.h Op::Gather, so_land.h; active with the launcher's
+# SO_CPU/SO_FAST words): the bone-palette stream-out kernels run on the CPU instead of a GPU job + batch flush per frame,
+# landed with one write + indexed stream-cache invalidate per buffer. b1 A-B-B-A at 1-5 (yoshi-4k): SO GPU jobs 900 -> 0
+# per 300 swaps, flushes 1/f -> 0, SO render-thread ms 0.32 -> 0.13, frames identical (6/6 dumps); 1-3 SO_CPU=2 verify
+# 80.9 M words diff 0, 11 kernels, 0 rejected. USER 12-30 TV log had 1.3-3.1 ms per SO flush late in the session.
+NWIIU_SO_GATHER = "1"
+NWIIU_SO_LAND = "1"
 # macbest NWIIU_MAC_THREAD_RT=rt (macOS only, mac_thread_rt.h; no-op elsewhere): Mach time-constraint policy on the guest
 # thread and the render-ring consumer (period = 1/FPS_CAP, 50 % computation). On top of the rows above, mac-best34
 # app, 3 + 3 runs: level 59.59 -> 59.92 fps, p50 16.75 -> 16.68, p99 17.04 -> 16.90 (frames on the 59.94 grid),

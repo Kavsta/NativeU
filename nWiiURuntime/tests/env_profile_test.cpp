@@ -959,6 +959,10 @@ void test_yoshi_fast_profile() {
         for (const auto& [pk, pv] : plain.vars)
             test::require(pk != k || k == "NWIIU_GX2_LEAN", "Mac card row overrides a yoshi correctness row: " + k);
     }
+    // macyoshi-speedimpl: CPU stream-out gather + lean landing on the Mac card (SO_REUSE stays off)
+    test::require(has(card.vars, "NWIIU_SO_GATHER", "1") && has(card.vars, "NWIIU_SO_LAND", "1") &&
+                      !has(card.vars, "NWIIU_SO_REUSE", "1") && !has(card.vars, "NWIIU_SCAN_SKIP_DRC", "1"),
+                  "yoshi-mac-card: SO_GATHER + SO_LAND on, SO_REUSE and SCAN_SKIP_DRC off");
     test::require(has(fast.vars, "NWIIU_VSYNC_GRACE_RECOVER_US", "1000") && has(fast.vars, "NWIIU_GATE_HANDOFF", "1") &&
                       has(fast.vars, "NWIIU_SYNC_DIRECT", "1") && has(fast.vars, "NWIIU_GX2_LEAN", "import") &&
                       has(fast.vars, "NWIIU_MAC_THREAD_RT", "rt"),
