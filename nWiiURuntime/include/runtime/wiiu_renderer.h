@@ -17,6 +17,7 @@
 #include "runtime/savestate.h"
 #include "runtime/window_placement.h"
 #include "runtime/audio_out.h"
+#include "runtime/audio_mixdiag.h"
 #include "runtime/audio_pace.h"
 #include "runtime/frame_timeline.h"
 #include "runtime/dock_icon.h"
@@ -13966,8 +13967,13 @@ private:
         if (ok && !plan.drop) ok = SDL_PutAudioStreamData(audio_, data, static_cast<int>(bytes));
         if (audio_stats_) {
             const std::string line = audio_meter_.stats_line(now);
-            if (!line.empty()) std::fprintf(stderr, "%s swap=%llu\n", line.c_str(),
-                                            static_cast<unsigned long long>(swap_count_));
+            if (!line.empty()) {  // asa-audio-1231: + AX production gaps (runtime/audio_mixdiag.h)
+                auto& gap = audiodiag::ax_gap();
+                std::fprintf(stderr, "%s ax_gap_max_ms=%.1f ax_gaps_50ms=%llu swap=%llu\n", line.c_str(),
+                             static_cast<double>(gap.take_max()) / 1e6,
+                             static_cast<unsigned long long>(gap.long_gaps()),
+                             static_cast<unsigned long long>(swap_count_));
+            }
         }
         return ok;
     }

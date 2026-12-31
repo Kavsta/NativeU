@@ -9,6 +9,7 @@
 #include "runtime/ax_ungated.h"
 #include "runtime/import_slots.h"
 #include "runtime/audio_cost.h"
+#include "runtime/audio_mixdiag.h"
 #include "runtime/bench_counters.h"
 #include "runtime/cafe_input.h"
 #include "runtime/cafe_camera.h"
@@ -193,6 +194,19 @@ constexpr bool ax_valid_device(uint32_t device, uint32_t id) {
 }
 
 using AxPlane = std::array<int32_t, kAxSamples>;
+// asa-audio-1231 NWIIU_AUDIO_MIX_TRACE=1 (runtime/audio_mixdiag.h): window energy + per-voice routes, logging only.
+bool ax_mix_trace_on() {
+    static const bool on = NWII_CACHED_GETENV("NWIIU_AUDIO_MIX_TRACE") != nullptr;
+    return on;
+}
+audiodiag::MixEnergy& ax_mix_energy() {
+    static audiodiag::MixEnergy energy;
+    return energy;
+}
+audiodiag::VoiceLog<96>& ax_voice_log() {
+    static audiodiag::VoiceLog<96> log;
+    return log;
+}
 uint32_t ax_relative_offset(uint32_t address, uint32_t offset,
                             uint32_t reference, uint16_t format) {
     const int64_t bytes = static_cast<int64_t>(address) - reference;
@@ -2615,6 +2629,20 @@ void CafeRuntime::mix_audio_frame() {
         }
         ++active_voices;
         ++playing_voices;
+        if (ax_mix_trace_on()) {
+            audiodiag::VoiceRoute route;
+            route.volume = voice.volume;
+            for (uint32_t ch = 0; ch < 6; ++ch) {
+                route.tv[ch] = voice.mix[0][0][ch].volume[0];
+                for (uint32_t bus = 1; bus < 4; ++bus) route.aux[bus - 1] += voice.mix[0][0][ch].volume[bus];
+            }
+            for (uint32_t ch = 0; ch < 4; ++ch) route.drc[ch] = voice.mix[1][0][ch].volume[0];
+            if (ax_voice_log().changed(index, route)) {
+                const uint32_t rate = static_cast<uint32_t>(static_cast<uint64_t>(audio_renderer_samples_) * 1000 / 3 *
+                                                            voice.ratio / 0x10000);
+                std::fprintf(stderr, "%s\n", audiodiag::voice_line(index, voice.format, rate, route).c_str());
+            }
+        }
         voices_with_data += voice.sample_data != 0;
         voices_with_volume += voice.volume != 0;
         voices_with_route += voice.mix[0][0][0].volume[0] != 0 || voice.mix[0][0][1].volume[0] != 0;
@@ -2683,6 +2711,22 @@ void CafeRuntime::mix_audio_frame() {
         const uint32_t address = kAxVoiceBase + index * kAxVoiceSize;
         image_.memory.write32(address + 4, voice.playing, 0);
         image_.memory.write32(address + 0x40, ax_relative_offset(voice.sample_data, voice.current_offset, voice.data, voice.format), 0);
+    }
+    if (ax_mix_trace_on()) {
+        auto& energy = ax_mix_energy();
+        for (uint32_t i = 0; i < audio_renderer_samples_; ++i) {
+            for (uint32_t ch = 0; ch < 6; ++ch) energy.add(audiodiag::MixEnergy::kTv + ch, double(buses[0][0][ch][i]));
+            for (uint32_t ch = 0; ch < 4; ++ch) {
+                energy.add(audiodiag::MixEnergy::kDrc0 + ch, double(buses[1][0][ch][i]));
+                energy.add(audiodiag::MixEnergy::kDrc1 + ch, double(buses[2][0][ch][i]));
+            }
+            for (uint32_t bus = 1; bus < 4; ++bus) {
+                double sum = 0;
+                for (uint32_t ch = 0; ch < 6; ++ch) sum += double(buses[0][bus][ch][i]);
+                energy.add(audiodiag::MixEnergy::kAux + bus - 1, sum);
+            }
+        }
+        energy.samples += audio_renderer_samples_;
     }
     uint32_t nonzero = 0;
     int64_t peak = 0;
@@ -3505,6 +3549,25 @@ void CafeRuntime::capture_audio_frame(uint32_t data) {
             audio_read_ = (audio_read_ + 1) % audio_frames_.size();
         } else {
             ++audio_count_;
+        }
+        // asa-audio-1231: AX production gaps for the AUDIO-OUT line; host output energy for AX-MIX.
+        static const bool stats_on = NWII_CACHED_GETENV("NWIIU_AUDIO_STATS") != nullptr;
+        if (stats_on) {
+            audiodiag::ax_gap().record(static_cast<int64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count()));
+        }
+        if (ax_mix_trace_on()) {
+            auto& energy = ax_mix_energy();
+            const auto& out = audio_frames_[(audio_write_ + audio_frames_.size() - 1) % audio_frames_.size()];
+            for (uint32_t index = 0; index < kAxSamples; ++index) {
+                energy.add(audiodiag::MixEnergy::kOut, out[index * 2]);
+                energy.add(audiodiag::MixEnergy::kOut + 1, out[index * 2 + 1]);
+            }
+            energy.out_samples += kAxSamples;
+            if (++energy.frames >= 333) {
+                std::fprintf(stderr, "%s\n", energy.line().c_str());
+                energy = {};
+            }
         }
     }
 
