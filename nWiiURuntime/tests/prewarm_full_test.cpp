@@ -29,12 +29,13 @@ int main() {
     check(max_ms_from_env("300") == 300000, "cap 300 s");
     check(max_ms_from_env("x") == 900000, "unparsable cap = default");
 
-    Inputs a{"uuid-AAAA", "stampA-B", "yoshi-4k", 0x1234};
+    Inputs a{"uuid-AAAA", "stampA-B", "yoshi-4k", 0x1234, 0x77};
     const std::string fa = fingerprint(a);
     check(field(fa, "exe") == "uuid-AAAA", "field exe");
     check(field(fa, "stamp") == "stampA-B", "field stamp");
     check(field(fa, "profile") == "yoshi-4k", "field profile");
     check(field(fa, "config") == "0000000000001234", "field config");
+    check(field(fa, "list") == "0000000000000077", "field list");
     check(field(fa, "nwfm") == "1", "format field");
     check(field(fa, "ex").empty(), "prefix of a key is not the key");
     Inputs nl = a;
@@ -66,6 +67,14 @@ int main() {
     b.config = 0x9999;
     d = decide(Mode::stale, fa, fingerprint(b));
     check(d.full && std::string(d.why) == "config", "config change = full");
+    b = a;
+    b.list = 0x78;
+    d = decide(Mode::stale, fa, fingerprint(b));
+    check(d.full && std::string(d.why) == "list", "shipped list change = full");
+    d = decide(Mode::stale, std::nullopt, fa, false, true);
+    check(!d.full && std::string(d.why) == "no_hold", "no card hold = no full hold (no 900 s blind wait)");
+    d = decide(Mode::always, std::nullopt, fa, true, false);
+    check(!d.full && std::string(d.why) == "read_only", "read-only cache = no full hold (could never be fresh)");
     d = decide(Mode::stale, std::string("nwfm 0\n") + fa.substr(7), fa);
     check(d.full && std::string(d.why) == "format", "other format = full");
     d = decide(Mode::stale, fa + "extra\n", fa);
@@ -77,6 +86,9 @@ int main() {
     check(should_commit({true, "exe"}, true), "full + complete commits");
     check(!should_commit({true, "exe"}, false), "full but cut short does not commit");
     check(!should_commit({false, "fresh"}, true), "fresh start writes nothing");
+    check(!should_commit({true, "exe"}, true, 0, true), "empty record set does not commit");
+    check(!should_commit({true, "exe"}, true, 100, false), "refused / interrupted scan does not commit");
+    check(should_commit({true, "exe"}, true, 100, true), "complete + scan ok commits");
 
     // marker round trip in a temp dir
     char tmpl[] = "/tmp/prewarm_full_test.XXXXXX";

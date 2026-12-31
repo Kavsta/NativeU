@@ -4720,9 +4720,15 @@ private:
             in.profile = prof != nullptr ? prof : "";
             const char* cfg = NWII_CACHED_GETENV("NWIIU_TITLE_CONFIG");
             in.config = cfg != nullptr && cfg[0] != '\0' ? prewarmfull::file_hash(cfg) : 0;
+            // the shipped list + signatures (titlecfg::apply_env exported them before the renderer starts)
+            for (const char* k : {"NWIIU_PREWARM_LIST", "NWIIU_PREWARM_SIGS"}) {
+                const char* f = NWII_CACHED_GETENV(k);
+                const uint64_t h = f != nullptr && f[0] != '\0' && f[0] != '0' ? prewarmfull::file_hash(f) : 0;
+                in.list = prewarmfull::fnv1a(&h, sizeof h, in.list == 0 ? 0xcbf29ce484222325ull : in.list);
+            }
             full_fp = prewarmfull::fingerprint(in);
             full_decision = prewarmfull::decide(full_mode, prewarmfull::read_file(prewarmfull::marker_path(cache->disk().dir())),
-                                                full_fp);
+                                                full_fp, hold, !cache->read_only());
             if (full_decision.full) {
                 max_ms = prewarmfull::max_ms_from_env(NWII_CACHED_GETENV("NWIIU_PREWARM_FULL_MAX_S"));
             }
@@ -4769,6 +4775,7 @@ private:
         // The scan marker of a first launch, committed only after the prewarm that used the
         // catalog completed (first_launch.h): a launch cut short scans again next time.
         std::string scan_marker_pending;
+        bool scan_ok = true;  // NWIIU_PREWARM_FULL: a refused / interrupted first-launch scan never records the fingerprint
         // NWIIU_SHADER_PRETRANSLATE: translate every scanned program the list did not cover
         // (after the list prewarm below). Needs the scan's PS catalog, so a launch whose scan
         // marker matches but whose pretranslate marker does not rescans (cheap).
@@ -4827,6 +4834,7 @@ private:
                     }
                     scan_ms = SDL_GetTicks() - t0;
                     scan_marker_pending = outcome.marker_pending;
+                    scan_ok = outcome.skipped || outcome.why.empty();
                     if (outcome.catalog) cache->set_ps_catalog(outcome.catalog);
                     vs_programs = outcome.report.unique_vs;
                     if (!outcome.catalog || !outcome.why.empty()) pretr_pending = false;  // scan refused / interrupted
@@ -4968,12 +4976,13 @@ private:
             const auto r = prewarm_job_->wait();
             log_prewarm(r);
             commit_scan_marker(r);
-            if (prewarmfull::should_commit(full_decision, r.complete()) && !cache->read_only()) {
+            if (prewarmfull::should_commit(full_decision, r.complete(), r.entries, scan_ok) && !cache->read_only()) {
                 const bool ok = prewarmfull::write_marker(cache->disk().dir(), full_fp);
                 std::fprintf(stderr, "SHADER-PREWARM-FULL-MARKER %s built=%llu failed=%llu\n", ok ? "written" : "write failed",
                              static_cast<unsigned long long>(r.built), static_cast<unsigned long long>(r.failed));
             } else if (full_decision.full) {
-                std::fprintf(stderr, "SHADER-PREWARM-FULL-MARKER not written (prewarm cut short: the next start holds again)\n");
+                std::fprintf(stderr, "SHADER-PREWARM-FULL-MARKER not written (complete=%d entries=%llu scan_ok=%d: the next start holds again)\n",
+                             r.complete() ? 1 : 0, static_cast<unsigned long long>(r.entries), scan_ok ? 1 : 0);
             }
         }
         uint64_t pretr_ms = 0;

@@ -7,7 +7,7 @@
 //     1      the start hold always covers the whole prewarm list: the priority tier is not used, the card
 //            stays up until every record is built (translate + pipeline), no background tail.
 //     stale  the same, but only when the prewarm fingerprint (runner build id, translator stamp, env profile,
-//            title config bytes) differs from the one this cache dir recorded after its last complete prewarm
+//            title config bytes, shipped list + signature bytes) differs from the one this cache dir recorded after its last complete prewarm
 //            (<cache>/prewarm-full.nwfm), or none is recorded. A matching fingerprint keeps the old path
 //            (priority tier + background tail), so warm starts are unchanged.
 //   NWIIU_PREWARM_FULL_MAX_S=s (default 900) time cap of a full hold (replaces NWIIU_SHADER_PREWARM_MAX_S for
@@ -65,6 +65,7 @@ struct Inputs {
     std::string stamp;    // translator stamp (ShaderCache::stamp)
     std::string profile;  // NWIIU_PROFILE
     uint64_t config = 0;  // fnv1a of the NWIIU_TITLE_CONFIG bytes (0 = none / unreadable)
+    uint64_t list = 0;    // fnv1a of the NWIIU_PREWARM_LIST bytes, then the NWIIU_PREWARM_SIGS bytes (0 = none)
 };
 
 // One line per field, fixed order; a value never holds a newline (replaced by a space).
@@ -75,10 +76,11 @@ inline std::string fingerprint(const Inputs& in) {
         }
         return s;
     };
-    char cfg[17];
+    char cfg[17], lst[17];
     std::snprintf(cfg, sizeof cfg, "%016llx", static_cast<unsigned long long>(in.config));
+    std::snprintf(lst, sizeof lst, "%016llx", static_cast<unsigned long long>(in.list));
     return "nwfm 1\nexe " + clean(in.exe) + "\nstamp " + clean(in.stamp) + "\nprofile " + clean(in.profile) +
-           "\nconfig " + cfg + "\n";
+           "\nconfig " + cfg + "\nlist " + lst + "\n";
 }
 
 // Value of `key` in a fingerprint text ("" when absent).
@@ -98,24 +100,32 @@ inline std::string field(std::string_view fp, std::string_view key) {
 
 struct Decision {
     bool full = false;
-    const char* why = "off";  // off | always | no_marker | format | exe | stamp | profile | config | fresh
+    const char* why = "off";  // off | no_hold | read_only | always | no_marker | format | exe | stamp | profile | config | list | fresh
 };
 
 // `marker` = the recorded fingerprint (nullopt: no file), `current` = fingerprint(inputs now).
-inline Decision decide(Mode mode, const std::optional<std::string>& marker, const std::string& current) {
+// `hold` = the start is held behind the card (NWIIU_SHADER_PREWARM_HOLD); `writable` = the cache can record the
+// fingerprint (a read-only cache would hold fully on every start).
+inline Decision decide(Mode mode, const std::optional<std::string>& marker, const std::string& current, bool hold = true,
+                       bool writable = true) {
     if (mode == Mode::off) return {false, "off"};
+    if (!hold) return {false, "no_hold"};
+    if (!writable) return {false, "read_only"};
     if (mode == Mode::always) return {true, "always"};
     if (!marker) return {true, "no_marker"};
     if (*marker == current) return {false, "fresh"};
     if (field(*marker, "nwfm") != field(current, "nwfm")) return {true, "format"};
-    for (const char* k : {"exe", "stamp", "profile", "config"}) {
+    for (const char* k : {"exe", "stamp", "profile", "config", "list"}) {
         if (field(*marker, k) != field(current, k)) return {true, k};
     }
     return {true, "format"};  // same fields, other bytes (damaged / extra lines)
 }
 
-// Record the fingerprint only after a full hold that built the whole list.
-inline bool should_commit(const Decision& d, bool prewarm_complete) { return d.full && prewarm_complete; }
+// Record the fingerprint only after a full hold that built the whole list: no deadline skip / cancel, at least one
+// record, and the first-launch scan (when one ran) not refused or interrupted (its unresolved records were skipped).
+inline bool should_commit(const Decision& d, bool prewarm_complete, uint64_t entries = 1, bool scan_ok = true) {
+    return d.full && prewarm_complete && entries != 0 && scan_ok;
+}
 
 inline std::filesystem::path marker_path(const std::filesystem::path& cache_dir) {
     return cache_dir / "prewarm-full.nwfm";
