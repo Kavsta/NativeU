@@ -112,5 +112,27 @@ int main(void) {
   CHECK_EQ(ring_parsed, 25);  // Reached the earlier cut before the new one was set.
   CHECK_EQ(ring_cut, 30);
   pthread_join(helper, 0);
+  // A plain ring (the Switch's): commands crossing its end run or are cut as anywhere else.
+  uint8_t *plain = calloc(RING_BYTES, 1);
+  ring = plain;
+  ring_copies = 1;
+  uint64_t edge = RING_BYTES - 2;
+  memcpy(plain + edge, token_8003, 2);
+  memcpy(plain, token_8003 + 2, 3);
+  ring_cut = 0;
+  token_parsed = 0;
+  CHECK_EQ(ring_step(edge, edge + 5), 5);
+  CHECK_EQ(token_parsed, 0x8003);
+  memcpy(plain + edge, xf_start, 2);
+  memcpy(plain, xf_start + 2, 3);
+  memcpy(plain + 3, token_8001, 5);
+  CHECK_EQ(ring_step(edge, edge + 10), 0);  // Its values not all here.
+  ring_cut = edge + 5;
+  token_parsed = 0;
+  CHECK_EQ(ring_step(edge, edge + 10), 5);  // Cut: dropped.
+  CHECK_EQ(token_parsed, 0);
+  CHECK_EQ(ring_step(edge + 5, edge + 10), 5);
+  CHECK_EQ(token_parsed, 0x8001);
+  free(plain);
   return finish();
 }
