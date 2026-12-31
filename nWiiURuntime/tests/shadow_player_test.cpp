@@ -272,7 +272,8 @@ void test_join_cycle() {
     r.mem.write32(p1 + 0x9A0, 0xBAD, 0);
     r.mem.write32(p2 + 0x9A0, 0xBAD, 0);
     r.mem.write32(stage + 0xF4, r.count() + 1, 0);
-    test::require(s.on_frame(r.mem, kBoth).spawn == false, "no second request while pending");
+    for (int i = 0; i < 10; ++i)
+        test::require(s.on_frame(r.mem, kBoth).spawn == false, "no second request while pending");
     test::require(s.finish_join(r.mem) == body && !s.pending() && s.spawns() == 1, "adopts the new body");
     test::require(r.mem.read32(p2 + 0x56C, 0) == 1 && r.count() == 2, "number + count back");
     for (uint32_t i = 0; i < 5; ++i)
