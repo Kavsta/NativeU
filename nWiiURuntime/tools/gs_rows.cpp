@@ -6,6 +6,7 @@
 //
 //   --content       title content root(s): *.bfsha (shader archives, by file stem), *.bfres and *.gfa (models)
 //   --model-prefix  only shading models whose name starts with P (default: every model that owns GS groups)
+//   --skip-dir      directories of this name are not walked (e.g. a title's unused test content)
 //   --merge         rows kept as they are (e.g. the shipped .nwgs); the output is the union
 //   --check         every row of this file must be derived (exit 3 when one is not): the proof against
 //                   rows the runtime journalled from real draws
@@ -41,7 +42,7 @@ bool read_file(const fs::path& p, std::vector<uint8_t>& out) {
 
 int usage() {
     std::fprintf(stderr,
-                 "usage: nwiiu_gs_rows --content DIR [--model-prefix P] [--merge F] [--out F] [--check F] "
+                 "usage: nwiiu_gs_rows --content DIR [--model-prefix P] [--skip-dir D] [--merge F] [--out F] [--check F] "
                  "[--no-build] [--list-groups] [--verbose]\n");
     return 2;
 }
@@ -50,7 +51,7 @@ int usage() {
 
 int main(int argc, char** argv) {
     std::vector<fs::path> roots;
-    std::vector<std::string> prefixes;
+    std::vector<std::string> prefixes, skip_dirs;
     fs::path merge, out, check;
     bool build = true, list = false, verbose = false;
     for (int i = 1; i < argc; ++i) {
@@ -62,6 +63,7 @@ int main(int argc, char** argv) {
         try {
             if (a == "--content") roots.emplace_back(next());
             else if (a == "--model-prefix") prefixes.push_back(next());
+            else if (a == "--skip-dir") skip_dirs.push_back(next());
             else if (a == "--merge") merge = next();
             else if (a == "--out") out = next();
             else if (a == "--check") check = next();
@@ -80,6 +82,11 @@ int main(int argc, char** argv) {
     for (const auto& root : roots) {
         std::error_code ec;
         for (fs::recursive_directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+            if (it->is_directory(ec) &&
+                std::find(skip_dirs.begin(), skip_dirs.end(), it->path().filename().string()) != skip_dirs.end()) {
+                it.disable_recursion_pending();
+                continue;
+            }
             if (!it->is_regular_file(ec)) continue;
             const auto ext = it->path().extension().string();
             if (ext == ".bfsha") shader_files.push_back(it->path());
