@@ -1039,6 +1039,25 @@ static void poke(int depth, int x, int y, int width, uint32_t rgba, float depth_
   clear(&c);
 }
 
+// Fills (hud.h's overlays: the throw meter and its hint): one scissored clear of the picture each, in the game's pixels,
+// after the frame and before present's blit, so they reach the screen and the frame shots. As poke's clears, but the
+// state is set once for the lot (boomblox-nxmeter-1231).
+static void fill(const GxFill *fills, int count) {
+  TRACE("fill");
+  if (!started || count <= 0) return;
+  enum { FILLS_MOST = 1024 };
+  static DkScissor areas[FILLS_MOST];
+  static float colors[FILLS_MOST][4];
+  int n = deko_fill_rects(fills, count, gx_scale_numerator, gx_scale_denominator, efb_width, efb_height, areas, colors, FILLS_MOST);
+  if (!n) return;
+  before_3d();
+  for (int i = 0; i < n; i++) {
+    dkCmdBufSetScissors(cmd, 0, &areas[i], 1);
+    dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, colors[i][0], colors[i][1], colors[i][2], colors[i][3]);
+  }
+  scissor_dirty = 1;  // the game's own again for the next draw
+}
+
 // Makes `to` an image of this kind and size, keeping the one it has when it fits: the full barrier
 // before a blit lets every draw sent earlier finish reading it first.
 static int copy_target(GxTexture *to, int width, int height, int depth, GxChannels channels) {
@@ -1346,4 +1365,5 @@ const GxBackend gx_backend_deko = {
   .read_ready = read_ready,
   .read_finish = read_finish,
   .poke = poke,
+  .fill = fill,
 };

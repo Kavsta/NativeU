@@ -194,6 +194,18 @@ int deko_scaled_rect(const GxRectangle *from, int numerator, int denominator, ui
   return 1;
 }
 
+int deko_fill_rects(const GxFill *fills, int count, int numerator, int denominator, uint32_t width, uint32_t height,
+                    DkScissor *areas, float (*colors)[4], int most) {
+  int out = 0;
+  for (int i = 0; i < count && out < most; i++) {
+    GxRectangle r = {fills[i].x, fills[i].y, fills[i].width, fills[i].height};
+    if (!deko_scaled_rect(&r, numerator, denominator, width, height, &areas[out])) continue;
+    for (int c = 0; c < 4; c++) colors[out][c] = (float)((fills[i].rgba >> (c * 8)) & 255) / 255.0f;
+    out++;
+  }
+  return out;
+}
+
 // deko3d with DkDeviceFlags_OriginUpperLeft puts clip space's y = +1 at the viewport's top row (its
 // scaleY is -height / 2), which is OpenGL's clip space on a picture stored top row first: the
 // runtime's shaders as they are, and the game's top-left rectangles unchanged.

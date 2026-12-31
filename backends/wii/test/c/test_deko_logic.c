@@ -279,6 +279,25 @@ static void tiles(void) {
   CHECK(changed == 3);  // Heights 6, 7 and 8 only.
 }
 
+// (boomblox-nxmeter-1231) GxBackend.fill: rectangles at the scale, clipped, empty ones dropped, colors red-low, `most`.
+static void fills(void) {
+  GxFill f[4] = {{10, 20, 5, 6, 0xff0080ffu}, {700, 0, 10, 10, 0xffffffffu}, {630, 440, 20, 20, 0x00000000u}, {1, 2, 3, 4, 0x40302010u}};
+  DkScissor areas[4];
+  float colors[4][4];
+  int n = deko_fill_rects(f, 4, 2, 1, 1280, 896, areas, colors, 4);
+  CHECK(n == 3);  // the one right of the picture has no area left
+  CHECK(areas[0].x == 20 && areas[0].y == 40 && areas[0].width == 10 && areas[0].height == 12);
+  CHECK(colors[0][0] == 1 && colors[0][1] == 128 / 255.0f && colors[0][2] == 0 && colors[0][3] == 1);
+  CHECK(areas[1].x == 1260 && areas[1].y == 880 && areas[1].width == 20 && areas[1].height == 16);  // clipped at the corner
+  CHECK(colors[1][0] == 0 && colors[1][3] == 0);
+  CHECK(areas[2].x == 2 && areas[2].y == 4 && areas[2].width == 6 && areas[2].height == 8);
+  CHECK(colors[2][0] == 0x10 / 255.0f && colors[2][1] == 0x20 / 255.0f && colors[2][2] == 0x30 / 255.0f && colors[2][3] == 0x40 / 255.0f);
+  CHECK(deko_fill_rects(f, 4, 2, 1, 1280, 896, areas, colors, 1) == 1 && areas[0].x == 20);  // up to `most`
+  CHECK(deko_fill_rects(f, 0, 2, 1, 1280, 896, areas, colors, 4) == 0);
+  CHECK(deko_fill_rects(f + 1, 1, 2, 1, 1280, 896, areas, colors, 4) == 0);
+  CHECK(deko_fill_rects(f + 3, 1, 3, 1, 1920, 1344, areas, colors, 4) == 1 && areas[0].x == 3 && areas[0].width == 9);
+}
+
 static void rectangles(void) {
   DkScissor out;
   GxRectangle r = {10, 20, 100, 50};
@@ -573,6 +592,7 @@ int main(int argc, char **argv) {
   mappings();
   tiles();
   rectangles();
+  fills();
   picking();
   launch();
   uploads();

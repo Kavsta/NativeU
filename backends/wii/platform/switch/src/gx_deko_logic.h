@@ -67,6 +67,11 @@ void deko_sampler(const GxSampling *sampling, DkSampler *sampler);
 // Returns 0 when nothing of it is left.
 int deko_scaled_rect(const GxRectangle *from, int numerator, int denominator, uint32_t width, uint32_t height,
                      DkScissor *out);
+// GxBackend.fill (hud.h's overlays) at the picture's scale: each fill's rectangle as a scissor (deko_scaled_rect, so
+// clipped to the picture; rectangles left with no area are dropped) and its color as four floats 0..1, red from the low
+// byte. Up to `most`; returns how many.
+int deko_fill_rects(const GxFill *fills, int count, int numerator, int denominator, uint32_t width, uint32_t height,
+                    DkScissor *areas, float (*colors)[4], int most);
 void deko_viewport(const GxViewport *from, int numerator, int denominator, DkViewport *out);
 
 // From a read back of `width` x `height` pixels of 4 bytes, top row first, covering `area` of the game's
