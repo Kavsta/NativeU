@@ -190,6 +190,14 @@ static void restart_program(const char *status) {
       R_SUCCEEDED(rc) ? ": am starts the agent in a new process" : ": FAILED, the process ends (home menu)");
 }
 
+void (*nx_remote_before_end)(void);
+
+// After the end record (a slow card can't cost the record under the exit guard), not where a stuck thread may hold its locks.
+static void before_end(NxEnd end) {
+  if (nx_remote_before_end && end != NX_END_CRASH && end != NX_END_ABORT && end != NX_END_GPU_HANG && end != NX_END_WATCHDOG)
+    nx_remote_before_end();
+}
+
 static void do_exit(void) {
   const char *status = nx_remote_status(end_kind, end_code);
   int code = nx_remote_exit_code(end_kind, end_code);
@@ -197,6 +205,7 @@ static void do_exit(void) {
   say("[exit] leaving: %s (%s), status %s exit %d, picture %u, %d s", nx_remote_end_name(end_kind), end_detail, status, code,
       nx_census_pictures(), (int)seconds_since(start_tick));
   record_folder("end", status, code, nx_remote_end_name(end_kind), end_detail);
+  before_end(end_kind);
   fsdevCommitDevice("sdmc");
   if (end_kind != NX_END_CRASH && end_kind != NX_END_ABORT) nx_clocks_put_back();  // A crashed thread may hold a lock it needs.
   say("[exit] way home: %s (plan %d, fresh word %d, kit %d, dry run %d)", plan_why, plan, fresh_word, args.kit, dry);
@@ -254,6 +263,7 @@ void nx_remote_leave(NxEnd end, int code, const char *detail) {
   if (remote) {
     record_end();
     record_folder("end", status, nx_remote_exit_code(end, code), nx_remote_end_name(end), end_detail);
+    before_end(end);
     fsdevCommitDevice("sdmc");
   }
   switch (end) {
@@ -584,6 +594,7 @@ void __wrap___libnx_exit(int rc) {
     // An exit while another is under way (the console's own exit after the window closed): wait for it.
     for (;;) svcSleepThread(1000000000ll);
   }
+  if (!remote) before_end(NX_END_QUIT);  // A player's own quit (a remote run's leave did it above).
   nx_clocks_put_back();  // exit_done not set yet: the guard still ends a remote run stuck here.
   fsdevCommitDevice("sdmc");
   end_process("the program ended: no return to the loader");

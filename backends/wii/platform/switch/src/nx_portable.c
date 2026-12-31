@@ -494,6 +494,13 @@ unsigned nx_wii_gpu_kick_word(const char *text) {
   return (unsigned)n;
 }
 
+int nx_wii_log_put(FILE *stream, int flush, const char *format, va_list list) {
+  int bad = vfprintf(stream, format, list) < 0;
+  bad |= fputc('\n', stream) == EOF;
+  if (flush) bad |= fflush(stream) != 0;
+  return bad ? -1 : 0;
+}
+
 // ---- dev-only words (nx_dev.h) ----
 const char *nx_wii_dev_word(const char *name) { return NX_WII_DEV ? getenv(name) : 0; }
 

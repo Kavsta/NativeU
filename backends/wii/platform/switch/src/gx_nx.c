@@ -134,7 +134,7 @@ static void present(const GxRectangle *from) {
   }
   uint64_t now = armGetSystemTick();
   if (presents == 1 || now - last_report_tick >= armNsToTicks(5000000000ull)) {
-    nx_wii_log("present %llu: %llu draws so far, %u stage texts (%u written), %u programs", (unsigned long long)presents,
+    nx_wii_log_soon("present %llu: %llu draws so far, %u stage texts (%u written), %u programs", (unsigned long long)presents,
                (unsigned long long)draws, stage_count, dumped, shader_count);
     last_report_tick = now;
   }
