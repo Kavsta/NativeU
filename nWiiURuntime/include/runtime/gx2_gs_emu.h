@@ -50,6 +50,9 @@ inline int mode() {
     return m;
 }
 inline bool enabled() { return mode() != 0; }
+// Probe counters (word on only): HLE setter calls, read by the renderer's GS-EMU probe line.
+inline std::atomic<uint64_t> g_set_shader_calls{0};
+inline std::atomic<uint64_t> g_set_block_calls{0};
 
 // GX2SetShaderMode: 2 = GX2_SHADER_MODE_GEOMETRY_SHADER
 inline constexpr uint32_t kShaderModeGeometry = 2;

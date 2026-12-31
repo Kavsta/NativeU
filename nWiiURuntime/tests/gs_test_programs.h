@@ -48,11 +48,11 @@ inline void ring_fetch(std::vector<uint8_t>& b, size_t at, uint32_t dst, uint32_
     put(b, at + 12, 0);
 }
 
-// ES: R1.w = kcache(block 1)[0].x, then MEM_RING R1 -> ring vec4 0.
+// ES: R1.w = kcache(block 1)[0].x, then MEM_RING R1, R2 -> ring vec4 0, 1 (two vec4 per vertex).
 inline std::vector<uint8_t> es_program() {
     std::vector<uint8_t> b;
     cf(b, 0, cf_alu_w0(2, 1), cf_alu_w1(1));
-    cf(b, 1, ring_w0(0, 1), ring_w1(0xF, 0, true));
+    cf(b, 1, ring_w0(0, 1), ring_w1(0xF, 1, true));  // burst 1: R1 -> vec4 0, R2 (= 0) -> vec4 1
     alu_mov(b, 16, 128, 0, 1, 3);
     return b;
 }
@@ -75,7 +75,8 @@ inline std::vector<nwii::runtime::LatteVertexInput> es_inputs() {
 // GS (vertex record = 8 dwords: position 0-3, extra 4-7): R1..R3 = the three ES vertices, R5.x = kcache(block 2)[0].x;
 // emits v0, v1, v2, v0 (a 4-vertex strip = 2 triangles), each with dword 4 = R5.x.
 // `cut_after` > 0: CUT_VERTEX after that many emits (a strip restart).
-inline std::vector<uint8_t> gs_program(uint32_t cut_after = 0) {
+// `emit_cut` = that emit is an EMIT_CUT_VERTEX (0x16) instead of EMIT + CUT_VERTEX.
+inline std::vector<uint8_t> gs_program(uint32_t cut_after = 0, bool emit_cut = false) {
     std::vector<uint8_t> b;
     uint32_t n = 0;
     std::vector<std::pair<uint32_t, uint32_t>> cfs;
@@ -85,9 +86,10 @@ inline std::vector<uint8_t> gs_program(uint32_t cut_after = 0) {
     for (uint32_t v = 0; v < 4; ++v) {
         cfs.push_back({ring_w0(0, src[v]), ring_w1(0xF)});
         cfs.push_back({ring_w0(4, 5), ring_w1(0x1)});
-        cfs.push_back({0, emit_w1(v == 3)});
         ++n;
-        if (cut_after != 0 && n == cut_after) cfs.push_back({0, emit_w1(false, 0x17)});
+        const bool cut_here = cut_after != 0 && n == cut_after;
+        cfs.push_back({0, emit_w1(v == 3, cut_here && emit_cut ? 0x16 : 0x15)});
+        if (cut_here && !emit_cut) cfs.push_back({0, emit_w1(false, 0x17)});
     }
     const uint32_t alu_at = static_cast<uint32_t>(cfs.size());  // 8-byte units right after the CFs
     cfs[1].first = cf_alu_w0(alu_at, 2);

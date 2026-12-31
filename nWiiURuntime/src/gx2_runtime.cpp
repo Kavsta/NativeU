@@ -7363,6 +7363,7 @@ runtime.register_handler(
         "gx2", "GX2SetGeometryUniformBlock",
         [this](CPUContext& cpu, GuestMemory&) {
             if (!gsemu::enabled()) return HleAction::return_to_lr;
+            gsemu::g_set_block_calls.fetch_add(1, std::memory_order_relaxed);
             bind_uniform_block(memory_, cpu.gpr[3], cpu.gpr[4], cpu.gpr[5],
                                cpu.pc, state_.geometry_uniform_blocks);
             return HleAction::return_to_lr;
@@ -8507,6 +8508,7 @@ runtime.register_handler(
         if (std::string_view(symbol) == "GX2SetGeometryShader") {
             runtime.register_handler("gx2", symbol, [this](CPUContext& cpu, GuestMemory&) {
                 if (!gsemu::enabled()) return HleAction::return_to_lr;
+                gsemu::g_set_shader_calls.fetch_add(1, std::memory_order_relaxed);
                 if (cpu.gpr[3] != 0)
                     memory_.validate_range(cpu.gpr[3], gsemu::kGsObjectSize, cpu.pc, MemoryAccess::read);
                 state_.geometry_shader_address = cpu.gpr[3];

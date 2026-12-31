@@ -179,7 +179,7 @@ void kernel_text() {
     test::require(!k.spirv.empty() && k.spirv.front() == 0x07230203u, "GS kernel compiles:\n" + k.glsl);
     test::require(k.es_uniform_blocks.size() == 1 && k.es_uniform_blocks[0].block == 1, "ES reads block 1");
     test::require(k.gs_uniform_blocks.size() == 1 && k.gs_uniform_blocks[0].block == 2, "GS reads block 2");
-    test::require(k.max_verts == 4 && k.index_slots == 6 && k.es_vec4 == 1 && k.vert_dwords == 8,
+    test::require(k.max_verts == 4 && k.index_slots == 6 && k.es_vec4 == 2 && k.vert_dwords == 8,
                   "loop-free GS: 4 emits = 4 vertices, 2 triangles");
     const size_t gs_fn = k.glsl.find("void gs_run()");
     const size_t es_fn = k.glsl.find("void es_run(");

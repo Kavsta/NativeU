@@ -10790,6 +10790,7 @@ private:
                          state.vertex_shader_address, state.last_draw.mode, why.c_str());
     }
     // Returns true when the draw was handled (drawn, or skipped on purpose); false = the old path draws it.
+    unsigned long long gs_probe_swap_ = ~0ull;
     bool gs_draw(const Gx2State& state, SDL_Texture* software_target) {
         ++gs_stats_.draws;
         if (swap_count_ != gs_report_swap_ && swap_count_ % 300 == 0) {
@@ -12477,6 +12478,14 @@ private:
                 state.color_buffers[0].args[0]);
         trace_shader(state);
         auto& output = target(state.color_buffers[0].args[0]);
+        if (gsemu::enabled() && swap_count_ != gs_probe_swap_ && swap_count_ % 600 == 0) {
+            gs_probe_swap_ = swap_count_;  // why GS draws are (not) seen
+            std::fprintf(stderr, "GS-EMU probe swap=%llu set_gs=%llu set_gblock=%llu gs=%08X mode=%d/%u\n",
+                         static_cast<unsigned long long>(swap_count_),
+                         static_cast<unsigned long long>(gsemu::g_set_shader_calls.load()),
+                         static_cast<unsigned long long>(gsemu::g_set_block_calls.load()),
+                         state.geometry_shader_address, state.shader_mode.valid ? 1 : 0, state.shader_mode.args[0]);
+        }
         if (gsemu::enabled() && state.geometry_shader_address != 0 && state.shader_mode.valid &&
             state.shader_mode.args[0] == gsemu::kShaderModeGeometry) {
             // macyoshi-gs NWIIU_GS_EMU: a GS draw (gs_draw). Not handled = the old path (the ES as the VS).

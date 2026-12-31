@@ -55,7 +55,22 @@ Run run(WiiUGpu& gpu, const LatteGsKernel& k, uint32_t prims, float es_value, fl
     return r;
 }
 
+void check_records(const Run& r, const LatteGsKernel& k, uint32_t prims, float es_value, float gs_value);
 void check_strip(const Run& r, const LatteGsKernel& k, uint32_t prims, float es_value, float gs_value, bool cut) {
+    check_records(r, k, prims, es_value, gs_value);
+    for (uint32_t p = 0; p < prims; ++p) {
+        const uint32_t b = 1 + p * k.max_verts;
+        const uint32_t* idx = r.out.data() + r.index_base + p * k.index_slots;
+        if (!cut) {
+            test::require(idx[0] == b && idx[1] == b + 1 && idx[2] == b + 2, "even strip triangle");
+            test::require(idx[3] == b + 2 && idx[4] == b + 1 && idx[5] == b + 3, "odd strip triangle swaps");
+        } else {
+            // emits 2, cut, emits 2: no triangle at all (two 2-vertex strips)
+            for (uint32_t i = 0; i < k.index_slots; ++i) test::require(idx[i] == 0, "cut strips: no triangles");
+        }
+    }
+}
+void check_records(const Run& r, const LatteGsKernel& k, uint32_t prims, float es_value, float gs_value) {
     // slot 0: the degenerate vertex
     for (uint32_t d = 0; d < k.vert_dwords; ++d)
         test::require(r.out[d] == (d == 3 ? u(1.0f) : 0u), "slot 0 = (0, 0, 0, 1)");
@@ -72,15 +87,6 @@ void check_strip(const Run& r, const LatteGsKernel& k, uint32_t prims, float es_
                           what);
             std::snprintf(what, sizeof(what), "prim %u vertex %u: GS block value in dword 4, rest 0", p, n);
             test::require(f(rec[4]) == gs_value && rec[5] == 0 && rec[6] == 0 && rec[7] == 0, what);
-        }
-        const uint32_t b = 1 + p * k.max_verts;
-        const uint32_t* idx = r.out.data() + r.index_base + p * k.index_slots;
-        if (!cut) {
-            test::require(idx[0] == b && idx[1] == b + 1 && idx[2] == b + 2, "even strip triangle");
-            test::require(idx[3] == b + 2 && idx[4] == b + 1 && idx[5] == b + 3, "odd strip triangle swaps");
-        } else {
-            // emits 2, cut, emits 2: no triangle at all (two 2-vertex strips)
-            for (uint32_t i = 0; i < k.index_slots; ++i) test::require(idx[i] == 0, "cut strips: no triangles");
         }
     }
 }
@@ -111,14 +117,17 @@ int main() {
         const auto r3 = run(gpu, kc, 4, 7.0f, 9.0f, 0x6753000000000002ull);
         check_strip(r3, kc, 4, 7.0f, 9.0f, true);
         // cut after 3: one triangle (b, b+1, b+2), then a lone vertex: the rest of the slots unused (0)
+        for (const bool emit_cut : {false, true}) {  // CUT_VERTEX after the 3rd emit, or the 3rd is EMIT_CUT_VERTEX
         const auto k3 = translate_gs_expand(gstest::es_program(), gstest::es_regs(), gstest::es_inputs(),
-                                            gstest::gs_program(3), shape, true);
-        const auto r4 = run(gpu, k3, 2, 7.0f, 9.0f, 0x6753000000000003ull);
+                                            gstest::gs_program(3, emit_cut), shape, true);
+        const auto r4 = run(gpu, k3, 2, 7.0f, 9.0f, emit_cut ? 0x6753000000000004ull : 0x6753000000000003ull);
+        check_records(r4, k3, 2, 7.0f, 9.0f);
         for (uint32_t p = 0; p < 2; ++p) {
             const uint32_t b = 1 + p * k3.max_verts;
             const uint32_t* idx = r4.out.data() + r4.index_base + p * k3.index_slots;
             test::require(idx[0] == b && idx[1] == b + 1 && idx[2] == b + 2, "cut after 3: first triangle");
             for (uint32_t i = 3; i < k3.index_slots; ++i) test::require(idx[i] == 0, "cut after 3: no second triangle");
+        }
         }
     }
     SDL_Quit();
