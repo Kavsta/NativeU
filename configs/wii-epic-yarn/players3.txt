@@ -1,4 +1,4 @@
-# Kirby's Epic Yarn (Wii, RK5E01): a third player (kirby3p, 2026-12-31).
+# Kirby's Epic Yarn (Wii, RK5E01): a third player.
 # Read by recomp/translate/entryhooks.py (--entry-hooks-extra: the hook and skip lines) and by
 # recomp/runtime/shadow_player.c (WII_RECOMP_SHADOW_PLAYERS=1; the rest). Format: runtime/shadow_player_logic.h.
 # Addresses and offsets only; no game code or data.

@@ -120,11 +120,16 @@ class ShadowPlayerLogic(unittest.TestCase):
         texture = (RUNTIME / "gx_texture.c").read_text()
         self.assertLess(texture.index("identity ^= gx_tint_identity();"), texture.index("if (memo && memo->key == identity) return texture;"))
 
-    def test_off_by_default_in_the_play_words(self):
-        """Not in the Kirby play words until the USER has seen it (the log says when it was turned on)."""
-        words = (CONFIGS / "wii-epic-yarn/mac-play.env").read_text()
-        on = [line for line in words.splitlines() if line.startswith(("WII_RECOMP_SHADOW_PLAYERS", "NX_WII_SHADOW_PLAYERS"))]
-        self.assertIn(on, ([], ["WII_RECOMP_SHADOW_PLAYERS=1"]))
+    def test_off_unless_the_word_is_given_and_on_in_kirbys_play_words(self):
+        """The console's default is off (no word, no hooks taken); Kirby's Mac play words turn it on, once (pictures:
+        kirby3p-1231), and no other title's words name it."""
+        glue = (RUNTIME / "shadow_player.c").read_text()
+        self.assertIn('const char *on = word("SHADOW_PLAYERS");\n  if (!on || strcmp(on, "1")) {', glue)
+        words = (CONFIGS / "wii-epic-yarn/mac-play.env").read_text().splitlines()
+        self.assertEqual([line for line in words if "SHADOW_PLAYERS" in line and not line.startswith("#")], ["WII_RECOMP_SHADOW_PLAYERS=1"])
+        for other in CONFIGS.glob("*/*.env"):
+            if other.parent.name != "wii-epic-yarn":
+                self.assertNotIn("SHADOW_PLAYERS", other.read_text(), other)
 
 
 class ExtraProfiles(unittest.TestCase):
