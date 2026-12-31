@@ -57,6 +57,9 @@ NWIIU_DRC_LAYOUT = "stacked"
 # again: back to the layout it had. X is the heat-vent shortcut, which the game reads on release only
 # (InputHandler.GetHeatVentShortcut -> GetButtonXUp), so a short X still reaches it, after the release (pad_popup.h).
 NWIIU_PAD_POPUP = "X:2000"
+# (input-lib2) While the panel is up: a cursor on it (mouse, or right stick / D-pad, the controller's gyro on a
+# fullscreen window); A = a touch where it is, B = back (runtime/padkit/pointer.h; NWIIU_PAD_POINTER=off = none).
+NWIIU_PAD_POINTER = "auto"
 # Unity's Mono AOT assemblies (code/*.rpl) are acquired through OSDynLoad: link them at boot.
 NWIIU_CAFE_LIBS = "code"
 # Unity's Mono heap reserves and maps virtual memory (OSAllocVirtAddr / OSMapMemory), boot run i3.
