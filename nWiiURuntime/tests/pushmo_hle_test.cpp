@@ -387,7 +387,7 @@ void test_fs_append_file() {
     Rig rig({{"coreinit", "FSInit"}, {"coreinit", "FSAddClient"}, {"coreinit", "FSInitCmdBlock"},
              {"coreinit", "FSOpenFile"}, {"coreinit", "FSAppendFile"}, {"coreinit", "FSCloseFile"},
              {"coreinit", "FSMakeDir"}, {"coreinit", "FSRemove"}, {"coreinit", "FSRename"},
-             {"nn_save", "SAVEInit"}, {"nn_save", "SAVEInitSaveDir"}},
+             {"nn_save", "SAVEInit"}, {"nn_save", "SAVEInitSaveDir"}, {"nn_save", "SAVEOpenFile"}},
             dirs.title, dirs.save);
     constexpr uint32_t client = kData + 0x10000, block = kData + 0x12000;
     constexpr uint32_t path = kData + 0x14000, ro = kData + 0x14100, mode = kData + 0x14200,
@@ -400,12 +400,14 @@ void test_fs_append_file() {
     rig.call("SAVEInitSaveDir", {0});
     rig.str(dir, "/vol/save/d");
     rig.str(path, "/vol/save/d/new.bin");
+    constexpr uint32_t relative = kData + 0x14700;
+    rig.str(relative, "d/new.bin");
     rig.str(other, "/vol/save/moved");
     rig.str(ro, "/vol/content/data.bin");
     rig.str(mode, "w");
     rig.str(ro_mode, "r");
     rig.call("FSMakeDir", {client, block, dir, 0xFFFFFFFF});
-    rig.call("FSOpenFile", {client, block, path, mode, handle, 0xFFFFFFFF});
+    rig.call("SAVEOpenFile", {client, block, 0, relative, mode, handle, 0xFFFFFFFF});
     test::require(rig.r3() == 0, "setup: open a save file for writing");
     const uint32_t file = rig.rd(handle);
     const auto host = dirs.save / "slot-0" / "d" / "new.bin";
