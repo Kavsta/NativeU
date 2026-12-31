@@ -36,6 +36,10 @@ struct TaskRow;
 // asa: the providers for dynamic RPL data imports of system modules: the RPX's data-import slots
 // (ExecutionImage::data_imports). Function imports of system modules stay HLE imports.
 RplProviderMap system_data_providers(const ExecutionImage& image);
+// NWIIU_CAFE_LIBS: an absolute directory as given; a relative one (a title profile row, e.g. "code")
+// is taken from the title folder (the parent of content/).
+std::filesystem::path resolve_cafe_libs(const std::filesystem::path& value,
+                                        const std::filesystem::path& content_root);
 
 class CafeCoreinit {
 public:

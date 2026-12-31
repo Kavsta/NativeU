@@ -44,3 +44,5 @@ base = "bringup-fast"
 # The GamePad is the ship's control console (engines, thrust, antigravity, mass generator, scanner,
 # landing gear, noise/heat/electricity meters): show it full size under the TV picture.
 NWIIU_DRC_LAYOUT = "stacked"
+# Unity's Mono AOT assemblies (code/*.rpl) are acquired through OSDynLoad: link them at boot.
+NWIIU_CAFE_LIBS = "code"

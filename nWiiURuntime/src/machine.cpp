@@ -157,7 +157,8 @@ Machine::Machine(ExecutionImage& image, std::filesystem::path title_root,
     std::map<uint32_t, uint32_t> guest_imports;
     if (const char* cafe_libs = std::getenv("NWIIU_CAFE_LIBS");
         cafe_libs != nullptr && *cafe_libs != '\0') {
-        guest_imports = coreinit_.mount_cafe_libs(cafe_libs);
+        guest_imports = coreinit_.mount_cafe_libs(
+            resolve_cafe_libs(cafe_libs, filesystem_.content_root()));
     }
     cafe_runtime_.register_imports(executor_, guest_imports);
     for (const auto& [address, name] : hle_hooks) {

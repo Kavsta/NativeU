@@ -39,6 +39,12 @@ RplProviderMap system_data_providers(const ExecutionImage& image) {
     return providers;
 }
 
+std::filesystem::path resolve_cafe_libs(const std::filesystem::path& value,
+                                        const std::filesystem::path& content_root) {
+    if (value.is_absolute()) return value;
+    return content_root.parent_path() / value;
+}
+
 std::map<uint32_t, uint32_t> CafeCoreinit::mount_cafe_libs(
     const std::filesystem::path& directory) {
     std::map<uint32_t, uint32_t> guest_imports;

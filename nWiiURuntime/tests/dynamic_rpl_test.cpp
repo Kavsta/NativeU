@@ -190,6 +190,9 @@ void test_system_data_import_binds_to_the_rpx_slot() {
     const auto linked = nwii::runtime::link_rpl_image(image, "plugin", providers, make_layout());
     test::require(read_be32(segment_at(linked, kCodeBase).initial_data, 8) == kRpxSlot,
                   "the plugin's reference resolves to the RPX's _iob slot");
+    test::require(nwii::runtime::resolve_cafe_libs("code", "/t/Game/content") == "/t/Game/code" &&
+                      nwii::runtime::resolve_cafe_libs("/abs/rpls", "/t/Game/content") == "/abs/rpls",
+                  "NWIIU_CAFE_LIBS: relative = from the title folder, absolute as given");
 }
 
 void test_cafe_libs_lifecycle() {
