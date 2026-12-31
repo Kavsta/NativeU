@@ -20,10 +20,10 @@ chain_blocks     = true
 batch_accounting = true
 lean_guard       = true
 
-# Shaders: NW4F archives (3.2 / 3.4), GFD files (also inside the layout / effect archives) and the
-# executable's static GX2 structs.
+# Shaders: GX2 structs in the NW4F archives (3.2 - 3.4, *.bfsha and inside *.bfres), GFD files (also
+# inside the layout / effect archives) and the executable's static GX2 structs.
 [shader_scan]
-containers = ["nw4f_bfsha", "gfd", "rpx_gfd", "sarc_gfd"]
+containers = ["fsha_gx2", "gfd", "rpx_gfd", "sarc_gfd"]
 roots = ["content"]
 compression = ["none"]
 extensions = ["gsh", "ptcl"]

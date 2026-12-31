@@ -82,6 +82,48 @@ void F4_program_size_larger_than_block() {
     check(gfd::find_shaders(c).empty(), "F4 a program size beyond its block is rejected");
 }
 
+// fsha_gx2: GX2 structs in FSHA 3.2 - 3.5 archives, whole or embedded in a BFRES.
+void fsha_structs() {
+    std::vector<uint8_t> fsha(0x300);
+    std::memcpy(fsha.data(), "FSHA\3\4\0\2\xfe\xff", 10);
+    fsha[14] = 3;
+    const auto ps = rpx_fx::struct_bytes({3, 4, 5, 6, 2}, 41, 8, 0x200 - 0x40 - 42 * 4, 50);
+    std::copy(ps.begin(), ps.end(), fsha.begin() + 0x40);
+    std::copy(kProg8.begin(), kProg8.end(), fsha.begin() + 0x200);
+    const auto one = [](const std::vector<uint8_t>& file) { return gfd::find_fsha_struct_shaders(file); };
+    for (const uint8_t minor : {2, 3, 4, 5}) {
+        auto v = fsha;
+        v[5] = minor;
+        const auto s = one(v);
+        check(s.size() == 1 && s[0].pixel && s[0].program == kProg8 && s[0].words[0] == 3 &&
+                  s[0].words[gfd::kPsPtrWord] == 0,
+              "FS1 every FSHA 3.x minor resolves the archive-relative program");
+    }
+    for (const uint8_t minor : {1, 6}) {
+        auto v = fsha;
+        v[5] = minor;
+        check(one(v).empty(), "FS1 other minors are not read");
+    }
+    // two archives embedded in other bytes, the second with another program
+    std::vector<uint8_t> file(0x20, 0x11);
+    std::memcpy(file.data(), "FRES", 4);
+    file.insert(file.end(), fsha.begin(), fsha.end());
+    auto second = fsha;
+    second[0x200] ^= 0x40;
+    file.insert(file.end(), 0x10, 0);
+    file.insert(file.end(), second.begin(), second.end());
+    check(one(file).size() == 2, "FS2 every embedded archive is read");
+    for (const auto& [at, value] : std::vector<std::pair<size_t, uint8_t>>{
+             {0, 'X'}, {4, 4}, {8, 0xff}, {9, 0xfe}, {13, 1}, {15, 2}, {14, 1}}) {
+        auto v = fsha;
+        v[at] = value;
+        check(one(v).empty(), "FS3 damaged header or size is skipped");
+    }
+    for (size_t cut = 0; cut < fsha.size(); cut += 4) {
+        check(one({fsha.begin(), fsha.begin() + static_cast<std::ptrdiff_t>(cut)}).empty(), "FS3 truncated");
+    }
+}
+
 // rpx_gfd: static GX2 shader structs in an RPX's data sections.
 void resource_shaders() {
     // One FRES member containing a GX2 pixel shader with a field-relative
@@ -196,6 +238,7 @@ int main() {
     F4_program_size_larger_than_block();
     R1_rpx_static_structs();
     resource_shaders();
+    fsha_structs();
     std::printf("gfd_test: %d checks passed\n", g_checks);
     return 0;
 }

@@ -2,8 +2,7 @@
 
 // NintendoWare for Cafe (NW4F) shader archive reader ("FSHA", version 3.5.x,
 // big-endian), as used by Paper Mario: Color Splash (*.bfsha, usually wrapped
-// in LZ11 inside a *.bfsha.lz). 3.4 and 3.2 archives (Pushmo World) have the
-// same stage records and are read the same way.
+// in LZ11 inside a *.bfsha.lz).
 //
 // What the reader extracts: every shader *stage* (a precompiled PM4 display
 // list of SET_CONTEXT_REG packets plus the raw GPU program) and the program

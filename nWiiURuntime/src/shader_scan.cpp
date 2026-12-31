@@ -259,7 +259,7 @@ ProfileResult load_profile(const std::filesystem::path& file) {
 
 std::string validate_profile(const Profile& p) {
     for (const auto& c : p.containers) {
-        if (c != "nw4f_bfsha" && c != "gfd" && c != "rpx_gfd" && c != "resource_gx2" &&
+        if (c != "nw4f_bfsha" && c != "gfd" && c != "rpx_gfd" && c != "resource_gx2" && c != "fsha_gx2" &&
             c != "sharcfb" && c != "sarc_gfd" && c != "gfac") {
             return "unknown container kind '" + c + "'";
         }
@@ -467,6 +467,7 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
     const bool want_bfsha = contains(opt.profile.containers, "nw4f_bfsha");
     const bool resources = contains(opt.profile.containers, "resource_gx2");
     const bool want_rpx = contains(opt.profile.containers, "rpx_gfd");
+    const bool want_fsha = contains(opt.profile.containers, "fsha_gx2");
     const std::vector<std::string> gfd_exts =
         opt.profile.extensions.empty() ? std::vector<std::string>{"gsh", "ptcl"} : opt.profile.extensions;
     const bool want_sharc = contains(opt.profile.containers, "sharcfb");
@@ -486,6 +487,8 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
             gfd_files.push_back(path);
             return;
         }
+        const bool fsha = want_fsha && (name.ends_with(".bfsha") || name.ends_with(".bfres"));
+        if (fsha && allow_raw) gfd_files.push_back(path);
         const bool lz = name.size() > 9 && name.compare(name.size() - 9, 9, ".bfsha.lz") == 0;
         const bool raw = name.size() > 6 && name.compare(name.size() - 6, 6, ".bfsha") == 0;
         if (want_bfsha && ((lz && allow_lz) || (raw && allow_raw))) files.push_back(path);
@@ -853,6 +856,11 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
             if (resources && (f.extension() == ".cmp" || f.extension() == ".tbn")) {
                 g.key = bytes_key(bytes);
                 g.shaders = gfd::find_resource_shaders(bytes, f.extension() == ".tbn");
+                return;
+            }
+            if (want_fsha && (f.extension() == ".bfsha" || f.extension() == ".bfres")) {
+                g.key = bytes_key(bytes);
+                g.shaders = gfd::find_fsha_struct_shaders(bytes);
                 return;
             }
             if (rpx_set.count(f) != 0) {

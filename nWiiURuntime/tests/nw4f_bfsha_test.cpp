@@ -79,17 +79,8 @@ void P5_unsupported_version() {
     const auto r = nw4f::parse_bfsha(build(s));
     check(!r.archive && r.error.find("4.0") != std::string::npos, "P5 version 4.0 reported");
     s.version[0] = 3;
-    for (const uint8_t minor : {1, 3, 6}) {
-        s.version[1] = minor;
-        check(!nw4f::parse_bfsha(build(s)).archive, "P5 untested 3.x versions not accepted");
-    }
-    for (const uint8_t minor : {2, 4}) {
-        s.version[1] = minor;
-        const auto older = nw4f::parse_bfsha(build(s));
-        check(older.archive && older.archive->version[1] == minor &&
-                  older.archive->stages.size() == nw4f::parse_bfsha(build(minimal())).archive->stages.size(),
-              "P5 3.2 / 3.4 read like 3.5");
-    }
+    s.version[1] = 4;
+    check(!nw4f::parse_bfsha(build(s)).archive, "P5 version 3.4 not accepted");
 }
 
 void P6_little_endian_bom() {

@@ -41,6 +41,8 @@ struct Profile {
                                            // | "gfac" (Good-Feel GFAC *.gfa archives, GFCP byte-pair compressed:
                                            //   FSHA archives embedded in members (BFRES) as nw4f_bfsha, "Gfx2"
                                            //   streams in members (gsh, effect ptcl) as gfd; runtime/gfac.h)
+    // "fsha_gx2": *.bfsha files and *.bfres files whose FSHA archives hold GX2
+    // structs (no display lists); keyed like gfd (runtime/gfd.h).
     // gfd: file extensions (without dot, optionally wrapped in .lz) whose bytes
     // are searched for embedded "Gfx2" shader containers (default gsh, ptcl).
     // gfd shaders always key from the GX2 struct words (the runtime's

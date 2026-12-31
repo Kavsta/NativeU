@@ -67,6 +67,12 @@ std::vector<Region> rpx_data_regions(std::span<const uint8_t> rpx);
 // Results are in address order; identical (words, program) pairs are kept once.
 std::vector<Shader> find_struct_shaders(std::span<const Region> regions);
 
+// fsha_gx2: NW4F "FSHA" archives (3.2 - 3.5) whose stages are GX2 structs with
+// self-relative program pointers instead of PM4 display lists (Pushmo World),
+// either a whole *.bfsha file or embedded in a *.bfres. Every FSHA at a 4-byte
+// offset is searched; damage skips it, never crashes.
+std::vector<Shader> find_fsha_struct_shaders(std::span<const uint8_t> file);
+
 // GX2 structs in ZCMP-wrapped FRES files and embedded GFDs in tar bundles.
 std::vector<Shader> find_resource_shaders(std::span<const uint8_t> file, bool tar);
 
