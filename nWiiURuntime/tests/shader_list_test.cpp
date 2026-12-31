@@ -878,10 +878,10 @@ int main() {
     S4_interrupted_first_launch_rescans();
     S2_card_progress_monotonic();
     S3_staged_pair_key();
+    S9_translate_only_sidecar();  // synthetic: before the checks of shipped repo files
     S5_shipped_prewarm_data_consistent();
     S7_yoshi_shipped_list_consistent();
     S8_list_beside_toml_fallback();
-    S9_translate_only_sidecar();
     std::printf("shader_list_test: %d checks passed\n", g_checks);
     return 0;
 }

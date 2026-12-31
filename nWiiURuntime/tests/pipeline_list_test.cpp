@@ -1574,7 +1574,7 @@ void test_translate_only_format() {
     auto other_cube = a;
     other_cube.ps_cube = 1;
     const auto m = plist::merge_translate_only({{b}, {dup, b, other_cube}}, {pr});
-    test::require(m.size() == 2 && m[0] == b && m[1] == other_cube,
+    test::require(m.size() == 2 && m[0] == other_cube && m[1] == b,
                   "merge drops pairs the list builds, keeps another cube mask");
     PipelineRecord noids = rec(6);  // a record without ids covers nothing
     test::require(plist::merge_translate_only({{a}}, {noids}).size() == 1, "id-less pipeline record covers nothing");
