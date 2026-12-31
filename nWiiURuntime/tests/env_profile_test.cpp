@@ -916,7 +916,11 @@ void test_yoshi_fast_profile() {
     }
     // macdirect: yoshi-direct = yoshi-fast + the two direct words; yoshi-fast itself does not carry them.
     const auto direct = title_profile_vars("yoshi-direct", path.c_str());
-    test::require(direct.found && direct.error.empty() && direct.vars.size() == fast.vars.size() + 3, "yoshi-direct parses (+ UNIFORM_DIRECT, MTL_DRAW_DIRECT, PCORE)");
+    test::require(direct.found && direct.error.empty() && direct.vars.size() == fast.vars.size() + 6, "yoshi-direct parses (+ UNIFORM_DIRECT, MTL_DRAW_DIRECT, PCORE, 3 cache rows)");
+    // macyoshi-speedimpl: long-session cache sizes, Mac play profiles only (yoshi-nx does not carry them)
+    test::require(has(direct.vars, "NWIIU_NX_DL_XFER_KB", "32768") && has(direct.vars, "NWIIU_TRANSLATION_CAP", "65536") &&
+                      has(direct.vars, "NWIIU_SHADER_CONTENT_FIRST", "1") && !has(fast.vars, "NWIIU_TRANSLATION_CAP", "65536"),
+                  "yoshi-direct: xfer memo 32 MB, translation cap 65536, content-first");
     for (const auto& [k, v] : fast.vars)
         test::require(has(direct.vars, k.c_str(), v.c_str()), "yoshi-direct keeps every yoshi-fast row: " + k);
     test::require(has(direct.vars, "NWIIU_UNIFORM_DIRECT", "1") && has(direct.vars, "NWIIU_MTL_DRAW_DIRECT", "1") &&
