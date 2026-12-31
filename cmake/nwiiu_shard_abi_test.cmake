@@ -34,6 +34,17 @@ foreach(head ${shard_heads})
     endif()
 endforeach()
 list(REMOVE_ITEM todo runtime/executor.h)   # emitted into registry.cpp / main.cpp only (checked above)
+# Registry tables (project_generator.cpp `std::string table = "#include ...` blocks, inserted into registry.cpp, e.g. the
+# code-patch cover list) are registry-only too, unless the shard writer (native_generator.cpp) emits the same header.
+file(READ "${SRC}/nWiiURecomp/src/native_generator.cpp" native_text)
+string(REGEX MATCHALL "std::string table = \"#include[ ]+\\\\\"runtime/[A-Za-z0-9_./+-]+\\.h\\\\\"" tables "${project_text}")
+foreach(hit ${tables})
+    string(REGEX REPLACE ".*\\\\\"(runtime/[^\\]+)\\\\\".*" "\\1" header "${hit}")
+    string(FIND "${native_text}" "\\\"${header}\\\"" in_shards)
+    if(in_shards EQUAL -1)
+        list(REMOVE_ITEM todo "${header}")
+    endif()
+endforeach()
 
 set(closure)
 while(todo)

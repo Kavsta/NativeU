@@ -62,6 +62,7 @@
 #include "runtime/nx_alpha_fold.h"
 #include "runtime/so_batch.h"
 #include "runtime/gx2_gs_emu.h"
+#include "runtime/gs_prep.h"
 #include "runtime/so_cpu.h"
 #include "runtime/so_land.h"
 #include "runtime/so_spirv.h"
@@ -4851,6 +4852,26 @@ private:
                     std::fprintf(stderr, "%s\n", firstlaunch::log_line(outcome).c_str());
                 }
             }
+        }
+        if (gsemu::enabled() && gpu_ && cache != nullptr) {
+            // macyoshi-gs2 (gs_prep.h): the GS expand kernels' compute pipelines, behind the card. Their SPIR-V is in
+            // the local cache (the first-launch scan built it from the player's files, or an earlier launch did).
+            const uint64_t g0 = SDL_GetTicks();
+            const char* list = NWII_CACHED_GETENV("NWIIU_PREWARM_LIST");
+            const auto rows = gsprep::launch_rows(list != nullptr && list[0] != '\0' && list[0] != '0' ? list : "",
+                                                  cache->disk().dir());
+            size_t made = 0, missing = 0, failed = 0;
+            for (const auto& row : rows) {
+                const auto spirv = gsprep::load_kernel(cache->disk().dir(), gsprep::kernel_key(row.id, cache->stamp()));
+                if (!spirv) {
+                    ++missing;
+                    continue;
+                }
+                if (gpu_->prewarm_so_pipeline(gsprep::pipeline_key(row.id), *spirv, gsemu::mode() == 1)) ++made;
+                else ++failed;
+            }
+            std::fprintf(stderr, "GS-PREP-PIPELINES rows=%zu built=%zu missing=%zu failed=%zu ms=%llu\n", rows.size(),
+                         made, missing, failed, static_cast<unsigned long long>(SDL_GetTicks() - g0));
         }
         const uint64_t prewarm_start = SDL_GetTicks();
         const auto build_fn = [this](const shcache::PipelineRecord& record,
@@ -10765,6 +10786,8 @@ private:
         LatteGsKernel kernel;
         gsemu::Passthrough pass;
         uint64_t key{};
+        shcache::ShaderKey id;     // macyoshi-gs2: gsprep::program_id (rows, kernel cache, prewarm)
+        uint64_t pipeline_key{};   // gsprep::pipeline_key(id): the compute pipeline the card prewarms
     };
     std::unordered_map<uint64_t, std::unique_ptr<GsProgram>> gs_programs_;
     // The pass-through VS + the game's PS, per (program, PS content): an ordinary cached translation.
@@ -10862,30 +10885,35 @@ private:
             if (it == gs_programs_.end()) {
                 auto prog = std::make_unique<GsProgram>();
                 prog->key = key;
-                std::string why;
                 try {
-                    const auto info = gsemu::info_of(obj, &why);
-                    if (!info) throw std::runtime_error(why);
-                    prog->info = *info;
-                    if (gsemu::index_slots(info->out_prim, info->max_verts) == 0)
-                        throw std::runtime_error("GS output primitive " + std::to_string(info->out_prim));
-                    auto params = gsemu::parse_copy(copy_bytes, &why);
-                    if (!params) throw std::runtime_error(why);
-                    prog->params = std::move(*params);
-                    const auto pos = gsemu::position_offset(prog->params);
-                    if (!pos || (*pos & 3u) != 0) throw std::runtime_error("copy shader without a position");
-                    for (const auto& p : prog->params)
-                        if ((p.offset & 3u) != 0 || p.offset / 4u + 4u > info->vert_dwords)
-                            throw std::runtime_error("copy shader reads past the GS vertex");
                     prog->es_inputs = latte_vertex_inputs(es.fs, es.vs_regs);
                     for (const auto& in : prog->es_inputs)
                         if (!drawprep::supported_format(in.data_format))
                             throw std::runtime_error("unsupported vertex format " + std::to_string(in.data_format));
-                    LatteGsShape shape{prim_verts, info->out_prim, info->vert_dwords, info->max_verts, *pos / 4u};
-                    prog->kernel = translate_gs_expand(es.vs, es.vs_regs, prog->es_inputs, gs_bytes, shape);
-                    auto pass = gsemu::make_passthrough(prog->params, obj, &why);
-                    if (!pass) throw std::runtime_error(why);
-                    prog->pass = std::move(*pass);
+                    // macyoshi-gs2: one build shared with the start-card prepare (gs_prep.h); the kernel's SPIR-V
+                    // comes from the local cache when the card (or an earlier launch) built it
+                    prog->id = gsprep::program_id(gs_bytes, copy_bytes, obj, es.vs, es.vs_regs, prog->es_inputs,
+                                                  prim_verts);
+                    prog->pipeline_key = gsprep::pipeline_key(prog->id);
+                    auto* cache = shcache::ShaderCache::instance();
+                    std::optional<std::vector<uint32_t>> spirv;
+                    const auto kkey = cache != nullptr ? gsprep::kernel_key(prog->id, cache->stamp())
+                                                       : shcache::ShaderKey{};
+                    if (cache != nullptr) spirv = gsprep::load_kernel(cache->disk().dir(), kkey);
+                    auto built = gsprep::build(obj, gs_bytes, copy_bytes, es.vs, es.vs_regs, prog->es_inputs,
+                                               prim_verts, !spirv.has_value());
+                    if (!built.error.empty()) throw std::runtime_error(built.error);
+                    prog->info = built.info;
+                    prog->params = std::move(built.params);
+                    prog->kernel = std::move(built.kernel);
+                    prog->pass = std::move(built.pass);
+                    if (spirv) prog->kernel.spirv = std::move(*spirv);
+                    std::fprintf(stderr, "GS-EMU kernel id=%s spirv=%s\n", prog->id.hex().c_str(),
+                                 spirv ? "cache" : "translated");
+                    if (cache != nullptr && !cache->read_only()) {
+                        if (!spirv) gsprep::store_kernel(cache->disk().dir(), kkey, prog->kernel.spirv);
+                        gsprep::journal_row(cache->disk().dir(), gsprep::Row{prog->id, prim_verts, prog->es_inputs});
+                    }
                 } catch (const std::exception& e) {
                     prog->error = e.what();
                 }
@@ -11029,7 +11057,7 @@ private:
             const uint64_t out_dwords64 = index_base + uint64_t{prims} * k.index_slots;
             if (out_dwords64 > (64ull << 20) / 4) { gs_note(state, "GS output too large"); return true; }
             const uint32_t out_dwords = static_cast<uint32_t>(out_dwords64);
-            job.key = key ^ 0x6753454D55000000ull;  // "gsEMU": never an SO kernel key
+            job.key = prog.pipeline_key;  // "gsEMU" tag: never an SO kernel key; the card prewarms it (gs_prep.h)
             job.spirv = &k.spirv;
             job.uniforms = std::move(uniforms);
             job.params = {prims, row_vec4, k.vert_dwords, static_cast<uint32_t>(index_base)};

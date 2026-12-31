@@ -22,6 +22,7 @@
 //   NWIIU_SHADER_SCAN=0       skip the scan even when the marker is stale
 //   NWIIU_SHADER_SCAN_THREADS worker threads (default min(4, cores-2))
 
+#include "runtime/gs_prep.h"
 #include "runtime/pipeline_list.h"
 #include "runtime/shader_cache.h"
 #include "runtime/shader_scan.h"
@@ -51,6 +52,8 @@ struct Outcome {
     scan::Report report;
     std::shared_ptr<plist::PsCatalog> catalog;
     std::string marker_pending;  // defer_marker: the marker to commit once the prewarm completed
+    bool gs_ran = false;         // macyoshi-gs2 NWIIU_GS_EMU: the GS prepare step ran (gs_prep.h)
+    gsprep::Report gs;
 };
 
 struct Request {
