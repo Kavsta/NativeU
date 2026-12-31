@@ -25,7 +25,9 @@
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <set>
 #include <thread>
+#include <tuple>
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -1966,6 +1968,43 @@ std::vector<PipelineRecord> ShaderCache::replay_records(std::string* status) {
     return filtered;
 }
 
+std::vector<PipelineRecord> ShaderCache::translate_only_records(std::string* status) {
+    const auto say = [&](std::string why) {
+        if (status != nullptr) *status = std::move(why);
+    };
+    const char* opt = std::getenv("NWIIU_PREWARM_TRANSLATE_ONLY");
+    if (opt != nullptr && opt[0] == '0' && opt[1] == '\0') {
+        say("off");
+        return {};
+    }
+    std::filesystem::path file;
+    if (opt != nullptr && opt[0] != '\0' && !(opt[0] == '1' && opt[1] == '\0')) {
+        file = opt;
+    } else {
+        const char* lp = std::getenv("NWIIU_PREWARM_LIST");
+        if (lp == nullptr || lp[0] == '\0' || (lp[0] == '0' && lp[1] == '\0')) {
+            say("no list");
+            return {};
+        }
+        file = plist::translate_only_path(lp);
+        std::error_code ec;
+        if (!std::filesystem::exists(file, ec)) {
+            say("no sidecar");
+            return {};
+        }
+    }
+    std::vector<plist::TranslateRecord> tr;
+    if (auto why = plist::read_translate_only(file, tr); !why.empty()) {
+        say("refused: " + why);
+        return {};
+    }
+    std::vector<PipelineRecord> out;
+    out.reserve(tr.size());
+    for (const auto& t : tr) out.push_back(plist::as_prewarm_record(t));
+    say("ok entries=" + std::to_string(out.size()));
+    return out;
+}
+
 // Only reconstruct the two renderer-owned RGBA8 view passes. Require the
 // original pipeline state as well as the full translator key so a missing
 // guest translation or a future variant cannot acquire a substitute shader.
@@ -1989,7 +2028,6 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
     PrewarmResult result;
     std::string list_status;
     auto records = replay_records(&list_status);
-    result.entries = records.size();
     plist::StageIndex stage_index;
     const bool have_index =
         stage_index.load(plist::StageIndex::path(disk_.dir()), stamp_);
@@ -1999,9 +2037,6 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
                      list_status.c_str(), have_index ? stage_index.size() : size_t{0});
     }
     auto& c = progress::counters();
-    if (records.empty()) {
-        return result;
-    }
     // Tiered prewarm (set_prewarm_priority): tier 1 first; the card's bar counts tier 1 only until
     // it is built, then the rest is added and the in-game badge takes over (replay_bg).
     size_t n_prio = 0;
@@ -2011,6 +2046,29 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
         n_prio = partition_priority(records, prio_ids_, plist::record_identity);
         if (n_prio == records.size()) n_prio = 0;  // everything is tier 1: no boundary
     }
+    // macyoshi-livecomp: translate-only records go after every pipeline record (tail), outside merge():
+    // their identity is the stage pair, which merge() does not see (it would fold them all into one).
+    const size_t n_pipelines = records.size();
+    std::string tr_status;
+    if (const auto tr = translate_only_records(&tr_status); !tr.empty()) {
+        std::set<std::tuple<ShaderKey, ShaderKey, uint32_t>> have;
+        for (const auto& r : records) {
+            if (!(r.vs_id == ShaderKey{}) && !(r.ps_full == ShaderKey{})) have.insert({r.vs_id, r.ps_full, r.ps_cube});
+        }
+        for (const auto& t : tr) {  // a pair a pipeline record (or an earlier entry) has is translated there already
+            if (have.insert({t.vs_id, t.ps_full, t.ps_cube}).second) records.push_back(t);
+        }
+        result.translate_only = records.size() - n_pipelines;
+    }
+    if (tr_status != "no list" && !tr_status.empty()) {
+        std::fprintf(stderr, "SHADER-PREWARM-TRANSLATE-ONLY %s active=%llu\n", tr_status.c_str(),
+                     static_cast<unsigned long long>(result.translate_only));
+    }
+    result.entries = records.size();
+    if (records.empty()) {
+        return result;
+    }
+    std::atomic<uint64_t> tr_ready{0};
     prio_total_.store(n_prio, std::memory_order_relaxed);
     c.replay_bg.store(false, std::memory_order_relaxed);
     c.replay_total.fetch_add(n_prio != 0 ? n_prio : records.size(), std::memory_order_relaxed);
@@ -2088,6 +2146,7 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
                 return;
             }
             const auto& r = records[i];
+            const bool tr_only = i >= n_pipelines;  // translate-only record: stages, no pipeline
             if (tail_slow_ms != 0 && n_prio != 0 && i >= n_prio) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(tail_slow_ms));
             }
@@ -2132,7 +2191,7 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
                     PipelineRecord rec = r;
                     rec.key = plan.key;
                     if (plan.rekeyed) rekeyed.fetch_add(1);
-                    if (rewrite && have_src && (plan.rekeyed || (rec.ps_full == ShaderKey{} && src.has_cube))) {
+                    if (!tr_only && rewrite && have_src && (plan.rekeyed || (rec.ps_full == ShaderKey{} && src.has_cube))) {
                         // S5: write the record back with its current key + ids
                         PipelineRecord fixed = rec;
                         bool filled = false;
@@ -2279,6 +2338,9 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
                                 (unsigned long long)r.ps_full.hi, (unsigned long long)r.ps_full.lo,
                                 (unsigned)r.ps_cube, have_src ? 1 : 0);
                         }
+                    } else if (tr_only) {
+                        built.fetch_add(1);
+                        tr_ready.fetch_add(1);
                     } else if (!build) {
                         built.fetch_add(1);
                     } else {
@@ -2392,6 +2454,12 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
     result.us_load = us_load;
     result.us_build = us_build;
     result.us_staged = us_staged;
+    result.translate_only_ready = tr_ready;
+    if (result.translate_only != 0) {
+        std::fprintf(stderr, "SHADER-PREWARM-TRANSLATE-ONLY entries=%llu ready=%llu\n",
+                     static_cast<unsigned long long>(result.translate_only),
+                     static_cast<unsigned long long>(result.translate_only_ready));
+    }
     if (index_dirty && !read_only_) {
         stage_index.save(plist::StageIndex::path(disk_.dir()), stamp_);
     }
