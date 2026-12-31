@@ -77,6 +77,24 @@ def main():
     src = "r9 = 0u + 0xC1000000u; r7 = 0u + 0xC1000000u; st32(r9 + 0x00001000u, r0); st32(r7 + 0x00001000u, r6);"
     out, n = swhd_glue.rewrite_data_addresses(src, rows)
     check(n == 2 and out.count("+ 0x%08Xu" % want) == 2, "overlapping sites: %r" % out)
+    # runtime hooks declared in funcs.h run the game's code (f_X_orig); none declared = no hook lines
+    funcs = "void f_02000000(Cpu* __restrict c);\nvoid f_02403E0C_orig(Cpu* __restrict c);\nvoid hook_02403E0C(Cpu* c);\n" \
+            "void hook_02D48264(Cpu* c);\nvoid hook_02403E0C(Cpu* c);\n"
+    hooks = swhd_glue.parse_hooks(funcs)
+    check(hooks == [0x02403E0C, 0x02D48264], "hooks parsed: %r" % hooks)
+    ht = swhd_glue.glue(rows, hooks)
+    check("void hook_02403E0C(Cpu* c) { f_02403E0C_orig(c); }" in ht and
+          "void hook_02D48264(Cpu* c) { f_02D48264_orig(c); }" in ht and ht.count("void hook_") == 2, "hook glue")
+    check("hook_" not in text, "no hooks, no hook lines")
+    with tempfile.TemporaryDirectory() as d:
+        with open(os.path.join(d, "table.c"), "w") as f:
+            f.write(TABLE)
+        with open(os.path.join(d, "funcs.h"), "w") as f:
+            f.write(funcs)
+        out = os.path.join(d, "glue.c")
+        subprocess.run([sys.executable, os.path.join(HERE, "swhd_glue.py"), d, out], check=True)
+        with open(out) as f:
+            check(f.read() == ht, "CLI reads funcs.h hooks")
     # the CLI writes the file and leaves an identical one untouched
     with tempfile.TemporaryDirectory() as d:
         with open(os.path.join(d, "table.c"), "w") as f:

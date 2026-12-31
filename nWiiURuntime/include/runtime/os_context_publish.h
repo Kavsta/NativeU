@@ -69,4 +69,23 @@ inline void publish(Memory& memory, uint32_t thread, const CPUContext& cpu) {
         memory.write32(thread + abi::kOsContextGqrOffset + i * 4, cpu.gqr[i], 0);
 }
 
+// asa-mac-swhdcpu: a thread the SWHD CPU tier ran (runtime/swhd_cpu.h). Its CPUContext comes from the translation's
+// Cpu, where r1 and the callee-saved registers can be an outer frame's (the Switch form keeps them in C locals across
+// direct calls and loop yields). A stale r1 above the real stack pointer would make the GC skip the live inner
+// frames, so r1 is published as 0: Mono's GC_push_all_stacks then scans the thread's whole stack ("pushing
+// everything"), as on the Switch (swhd-base asa-gcctx core_release). The other fields are published as they are.
+template <class Memory>
+inline void publish_swhd(Memory& memory, uint32_t thread, const CPUContext& cpu) {
+    CPUContext copy = cpu;
+    copy.gpr[1] = 0;
+    publish(memory, thread, copy);
+}
+// Machine::publish_os_context: the SWHD form while the tier runs guest threads (swhd::active()), else publish().
+template <class Memory>
+inline void publish_thread(Memory& memory, uint32_t thread, const CPUContext& cpu, bool swhd_tier) {
+    if (swhd_tier)
+        publish_swhd(memory, thread, cpu);
+    else
+        publish(memory, thread, cpu);
+}
 }  // namespace nwii::runtime::oscontext

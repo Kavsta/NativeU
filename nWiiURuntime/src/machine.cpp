@@ -728,7 +728,8 @@ void Machine::publish_os_context(const Thread& t) {
     // A queued callback borrowing this thread runs on its CPUContext; the thread's own registers wait in
     // callback_saved_context_ and its OSContext keeps what was published when it stopped (review asa-gcctx).
     if (active_callback_ && t.address == callback_thread_address_) return;
-    oscontext::publish(image_.memory, t.address, t.cpu);
+    // asa-mac-swhdcpu: a SWHD-tier thread publishes r1 = 0 (whole-stack GC scan, os_context_publish.h)
+    oscontext::publish_thread(image_.memory, t.address, t.cpu, swhd::active());
 }
 
 void Machine::enqueue(Thread& candidate) {

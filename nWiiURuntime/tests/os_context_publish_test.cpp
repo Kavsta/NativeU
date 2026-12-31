@@ -199,6 +199,21 @@ int unit() {
                              0x31Cu, abi::kOsThreadTagOffset, abi::kOsThreadSuspendOffset})
         test::require(m.read32(kThread + o, 0) == 0xEEEEEEEEu, "field outside the published set untouched");
     test::require(m.read32(kThread + abi::kOsThreadSize, 0) == 0, "nothing written past the OSThread");
+    // asa-mac-swhdcpu: a SWHD-tier thread publishes r1 = 0 (whole-stack GC scan), every other field as publish().
+    for (uint32_t o = 0; o < abi::kOsThreadSize; o += 4) image.memory.write32(kThread + o, 0xEEEEEEEEu, 0);
+    oscontext::publish_swhd(image.memory, kThread, cpu);
+    test::require(m.read32(kThread + 0x08 + 4, 0) == 0, "swhd: r1 published as 0");
+    test::require(cpu.gpr[1] == 0x11110001u, "swhd: the thread's own r1 is unchanged");
+    for (uint32_t i = 0; i < 32; ++i)
+        if (i != 1) test::require(m.read32(kThread + 0x08 + i * 4, 0) == 0x11110000u + i, "swhd: other gprs");
+    test::require(m.read32(kThread + 0x8C, 0) == 0x02001234u && m.read32(kThread + 0x98, 0) == 0x02005678u,
+                  "swhd: lr / srr0");
+    test::require(m.read64(kThread + 0xB8 + 31 * 8, 0) == 0x3FF0000000000000ULL + 31, "swhd: fprs");
+    test::require(m.read32(kThread + 0x00, 0) == 0xEEEEEEEEu, "swhd: tag untouched");
+    oscontext::publish_thread(image.memory, kThread, cpu, false);
+    test::require(m.read32(kThread + 0x08 + 4, 0) == 0x11110001u, "publish_thread(no tier): r1 as it is");
+    oscontext::publish_thread(image.memory, kThread, cpu, true);
+    test::require(m.read32(kThread + 0x08 + 4, 0) == 0, "publish_thread(tier): r1 = 0");
     // The env word: on unless "0".
     unsetenv("NWIIU_OSCONTEXT");
     test::require(oscontext::enabled_from_env(), "default on");
