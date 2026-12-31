@@ -27,6 +27,7 @@
 #include "debug.h"
 #include "dispatch.h"
 #include "drive.h"
+#include "goto_host.h"
 #include "gx.h"
 #include "hardware.h"
 #include "ios.h"
@@ -116,6 +117,9 @@ static void *run(void *unused) {
   stage_sample_thread(0);
   cpu_log_thread(CPU_LOG_GAME);
   smooth_start();  // WII_RECOMP_SMOOTH / _CPU_BOOST (smooth.h): off unless asked.
+#ifndef __SWITCH__
+  goto_host_start();  // WII_RECOMP_GOTO_STAGE (goto_host.h): off unless asked.
+#endif
 #ifdef __SWITCH__
   nx_census_thread("game");
 #endif

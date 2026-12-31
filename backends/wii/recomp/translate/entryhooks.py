@@ -113,7 +113,7 @@ def apply(generated, profile_file):
     glue = sorted(generated.glob("swhd_glue_*.c"))[-1]
     glue.write_text(glue.read_text() +
                     "/* (kirbygoto) entry hooks: entryhooks.py */\n"
-                    "void (*volatile wii_entry_hook)(Cpu* c, uint32_t address);\n"
+                    "__attribute__((visibility(\"default\"))) void (*volatile wii_entry_hook)(Cpu* c, uint32_t address);\n"
                     "__attribute__((visibility(\"default\"))) void (*volatile wii_entry_watch)(Cpu* c, uint32_t address);\n"
                     "__attribute__((visibility(\"default\"))) int (*volatile wii_entry_skip)(Cpu* c, uint32_t address);\n"
                     "__attribute__((visibility(\"default\"))) const char wii_entry_hook_profile[] =\n%s;\n" % c_string(lines))
