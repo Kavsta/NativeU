@@ -26,7 +26,9 @@ uint32_t hw_read(uint32_t a, int n) { return 0; }
 #ifndef FIFO_STUBS_OWN_HW_WRITE
 void hw_write(uint32_t a, uint32_t v, int n) {}
 #endif
+#ifndef FIFO_STUBS_OWN_CLOCK  // test_fifo_signals.c moves time on itself.
 uint64_t time_base(void) { return 0; }
+#endif
 void gx_load_palette(void) {}
 void debug_unsupported(const char *i, const char *w, uint32_t v) {}
 void gx_present(void) {}
