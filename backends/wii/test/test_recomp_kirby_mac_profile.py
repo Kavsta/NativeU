@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+"""Kirby's Mac profile (configs/wii-epic-yarn/mac-play.env + mac-build.env, kirbymac-parity 12-31): every word is one
+the Mac runtime / translator / title build reads, the Switch play line's levers are all there, and no Switch-only word is."""
+import re
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent.parent.parent
+CONFIG = ROOT / "configs/wii-epic-yarn"
+RUNTIME = HERE.parent / "recomp/runtime"
+TRANSLATE = HERE.parent / "recomp/translate"
+
+
+def words(path):
+    out = {}
+    for line in path.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = re.fullmatch(r'([A-Z][A-Z0-9_]*)=("?)([^"]*)\2', line)
+        assert m, "not KEY=VALUE: %r" % line
+        out[m.group(1)] = m.group(3)
+    return out
+
+
+def runtime_text():
+    return "\n".join(p.read_text(errors="replace") for p in sorted(RUNTIME.glob("*.[ch]")) + sorted(RUNTIME.glob("*.m")))
+
+
+class MacPlay(unittest.TestCase):
+    def setUp(self):
+        self.play = words(CONFIG / "mac-play.env")
+
+    def test_every_word_is_read_by_the_mac_runtime(self):
+        text = runtime_text()
+        for key in self.play:
+            short = re.sub(r"^(WII_RECOMP_|NX_WII_)", "", key)
+            # read whole (getenv / word_on), or by the short name through a NX_WII_/WII_RECOMP_ prefix reader (smooth.c)
+            self.assertTrue('"%s"' % key in text or 'word("%s")' % short in text, key)
+
+    def test_the_switch_play_levers_are_on(self):
+        for key in ("WII_RECOMP_PIPE_LINEAR", "WII_RECOMP_PIPE_FAST", "NX_WII_ASYNC_IO", "NX_WII_TEX_FAST", "NX_WII_TEX_WORKER",
+                    "WII_RECOMP_AX_FX_FAST", "WII_RECOMP_MIX_WORKER", "WII_RECOMP_SMOOTH", "WII_RECOMP_FAST_HASH",
+                    "WII_RECOMP_FAST_KEYS"):
+            self.assertEqual(self.play.get(key), "1", key)
+
+    def test_no_switch_only_word(self):
+        for key in self.play:
+            self.assertNotRegex(key, r"CORE|MHZ|DEKO|RAM_ALIGN|REMOTE|CPU_BOOST|SHADER_PACK|DISC|WATCHDOG|SAVES_FROM|GOTO|DEV")
+
+    def test_no_measurement_word_in_a_play_profile(self):
+        for key in self.play:
+            self.assertNotRegex(key, r"_LOG$|CHECK|COUNT|TEST|GX_ZONES|_OFF$")
+
+
+class MacBuild(unittest.TestCase):
+    def setUp(self):
+        self.build = words(CONFIG / "mac-build.env")
+
+    def test_translation_words_are_read_by_the_translator(self):
+        text = "\n".join(p.read_text() for p in TRANSLATE.glob("*.py"))
+        for key in self.build:
+            if key != "WII_RECOMP_TITLE_FLAGS":
+                self.assertIn('"%s"' % key, text, key)
+        self.assertEqual(self.build["WII_CPU_MODEL"], "yoshi")
+
+    def test_title_flags_are_switch_build_options(self):
+        flags = self.build["WII_RECOMP_TITLE_FLAGS"].split()
+        text = runtime_text() + "\n".join(p.read_text() for p in (RUNTIME / "swhd").glob("*.h"))
+        for flag in flags:
+            if flag.startswith("-D"):
+                macro = flag[2:].split("=")[0]
+                self.assertIn(macro, text, flag)
+        self.assertIn("-DWII_RECOMP_PIPE_INLINE", flags)  # runtime-gated by PIPE_FAST: one title serves both
+        icache = [f for f in flags if f.startswith("-DWII_SWHD_ICACHE=")]
+        self.assertEqual(len(icache), 1)
+        self.assertTrue(2 <= int(icache[0].split("=")[1]) <= 8)
+        self.assertNotIn("-ffixed-x28", flags)  # BASE_REG is Switch-only (the Mac window is a constant)
+        self.assertFalse(any(f.startswith("-mcpu=cortex") for f in flags))
+
+
+class NativeProfile(unittest.TestCase):
+    """the repo profile = the Switch play line's (ymbyf): one profile for both builds"""
+    PLAY_ON = {"gx1", "gx2", "mem1", "sdk1", "sdk2", "nw4r1", "spline1"}
+    PLAY_OFF = {"gx3", "gx4", "gx5", "yarn2"}  # gx3-5: not in the play line; yarn2: waits for its HW A/B
+
+    def test_batches_as_the_play_line(self):
+        text = (CONFIG / "native.txt").read_text()
+        state = dict(re.findall(r"(?m)^batch (\w+) (on|off)\b", text))
+        self.assertEqual({b for b, s in state.items() if s == "on"}, self.PLAY_ON)
+        self.assertEqual({b for b, s in state.items() if s == "off"}, self.PLAY_OFF)
+
+
+if __name__ == "__main__":
+    unittest.main()

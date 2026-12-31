@@ -604,7 +604,7 @@ class Nw4rRows(unittest.TestCase):
             self.assertEqual(on, frozenset({"nw4r1"}))
             self.assertEqual(rows, [(0x80040000, "ps_mtx_concat")])
         text = (WII.parents[1] / "configs/wii-epic-yarn/native.txt").read_text()
-        self.assertRegex(text, r"(?m)^batch nw4r1 off")
+        self.assertRegex(text, r"(?m)^batch nw4r1 on$")  # on with the play line (kirbymac-parity 12-31)
 
 
 class SplineRows(unittest.TestCase):
