@@ -49,6 +49,8 @@ void test_energy_line() {
         e.add(MixEnergy::kAux + 2, 32768);
     }
     for (int i = 0; i < 40; ++i) e.add(MixEnergy::kOut, 8192);  // host side counts its own samples
+    for (int i = 0; i < 20; ++i) e.add(MixEnergy::kDrcFinal + 1, 16384);
+    e.drcf_samples = 20;
     e.samples = 10;
     e.out_samples = 40;
     e.frames = 7;
@@ -58,6 +60,7 @@ void test_energy_line() {
     test::require(line.find("drc0_db=0.0,-99.0,-99.0,-99.0 ") != std::string::npos, "drc0 L full scale: " + line);
     test::require(line.find("drc1_db=-99.0,-99.0,-99.0,-6.0 ") != std::string::npos, "drc1 last channel: " + line);
     test::require(line.find("aux_db=-99.0,-99.0,0.0 ") != std::string::npos, "aux C: " + line);
+    test::require(line.find("drcfinal_db=-99.0,-6.0") != std::string::npos, "DRC final R: " + line);
     test::require(line.find("out_db=-12.0,-99.0") != std::string::npos, "host out L -12 dB: " + line);
 }
 

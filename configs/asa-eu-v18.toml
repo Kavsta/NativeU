@@ -89,6 +89,19 @@ NWIIU_STUB_MISSING_HLE = "1"
 # texture). The base row's "1" reads R16 big-endian: its low byte made a sawtooth = concentric rings round the
 # ship's lamp and light far past its range (level 1 too bright). "2" = little-endian (asa-light-1231, laptop l1d).
 NWIIU_TEX_R16 = "2"
+# asa-audio-1231 (USER 12-31: "audio jittery moving between screens, on clicking buttons"; "not sure about audio" in
+# level at 30-37 fps): the default swap clock queues 800 samples per swap, so audio is produced at the frame rate
+# (58 fps menus = 4 % short, 30 fps level = 50 % short) and not at all while a scene load stalls the Unity main thread
+# (0.5-1 s frames on every screen change). Device-paced AX with service points on the Cafe-0 worker (the Switch
+# nxaudiodirect words, generic): the host queue paces production and the AX callbacks keep running while the main
+# thread loads. box8 menu walk + level entry (pad3, swaps 0-4500, exe 5b240d29, same cache, n=1 per arm):
+# swap clock 1192 underruns / 7468 ms starved; wall clock + 60 ms cushion 149 / 3009 ms; these rows 0 / 0 ms
+# (queue 140-160 ms, at most 216 ms = the added latency). Frames unchanged (the load stalls stay, audio plays through).
+NWIIU_AUDIO_DEVICE_CLOCK = "1"
+NWIIU_AUDIO_DIRECT = "1"
+# One AUDIO-OUT line per second in latest.log (underruns, starved ms, queue, AX production gaps): logging only, so a
+# USER report of audio trouble comes with numbers. Remove for a release build if the line is unwanted.
+NWIIU_AUDIO_STATS = "1"
 # Shipped list + startup prewarm behind the compile card (needs NWIIU_TITLE_CONFIG; the app sets it).
 NWIIU_SHADER_LIST = "1"
 NWIIU_SHADER_OPT_CACHE = "1"

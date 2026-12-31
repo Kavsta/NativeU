@@ -918,6 +918,8 @@ void test_asa_profile() {
     // asa-popup-1231: the pop-up panel's pointer, gyro on in a window too (USER 12-31: no pointer for the gyro)
     test::require(has(asa.vars, "NWIIU_PAD_POPUP", "X:2000") && has(asa.vars, "NWIIU_PAD_POINTER", "on"),
                   "asa pop-up on X 2 s with the pointer (gyro always)");
+    test::require(has(asa.vars, "NWIIU_AUDIO_DEVICE_CLOCK", "1") && has(asa.vars, "NWIIU_AUDIO_DIRECT", "1"),
+                  "asa audio is device-paced with service points off the main thread (asa-audio-1231)");
 }
 
 void test_yoshi_fast_profile() {

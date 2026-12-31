@@ -3590,6 +3590,16 @@ void CafeRuntime::capture_audio_frame(uint32_t data) {
         }
     }
 
+    if (device == 1 && ax_mix_trace_on()) {  // DRC0 final mix as the game left it (GamePad speaker; not played)
+        const std::lock_guard lock(ax_mix_trace_mutex());
+        auto& energy = ax_mix_energy();
+        const uint32_t count = std::min<uint32_t>(image_.memory.read16(data + 6, 0), kAxSamples);
+        for (uint32_t ch = 0; ch < 2; ++ch) {
+            const auto plane = read_ax_plane(image_.memory, data + kAxSamplesOffset + ch * kAxSampleStride, audio_bulk_);
+            for (uint32_t i = 0; i < count; ++i) energy.add(audiodiag::MixEnergy::kDrcFinal + ch, plane[i]);
+        }
+        energy.drcf_samples += count;
+    }
     if (ax_off_) {
         ax_offload_clear(device);
         return;

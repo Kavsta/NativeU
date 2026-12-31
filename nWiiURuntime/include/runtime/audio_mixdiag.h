@@ -58,23 +58,28 @@ inline double dbfs(double sum_sq, uint64_t count) {
 }
 
 // Energy per channel over a window of AX frames. Channel groups: TV 6, DRC0 4, DRC1 4, aux A/B/C (TV, summed
-// over channels), host out L/R.
+// over channels) = the voice mix (main bus); host out L/R; DRC final mix L/R (after the game's DRC final-mix
+// callback: what the GamePad speaker would play; the host does not play it). A game that mixes in software
+// (Unity) writes its sound in the final-mix callback, so the voice-mix columns can be silent while out is not.
 struct MixEnergy {
-    static constexpr size_t kTv = 0, kDrc0 = 6, kDrc1 = 10, kAux = 14, kOut = 17, kCount = 19;
+    static constexpr size_t kTv = 0, kDrc0 = 6, kDrc1 = 10, kAux = 14, kOut = 17, kDrcFinal = 19, kCount = 21;
     std::array<double, kCount> sum{};
-    uint64_t samples = 0;      // per channel, mix side
-    uint64_t out_samples = 0;  // per channel, host side
+    uint64_t samples = 0;        // per channel, mix side
+    uint64_t out_samples = 0;    // per channel, host side
+    uint64_t drcf_samples = 0;   // per channel, DRC final mix
     uint32_t frames = 0;
 
     void add(size_t channel, double value) { sum[channel] += value * value; }
     std::string line() const {
-        char buf[512];
-        const auto d = [&](size_t c) { return dbfs(sum[c], c >= kOut ? out_samples : samples); };
+        char buf[600];
+        const auto d = [&](size_t c) {
+            return dbfs(sum[c], c >= kDrcFinal ? drcf_samples : c >= kOut ? out_samples : samples);
+        };
         std::snprintf(buf, sizeof buf,
             "AX-MIX frames=%u tv_db=%.1f,%.1f,%.1f,%.1f,%.1f,%.1f drc0_db=%.1f,%.1f,%.1f,%.1f "
-            "drc1_db=%.1f,%.1f,%.1f,%.1f aux_db=%.1f,%.1f,%.1f out_db=%.1f,%.1f",
+            "drc1_db=%.1f,%.1f,%.1f,%.1f aux_db=%.1f,%.1f,%.1f out_db=%.1f,%.1f drcfinal_db=%.1f,%.1f",
             frames, d(0), d(1), d(2), d(3), d(4), d(5), d(6), d(7), d(8), d(9), d(10), d(11), d(12), d(13),
-            d(14), d(15), d(16), d(17), d(18));
+            d(14), d(15), d(16), d(17), d(18), d(19), d(20));
         return buf;
     }
 };

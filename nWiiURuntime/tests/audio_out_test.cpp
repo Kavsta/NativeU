@@ -164,6 +164,23 @@ void test_cushion_off_with_device_clock() {
     Meter d(effective_cushion_ms(60, true));
     test::require(!d.plan_put(576, 500 * kBytesPerMs, 1).drop && d.dropped_bytes() == 0, "device clock: nothing dropped");
 }
+
+// asa-audio-1231: a title whose level runs at 30-37 fps (ASA level 1 on the Mac). The swap clock queues 800 samples per
+// swap whatever the frame took, so at 30 fps half of real time is produced: the device starves on every pull window.
+// Wall-clock production (1600 samples per 33.4 ms frame) with a 60 ms cushion plays clean.
+void test_low_fps_swap_clock() {
+    const int64_t frame30 = 2 * kVblank;
+    const auto swap_clock = simulate(0, 30, frame30, 800, -1, 0, false);
+    test::require(swap_clock.underruns > 300, "swap clock at 30 fps: the device starves all the time");
+    const auto swap_cushion = simulate(60, 30, frame30, 800, -1, 0, false);
+    test::require(swap_cushion.underruns > 200 && swap_cushion.pads > 200,
+                  "a cushion cannot hide a 50 % production deficit (a silence re-prime ~8 times a second)");
+    const auto wall = simulate(60, 30, 33'333'333, 1600);  // wall clock: elapsed time x 48 kHz, 1600 per 33.3 ms
+    test::require(wall.underruns == 0, "wall clock + cushion 60 at 30 fps: no underrun");
+    // 37 fps (27 ms frames), wall clock: 1296 samples per frame
+    const auto wall37 = simulate(60, 30, 27'000'000, 1296);
+    test::require(wall37.underruns == 0, "wall clock + cushion 60 at 37 fps: no underrun");
+}
 }  // namespace
 
 int main() {
@@ -175,5 +192,6 @@ int main() {
     test_rate_mismatch();
     test_hitch();
     test_stats_line();
+    test_low_fps_swap_clock();
     return 0;
 }
