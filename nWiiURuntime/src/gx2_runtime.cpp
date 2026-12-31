@@ -6217,11 +6217,15 @@ runtime.register_handler(
                 }
                 return false;
             };
+            // A plain VS list unbinds only once a GS list was seen: titles (and levels before one) without
+            // GS lists record no extra command.
+            static std::atomic<bool> gs_seen{false};
             if (gs_list) {
                 if (const auto gs = pm4::synth_geometry(decoded)) {
+                    gs_seen.store(true, std::memory_order_relaxed);
                     any |= issue_marked("GX2SetGeometryShader", synth(gs->words, gs->size_word, gs->ptr_word));
                 }
-            } else if (decoded.has(0x216)) {
+            } else if (decoded.has(0x216) && gs_seen.load(std::memory_order_relaxed)) {
                 any |= issue_marked("GX2SetGeometryShader", 0);
             }
             if (const auto es = pm4::synth_es(decoded)) {  // SQ_PGM_START_ES block: the vertex shader (keeps the GS)
