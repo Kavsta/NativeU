@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tests of tools/swhd_glue.py on a synthetic table.c (macyoshi-swhdcpu 2026-12-31)."""
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -40,6 +41,10 @@ def main():
     check("void imp_coreinit_MEMAllocFromDefaultHeap" not in text, "no glue for a data import")
     check("0xC0000018u, 0xC1001000u, /* coreinit.MEMAllocFromDefaultHeap */" in text, "data import pair")
     check("data_count = 1u;" in text, "data import count")
+    # the module struct matches runtime/swhd_cpu.h's NwiiSwhdModule field for field
+    hdr = open(os.path.join(HERE, "..", "nWiiURuntime", "include", "runtime", "swhd_cpu.h")).read()
+    fields = lambda t: re.findall(r"^\s+(?:const )?[\w*]+\s*\**\s*(\w+);", t[t.index("struct NwiiSwhdModule {"):].split("};")[0], re.M)
+    check(fields(text) == fields(hdr) and len(fields(hdr)) == 9, "module struct fields %s vs %s" % (fields(text), fields(hdr)))
     check("import_count = 2u;" in text and "0xC0000020u," in text, "slot list")
     check("nwii_swhd_register(&g_nwii_swhd_module);" in text, "registration")
     check("g_nwii_swhd_module.mem_base = &ppc_mem_base_var;" in text, "memory base slot")
