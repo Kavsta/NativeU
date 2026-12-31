@@ -66,7 +66,7 @@ constexpr int32_t kErrorInvalidPath = -0x30022;
 constexpr int32_t kErrorInvalidFile = -0x30026;
 constexpr int32_t kErrorInvalidDir = -0x30027;
 
-constexpr std::array<std::pair<std::string_view, std::string_view>, 34>
+constexpr std::array<std::pair<std::string_view, std::string_view>, 35>
     kImports{{
         {"coreinit", "FSAddClient"},
         {"coreinit", "FSGetMountSource"},
@@ -90,6 +90,7 @@ constexpr std::array<std::pair<std::string_view, std::string_view>, 34>
         {"coreinit", "FSReadFile"},
         {"coreinit", "FSSetCmdPriority"},
         {"coreinit", "FSSetPosFile"},
+        {"coreinit", "FSIsEof"},
         {"coreinit", "FSSetStateChangeNotification"},
         {"coreinit", "FSShutdown"},
         {"coreinit", "FSWriteFile"},
@@ -306,6 +307,8 @@ void test_exact_imports_and_end_to_end_io() {
                       fixture.call("FSGetLastError", {kClientA}) ==
                           kErrorEndFile,
                   "EOF returns zero and records detail");
+    test::require(fixture.call("FSIsEof", {kClientA, kCmdA, content_handle, kAllErrors}) == -2,
+                  "FSIsEof reports FS_STATUS_END after the last byte");
     fixture.image.memory.write8(kBuffer, 'X', 0);
     test::require(fixture.call("FSWriteFile", {kClientA, kCmdA, kBuffer, 1,
                                                1, content_handle, 0,
@@ -1186,6 +1189,9 @@ std::string fs_transcript(const std::filesystem::path& title, const TempTree& tr
             continue;
         }
         const auto handle = fixture.handle();
+        // asa: FSIsEof must agree across folder / .wua / pack backends (pack streams probe the stream end).
+        const auto eof = [&] { return fixture.call("FSIsEof", {kClientA, kCmdA, handle, kAllErrors}); };
+        note("  eof at 0", eof());
         // read across the 64 KiB block boundary in odd sizes, then seek back
         uint64_t total = 0;
         uint32_t sum = 0;
@@ -1200,6 +1206,7 @@ std::string fs_transcript(const std::filesystem::path& title, const TempTree& tr
             total += static_cast<uint64_t>(got);
         }
         note("  read total", static_cast<int64_t>(total));
+        note("  eof after reads", eof());
         note("  read sum", sum);
         fixture.call("FSSetPosFile", {kClientA, kCmdA, handle, 65530, kAllErrors});
         const auto got = fixture.call("FSReadFile", {kClientA, kCmdA, kBuffer, 1, 12, handle, 0, kAllErrors});
@@ -1209,6 +1216,7 @@ std::string fs_transcript(const std::filesystem::path& title, const TempTree& tr
             seek_sum = seek_sum * 31 + fixture.image.memory.read8(kBuffer + i, 0);
         }
         note("  seek65530 sum", seek_sum);
+        note("  eof after seek65530", eof());
         fixture.image.memory.write8(kBuffer, 'X', 0);
         note("  write", fixture.call("FSWriteFile", {kClientA, kCmdA, kBuffer, 1, 1, handle, 0, kAllErrors}));
         note("  close", fixture.call("FSCloseFile", {kClientA, kCmdA, handle, kAllErrors}));

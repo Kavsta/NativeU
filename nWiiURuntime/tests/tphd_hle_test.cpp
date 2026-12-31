@@ -656,7 +656,7 @@ void test_more_fs_and_save_async_twins() {
              {"coreinit", "FSOpenFile"}, {"coreinit", "FSCloseFile"},
              {"coreinit", "FSReadFileAsync"}, {"coreinit", "FSWriteFileAsync"},
              {"coreinit", "FSWriteFileWithPos"}, {"coreinit", "FSWriteFileWithPosAsync"},
-             {"coreinit", "FSGetPosFile"},
+             {"coreinit", "FSGetPosFile"}, {"coreinit", "FSIsEof"}, {"coreinit", "FSSetPosFile"},
              {"coreinit", "FSSetPosFileAsync"}, {"coreinit", "FSGetStatFileAsync"},
              {"coreinit", "FSOpenDir"}, {"coreinit", "FSCloseDirAsync"},
              {"nn_save", "SAVEInit"}, {"nn_save", "SAVEInitSaveDir"},
@@ -710,6 +710,13 @@ void test_more_fs_and_save_async_twins() {
     rig.call("FSWriteFileAsync", {client, block, buffer, 1, 4, handle, 0, mask});
     test::require(rig.r3() == 0 && completed("FSWriteFileAsync posts") == 4,
                   "FSWriteFileAsync writes 4 elements");
+    // asa review: FSIsEof on a writable file sees the written (unflushed) size and keeps the cursor.
+    rig.call("FSIsEof", {client, block, handle, mask});
+    test::require(static_cast<int32_t>(rig.r3()) == -2, "FSIsEof: end after writing 4 bytes");
+    rig.call("FSSetPosFile", {client, block, handle, 1, mask});
+    rig.call("FSIsEof", {client, block, handle, mask});
+    test::require(rig.r3() == 0, "FSIsEof: position 1 of 4 is not the end");
+    rig.call("FSSetPosFile", {client, block, handle, 4, mask});
     rig.str(buffer, "xy");
     rig.wr(kFakeSp + 8, mask);        // FSWriteFileWithPos: mask at sp+8
     const auto cursor = [&] {
