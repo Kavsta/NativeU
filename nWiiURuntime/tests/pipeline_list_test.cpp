@@ -1659,6 +1659,33 @@ void test_translate_only_prewarm() {
                       "translate-only records prewarm with no pipeline record at all");
         unsetenv("NWIIU_PREWARM_LIST");
     }
+    {  // the harvesting box: a src blob under another stamp's key is translated (rekeyed) but never written
+       // back to the journal as a pipeline record (the S5 journal rewrite is for pipeline records only)
+        test::TempDir own;
+        ShaderCache c2(own.path(), "s", &stub);
+        ShaderSource src;
+        src.vs_program = {1, 2, 3, 4, 5, 6, 7, 8};
+        src.ps_program = {9, 10, 11, 12, 13, 14, 15, 16};
+        src.has_cube = true;
+        const ShaderKey old_key = content_key(src.input(), "old-stamp");
+        test::require(c2.disk().store_source(old_key, src), "src blob under an old key");
+        auto t = trec(61, 63, 0, 1);
+        t.key = old_key;
+        test::require(plist::write_list(list_file, {}, {}) &&
+                          plist::write_translate_only(plist::translate_only_path(list_file), {t}),
+                      "list + sidecar");
+        setenv("NWIIU_PREWARM_LIST", list_file.c_str(), 1);
+        setenv("NWIIU_JOURNAL_REWRITE", "1", 1);
+        const auto r2 = c2.prewarm([](const PipelineRecord&, const LatteTranslation&) { return true; }, 1);
+        unsetenv("NWIIU_JOURNAL_REWRITE");
+        unsetenv("NWIIU_PREWARM_LIST");
+        LatteTranslation got;
+        test::require(r2.translate_only_ready == 1 && r2.rekeyed == 1 &&
+                          c2.disk().load(content_key(src.input(), "s"), got) == ShaderDiskCache::Load::hit,
+                      "translated from the src blob under this build's key");
+        test::require(c2.journal().read().empty() && c2.journal_ext().read().empty() && r2.rewritten == 0,
+                      "no pipeline record is written back for a translate-only pair");
+    }
 }
 
 }  // namespace
