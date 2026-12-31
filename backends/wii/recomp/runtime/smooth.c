@@ -248,7 +248,7 @@ void smooth_start(void) {
   if (skip_at && profile.draw_pass) *skip_at = skip_hook;  // mode 0 with a boost: measures only
   if (watch_at && when != SMOOTH_BOOST_OFF && when != SMOOTH_BOOST_LOAD) *watch_at = watch_hook;
   fprintf(stderr, "smooth: on: mode %d (at most %d draws left out in a row, late at %.2f of a step%s), draw pass %08x; CPU boost %s",
-          mode, smooth.cfg.max_skip, SMOOTH_LATE, smooth.cfg.hold ? "; hold: every other one when mode 1 would draw under 38 a second" : "",
+          mode, smooth.cfg.max_skip, SMOOTH_LATE, smooth.cfg.hold ? "; hold: every other one when mode 1 would draw under " SMOOTH_HOLD_RATE_TEXT " a second" : "",
           profile.draw_pass,
           when == SMOOTH_BOOST_OFF ? "off" : when == SMOOTH_BOOST_STAGE ? "by stage" : when == SMOOTH_BOOST_LOAD ? "by load" : "by stage or load");
   if (when != SMOOTH_BOOST_OFF && when != SMOOTH_BOOST_LOAD) fprintf(stderr, " (stages %u-%u)", profile.boost_lo, profile.boost_hi);

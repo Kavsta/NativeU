@@ -21,9 +21,11 @@
 //   max_skip may still leave out more in a row where mode 1's debt rule would). It starts once LOCK_AFTER drawn steps
 //   in a row ran over budget AND, for HOLD_ENTER_AFTER steps in a row, mode 1's own picture rate as the running costs
 //   give it (smooth_free_rate) was under HOLD_RATE: a scene a little over budget keeps mode 1's ~40-59 pictures
-//   (mode 2's lock halves those). It ends after HOLD_LEAVE_AFTER steps in a row that were under budget (drawn step
-//   under HOLD_LEAVE_BELOW of a step) or whose free rate was HOLD_LEAVE_RATE or more (2 s). Not a counted second of
-//   pictures: that is noisy (one slow second would start a hold) and, once held, says nothing about the free rate.
+//   (mode 2's lock halves those). It ends once HOLD_LEAVE_AFTER more steps had a free rate of HOLD_LEAVE_RATE or more
+//   (under budget it is 1 / step) than under it, counted from the start of the hold and never below 0 (2 s at the
+//   least). Between the marks (38..42) a held scene stays held: the hysteresis. Not a counted second of pictures:
+//   that is noisy (one slow second would start a hold) and, once held, says nothing about the free rate.
+//   (The free rate is mode 1's balance; at the max_skip floor the real rate is lower still: only the log shows it.)
 //   It never leaves out fewer draws than mode 1 would, so the game is never slower for it.
 // The second half is the CPU boost (SmoothBoost): when to ask the platform for its higher official CPU clock.
 // No console, no clock, no game in this file: host-tested (test/c/test_smooth_logic.c).
@@ -37,11 +39,11 @@
 #define SMOOTH_UNLOCK_AFTER 120   // steps under UNLOCK_BELOW in a row: unlock
 #define SMOOTH_UNLOCK_BELOW 0.85  // of a step
 #define SMOOTH_MAX_SKIP 3
+#define SMOOTH_HOLD_RATE_TEXT "38"   // (the log's words; test_recomp_smooth checks it is HOLD_RATE)
 #define SMOOTH_HOLD_RATE 38.0        // pictures a second mode 1 would draw: under this (and over budget) the hold may start
 #define SMOOTH_HOLD_ENTER_AFTER 60   // steps in a row under HOLD_RATE
 #define SMOOTH_HOLD_LEAVE_RATE 42.0  // free rate at or over this counts towards the end
-#define SMOOTH_HOLD_LEAVE_AFTER 120  // steps in a row under budget or at LEAVE_RATE: the hold ends
-#define SMOOTH_HOLD_LEAVE_BELOW 1.0  // of a step (under budget)
+#define SMOOTH_HOLD_LEAVE_AFTER 120  // the leave count (+1 at LEAVE_RATE, -1 under it, floor 0) that ends the hold
 
 typedef struct {
   int mode;      // 0: measure only (never skips), 1, 2
@@ -61,7 +63,7 @@ typedef struct {
   uint64_t steps, draws, skips, lost, locks;  // lost: times the debt was cut at its most (real slow-down)
   int held;                  // the hold is on
   int hold_want_run;         // steps in a row whose free rate was under HOLD_RATE
-  int hold_leave_run;        // steps in a row under budget or at HOLD_LEAVE_RATE
+  int hold_leave_run;        // the leave count: +1 a step at HOLD_LEAVE_RATE, -1 under it, never below 0
   uint64_t holds;            // times the hold started
 } Smooth;
 

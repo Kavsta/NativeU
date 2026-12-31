@@ -73,7 +73,10 @@ int smooth_step(Smooth *s, double wall, double work) {
     if (s->cfg.mode == 1 && s->cfg.hold) {
       double fr = smooth_free_rate(s);
       s->hold_want_run = fr >= 0 && fr < SMOOTH_HOLD_RATE ? s->hold_want_run + 1 : 0;
-      s->hold_leave_run = s->draw_cost < step * SMOOTH_HOLD_LEAVE_BELOW || fr >= SMOOTH_HOLD_LEAVE_RATE ? s->hold_leave_run + 1 : 0;
+      // Leaky (review): a step at the leave mark adds one, one under it takes one off, so cost noise in a scene mode 1
+      // would draw at ~43 a second can't keep resetting the count. Under budget the free rate is 1 / step (60): at it.
+      if (fr >= SMOOTH_HOLD_LEAVE_RATE) s->hold_leave_run++;
+      else if (s->hold_leave_run > 0) s->hold_leave_run--;
       if (!s->held && s->over_run >= SMOOTH_LOCK_AFTER && s->hold_want_run >= SMOOTH_HOLD_ENTER_AFTER) {
         s->held = 1;
         s->holds++;
