@@ -610,6 +610,9 @@ public:
         if (sog_gather_pipe_ != nullptr) SDL_ReleaseGPUComputePipeline(device_, sog_gather_pipe_);
         if (sog_up_ != nullptr) SDL_ReleaseGPUTransferBuffer(device_, sog_up_);
         if (sog_down_ != nullptr) SDL_ReleaseGPUTransferBuffer(device_, sog_down_);
+        // macyoshi-gsbatch: the slot buffers' deleters release through device_ (before it goes)
+        gsg_pending_ = {}; gsg_jobs_.clear(); gsg_holds_.clear(); gsg_slots_.clear();
+        if (gsg_up_ != nullptr) SDL_ReleaseGPUTransferBuffer(device_, gsg_up_);
         resident_uploads_.clear();
         index_holds_.clear();
         resident_vertices_.clear();
@@ -1522,7 +1525,9 @@ public:
         }
         auto rec = stream_begin(pipeline, target, streams, vertex_sampled,
                                 sampled, extras, raster);
-        if (!stage_resident_index(rec, indices)) {
+        if (take_gs_index(rec, indices)) {  // macyoshi-gsbatch: the GS kernel's triangle list, in place
+            pending_index_owner_.reset();
+        } else if (!stage_resident_index(rec, indices)) {
             rec.index_offset = stage(std::span<const uint8_t>{
                 reinterpret_cast<const uint8_t*>(indices.data()),
                 indices.size_bytes()});
@@ -1633,6 +1638,7 @@ public:
         ds_t[1] = ds_now();
         auto* command = command_buffer();
         encode_so_gpu(command);  // yoshidraw2: gathers before the draws that bind them
+        encode_gs_gpu(command);  // macyoshi-gsbatch: GS kernels + splits before the draws that bind them
         const size_t bytes = arena_.used();
         if (ptrace_range_.contains(stage_swap_)) {
             std::fprintf(stderr, "PT swap=%u b=%u why=%s ent=%zu draws=%u bytes=%zu res=%zu\n",
@@ -1939,6 +1945,7 @@ public:
         subs_.clear();
         vb_pool_.clear();
         index_holds_.clear();
+        gsg_holds_.clear();
         resident_uploads_.clear();
         uniforms_.clear();
         dd_batch_end();  // macdirect
@@ -2818,6 +2825,119 @@ public:
         for (const auto& e : sog_pool_) s.pool_bytes += e.cap;
         sog_stats_ = {};
         return s;
+    }
+
+    // ---- macyoshi-gsbatch NWIIU_GS_GPU_BATCH=1 (gx2_gs_emu.h): GS draws without a CPU round trip ----
+    // gs_gpu_prepare holds the job for the next draw; stream_draw, when it records that draw, moves the job into
+    // the batch and binds the job's records buffer (triangle list index_offset bytes in) as its index buffer.
+    // encode_gs_gpu (top of flush_stream: the command buffer that holds the draw) uploads each job's input, runs
+    // the kernel into the records buffer and splits the records into float4 planes with the gather kernel; the
+    // draw's streams are those planes. A flush between prepare and the draw does not see the job. One slot
+    // (in / out / planes) per job of a batch; a slot is reused by a later batch with cycle = true on every write,
+    // so SDL hands out a fresh backing while an earlier batch is still in flight (nothing waits).
+    struct GsGpuOut {
+        std::shared_ptr<SDL_GPUBuffer> out;     // records, then the triangle list
+        std::shared_ptr<SDL_GPUBuffer> planes;  // plane i at i * slots * 16 bytes
+    };
+    static constexpr size_t kGsGpuMaxJobs = 64;  // per batch; past it the caller takes the synchronous path
+    bool gs_gpu_supported() const { return gpu_batch_mode() == 2; }
+    bool gs_gpu_room() const { return gsg_jobs_.size() < kGsGpuMaxJobs && !gsg_pending_.tag; }
+    // `tag` = the index vector the draw will pass (its values are never read: the draw binds the GPU list).
+    GsGpuOut gs_gpu_prepare(sobatch::Job&& job, uint32_t out_dwords, std::vector<sobatch::Gather>&& copies,
+                            uint32_t plane_bytes, uint32_t index_offset, const std::vector<uint32_t>* tag) {
+        if (so_main_.device == nullptr) so_main_.device = device_;
+        size_t slot = 0;  // the lowest slot no job of the batch holds
+        while (std::any_of(gsg_jobs_.begin(), gsg_jobs_.end(), [slot](const GsGpuJob& j) { return j.slot == slot; }))
+            ++slot;
+        if (gsg_slots_.size() <= slot) gsg_slots_.resize(slot + 1);
+        GsGpuSlot& s = gsg_slots_[slot];
+        const uint32_t in_len = std::max<uint32_t>(16u, static_cast<uint32_t>(job.input.size()));
+        const uint32_t out_bytes = std::max<uint32_t>(16u, out_dwords * 4u);
+        const auto grow = [this](std::shared_ptr<SDL_GPUBuffer>& b, uint32_t& cap, uint32_t need,
+                                 SDL_GPUBufferUsageFlags usage) {
+            if (b && cap >= need) return;
+            SDL_GPUBufferCreateInfo bi{};
+            bi.usage = usage;
+            bi.size = std::max<uint32_t>(need + need / 2, 4096u);
+            auto* raw = SDL_CreateGPUBuffer(device_, &bi);
+            if (raw == nullptr) fail("SDL_CreateGPUBuffer GS batch");
+            // the old one: SDL releases it once no submitted command buffer uses it
+            b = std::shared_ptr<SDL_GPUBuffer>(raw, [dev = device_](SDL_GPUBuffer* p) { SDL_ReleaseGPUBuffer(dev, p); });
+            cap = bi.size;
+        };
+        grow(s.in, s.in_cap, in_len, SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ);
+        grow(s.out, s.out_cap, out_bytes,
+             SDL_GPU_BUFFERUSAGE_INDEX | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ |
+                 SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE);
+        grow(s.planes, s.planes_cap, std::max<uint32_t>(16u, plane_bytes),
+             SDL_GPU_BUFFERUSAGE_VERTEX | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE);
+        gsg_pending_ = {GsGpuJob{std::move(job), std::move(copies), in_len, slot, s.in, s.out, s.planes},
+                        index_offset, tag};
+        return {s.out, s.planes};
+    }
+    // After the draw call: true = the draw was recorded with the job; else the job is forgotten (async
+    // pipeline pending, fallback: nothing reads its output).
+    bool gs_gpu_finish() {
+        const bool unused = gsg_pending_.tag != nullptr;
+        gsg_pending_ = {};
+        if (unused) ++gsg_stats_.dropped;
+        return !unused;
+    }
+    struct GsGpuStats { uint64_t queued{}, encoded{}, dropped{}, flushes{}, max_jobs{}; };
+    GsGpuStats gs_gpu_stats() { GsGpuStats s = gsg_stats_; gsg_stats_ = {}; return s; }
+    // Tests: the pending job joins the batch as if its draw was recorded.
+    void gs_gpu_commit_for_test() {
+        if (gsg_pending_.tag == nullptr) return;
+        gsg_jobs_.push_back(std::move(gsg_pending_.job));
+        gsg_pending_ = {};
+    }
+    // Tests: encode the batch's jobs in a command buffer of their own, then read back each {out, planes}
+    // (out_dwords, plane_dwords) after one fence wait.
+    struct GsGpuRead { GsGpuOut q; uint32_t out_dwords{}, plane_dwords{}; };
+    std::vector<std::pair<std::vector<uint32_t>, std::vector<uint32_t>>> gs_gpu_run_for_test(
+        std::span<const GsGpuRead> reads) {
+        auto* command = SDL_AcquireGPUCommandBuffer(device_);
+        if (command == nullptr) fail("SDL_AcquireGPUCommandBuffer GS batch test");
+        encode_gs_gpu(command);
+        uint64_t total = 16;
+        for (const auto& r : reads) total += (uint64_t{r.out_dwords} + r.plane_dwords) * 4u;
+        SDL_GPUTransferBufferCreateInfo ti{};
+        ti.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
+        ti.size = static_cast<uint32_t>(total);
+        auto* down = SDL_CreateGPUTransferBuffer(device_, &ti);
+        if (down == nullptr) fail("SDL_CreateGPUTransferBuffer GS batch test");
+        auto* copy = SDL_BeginGPUCopyPass(command);
+        uint32_t at = 0;
+        for (const auto& r : reads) {
+            const SDL_GPUBufferRegion a{r.q.out.get(), 0, r.out_dwords * 4u};
+            const SDL_GPUTransferBufferLocation da{down, at};
+            SDL_DownloadFromGPUBuffer(copy, &a, &da);
+            at += r.out_dwords * 4u;
+            const SDL_GPUBufferRegion b{r.q.planes.get(), 0, r.plane_dwords * 4u};
+            const SDL_GPUTransferBufferLocation db{down, at};
+            SDL_DownloadFromGPUBuffer(copy, &b, &db);
+            at += r.plane_dwords * 4u;
+        }
+        SDL_EndGPUCopyPass(copy);
+        auto* fence = SDL_SubmitGPUCommandBufferAndAcquireFence(command);
+        if (fence == nullptr) fail("SDL_SubmitGPUCommandBufferAndAcquireFence GS batch test");
+        SDL_WaitForGPUFences(device_, true, &fence, 1);
+        SDL_ReleaseGPUFence(device_, fence);
+        std::vector<std::pair<std::vector<uint32_t>, std::vector<uint32_t>>> out;
+        const auto* mapped = static_cast<const uint8_t*>(SDL_MapGPUTransferBuffer(device_, down, false));
+        if (mapped == nullptr) fail("SDL_MapGPUTransferBuffer GS batch test");
+        at = 0;
+        for (const auto& r : reads) {
+            std::vector<uint32_t> o(r.out_dwords), pl(r.plane_dwords);
+            std::memcpy(o.data(), mapped + at, o.size() * 4u);
+            at += r.out_dwords * 4u;
+            std::memcpy(pl.data(), mapped + at, pl.size() * 4u);
+            at += r.plane_dwords * 4u;
+            out.emplace_back(std::move(o), std::move(pl));
+        }
+        SDL_UnmapGPUTransferBuffer(device_, down);
+        SDL_ReleaseGPUTransferBuffer(device_, down);
+        return out;
     }
 
     // pm-mfx step 3 (tools/sdl-patched only; nullptr on stock SDL / Vulkan):
@@ -4895,6 +5015,112 @@ private:
         }
         sog_gathers_.clear();
     }
+    // ---- macyoshi-gsbatch state (gs_gpu_prepare) ----
+    struct GsGpuSlot {
+        std::shared_ptr<SDL_GPUBuffer> in, out, planes;
+        uint32_t in_cap{}, out_cap{}, planes_cap{};
+    };
+    struct GsGpuJob {
+        sobatch::Job job;
+        std::vector<sobatch::Gather> copies;
+        uint32_t in_len{};
+        size_t slot{};
+        std::shared_ptr<SDL_GPUBuffer> in, out, planes;  // the slot's buffers when prepared (a grow replaces them)
+    };
+    struct GsGpuPending {
+        GsGpuJob job;
+        uint32_t offset{};
+        const std::vector<uint32_t>* tag{};
+    };
+    std::vector<GsGpuSlot> gsg_slots_;
+    std::vector<GsGpuJob> gsg_jobs_;
+    GsGpuPending gsg_pending_;
+    std::vector<std::shared_ptr<SDL_GPUBuffer>> gsg_holds_;  // index buffers of the batch's recorded draws
+    SDL_GPUTransferBuffer* gsg_up_{};
+    uint32_t gsg_up_cap_{};
+    GsGpuStats gsg_stats_;
+
+    // stream_draw: the draw the pending GS job was prepared for (same index span) joins the batch with it.
+    bool take_gs_index(stream::DrawRec& rec, std::span<const uint32_t> indices) {
+        if (gsg_pending_.tag == nullptr || indices.data() != gsg_pending_.tag->data() ||
+            indices.size() != gsg_pending_.tag->size())
+            return false;
+        rec.index_buffer = gsg_pending_.job.out.get();
+        rec.index_offset = gsg_pending_.offset;
+        gsg_holds_.push_back(gsg_pending_.job.out);
+        gsg_jobs_.push_back(std::move(gsg_pending_.job));
+        gsg_pending_ = {};
+        ++gsg_stats_.queued;
+        return true;
+    }
+
+    // The batch's GS jobs into `command`, ahead of the draws that bind their output.
+    void encode_gs_gpu(SDL_GPUCommandBuffer* command) {
+        if (gsg_jobs_.empty()) return;
+        ++gsg_stats_.flushes;
+        gsg_stats_.max_jobs = std::max<uint64_t>(gsg_stats_.max_jobs, gsg_jobs_.size());
+        std::vector<uint32_t> in_off(gsg_jobs_.size());
+        uint64_t total = 0;
+        for (size_t i = 0; i < gsg_jobs_.size(); ++i) {
+            in_off[i] = static_cast<uint32_t>(total);
+            total += (uint64_t{gsg_jobs_[i].in_len} + 255u) & ~uint64_t{255u};
+        }
+        if (gsg_up_ == nullptr || gsg_up_cap_ < total) {
+            if (gsg_up_ != nullptr) SDL_ReleaseGPUTransferBuffer(device_, gsg_up_);
+            gsg_up_cap_ = static_cast<uint32_t>(std::max<uint64_t>(total + total / 2, 256u * 1024u));
+            SDL_GPUTransferBufferCreateInfo ti{};
+            ti.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+            ti.size = gsg_up_cap_;
+            gsg_up_ = SDL_CreateGPUTransferBuffer(device_, &ti);
+            if (gsg_up_ == nullptr) fail("SDL_CreateGPUTransferBuffer GS batch");
+        }
+        // cycle: the previous batch's upload may still be in flight
+        auto* mapped = static_cast<uint8_t*>(SDL_MapGPUTransferBuffer(device_, gsg_up_, true));
+        if (mapped == nullptr) fail("SDL_MapGPUTransferBuffer GS batch");
+        for (size_t i = 0; i < gsg_jobs_.size(); ++i) {
+            const auto& j = gsg_jobs_[i];
+            std::memset(mapped + in_off[i], 0, j.in_len);
+            if (!j.job.input.empty()) std::memcpy(mapped + in_off[i], j.job.input.data(), j.job.input.size());
+        }
+        SDL_UnmapGPUTransferBuffer(device_, gsg_up_);
+        auto* copy = SDL_BeginGPUCopyPass(command);
+        for (size_t i = 0; i < gsg_jobs_.size(); ++i) {
+            const SDL_GPUTransferBufferLocation from{gsg_up_, in_off[i]};
+            const SDL_GPUBufferRegion to{gsg_jobs_[i].in.get(), 0, gsg_jobs_[i].in_len};
+            SDL_UploadToGPUBuffer(copy, &from, &to, true);
+        }
+        SDL_EndGPUCopyPass(copy);
+        SDL_GPUComputePipeline* gather = so_gather_pipeline();
+        for (auto& j : gsg_jobs_) {
+            // the kernel: records + triangle list into the job's out (a fresh backing if an earlier batch's is busy)
+            const SDL_GPUStorageBufferReadWriteBinding rw{j.out.get(), true, 0, 0, 0};
+            auto* pass = SDL_BeginGPUComputePass(command, nullptr, 0, &rw, 1);
+            SDL_BindGPUComputePipeline(pass, so_pipeline_on(device_, so_main_.pipelines, j.job.key, *j.job.spirv));
+            SDL_GPUBuffer* in = j.in.get();
+            SDL_BindGPUComputeStorageBuffers(pass, 0, &in, 1);
+            SDL_PushGPUComputeUniformData(command, 0, j.job.uniforms.data(),
+                                          static_cast<uint32_t>(j.job.uniforms.size() * 4u));
+            SDL_PushGPUComputeUniformData(command, 1, j.job.params.data(), static_cast<uint32_t>(sizeof j.job.params));
+            SDL_DispatchGPUCompute(pass, (j.job.vertices + kLatteStreamOutGroup - 1) / kLatteStreamOutGroup, 1, 1);
+            SDL_EndGPUComputePass(pass);
+            // the split: records -> float4 planes (the pass boundary orders it after the kernel)
+            const SDL_GPUStorageBufferReadWriteBinding rwp{j.planes.get(), true, 0, 0, 0};
+            auto* gpass = SDL_BeginGPUComputePass(command, nullptr, 0, &rwp, 1);
+            SDL_BindGPUComputePipeline(gpass, gather);
+            SDL_GPUBuffer* src = j.out.get();
+            SDL_BindGPUComputeStorageBuffers(gpass, 0, &src, 1);
+            for (const auto& g : j.copies) {
+                const std::array<uint32_t, 8> u{g.count, g.valid, g.src_dword, g.stride_dw,
+                                                g.comps, g.dst_dword, g.endian, g.dst_stride_dw};
+                SDL_PushGPUComputeUniformData(command, 0, u.data(), static_cast<uint32_t>(sizeof u));
+                SDL_DispatchGPUCompute(gpass, (g.count + kLatteSoGatherGroup - 1) / kLatteSoGatherGroup, 1, 1);
+            }
+            SDL_EndGPUComputePass(gpass);
+            ++gsg_stats_.encoded;
+        }
+        gsg_jobs_.clear();
+    }
+
     // yoshidraw SO batch resources, per device (main, or the own-queue device).
     struct SoRes {
         SDL_GPUDevice* device{};
