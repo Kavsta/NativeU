@@ -53,6 +53,16 @@
 //     area=D8          called once, the frame after a bare spawn: puts the
 //                      body into player 1's area (a bare SpawnPlayer body is
 //                      not in any area: not drawn, not updated)
+//     place=13C        optional: the body's virtual setPosition(body, const
+//     vtable=8         float xyz[3]) = *(*(body + vtable) + place); pos=A0 =
+//     pos=A0           the body's x, y, z floats. The frame after a bare
+//                      spawn the shadow is put at player 1's position (a bare
+//                      SpawnPlayer body sits at a fixed point inside the
+//                      ground and falls forever, yoshi3p c15), then activate
+//     leash=24         optional (decimal, world units, 0 = off): a shadow
+//                      further than this from player 1 on x or y (off screen,
+//                      fallen) is put back at player 1, at most every 60
+//                      frames (the camera follows player 1 only)
 //     slot=10C         with join: stage + slot = the source's join slot
 //     slot_bytes=14    with join: its size (at most 64)
 //
@@ -73,6 +83,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -83,6 +94,7 @@ struct Spec {
     uint32_t stage = 0, count = 0, objmgr = 0, list = 0, number = 0, device = 0, spawn = 0;
     uint32_t source = 1, channel = 1, delay = 30, expect_at = 0, partner = 0, start_delay = 360;
     uint32_t join = 0, slot = 0, slot_bytes = 0, activate = 0, area = 0;
+    uint32_t place = 0, vtable = 8, pos = 0xA0, leash = 0;
     bool has_expect = false;
     uint32_t expect = 0;
 };
@@ -123,6 +135,8 @@ inline Spec parse_spec(std::string_view text) {
             {"join", &Spec::join, 0, 16},     {"slot", &Spec::slot, 0, 16},
             {"slot_bytes", &Spec::slot_bytes, 0, 16},
             {"activate", &Spec::activate, 0, 16}, {"area", &Spec::area, 0, 16},
+            {"place", &Spec::place, 0, 16},   {"vtable", &Spec::vtable, 0, 16},
+            {"pos", &Spec::pos, 0, 16},       {"leash", &Spec::leash, 0, 10},
         };
         bool known = false;
         for (const Key& key : keys) {
@@ -222,7 +236,9 @@ public:
     }
 
     struct Frame {
-        uint32_t activate_body = 0, activate_area = 0;  // call spec.activate(body, area) now
+        // one guest call now: fn(a0, a1) (place or activate), fn 0 = none
+        uint32_t call_fn = 0, call_a0 = 0, call_a1 = 0;
+        const char* call_what = "";
         bool spawn = false;      // call SpawnPlayer(stage, source) now, or with
                                  // spec.join: prepare_join, join(stage, device, 0, 0, 0), finish_join
         uint32_t stage = 0;      // its first argument
@@ -253,11 +269,28 @@ public:
                 }
                 // the partner handle points at player 1 (revive / carry target)
                 set_partner(memory, f.bodies.shadow, f.bodies.first);
+                if (cooldown_ > 0) --cooldown_;
+                if (place_due_ == f.bodies.shadow) {
+                    place_due_ = 0;
+                    if (place_call(memory, f)) {
+                        activate_due_ = f.bodies.shadow;
+                        return f;
+                    }
+                }
                 if (activate_due_ == f.bodies.shadow && spec_.activate != 0 && f.bodies.first != 0) {
                     activate_due_ = 0;
-                    f.activate_area = memory.read32(f.bodies.first + spec_.area, 0);  // 0 = the main area
-                    f.activate_body = f.bodies.shadow;
+                    f.call_fn = spec_.activate;
+                    f.call_a0 = f.bodies.shadow;
+                    f.call_a1 = memory.read32(f.bodies.first + spec_.area, 0);  // 0 = the main area
+                    f.call_what = "activate";
                     ++activations_;
+                    return f;
+                }
+                if (spec_.leash != 0 && cooldown_ == 0 && f.bodies.first != 0 && off_leash(memory, f.bodies)) {
+                    if (place_call(memory, f)) {
+                        ++teleports_;
+                        cooldown_ = 60;
+                    }
                 }
             } catch (const GuestFault&) {
             }
@@ -304,7 +337,11 @@ public:
             return false;
         }
         remembered_ = player;
-        activate_due_ = player;
+        if (spec_.place != 0) {
+            place_due_ = player;
+        } else {
+            activate_due_ = player;
+        }
         ++spawns_;
         return true;
     }
@@ -374,6 +411,7 @@ public:
 
     uint64_t spawns() const { return spawns_; }
     uint64_t activations() const { return activations_; }
+    uint64_t teleports() const { return teleports_; }
     uint64_t device_fixes() const { return device_fixes_; }
     uint64_t partner_sets() const { return partner_sets_; }
     bool pending() const { return pending_; }
@@ -381,6 +419,35 @@ public:
     static constexpr int kMaxNodes = 64;
 
 private:
+    static float as_float(uint32_t w) {
+        float v;
+        std::memcpy(&v, &w, sizeof v);
+        return v;
+    }
+    // The shadow's x or y further than spec.leash from player 1's (or not a number).
+    bool off_leash(GuestMemory& memory, const Bodies& b) const {
+        for (uint32_t i = 0; i < 2; ++i) {
+            const float s = as_float(memory.read32(b.shadow + spec_.pos + 4 * i, 0));
+            const float p = as_float(memory.read32(b.first + spec_.pos + 4 * i, 0));
+            const float d = s - p;
+            if (!(d <= static_cast<float>(spec_.leash) && d >= -static_cast<float>(spec_.leash))) return true;
+        }
+        return false;
+    }
+    // setPosition(shadow, &player1.pos) through the body's vtable.
+    bool place_call(GuestMemory& memory, Frame& f) const {
+        if (spec_.place == 0 || f.bodies.first == 0) return false;
+        const uint32_t vt = memory.read32(f.bodies.shadow + spec_.vtable, 0);
+        if (vt == 0) return false;
+        const uint32_t fn = memory.read32(vt + spec_.place, 0);
+        if (fn == 0) return false;
+        f.call_fn = fn;
+        f.call_a0 = f.bodies.shadow;
+        f.call_a1 = f.bodies.first + spec_.pos;
+        f.call_what = "place";
+        return true;
+    }
+
     void set_partner(GuestMemory& memory, uint32_t body, uint32_t partner) {
         if (spec_.partner == 0 || partner == 0) return;
         for (uint32_t w = 0; w < 8; w += 4) {
@@ -407,6 +474,9 @@ private:
     uint32_t spawn_device_ = 0;
     uint32_t spawn_partner_ = 0;
     uint32_t activate_due_ = 0;
+    uint32_t place_due_ = 0;
+    uint32_t cooldown_ = 0;
+    uint64_t teleports_ = 0;
     uint32_t source_seen_ = 0;
     uint32_t source_age_ = 0;
     uint64_t activations_ = 0;

@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <string>
 
 namespace {
@@ -314,9 +315,9 @@ void test_activate_once() {
     const uint32_t body = r.add(1, 1);
     test::require(f.spawn && s.after_spawn(r.mem, f.stage, body), "spawn");
     const auto g = s.on_frame(r.mem, kBoth);
-    test::require(g.activate_body == body && g.activate_area == 0xA2EA0000 && s.activations() == 1,
+    test::require(g.call_fn == 0x02000200 && g.call_a0 == body && g.call_a1 == 0xA2EA0000 && s.activations() == 1,
                   "activate into player 1's area the frame after");
-    test::require(s.on_frame(r.mem, kBoth).activate_body == 0, "only once");
+    test::require(s.on_frame(r.mem, kBoth).call_fn == 0, "only once");
     {
         Rig z;
         sh::Shadow s0(sh::parse_spec(std::string(kSpec) + ",activate=02000200,area=D8"));
@@ -328,11 +329,11 @@ void test_activate_once() {
         const uint32_t b0 = z.add(1, 1);
         test::require(f0.spawn && s0.after_spawn(z.mem, f0.stage, b0), "spawn (area 0)");
         const auto g0 = s0.on_frame(z.mem, kBoth);
-        test::require(g0.activate_body == b0 && g0.activate_area == 0, "area 0 is activated too");
+        test::require(g0.call_fn == 0x02000200 && g0.call_a0 == b0 && g0.call_a1 == 0, "area 0 is activated too");
     }
     sh::Shadow none(sh::parse_spec(kSpec));
     none.on_frame(r.mem, kBoth);
-    test::require(none.on_frame(r.mem, kBoth).activate_body == 0, "no activate without the key");
+    test::require(none.on_frame(r.mem, kBoth).call_fn == 0, "no activate without the key");
 }
 
 void test_start_delay() {
@@ -364,6 +365,52 @@ void test_start_delay() {
     test::require(next == 10 + 2, "a new source restarts start_delay");
     test::require(sh::parse_spec("stage=1,count=2,objmgr=3,list=4,number=5,device=6,spawn=7").start_delay == 360,
                   "start_delay default");
+}
+
+void put_xy(Rig& r, uint32_t body, float x, float y) {
+    uint32_t w;
+    std::memcpy(&w, &x, 4);
+    r.mem.write32(body + 0xA0, w, 0);
+    std::memcpy(&w, &y, 4);
+    r.mem.write32(body + 0xA4, w, 0);
+}
+
+void test_place_then_activate_then_leash() {
+    Rig r;
+    sh::Shadow s(sh::parse_spec(std::string(kSpec) + ",place=13C,vtable=8,pos=A0,activate=02000200,area=D8,leash=24"));
+    const uint32_t p1 = r.add(0, 5);
+    put_xy(r, p1, 40.0f, 63.0f);
+    r.add(1, 1);
+    s.on_frame(r.mem, kBoth);
+    s.on_frame(r.mem, kBoth);
+    const auto f = s.on_frame(r.mem, kBoth);
+    const uint32_t body = r.add(1, 1);
+    r.mem.write32(body + 8, 0x10030000, 0);           // vtable
+    r.mem.write32(0x10030000 + 0x13C, 0x02000300, 0);  // setPosition
+    put_xy(r, body, 30.0f, 22.0f);
+    test::require(f.spawn && s.after_spawn(r.mem, f.stage, body), "spawn");
+    const auto g = s.on_frame(r.mem, kBoth);
+    test::require(g.call_fn == 0x02000300 && g.call_a0 == body && g.call_a1 == p1 + 0xA0 &&
+                      std::string(g.call_what) == "place",
+                  "first the body goes to player 1");
+    put_xy(r, body, 40.0f, 63.0f);  // the guest setPosition
+    const auto h = s.on_frame(r.mem, kBoth);
+    test::require(h.call_fn == 0x02000200 && std::string(h.call_what) == "activate", "then activate");
+    test::require(s.on_frame(r.mem, kBoth).call_fn == 0 && s.teleports() == 0, "then nothing while near");
+    put_xy(r, body, 40.0f, -500.0f);  // fell
+    const auto k = s.on_frame(r.mem, kBoth);
+    test::require(k.call_fn == 0x02000300 && s.teleports() == 1, "a fallen shadow is put back");
+    for (int i = 0; i < 59; ++i) test::require(s.on_frame(r.mem, kBoth).call_fn == 0, "cooldown");
+    test::require(s.on_frame(r.mem, kBoth).call_fn == 0x02000300 && s.teleports() == 2, "again after 60 frames");
+    put_xy(r, body, 40.0f + 23.0f, 63.0f);
+    for (int i = 0; i < 70; ++i) test::require(s.on_frame(r.mem, kBoth).call_fn == 0, "inside the leash");
+    put_xy(r, body, 40.0f - 25.0f, 63.0f);
+    test::require(s.on_frame(r.mem, kBoth).call_fn == 0x02000300, "left of player 1 too");
+    r.mem.write32(body + 0xA0, 0x7FC00000, 0);  // NaN
+    for (int i = 0; i < 60; ++i) s.on_frame(r.mem, kBoth);
+    test::require(s.on_frame(r.mem, kBoth).call_fn == 0x02000300, "NaN counts as off the leash");
+    r.mem.write32(body + 8, 0, 0);  // no vtable: no call
+    for (int i = 0; i < 61; ++i) test::require(s.on_frame(r.mem, kBoth).call_fn == 0, "no vtable, no call");
 }
 
 void test_pick_device() {
@@ -433,6 +480,7 @@ int main() {
     test_join_failed();
     test_activate_once();
     test_start_delay();
+    test_place_then_activate_then_leash();
     test_device_follows_source();
     std::puts("shadow_player_test: ok");
     return 0;
