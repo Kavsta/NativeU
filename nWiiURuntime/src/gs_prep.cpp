@@ -163,11 +163,18 @@ shcache::ShaderKey program_id(std::span<const uint8_t> gs_bytes, std::span<const
 }
 
 shcache::ShaderKey kernel_key(const shcache::ShaderKey& id, std::string_view stamp) {
+    // Gate salt: the VS stage key of a fixed dummy program carries every output-changing
+    // translator gate (NWIIU_MUL_NONIEEE, fetch4, trig turns, ...) and the stamp, as the
+    // scan marker does; the stamp alone has no gates, so a toggle would reuse stale SPIR-V.
+    static const std::vector<uint8_t> dummy{0x4E, 0x57, 0x47, 0x53};
+    const auto salt = shcache::vs_stage_key(dummy, {}, {}, stamp);
     Hasher h;
-    h.field("GSK1", 4);
+    h.field("GSK2", 4);
     h.raw(&id.lo, 8);
     h.raw(&id.hi, 8);
     h.field(stamp.data(), stamp.size());
+    h.raw(&salt.lo, 8);
+    h.raw(&salt.hi, 8);
     return h.key();
 }
 
@@ -204,44 +211,53 @@ std::string serialize_rows(std::vector<Row> rows) {
 }
 
 std::string parse_rows(std::string_view text, std::vector<Row>& out) {
+    // A bad line is skipped (the good rows are kept); the first problem is returned.
     std::vector<Row> got;
+    std::string first_bad;
     size_t line_no = 0;
     for (const auto line_raw : split(text, '\n')) {
         ++line_no;
         std::string_view line = line_raw;
         if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
         if (line.empty() || line.front() == '#') continue;
-        const auto bad = [&](const char* why) { return "line " + std::to_string(line_no) + ": " + why; };
-        const auto f = split(line, ' ');
-        if (f.size() < 4 || f[0] != "G") return bad("not a G row");
-        Row r;
-        uint32_t n = 0;
-        if (!parse_key(f[1], r.id)) return bad("bad id");
-        if (!parse_u32(f[2], r.prim_verts) || r.prim_verts == 0 || r.prim_verts > 3) return bad("bad prim_verts");
-        if (!parse_u32(f[3], n) || n > 32) return bad("bad input count");
-        if (f.size() != 4 + size_t{n}) return bad("input count does not match");
-        for (uint32_t k = 0; k < n; ++k) {
-            const auto v = split(f[4 + k], ',');
-            if (v.size() != 11) return bad("an input needs 11 numbers");
-            uint32_t w[11];
-            for (size_t j = 0; j < 11; ++j)
-                if (!parse_u32(v[j], w[j])) return bad("bad input number");
-            if (w[5] > 1) return bad("bad signed flag");
-            LatteVertexInput in{};
-            in.semantic = w[0];
-            in.buffer = w[1];
-            in.offset = w[2];
-            in.data_format = w[3];
-            in.num_format = w[4];
-            in.is_signed = w[5] != 0;
-            in.dst_sel = {w[6], w[7], w[8], w[9]};
-            in.endian = w[10];
-            r.es_inputs.push_back(in);
-        }
-        got.push_back(std::move(r));
+        const auto bad = [&](const char* why) {
+            if (first_bad.empty()) first_bad = "line " + std::to_string(line_no) + ": " + why;
+            return false;
+        };
+        const auto row = [&]() -> bool {
+            const auto f = split(line, ' ');
+            if (f.size() < 4 || f[0] != "G") return bad("not a G row");
+            Row r;
+            uint32_t n = 0;
+            if (!parse_key(f[1], r.id)) return bad("bad id");
+            if (!parse_u32(f[2], r.prim_verts) || r.prim_verts == 0 || r.prim_verts > 3) return bad("bad prim_verts");
+            if (!parse_u32(f[3], n) || n > 32) return bad("bad input count");
+            if (f.size() != 4 + size_t{n}) return bad("input count does not match");
+            for (uint32_t k = 0; k < n; ++k) {
+                const auto v = split(f[4 + k], ',');
+                if (v.size() != 11) return bad("an input needs 11 numbers");
+                uint32_t w[11];
+                for (size_t j = 0; j < 11; ++j)
+                    if (!parse_u32(v[j], w[j])) return bad("bad input number");
+                if (w[5] > 1) return bad("bad signed flag");
+                LatteVertexInput in{};
+                in.semantic = w[0];
+                in.buffer = w[1];
+                in.offset = w[2];
+                in.data_format = w[3];
+                in.num_format = w[4];
+                in.is_signed = w[5] != 0;
+                in.dst_sel = {w[6], w[7], w[8], w[9]};
+                in.endian = w[10];
+                r.es_inputs.push_back(in);
+            }
+            got.push_back(std::move(r));
+            return true;
+        };
+        (void)row();
     }
     out.insert(out.end(), got.begin(), got.end());
-    return {};
+    return first_bad;
 }
 
 std::string read_rows(const std::filesystem::path& file, std::vector<Row>& out) {
@@ -274,7 +290,12 @@ bool journal_row(const std::filesystem::path& cache_dir, const Row& row) {
     std::lock_guard lock(m);
     std::vector<Row> rows;
     const auto file = journal_path(cache_dir);
-    if (!read_rows(file, rows).empty()) rows.clear();  // a damaged journal is rewritten
+    std::error_code ec;
+    if (std::filesystem::exists(file, ec)) {
+        std::vector<uint8_t> probe;
+        if (!read_file(file, probe)) return false;  // unreadable now: never overwrite the other rows
+    }
+    (void)read_rows(file, rows);  // damaged lines are dropped, good rows kept
     if (std::find(rows.begin(), rows.end(), row) != rows.end()) return true;
     rows.push_back(row);
     return write_rows(file, rows);
