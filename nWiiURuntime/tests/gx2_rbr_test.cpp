@@ -69,6 +69,9 @@ void regions() {
     std::set<std::string> walked(walk.names.begin(), walk.names.end());
     walked.insert("special_flags");  // not in state_io (derived from the special state calls)
     walked.insert("vertex_sampler_addresses");  // not in state_io (NWIIU_VS_SAMPLER: rebound by the game)
+    walked.insert("geometry_shader_address");   // not in state_io (NWIIU_GS_EMU: rebound by the game)
+    walked.insert("geometry_pm4");
+    walked.insert("geometry_uniform_blocks");
     test::require(walked == listed, "every Gx2State member is in W, P or V");
 
     std::vector<uint8_t> scratch;

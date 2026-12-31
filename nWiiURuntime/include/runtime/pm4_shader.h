@@ -76,6 +76,14 @@ inline constexpr uint32_t kMaxProgramBytes = 0x10000;
 std::optional<ShaderObject> synth_vertex(const DecodedList& list);   // needs reg 0x216
 std::optional<ShaderObject> synth_pixel(const DecodedList& list);    // needs reg 0x210
 std::optional<ShaderObject> synth_fetch(const DecodedList& list);    // needs reg 0x225
+// macyoshi-gs (NWIIU_GS_EMU, gx2_gs_emu.h): geometry-shader mode lists. GX2SetVertexShader in GS mode writes the
+// vertex shader to the ES block (SQ_PGM_START_ES 0x220, SIZE 0x221, RESOURCES_ES 0x224); GX2SetGeometryShader
+// writes the GS block (0x21B/0x21C, RESOURCES_GS 0x21F), the copy shader to the VS block (0x216/0x217, 0x21A),
+// VGT_GS_OUT_PRIM_TYPE 0x29B, VGT_GS_MODE 0x290, SQ_GS_VERT_ITEMSIZE 0x232, SQ_GSVS_RING_ITEMSIZE 0x22B,
+// PA_CL_VS_OUT_CNTL 0x207, SPI_VS_OUT_CONFIG 0x1B1, SPI_VS_OUT_ID_n 0x185.., VGT_STRMOUT_BUFFER_EN 0x2C8
+// (Cemu GX2_shader_legacy.cpp / GX2_Shader.cpp register order; technique reference only).
+std::optional<ShaderObject> synth_es(const DecodedList& list);        // needs reg 0x220: a GX2VertexShader
+std::optional<ShaderObject> synth_geometry(const DecodedList& list);  // needs regs 0x21B + 0x216: a GX2GeometryShader
 
 // Translator-input views of a synthesised object (the leading regs words).
 std::span<const uint32_t> vs_regs(const ShaderObject& o);
