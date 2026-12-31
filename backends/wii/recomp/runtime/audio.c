@@ -39,7 +39,7 @@
 #define AI_DMA_32KHZ 0x40u  // AIDFR: clear means 48 kHz.
 
 #define RING_SAMPLES 16384u  // A power of two, so positions can wrap freely.
-#define START_TARGET_SAMPLES 2400u  // 75 ms: what the ring holds to ride out a slow step.
+#define START_TARGET_SAMPLES (AUDIO_CUSHION_MS * AUDIO_SAMPLE_RATE / 1000u)  // What the ring holds to ride out a slow step.
 #define TARGET_STEP_SAMPLES 800u  // Each time the ring runs dry, the target rises by 25 ms...
 #define MAX_TARGET_SAMPLES 6400u  // ...up to 200 ms, to stay close to the picture.
 #define DRIFT_MARGIN 480u  // Past this distance from the target, nudge the position.
@@ -50,7 +50,11 @@ static uint32_t dma_start, dma_control, dma_address, dma_left;
 static uint64_t dma_clock_start, dma_blocks_done, start_interrupt_at;
 static int16_t ring[RING_SAMPLES * AUDIO_CHANNELS];
 static _Atomic uint32_t written, played;
-static uint32_t target = START_TARGET_SAMPLES;  // These two are the output side's.
+static uint32_t target = START_TARGET_SAMPLES;  // These four are the output side's.
+static uint32_t cushion_taken = START_TARGET_SAMPLES;  // The cushion in use.
+static uint32_t rises[2];  // Times running dry raised the target, with AUDIO_CUSHION_MS and with any other.
+static _Atomic uint32_t cushion = START_TARGET_SAMPLES;  // What the output asks for.
+static _Atomic uint32_t dry_total, silence_total;
 static int refilling = 1;
 static FILE *wave;
 static uint32_t wave_bytes;
@@ -111,12 +115,37 @@ static void push_samples(const int16_t *samples, uint32_t count) {
   atomic_store_explicit(&written, position + count, memory_order_release);
 }
 
+void audio_set_cushion_ms(uint32_t ms) {
+  uint32_t samples = ms ? ms * AUDIO_SAMPLE_RATE / 1000u : START_TARGET_SAMPLES;
+  atomic_store_explicit(&cushion, samples < MAX_TARGET_SAMPLES ? samples : MAX_TARGET_SAMPLES, memory_order_relaxed);
+}
+
+void audio_dry_totals(uint32_t *times, uint32_t *silence) {
+  *times = atomic_load_explicit(&dry_total, memory_order_relaxed);
+  *silence = atomic_load_explicit(&silence_total, memory_order_relaxed);
+}
+
 // The output device's clock drifts from ours. Skipping or repeating one sample per
 // request keeps the ring near its target, too slightly to hear.
 void audio_pull(int16_t *output, uint32_t samples) {
   uint32_t position = atomic_load_explicit(&played, memory_order_relaxed);
   uint32_t waiting = atomic_load_explicit(&written, memory_order_acquire) - position;
   uint32_t done = 0;
+  uint32_t wanted = atomic_load_explicit(&cushion, memory_order_relaxed);
+  if (wanted != cushion_taken) {  // The output changed.
+    uint32_t next = wanted + rises[wanted != START_TARGET_SAMPLES] * TARGET_STEP_SAMPLES;
+    if (next > MAX_TARGET_SAMPLES) next = MAX_TARGET_SAMPLES;
+    // What's over the new target is skipped, or the sound would stay late. Short of a
+    // larger one: a short gap now to fill up, rather than a run of them later.
+    if (waiting > next) {
+      position += waiting - next;
+      waiting = next;  // Enough to play, so the new place is stored below.
+    } else if (next > target) {
+      refilling = 1;
+    }
+    target = next;
+    cushion_taken = wanted;
+  }
   if (refilling && waiting >= target) refilling = 0;
   if (!refilling) {
     sound_began = 1;
@@ -132,9 +161,19 @@ void audio_pull(int16_t *output, uint32_t samples) {
     atomic_store_explicit(&played, position, memory_order_release);
   }
   if (done < samples) {
-    if (!refilling) atomic_fetch_add_explicit(&ran_dry, 1, memory_order_relaxed);
-    if (sound_began) atomic_fetch_add_explicit(&silence_played, samples - done, memory_order_relaxed);
-    if (!refilling && target < MAX_TARGET_SAMPLES) target += TARGET_STEP_SAMPLES;
+    if (!refilling) {
+      atomic_fetch_add_explicit(&ran_dry, 1, memory_order_relaxed);
+      atomic_fetch_add_explicit(&dry_total, 1, memory_order_relaxed);
+    }
+    if (sound_began) {
+      atomic_fetch_add_explicit(&silence_played, samples - done, memory_order_relaxed);
+      atomic_fetch_add_explicit(&silence_total, samples - done, memory_order_relaxed);
+    }
+    if (!refilling && target < MAX_TARGET_SAMPLES) {
+      target += TARGET_STEP_SAMPLES;
+      if (target > MAX_TARGET_SAMPLES) target = MAX_TARGET_SAMPLES;
+      rises[cushion_taken != START_TARGET_SAMPLES]++;
+    }
     refilling = 1;
     memset(output + done * AUDIO_CHANNELS, 0, (samples - done) * AUDIO_CHANNELS * sizeof(int16_t));
   }

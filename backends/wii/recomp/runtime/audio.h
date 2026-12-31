@@ -5,6 +5,7 @@
 #define AUDIO_SAMPLE_RATE 32000
 #define AUDIO_FRAME_SAMPLES 96  // 3 ms, the game's mixing step.
 #define AUDIO_CHANNELS 2
+#define AUDIO_CUSHION_MS 75  // What the output's ring holds to ride out a slow step, at first.
 
 void audio_start(void);
 void audio_update(uint64_t now);
@@ -19,6 +20,11 @@ void audio_dma_reset(void);
 // thread asks for samples through audio_pull, which never waits.
 int audio_output_open(void);
 void audio_pull(int16_t *output, uint32_t samples);
+// An output that needs more or less than AUDIO_CUSHION_MS in the ring asks for it here,
+// at any time and from any thread. 0 goes back to AUDIO_CUSHION_MS.
+void audio_set_cushion_ms(uint32_t ms);
+// How often the ring ran dry and the samples of silence played, since the start.
+void audio_dry_totals(uint32_t *times, uint32_t *silence);
 
 // What happened to the ring since the last call, for the once-a-second report (debug.c):
 // how often it ran dry, the samples of silence played for that, the samples dropped as

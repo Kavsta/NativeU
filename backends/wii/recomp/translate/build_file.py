@@ -53,7 +53,7 @@ METAL_LINK_FLAGS = f"-framework Metal -framework QuartzCore -framework Cocoa -l{
 # For each platform, what it always links, and what each backend adds. Every platform
 # draws at twice the Wii's size unless WII_RECOMP_SCALE asks otherwise (gx.h).
 PLATFORMS = {
-    "darwin": {"system": "-framework AudioToolbox -framework IOKit -framework CoreFoundation -lobjc", "opengl": "-framework OpenGL", "vulkan": VULKAN_LINK_FLAGS, "metal": METAL_LINK_FLAGS, "default": ["vulkan", "opengl", "metal"]},
+    "darwin": {"system": "-framework AudioToolbox -framework CoreAudio -framework IOKit -framework CoreFoundation -lobjc", "opengl": "-framework OpenGL", "vulkan": VULKAN_LINK_FLAGS, "metal": METAL_LINK_FLAGS, "default": ["vulkan", "opengl", "metal"]},
     "linux": {"system": "-lasound", "opengl": "-lGL", "vulkan": VULKAN_LINK_FLAGS, "default": ["vulkan"]},
     "win32": {"system": "-lws2_32 -lwinmm", "opengl": "-lopengl32", "vulkan": "-lvulkan-1.dll -lshaderc_shared", "default": ["vulkan"]},
 }
