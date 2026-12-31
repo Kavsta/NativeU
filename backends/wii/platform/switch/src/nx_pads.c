@@ -69,7 +69,8 @@ static NxPointer pointers[NXP_MAX_PLAYERS];
 static NxPointerConfig pointer_config[NXP_MAX_PLAYERS];
 static uint64_t pointer_tick[NXP_MAX_PLAYERS];
 static int pointer_scripted;
-static int other_published[NXP_MAX_PLAYERS];  // players 2-4: motion sent from their sensor
+static int other_published[NXP_MAX_PLAYERS];
+static PadPointer other_motion[NXP_MAX_PLAYERS];  // players 2-4: gravity + the gyro's zero, pointer or not (review 12-31)  // players 2-4: motion sent from their sensor
 // Players 2-4's sensors (NX_PLAYERS > 1), by nxplayers' device: started for the style it had.
 static HidSixAxisSensorHandle device_sensor[NXP_DEVICES];
 static uint32_t device_sensor_style[NXP_DEVICES];
@@ -326,7 +327,13 @@ static int pad_script_command(const char *command) {
 static void run_script_command(const char *command, void *user) {
   (void)user;
   int known = !strncmp(command, "pad ", 4) ? pad_script_command(command) : input_run_command(command);
-  if (known && !strncmp(command, "pointer", 7)) pointer_scripted = 1;
+  const char *bare = command;  // input.c's "pN " prefix (a route for another player)
+  int skipped = 0, number;
+  if (sscanf(command, " p%d %n", &number, &skipped) == 1 && skipped) bare = command + skipped;
+  if (known && !strncmp(bare, "pointer", 7)) pointer_scripted = 1;
+  if (known && bare != command && (!strncmp(bare, "accel", 5) || !strncmp(bare, "roll", 4) || !strncmp(bare, "gyro", 4) ||
+                                   !strncmp(bare, "motion", 6)))
+    motion_scripted = 1;
   if (known && (!strncmp(command, "accel", 5) || !strncmp(command, "roll", 4) || !strncmp(command, "gyro", 4) || !strncmp(command, "motion", 6)))
     motion_scripted = 1;
   nx_wii_log("input: %s%s", command, known ? "" : " (not known)");
@@ -404,6 +411,8 @@ static void other_players(void) {
     if (p->connected != nxp_joined[player]) {
       nxp_joined[player] = p->connected;
       if (!p->connected) nxp_release(player);
+      // (review 12-31) a new controller: no place, gravity or gyro zero carried over from the last one
+      nxpointer_reset(&pointers[player]), pad_pointer_reset(&other_motion[player]), pointer_tick[player] = 0;
       input_connect(player, p->connected);
       nx_wii_log("controllers: player %d %s", player + 1, p->connected ? nxp_style_name(p->style) : "left");
     }
@@ -433,7 +442,8 @@ static void other_players(void) {
     float accel[3], gyro[3];
     int sample = !motion_scripted && other_sample(p, accel, gyro);
     pointer_poll(player, sample ? accel : 0, sample ? gyro : 0, state.right, pressed, sideways, layout);
-    if (!sample && other_published[player]) {  // lost (controller changed, sensor gone): flat and still, not the last tilt
+    if (sample) pad_pointer_update(&other_motion[player], accel, gyro, (float)pads_wait_seconds(), 1, sideways);
+    if (!sample && !motion_scripted && other_published[player]) {  // lost (controller changed, sensor gone): flat and still, not the last tilt
       other_published[player] = 0;
       input_motion(player, (const float[3]){0, 0, 1}, 0);
       input_gyro(player, (const float[3]){0, 0, 0});
@@ -441,7 +451,7 @@ static void other_players(void) {
     if (sample) {
       other_published[player] = 1;
       float remote[3], turn[3], turn_remote[3];
-      const PadPointer *pp = &pointers[player].pad;
+      const PadPointer *pp = &other_motion[player];
       pad_remote_axes_front_left(accel, sideways, motion_front_left, remote);
       float roll = pad_roll(pp, sideways);
       input_motion(player, remote, sideways && motion_front_left ? -roll : roll);

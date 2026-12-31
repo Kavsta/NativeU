@@ -401,6 +401,7 @@ static void x_handheld_sensor_for_pro(void) {
 
 // ---- the pointer (nxpointer.h, boomblox-switch-1231) ----
 static void pointer_settings(int mode) {
+  setenv("NX_POINTER", "on", 1);  // the Switch default is off (review 12-31)
   for (int i = 0; i < PLAYERS; i++) {
     g_settings[i].pointer = mode, g_settings[i].gyro_speed = 1;
     strcpy(g_settings[i].recenter, "right_stick");
@@ -412,6 +413,7 @@ static void turning(float turns_y) {  // still and flat, turning about the conso
   nxfake_sixaxis.attributes = HidSixAxisSensorAttribute_IsConnected;
 }
 static void t_pointer_off_by_default(void) {
+  for (int i = 0; i < PLAYERS; i++) g_settings[i].pointer = 2;  // the Mac's default (gyro) but no NX_POINTER word
   start(2);
   turning(0.1f);
   plug(HANDHELD, HELD), plug(0, FULL), polls(5);
@@ -449,8 +451,11 @@ static void t_pointer_stick_fallback(void) {
   check(count(0, "hid hidGetSixAxisSensorStates") == 0, "motion off reads no sensor");
 }
 static void t_pointer_players(void) {
+  harness_reset();
   pointer_settings(2);  // before pads_start reads them
-  start(2);
+  setenv("NX_PLAYERS", "2", 1);
+  for (int i = 0; i < PLAYERS; i++) g_attachment[i] = ATTACHMENT_NUNCHUK;
+  pads_start(), drain();
   turning(0.05f);
   plug(0, FULL), plug(1, FULL), polls(20);
   check(g_pointer_sent[0] == 20 && g_pointer_sent[1] == 20, "both players' pointers sent each poll");
@@ -483,6 +488,25 @@ static void t_motion_off_players(void) {  // NX_WII_MOTION=0: no player's sensor
   check(count(0, "hid hidStartSixAxisSensor") + count(0, "hid hidGetSixAxisSensorStates") == 0, "no sensor started or read");
   check(count(0, "motion 1") + count(0, "gyro 1") == 0, "P2 sends no motion");
 }
+static void t_p2_tilt_pointer_off(void) {  // (review 12-31) P2's roll from its own gravity, the pointer off or not
+  start(2);
+  tilt();
+  plug(0, FULL), plug(1, FULL), polls(10);
+  check(g_pointer_sent[1] == 0, "no pointer word: nothing sent");
+  check(g_roll[1] != 0 && g_roll[1] == g_roll[0], "P2 tilted: its remote rolls as P1's does");
+}
+static void t_pointer_route_other_player(void) {  // (review 12-31) "p2 pointer" is a route pointing too
+  harness_reset();
+  pointer_settings(2);
+  setenv("NX_PLAYERS", "2", 1);
+  setenv("NX_WII_INPUT", "0.02:p2 pointer 0.5 0.5", 1);
+  pads_start(), drain();
+  turning(0.05f);
+  plug(0, FULL), plug(1, FULL), polls(10);
+  int sent = g_pointer_sent[0] + g_pointer_sent[1];
+  polls(5);
+  check(g_pointer_sent[0] + g_pointer_sent[1] == sent, "after it the gyro sends nothing");
+}
 static void t_pointer_words(void) {
   harness_reset();
   pointer_settings(2);
@@ -496,7 +520,7 @@ static void t_pointer_words(void) {
 
 static const struct { const char *name; void (*run)(void); } kTests[] = {
   {"pointer_off_by_default", t_pointer_off_by_default}, {"pointer_gyro_p1", t_pointer_gyro_p1}, {"pointer_stick_fallback", t_pointer_stick_fallback},
-  {"motion_off_players", t_motion_off_players}, {"pointer_players", t_pointer_players}, {"pointer_route_wins", t_pointer_route_wins}, {"pointer_words", t_pointer_words},
+  {"motion_off_players", t_motion_off_players}, {"p2_tilt_pointer_off", t_p2_tilt_pointer_off}, {"pointer_route_other_player", t_pointer_route_other_player}, {"pointer_players", t_pointer_players}, {"pointer_route_wins", t_pointer_route_wins}, {"pointer_words", t_pointer_words},
   {"join_leave_2", t_join_leave_2}, {"join_leave_3", t_join_leave_3}, {"join_leave_4", t_join_leave_4}, {"isolation", t_isolation}, {"per_player_layout", t_per_player_layout}, {"shake", t_shake},
   {"single_p1", t_single_p1}, {"single_p2", t_single_p2}, {"split_through_adapter", t_split_through_adapter},
   {"p1_disconnect", t_p1_disconnect}, {"auto_split", t_auto_split}, {"applet", t_applet}, {"motion", t_motion}, {"motion_p1_elsewhere", t_motion_p1_elsewhere},

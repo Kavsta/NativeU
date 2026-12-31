@@ -7,7 +7,8 @@
 //
 // Per player (controllers.ini, or the title's preset): pointer = gyro / stick / none (mouse means nothing here),
 // gyro_speed, recenter. Words (env.txt), for every player, over the settings:
-//   NX_POINTER=gyro|stick|both|off   what moves it (default: the player's `pointer`, gyro for everyone if unset)
+//   NX_POINTER=on|gyro|stick|both|off  what moves it. Unset = off: titles that never asked get no pointer from the
+//                                    Switch layer (review 12-31); on = each player's `pointer` setting (preset / ini)
 //   NX_POINTER_SPEED=<0.05..20>      a turn of 20 degrees / speed reaches the screen's side from its middle (default
 //                                    the player's gyro_speed, 1.0)
 //   NX_POINTER_DEADZONE=<0..30>      degrees a second of turn below which the pointer stays put (default 1.0); a soft
@@ -68,18 +69,24 @@ static inline void nxpointer_config(NxPointerConfig *c, int ini_pointer, float i
   c->mode = ((ini_pointer & 2) ? NXPTR_GYRO : 0) | ((ini_pointer & 4) ? NXPTR_STICK : 0);
   if (!ini_pointer) c->mode = 0;
   else if (!c->mode) c->mode = NXPTR_GYRO;  // mouse only (the Mac's player 1 default without gyro): gyro here
-  if (w_mode && *w_mode) {
-    if (!strcmp(w_mode, "gyro")) c->mode = NXPTR_GYRO;
+  if (!w_mode || !*w_mode) c->mode = 0;  // off unless asked (the Mac's defaults give every player gyro)
+  else {
+    if (!strcmp(w_mode, "on")) {
+    } else if (!strcmp(w_mode, "gyro")) c->mode = NXPTR_GYRO;
     else if (!strcmp(w_mode, "stick")) c->mode = NXPTR_STICK;
     else if (!strcmp(w_mode, "both")) c->mode = NXPTR_GYRO | NXPTR_STICK;
-    else if (!strcmp(w_mode, "off") || !strcmp(w_mode, "none")) c->mode = 0;
+    else c->mode = 0;  // off, none, or a word it doesn't know
   }
   float speed = ini_speed > 0 ? ini_speed : 1.0f;
   c->speed = nxpointer_number(w_speed, 0.05f, 20.0f, speed);
   c->deadzone = nxpointer_number(w_dead, 0.0f, 30.0f, NXPTR_DEFAULT_DEADZONE);
   c->smooth = nxpointer_number(w_smooth, 0.0f, 0.95f, NXPTR_DEFAULT_SMOOTH);
   c->recentre = ini_recentre;
-  if (w_recentre && *w_recentre) c->recentre = strcmp(w_recentre, "none") ? pad_button_named(w_recentre) : 0;
+  if (w_recentre && *w_recentre) {  // none = no button; a name it doesn't know keeps the setting's
+    uint32_t named = pad_button_named(w_recentre);
+    if (!strcmp(w_recentre, "none")) c->recentre = 0;
+    else if (named) c->recentre = named;
+  }
   c->stick_dead = NXPTR_STICK_DEAD;
 }
 

@@ -21,7 +21,7 @@ static const float DT = 1.0f / 60;
 
 static void config(NxPointerConfig *c, const char *mode, const char *speed, const char *dead, const char *smooth,
                    const char *recentre) {
-  nxpointer_config(c, 2 /* gyro */, 1.0f, pad_button_named("right_stick"), mode, speed, dead, smooth, recentre);
+  nxpointer_config(c, 2 /* gyro */, 1.0f, pad_button_named("right_stick"), mode ? mode : "on", speed, dead, smooth, recentre);
 }
 
 // n polls of a steady turn (degrees a second about SDL's axes) at DT; returns the last place.
@@ -45,8 +45,8 @@ static void test_config(void) {
   config(&c, "none", 0, 0, 0, 0);
   CHECK(c.mode == 0);
   // junk / out of range words keep the default
-  config(&c, "sideways", "fast", "-1", "0.99", 0);
-  CHECK(c.mode == NXPTR_GYRO && near(c.speed, 1.0f, 1e-6f) && near(c.deadzone, NXPTR_DEFAULT_DEADZONE, 1e-6f) &&
+  config(&c, "sideways", "fast", "-1", "0.99", 0);  // an unknown mode word is off
+  CHECK(c.mode == 0 && near(c.speed, 1.0f, 1e-6f) && near(c.deadzone, NXPTR_DEFAULT_DEADZONE, 1e-6f) &&
         near(c.smooth, NXPTR_DEFAULT_SMOOTH, 1e-6f));
   config(&c, 0, "21", "31", "1x", 0);
   CHECK(near(c.speed, 1.0f, 1e-6f) && near(c.deadzone, NXPTR_DEFAULT_DEADZONE, 1e-6f) && near(c.smooth, NXPTR_DEFAULT_SMOOTH, 1e-6f));
@@ -55,14 +55,24 @@ static void test_config(void) {
   config(&c, 0, "0.05", "0", "0.95", 0);  // the edges are allowed
   CHECK(near(c.speed, 0.05f, 1e-6f) && c.deadzone == 0 && near(c.smooth, 0.95f, 1e-6f));
   // controllers.ini: pointer bits and gyro_speed
-  nxpointer_config(&c, 4 /* stick */, 3.0f, 0, 0, 0, 0, 0, 0);
+  nxpointer_config(&c, 4 /* stick */, 3.0f, 0, "on", 0, 0, 0, 0);
   CHECK(c.mode == NXPTR_STICK && near(c.speed, 3.0f, 1e-6f) && c.recentre == 0);
-  nxpointer_config(&c, 1 /* mouse only */, 0, 0, 0, 0, 0, 0, 0);
+  nxpointer_config(&c, 1 /* mouse only */, 0, 0, "on", 0, 0, 0, 0);
   CHECK(c.mode == NXPTR_GYRO && near(c.speed, 1.0f, 1e-6f));
-  nxpointer_config(&c, 0 /* none */, 1, 0, 0, 0, 0, 0, 0);
+  nxpointer_config(&c, 0 /* none */, 1, 0, "on", 0, 0, 0, 0);
   CHECK(c.mode == 0);
-  nxpointer_config(&c, 6, 1, 0, 0, 0, 0, 0, 0);
+  nxpointer_config(&c, 6, 1, 0, "on", 0, 0, 0, 0);
   CHECK(c.mode == (NXPTR_GYRO | NXPTR_STICK));
+  // the word unset or empty: off whatever the settings say (titles that never asked; review 12-31)
+  nxpointer_config(&c, 6, 1, 0, 0, 0, 0, 0, 0);
+  CHECK(c.mode == 0);
+  nxpointer_config(&c, 2, 1, 0, "", 0, 0, 0, 0);
+  CHECK(c.mode == 0);
+  // a misspelt recentre button keeps the setting's; none clears it
+  nxpointer_config(&c, 2, 1, pad_button_named("right_stick"), "on", 0, 0, 0, "rihgt_stick");
+  CHECK(c.recentre == pad_button_named("right_stick"));
+  nxpointer_config(&c, 2, 1, pad_button_named("right_stick"), "on", 0, 0, 0, "x");
+  CHECK(c.recentre == pad_button_named("x"));
 }
 
 static void test_gyro_moves(void) {
