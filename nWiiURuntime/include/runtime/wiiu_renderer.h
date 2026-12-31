@@ -10808,11 +10808,16 @@ private:
                          gs_programs_.size());
         }
         if (!gpu_ || ra_ != nullptr) { gs_note(state, "no GPU or resolve-ahead helper"); return false; }
+        if (!gx2_color_writes_enabled(state.cb_color_control) && (!raster_on_ || !gpu_->depth_supported()))
+            return true;  // as gpu_draw_resolve: nothing to write
         if (state.vertex_shader_address == 0 || state.pixel_shader_address == 0 || state.fetch_shader_address == 0) {
             gs_note(state, "missing shader");
             return true;
         }
-        if (state.last_draw.instances > 1) { gs_note(state, "instanced GS draw"); return true; }
+        if (state.last_draw.instances > 1 || state.last_draw.base_instance != 0) {
+            gs_note(state, "instanced GS draw");
+            return true;
+        }
         if (state.stream_out.draw_mask != 0) { gs_note(state, "GS draw with stream-out"); return true; }
         const uint32_t mode = state.last_draw.mode;
         const uint32_t prim_verts = gsemu::prim_vertices(mode);
@@ -10947,6 +10952,11 @@ private:
                 }
             }
             if (hi - lo >= drawprep::max_range_vertices) { gs_note(state, "vertex range too large"); return true; }
+            if (instance_fetch_on()) {
+                const auto& rates = fetch_rates(state);
+                for (const auto& in : prog.es_inputs)
+                    if (instance_rate_input(rates, in.semantic)) { gs_note(state, "instance-rate ES input"); return true; }
+            }
             const uint32_t span_n = hi - lo + 1;
             const uint32_t slots = static_cast<uint32_t>(prog.es_inputs.size());
             std::vector<uint8_t> gathered(size_t{span_n} * std::max<uint32_t>(1u, slots) * 16u, 0);
@@ -11003,7 +11013,9 @@ private:
                 gs_note(state, "uniform images over 32 KiB");
                 return true;
             }
-            const uint32_t record_slots = 1u + prims * k.max_verts;
+            const uint64_t record_slots64 = 1ull + uint64_t{prims} * k.max_verts;
+            if (record_slots64 > (16ull << 20)) { gs_note(state, "GS output too large"); return true; }
+            const uint32_t record_slots = static_cast<uint32_t>(record_slots64);
             const uint64_t index_base = uint64_t{record_slots} * k.vert_dwords;
             const uint64_t out_dwords64 = index_base + uint64_t{prims} * k.index_slots;
             if (out_dwords64 > (64ull << 20) / 4) { gs_note(state, "GS output too large"); return true; }
@@ -11069,7 +11081,11 @@ private:
             st.last_draw.base_instance = 0;
             pkt2_cur_ = nullptr;
             cpprof::DrawScope cp_draw;
+            // the emit's memos (pixel export mask) key on current_shader_hash_: this pair's hash, then restore
+            const uint64_t saved_hash = current_shader_hash_;
+            current_shader_hash_ = pass.hash;
             const bool ok = gpu_draw_emit(st, R, software_target, cp_draw);
+            current_shader_hash_ = saved_hash;
             ++gs_stats_.drawn;
             if (!ok) gs_note(state, "emit fell back");
             return true;
@@ -15647,6 +15663,9 @@ private:
             if (b.valid) add(2, b.address, std::min<uint32_t>(b.size, 1u << 16));
         for (const auto& b : state.pixel_uniform_blocks)
             if (b.valid) add(2, b.address, std::min<uint32_t>(b.size, 1u << 16));
+        if (gsemu::enabled() && state.geometry_shader_address != 0)  // macyoshi-gs: the GS kernel's blocks
+            for (const auto& b : state.geometry_uniform_blocks)
+                if (b.valid) add(2, b.address, std::min<uint32_t>(b.size, 1u << 16));
         const auto& draw = state.last_draw;
         if (draw.indexed && draw.indices != 0) {
             const uint64_t width = draw.index_type == 0 || draw.index_type == 4 ? 2 : 4;
@@ -16823,6 +16842,9 @@ private:
             if (b.valid) add(2, b.address, std::min<uint32_t>(b.size, 1u << 16));
         for (const auto& b : state.pixel_uniform_blocks)
             if (b.valid) add(2, b.address, std::min<uint32_t>(b.size, 1u << 16));
+        if (gsemu::enabled() && state.geometry_shader_address != 0)  // macyoshi-gs: the GS kernel's blocks
+            for (const auto& b : state.geometry_uniform_blocks)
+                if (b.valid) add(2, b.address, std::min<uint32_t>(b.size, 1u << 16));
         const auto& draw = state.last_draw;
         if (draw.indexed && draw.indices != 0) {
             const uint64_t width = draw.index_type == 0 || draw.index_type == 4 ? 2 : 4;

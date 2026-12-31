@@ -234,15 +234,24 @@ void kernel_text() {
 }
 
 void ring_off_is_unchanged() {
-    // a VS with a MEM_RING write outside GS emulation keeps failing as before (no silent ring mode)
-    std::vector<uint8_t> vs = gstest::es_program();
+    // outside GS emulation a MEM_RING write keeps its old (export) handling: no ring code in the text
+    const auto so = translate_streamout_compute(gstest::es_program(), gstest::es_regs(), gstest::es_inputs(), false);
+    test::require(so.glsl.find("esRing") == std::string::npos && so.glsl.find("gsV[") == std::string::npos,
+                  "no ring code without ring mode");
+    std::vector<uint8_t> ps;
+    gstest::cf(ps, 0, 0u | 0u << 13 | 0u << 15, gstest::kSelXyzw | 1u << 21 | 0x28u << 23 | gstest::kBarrier);
+    const std::array<uint32_t, 1> no_regs{};
     bool threw = false;
-    try {
-        translate_streamout_compute(vs, gstest::es_regs(), gstest::es_inputs(), false);
+    try {  // a GS-only CF (EMIT_VERTEX) in a plain vertex shader is still refused
+        std::vector<uint8_t> vs;
+        gstest::cf(vs, 0, 0, gstest::emit_w1(true));
+        std::vector<uint8_t> fs(16, 0);  // attribute-less fetch shader: a lone RETURN
+        gstest::put(fs, 4, 0x14u << 23 | gstest::kBarrier);
+        translate_latte(LatteShaderInput{gstest::es_regs(), vs, no_regs, ps, fs});
     } catch (const std::exception&) {
         threw = true;
     }
-    test::require(threw, "MEM_RING without ring mode is not accepted silently");
+    test::require(threw, "EMIT_VERTEX outside GS emulation refused");
 }
 }  // namespace
 
