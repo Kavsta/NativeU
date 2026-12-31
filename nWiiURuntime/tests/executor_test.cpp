@@ -2348,6 +2348,11 @@ void test_startup_control_and_faults() {
         test::require(c.gpr[3] == 0xFFFFFFF9u && !(c.xer & kOv), "mullwo signed in range");
         c = run(x_form(31, 3, 4, 5, 512 + 459, true), 7, 0, 0);
         test::require(c.gpr[3] == 0 && (c.xer & kOv) && (c.cr[0] & 1) != 0, "divwuo. by zero: OV, CR0.SO");
+        // mfxer r6 / mtxer r4 (spr 1, split field 0x020): Mono reads OV after a checked op.
+        c = run(x_form(31, 6, 1, 0, 339), 0, 0, kOv | kSo | kCa | 0x12);
+        test::require(c.gpr[6] == (kOv | kSo | kCa | 0x12), "mfxer reads XER");
+        c = run(x_form(31, 4, 1, 0, 467), 0x2000FF05u, 0, kOv | kSo);
+        test::require(c.xer == (kCa | 0x05), "mtxer writes the defined XER bits");
         c = run(x_form(31, 3, 4, 5, 512 + 459, true), 7, 2, 0);
         test::require(c.gpr[3] == 3 && !(c.xer & kOv) && c.cr[0] == 0x4, "divwuo. in range: CR0 GT");
     }

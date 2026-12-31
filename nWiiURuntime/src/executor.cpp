@@ -870,7 +870,7 @@ void Executor::step(CPUContext& cpu) {
             unsupported(pc, "reserved dcbz field");
         }
         if ((xo == 339 || xo == 467) && instruction.spr() != 8 &&
-            instruction.spr() != 9 &&
+            instruction.spr() != 9 && instruction.spr() != 1 &&  // asa: XER (Mono OE checks)
             !ppc::spr_is_gqr(instruction.spr())) {
             unsupported(pc, "unsupported SPR");
         }
@@ -1366,6 +1366,11 @@ void Executor::step(CPUContext& cpu) {
                      instruction.rb(), instruction.rc());
             return;
         case 339:
+            if (instruction.spr() == 1) {  // mfxer (interpreter only; recompiled code has none)
+                cpu.gpr[instruction.rt()] = cpu.xer;
+                cpu.pc += 4;
+                return;
+            }
             ppc::mfspr(cpu, instruction.rt(), instruction.spr());
             return;
         case 316:
@@ -1386,6 +1391,13 @@ void Executor::step(CPUContext& cpu) {
                       instruction.rb(), xo == 1003, instruction.rc());
             return;
         case 467:
+            if (instruction.spr() == 1) {  // mtxer: SO, OV, CA and the string byte count
+                const uint32_t value = cpu.gpr[instruction.rs()] & 0xE000007Fu;
+                if ((value & ppc::kXerSo) != 0) ppc::set_ov(cpu, true);  // keeps the SO-static guard honest
+                cpu.xer = value;
+                cpu.pc += 4;
+                return;
+            }
             ppc::mtspr(cpu, instruction.rs(), instruction.spr());
             return;
         case 536:
