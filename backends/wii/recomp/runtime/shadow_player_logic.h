@@ -38,6 +38,8 @@
 //   sp body NAME                the name the spawn list leaves the new actor in (default `body`)
 //   sp leash A B DX DY FRAMES EVERY   A, B = addresses of two float x,y pairs: more than DX or DY apart for FRAMES
 //                               frames runs the leash list, at most once in EVERY frames
+//   sp leash_span C             a third x,y pair: A is then measured against the box that spans B and C (two players
+//                               the game keeps on screen), so DX and DY are how far outside that box A may be
 //   sp draw_pass N...           the r4 values of a draw entry that draw (others pass untouched)
 //   sp tint hue LO HI TO VALUE SATURATION   hues LO..HI (degrees) become TO; value and saturation are multiplied
 //   sp show EXPR                the word there, in the log's line (WII_RECOMP_SHADOW_PLAYER_LOG=1), as hex and as a float
@@ -85,7 +87,8 @@ typedef struct {
   SpStep steps[SP_STEPS];
   int step_count;
   int has_leash, leash_frames, leash_every;
-  SpExpr leash_a, leash_b;
+  SpExpr leash_a, leash_b, leash_c;
+  int has_leash_span;
   float leash_dx, leash_dy;
   uint32_t passes[SP_PASSES];
   int pass_count;

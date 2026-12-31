@@ -35,6 +35,11 @@ sp when [sda-0x16EE]b != 0
 sp when p2 != 0
 sp delay 60
 
+# Player 2 leaves, or remote 3 goes: the shadow goes too (and comes back a second after both are there again).
+sp keep [mgr+0x54] == 2
+sp keep p2 != 0
+sp keep [sda-0x16EE]b != 0
+
 # The shadow reads remote 3 where player 2 reads remote 2: the two channels' state changes places for its update.
 sp alias 0x808FC5B0 0x808FC6A0 240
 
@@ -62,8 +67,11 @@ sp spawn call 0x8009DBB4 body
 # Removed by its own destructor, before the manager's.
 sp end vcall body 8 1
 
-# Out of the picture for a second and a half: put back at player 1.
-sp leash body+0xC p1+0xC 9.0 6.0 90 120
+# The game's camera keeps players 1 and 2 in the picture and knows nothing of the third. More than 4 across or
+# 3.5 up or down outside the box those two span (the picture is about 18 by 13.5 at its closest), for a second and
+# a half: put back at player 1.
+sp leash body+0xC p1+0xC 4.0 3.5 90 120
+sp leash_span p2+0xC
 sp leash call 0x8009D644 body p1+0xC
 
 # What it draws (passes 6 and 7: the opaque and the see-through draw; 5 only gathers): blue yarn turned dark green.
@@ -77,3 +85,6 @@ sp show [p2+0xC]
 sp show [p2+0x10]
 sp show [body+0xC]
 sp show [body+0x10]
+# The stage's bead counters: player 1's, and player 2's that the shadow adds to (it carries player 2's number).
+sp show [[sda-0x2388]+0x410]
+sp show [[sda-0x2388]+0x414]

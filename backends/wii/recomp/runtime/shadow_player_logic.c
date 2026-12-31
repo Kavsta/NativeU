@@ -314,6 +314,9 @@ int sp_spec_parse(const char *text, SpSpec *spec, char *why, size_t size) {
       }
       SpList list = !strcmp(what, "spawn") ? SP_LIST_SPAWN : !strcmp(what, "end") ? SP_LIST_END : !strcmp(what, "live") ? SP_LIST_LIVE : SP_LIST_LEASH;
       if (!take_step(spec, list, rest, left, why, size)) return 0;
+    } else if (!strcmp(what, "leash_span")) {
+      if (left != 1 || spec->has_leash_span || !take_expression(spec, rest[0], &spec->leash_c)) return fail(why, size, "leash_span: want one address, once%s", "");
+      spec->has_leash_span = 1;
     } else if (!strcmp(what, "show")) {
       if (left != 1 || spec->show_count >= SP_SHOWS || !take_expression(spec, rest[0], &spec->shows[spec->show_count])) return fail(why, size, "show: want one expression%s", "");
       spec->show_count++;
@@ -349,6 +352,7 @@ int sp_spec_parse(const char *text, SpSpec *spec, char *why, size_t size) {
   if (spec->alias_count && !spec->update) return fail(why, size, "alias without `skip ADDR sp_update`%s", "");
   if (spec->has_tint && (!spec->draws || !spec->obj_new || !spec->obj_del || !spec->pass_count))
     return fail(why, size, "tint without sp_draw, sp_obj_new, sp_obj_del and draw_pass lines%s", "");
+  if (spec->has_leash_span && !spec->has_leash) return fail(why, size, "leash_span without a leash%s", "");
   if (spec->has_leash) {
     int leash_steps = 0;
     for (int i = 0; i < spec->step_count; i++) leash_steps += spec->steps[i].list == SP_LIST_LEASH;
@@ -445,6 +449,12 @@ static float as_float(uint32_t bits) {
   return f;
 }
 
+// How far a value is outside low..high: 0 inside, not a number if any of the three isn't one.
+static float outside(float at, float low, float high) {
+  if (!(at == at) || !(low == low) || !(high == high)) return NAN;
+  return at < low ? low - at : at > high ? at - high : 0;
+}
+
 static SpEvent check_leash(SpState *state, const SpSpec *spec, const SpMachine *machine, uint32_t arg) {
   if (!spec->has_leash) return SP_NOTHING;
   if (state->since_leash < spec->leash_every) state->since_leash++;
@@ -453,7 +463,18 @@ static SpEvent check_leash(SpState *state, const SpSpec *spec, const SpMachine *
       !machine->read(machine->context, a, 4, &ax) || !machine->read(machine->context, a + 4, 4, &ay) || !machine->read(machine->context, b, 4, &bx) ||
       !machine->read(machine->context, b + 4, 4, &by))
     return SP_NOTHING;
-  float dx = fabsf(as_float(ax) - as_float(bx)), dy = fabsf(as_float(ay) - as_float(by));
+  float low_x = as_float(bx), high_x = low_x, low_y = as_float(by), high_y = low_y;
+  uint32_t c, cx, cy;
+  // The span's other end, when it can be read: without it the box is the one point.
+  if (spec->has_leash_span && evaluate(state, spec, machine, spec->leash_c.text, arg, &c) && machine->read(machine->context, c, 4, &cx) &&
+      machine->read(machine->context, c + 4, 4, &cy)) {
+    float x = as_float(cx), y = as_float(cy);
+    if (x < low_x) low_x = x;
+    if (x > high_x) high_x = x;
+    if (y < low_y) low_y = y;
+    if (y > high_y) high_y = y;
+  }
+  float dx = outside(as_float(ax), low_x, high_x), dy = outside(as_float(ay), low_y, high_y);
   // A position that isn't a number counts as far away: the leash is what brings the body back.
   int far = !(dx <= spec->leash_dx) || !(dy <= spec->leash_dy);
   state->apart = far ? state->apart + 1 : 0;

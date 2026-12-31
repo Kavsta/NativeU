@@ -557,6 +557,57 @@ static void test_edges(void) {
 // Three controllers, three players: the game keeps one block of state a channel; player 2 and its shadow both read
 // "channel 1" (their number), and the shadow's update is given channel 2's block in its place.
 enum { CHANNELS = 0x80005000u - 0x100, STRIDE = 0x100, BLOCK = 0xF0 };  // channel 1 at 0x80005000, 2 at 0x80005100
+// The leash measured against the box two players span (leash_span): 8 across and 5 up or down outside it.
+static int pulled(SpState *state, const SpSpec *spec, float x, float y) {
+  ticks(state, spec, 12);  // past `every`, wherever the body was
+  put_float(NEW_BODY + 0xc, x), put_float(NEW_BODY + 0x10, y);
+  uint64_t before = state->leashes;
+  SpEvent last = ticks(state, spec, 4);
+  return last == SP_LEASHED && state->leashes == before + 1 && word(NEW_BODY + 0xc) == word(P1 + 0xc) ? 1 : state->leashes == before ? 0 : -1;
+}
+
+static void test_leash_span(void) {
+  static SpSpec spec;
+  char why[160];
+  CHECK(sp_spec_parse(edited(0, "sp leash_span p2+0xC"), &spec, why, sizeof why) && spec.has_leash_span);
+  CHECK(parses(edited(0, "sp leash_span p2+0xC\nsp leash_span p1+0xC"), "leash_span") == 0);  // once
+  CHECK(parses(edited(0, "sp leash_span p2+0xC 4"), "leash_span") == 0 && parses(edited(0, "sp leash_span"), "leash_span") == 0);
+  CHECK(parses(edited(0, "sp leash_span nobody+0xC"), "leash_span") == 0);
+  CHECK(parses(edited("sp leash body+0xC p1+0xC 8.0 5.0 4 10\n", "sp leash_span p2+0xC\n"), "leash_span without") == 0);
+  SpState state;
+  sp_state_init(&state);
+  fresh_game();
+  put_float(P2 + 0xc, 30), put_float(P2 + 0x10, 24);  // player 1 is at 10, 20: the box is 10..30 by 20..24
+  CHECK(ticks(&state, &spec, 3) == SP_SPAWNED);
+  CHECK(pulled(&state, &spec, 20, 22) == 0);      // between the two
+  CHECK(pulled(&state, &spec, 38, 22) == 0);      // 8 past the far one exactly
+  CHECK(pulled(&state, &spec, 38.5f, 22) == 1);
+  CHECK(pulled(&state, &spec, 2, 22) == 0 && pulled(&state, &spec, 1.5f, 22) == 1);
+  CHECK(pulled(&state, &spec, 20, 29) == 0 && pulled(&state, &spec, 20, 29.5f) == 1);
+  CHECK(pulled(&state, &spec, 20, 15) == 0 && pulled(&state, &spec, 20, 14.5f) == 1);
+  CHECK(pulled(&state, &spec, 38.5f, 29.5f) == 1);
+  // The other player on the other side, and below: the box is 5..10 by 10..20.
+  put_float(P2 + 0xc, 5), put_float(P2 + 0x10, 10);
+  CHECK(pulled(&state, &spec, 18, 5) == 0 && pulled(&state, &spec, 18.5f, 15) == 1 && pulled(&state, &spec, -3.5f, 15) == 1 && pulled(&state, &spec, -3, 15) == 0);
+  CHECK(pulled(&state, &spec, 7, 4.5f) == 1 && pulled(&state, &spec, 7, 25.5f) == 1 && pulled(&state, &spec, 7, 25) == 0);
+  // The other player's place not a number, or not readable: the box is player 1 alone, as without a span.
+  put_float(P2 + 0xc, NAN), put_float(P2 + 0x10, NAN);
+  CHECK(pulled(&state, &spec, 18, 25) == 0 && pulled(&state, &spec, 18.5f, 20) == 1 && pulled(&state, &spec, 10, 14.5f) == 1);
+  put_float(P2 + 0xc, 30), put_float(P2 + 0x10, 24);
+  wr(0, MGR + 0x78, 4, 0x200);
+  CHECK(pulled(&state, &spec, 18, 25) == 0 && pulled(&state, &spec, 18.5f, 20) == 1 && pulled(&state, &spec, 10, 25.5f) == 1);
+  wr(0, MGR + 0x78, 4, P2);
+  CHECK(pulled(&state, &spec, 18.5f, 20) == 0);
+  // The body's own place not a number, or player 1's: far away, on either axis.
+  CHECK(pulled(&state, &spec, NAN, 22) == 1 && pulled(&state, &spec, 20, NAN) == 1);
+  ticks(&state, &spec, 12);
+  put_float(NEW_BODY + 0xc, 20), put_float(NEW_BODY + 0x10, 22);
+  uint64_t before = state.leashes;
+  put_float(P1 + 0xc, NAN);
+  CHECK(ticks(&state, &spec, 3) == SP_NOTHING && ticks(&state, &spec, 1) == SP_LEASHED && state.leashes == before + 1);
+  put_float(P1 + 0xc, 10);
+}
+
 static uint32_t held_by_channel(int channel) { return word(CHANNELS + (uint32_t)channel * STRIDE); }
 static void test_input_routing(void) {
   static SpSpec spec;
@@ -861,11 +912,31 @@ static void test_tint(void) {
   gx_tint_vertex_colors(one[0].color[0], sizeof(Corner), 2, 1);
   CHECK(one[0].color[0][1] > one[0].color[0][2] && one[1].color[0][1] > one[1].color[0][2]);
   CHECK(!memcmp(one[0].color[1], untouched[0].color[1], sizeof one[0].color[1]) && !memcmp(one[1].color[1], untouched[3].color[1], sizeof one[1].color[1]));
+  // With the tint that takes every hue: a colour that sits on 0 or 1 is tinted, one outside in any of the six ways
+  // is left alone (also right after a tinted one), and a colour that differs from the one before in a single part
+  // is worked out afresh.
+  gx_tint_marked(3);
+  const float list[][3] = {{1, 0.5f, 0}, {0.5f, 0, 1}, {0, 1, 0.5f}, {-0.2f, 0.45f, 0.95f}, {0.2f, -0.45f, 0.95f}, {0.2f, 0.45f, -0.95f},
+                           {1.5f, 0.45f, 0.95f}, {0.2f, 1.5f, 0.95f}, {0.2f, 0.45f, 1.5f}, {0.2f, 0.45f, 0.95f}, {0.3f, 0.45f, 0.95f},
+                           {0.3f, 0.55f, 0.95f}, {0.3f, 0.55f, 0.85f}, {0.3f, 0.55f, 0.85f}};
+  enum { LIST = sizeof list / sizeof list[0] };
+  Corner run[LIST];
+  for (int i = 0; i < LIST; i++) run[i] = (Corner){{1, 2, 3}, {{list[i][0], list[i][1], list[i][2], 1}, {0.5f, 0.5f, 0.5f, 1}}, {4, 5}};
+  gx_tint_vertex_colors(run[0].color[0], sizeof(Corner), LIST, 2);
+  for (int i = 0; i < LIST; i++) {
+    float want[3] = {list[i][0], list[i][1], list[i][2]};
+    if (i < 3 || i > 8) reference(&all, list[i], want);
+    CHECK(fabsf(run[i].color[0][0] - want[0]) < 0.002f && fabsf(run[i].color[0][1] - want[1]) < 0.002f && fabsf(run[i].color[0][2] - want[2]) < 0.002f);
+    if (i < 3 || i > 8) CHECK(run[i].color[0][0] != list[i][0] || run[i].color[0][1] != list[i][1] || run[i].color[0][2] != list[i][2]);
+    else CHECK(run[i].color[0][0] == list[i][0] && run[i].color[0][1] == list[i][1] && run[i].color[0][2] == list[i][2]);
+    CHECK(run[i].color[1][0] == 0.5f && run[i].color[1][1] == 0.5f && run[i].color[1][2] == 0.5f);  // grey between them
+  }
+  gx_tint_marked(1);
   // No tint on: nothing is touched or counted.
   gx_tint_marked(0);
   Corner off = untouched[0];
   gx_tint_vertex_colors(off.color[0], sizeof(Corner), 1, 2);
-  CHECK(!memcmp(&off, &untouched[0], sizeof off) && gx_tint_stats.vertices == vertex_draws + 3);
+  CHECK(!memcmp(&off, &untouched[0], sizeof off) && gx_tint_stats.vertices == vertex_draws + 4);
   gx_tint_marked(1);
   // A brighter tint never wraps a byte round.
   const GxTint bright = {170, 280, 135, 4.0f, 1.0f};
@@ -909,6 +980,7 @@ int main(void) {
   test_life();
   test_failures();
   test_edges();
+  test_leash_span();
   test_input_routing();
   test_owned();
   test_tint();
