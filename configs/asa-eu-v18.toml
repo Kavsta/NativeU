@@ -1,0 +1,43 @@
+# Affordable Space Adventures (Wii U, EU, WUP-P-AFSP) game profile, v18 (title 00050000101A1200).
+#
+# Unity title: the engine is code/Unity_full.master.rpx; the game's C# code is Mono AOT
+# RPL modules in the same code/ folder (Assembly-CSharp_dll.rpl, mscorlib_dll.rpl, ...),
+# acquired at runtime through OSDynLoad and linked by NWIIU_CAFE_LIBS. The RPX uses Cafe TLS
+# (.thrbss + DTPMOD32/DTPREL32, runtime/cafe_tls.h).
+# Bring-up notes: work log asa-2026-12-31 (not in the repo). No game data, keys or saves here.
+project_name  = "Affordable Space Adventures"
+target_prefix = "asa"
+
+[target]
+product_code = "WUP-P-AFSP"
+title_id     = "00050000101A1200"
+sha256       = "9f77118e62392ab38010909f45e02f0cf31f9f956b7e148062ed98712ec8971d"
+
+[hle_hooks]
+# Only verified guest-address mappings for native replacements.
+
+[generator]
+# Chained code flavour (WWHD, TPHD, Color Splash, Yoshi): guarded block-to-block tail calls, per-block
+# pc/instruction accounting, one-global lean chain guard. Used with NWIIU_NATIVE_CHAIN=2 +
+# NWIIU_BLOCK_CHAIN=1 (both in nativeu-fast); on a plain runner they act as the plain output.
+chain_blocks     = true
+batch_accounting = true
+lean_guard       = true
+
+# Shipped pipeline list (tools: docs/games/bringup-shader-list.md). Keep it commented until the first
+# harvest; the list switches (SHADER_LIST, SHADER_OPT_CACHE, prewarm) are already in the template and are
+# no-ops without a list.
+# [shader_list]
+# list       = "configs/<title>/<title>.nwpl"
+# signatures = "configs/<title>/<title>.nwsg"
+# gates      = "raster,formats"
+
+# Pad: the stick-emulation hold bits and the lock-free pad thread are runtime defaults
+# (NWIIU_STICK_EMU, NWIIU_PAD_THREAD) once the nu/pad PR (computerguy526/NativeU#4) is in the line;
+# no profile rows are needed. TODO: nothing to add here after that PR lands.
+
+# The title section: the template rows and nothing else yet. Add the title's own rows below the base
+# (rows that are only needed by this game, for example a pad route, a region fix, a saved-state switch),
+# one comment per row saying what it fixed and in which run it was measured.
+[env_profile.asa]
+base = "bringup-fast"
