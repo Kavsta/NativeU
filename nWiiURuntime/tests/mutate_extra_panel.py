@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""yoshi3p-ui: mutants of runtime/extra_panel.h; each must make extra_panel_test fail.
+
+  mutate_extra_panel.py BUILD_TOOLS_DIR [CXX]
+
+Same method as mutate_shadow_player.py: the header is mutated in a private copy of the include tree, only the
+test TU is compiled per mutant and linked against BUILD_TOOLS_DIR's existing libraries (header-only code).
+"""
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+HERE = pathlib.Path(__file__).resolve().parent
+RT = HERE.parent
+REL = "runtime/extra_panel.h"
+
+MUTANTS = [
+    ("parse: required mask", "if (seen != 63 || s.screen.empty() || s.panel.empty())", "if (seen != 31 || s.screen.empty() || s.panel.empty())"),
+    ("parse: screen optional", "if (seen != 63 || s.screen.empty() || s.panel.empty())", "if (seen != 63 || s.panel.empty())"),
+    ("parse: null addresses ok", "if (s.root == 0 || s.ctor == 0", "if (s.ctor == 0"),
+    ("parse: scale low bound", "if (s.scale < 10 || s.scale > 100)", "if (s.scale > 100)"),
+    ("parse: scale high bound", "if (s.scale < 10 || s.scale > 100)", "if (s.scale < 10)"),
+    ("parse: close bound", "if (s.close_frames > 600)", "if (s.close_frames > 6000)"),
+    ("parse: name length", "if (s.screen.size() > 19 || s.panel.size() > 19)", "if (false)"),
+    ("parse: negative offsets", "            if (n < 0) throw std::runtime_error(\"panel spec: bad value for \" + std::string(k));\n", ""),
+    ("parse: expect flag", "if (k == \"expect\") s.has_expect = true;", ""),
+    ("parse: positions hex", "const long long n = number(k, v, 10);", "const long long n = number(k, v, 16);"),
+    ("enabled: 0 is on", "return env == nullptr || *env == '\\0' || std::strtol(env, nullptr, 10) > 0;", "return true;"),
+    ("version: no check", "return memory.read32(spec_.ctor + spec_.expect_at, 0) == spec_.expect;", "return true;"),
+    ("version: fault = yes", "        } catch (const GuestFault&) {\n            return false;\n        }\n    }\n\n    struct Frame", "        } catch (const GuestFault&) {\n            return true;\n        }\n    }\n\n    struct Frame"),
+    ("mode ignored", "if (memory.read32(screen + spec_.mode, 0) != spec_.mode_is) return f;", ""),
+    ("loading ignored", "if (p0 == 0 || p1 == 0) return f;", "if (p0 == 0 && p1 == 0) return f;"),
+    ("two controllers enough", "std::popcount(connected & 0xFu) >= 2", "std::popcount(connected & 0xFu) >= 1"),
+    ("opening is not open", "if (state != spec_.opening && state != spec_.active) {  // closing, done", "if (state != spec_.active) {  // closing, done"),
+    ("unknown not reset", "if (!closing_) decision_ = Decision::unknown;  // the third panel was not on offer", ""),
+    ("decision: always joined", "== 2 ? Decision::joined : Decision::declined;", "== 2 ? Decision::joined : Decision::joined;"),
+    ("decision: claimed counts", "memory.read32(third + spec_.p_claim, 0) == 2 ? Decision::joined", "memory.read32(third + spec_.p_claim, 0) != 0 ? Decision::joined"),
+    ("no close phase", "                    set_phase(memory, third, spec_.p_close);\n", ""),
+    ("close phase every frame", "                if (!closing_) {\n                    closing_ = true;\n                    close_age_ = 0;", "                {\n                    closing_ = true;"),
+    ("close frames ignored", "if (close_age_++ >= spec_.close_frames) return destroy(memory, f, third);", "return destroy(memory, f, third);"),
+    ("close one frame late", "if (close_age_++ >= spec_.close_frames) return destroy(memory, f, third);", "if (close_age_++ > spec_.close_frames) return destroy(memory, f, third);"),
+    ("unplug keeps the panel", "                if (third != 0) return destroy(memory, f, third);  // its controller left\n", ""),
+    ("unplug: no restore", "                place(memory, p0, spec_.x2a, 100, true);\n", ""),
+    ("unplug: no restore of panel 2", "                place(memory, p1, spec_.x2b, 100, true);\n", ""),
+    ("restore unscaled panels", "place(memory, p0, spec_.x2a, 100, true);", "place(memory, p0, spec_.x2a, 100, false);"),
+    ("unplug keeps the context", "            if (!three) {\n                ctx_ = 0;", "            if (!three) {"),
+    ("panel 1 not moved", "            place(memory, p0, spec_.x3a, spec_.scale, false);\n", ""),
+    ("panel 2 not moved", "            place(memory, p1, spec_.x3b, spec_.scale, false);\n", ""),
+    ("ctx arg", "f.a1 = spec_.ctx_arg;", "f.a1 = 0;"),
+    ("ctx object", "f.a0 = memory.read32(spec_.ctx_obj, 0);", "f.a0 = spec_.ctx_obj;"),
+    ("ctor: wrong ctx", "                f.a1 = ctx_;\n", "                f.a1 = 0;\n"),
+    ("ctor: prio", "f.a2 = spec_.prio;", "f.a2 = 0;"),
+    ("ctor: index", "f.a3 = spec_.index;", "f.a3 = 0;"),
+    ("third not placed each frame", "            place(memory, third, spec_.x3c, spec_.scale, false);\n            if (dressed_", "            if (dressed_"),
+    ("not dressed", "if (dressed_ != third && dress(memory, third)) dressed_ = third;", ""),
+    ("dressed every frame even when failed", "if (dressed_ != third && dress(memory, third)) dressed_ = third;", "if (dressed_ != third) { dress(memory, third); dressed_ = third; }"),
+    ("no hold", "if (claim == 1) memory.write32(screen + spec_.hold, 0, 0);", ""),
+    ("hold while free", "if (claim == 1) memory.write32(screen + spec_.hold, 0, 0);", "if (claim != 2) memory.write32(screen + spec_.hold, 0, 0);"),
+    ("hold when confirmed", "if (claim == 1) memory.write32(screen + spec_.hold, 0, 0);", "if (claim != 0) memory.write32(screen + spec_.hold, 0, 0);"),
+    ("press while claimed", "            if (claim != 0 || state != spec_.active) {", "            if (state != spec_.active) {"),
+    ("game panels not first", "            if (c0 == 0 || c1 == 0) {  // the game's own panels first", "            if (c0 == 0 && c1 == 0) {  // the game's own panels first"),
+    ("claim by a panel owner", "if (dev != d0 && dev != d1 && ((connected >> (dev - 1)) & 1u)) {", "if (((connected >> (dev - 1)) & 1u)) {"),
+    ("claim by an unplugged controller", "if (dev != d0 && dev != d1 && ((connected >> (dev - 1)) & 1u)) {", "if (dev != d0 && dev != d1) {"),
+    ("claim: wrong panel", "                    f.a0 = third;\n                    f.a1 = dev;", "                    f.a0 = p1;\n                    f.a1 = dev;"),
+    ("press asks owners", "if (((connected >> (dev - 1)) & 1u) == 0 || dev == d0 || dev == d1) continue;", "if (((connected >> (dev - 1)) & 1u) == 0) continue;"),
+    ("press asks unplugged", "if (((connected >> (dev - 1)) & 1u) == 0 || dev == d0 || dev == d1) continue;", "if (dev == d0 || dev == d1) continue;"),
+    ("press: no turns", "                turn_ = dev % 4;\n", ""),
+    ("press arg", "f.a1 = spec_.press_arg;", "f.a1 = 0;"),
+    ("press mask", "if ((result & spec_.press_mask) != 0) claim_dev_ = press_dev_;", "if (result != 0) claim_dev_ = press_dev_;"),
+    ("press never claims", "if ((result & spec_.press_mask) != 0) claim_dev_ = press_dev_;", ""),
+    ("create: failed counts", "                if (result == 0) break;\n", ""),
+    ("create: not counted", "                ++creates_;\n", ""),
+    ("create: not placed", "                place(memory, result, spec_.x3c, spec_.scale, false);\n                set_phase", "                set_phase"),
+    ("create: not opened", "                set_phase(memory, result, spec_.p_open);\n", ""),
+    ("create: context kept", "            case Step::create:\n                ctx_ = 0;", "            case Step::create:"),
+    ("claim not counted", "                ++claims_;\n", ""),
+    ("destroy: remembered", "            case Step::destroy:\n                third_ = 0;", "            case Step::destroy:"),
+    ("destroy not counted", "                ++destroys_;\n", ""),
+    ("call_failed keeps a dead panel", "if (step_ == Step::destroy) third_ = 0;  // not ours to free any more", ""),
+    ("call_failed keeps the context", "        step_ = Step::none;\n        ctx_ = 0;\n    }", "        step_ = Step::none;\n    }"),
+    ("reset keeps state", "*this = Panel(std::move(spec_));", "(void)0;"),
+    ("reset drops creates", "        creates_ = creates;\n", ""),
+    ("reset drops tints", "        tints_ = tints;\n", ""),
+    ("name: prefix match", "return memory.read8(at + static_cast<uint32_t>(name.size()), 0) == 0;", "return true;"),
+    ("task: owner filter a", "owner != 0 && owner != not_a && owner != not_b && name_is", "owner != 0 && owner != not_b && name_is"),
+    ("task: owner filter b", "owner != 0 && owner != not_a && owner != not_b && name_is", "owner != 0 && owner != not_a && name_is"),
+    ("task: first child only", "            child = memory.read32(child + spec_.t_next, 0);\n", "            child = 0;\n"),
+    ("place: only_scaled ignored", "if (only_scaled && memory.read32(root + spec_.n_sc, 0) == one) return;", ""),
+    ("place: x only", "if (memory.read32(root + spec_.n_sc + 4, 0) != scale) memory.write32(root + spec_.n_sc + 4, scale, 0);", ""),
+    ("place: y scale only", "if (memory.read32(root + spec_.n_sc, 0) != scale) memory.write32(root + spec_.n_sc, scale, 0);", ""),
+    ("place: no position", "if (memory.read32(layout + spec_.l_pos, 0) != xw) memory.write32(layout + spec_.l_pos, xw, 0);", ""),
+    ("phase: previous lost", "memory.write32(at + 4, memory.read32(at, 0), 0);", ""),
+    ("phase: step kept", "        memory.write32(at + 8, 0, 0);\n", ""),
+    ("phase: delay kept", "        memory.write32(at + 0xC, 0, 0);\n", ""),
+    ("phase: timer kept", "        memory.write32(at + 0x10, 0, 0);\n", ""),
+    ("pane: no descent", "                stack.push_back(child);\n", ""),
+    ("tint: content only", "for (uint32_t i = 0; i <= frames && i <= 16; ++i) {", "for (uint32_t i = 0; i < 1; ++i) {"),
+    ("tint: frames only", "for (uint32_t i = 0; i <= frames && i <= 16; ++i) {", "for (uint32_t i = 1; i <= frames && i <= 16; ++i) {"),
+    ("tint: not counted", "                    ++tints_;\n", ""),
+    ("tint: first pane only", "            if (pane == 0) return false;\n            const uint32_t frames", "            if (pane == 0) return false;\n            if (&name != &spec_.tint.front()) continue;\n            const uint32_t frames"),
+    ("title: all characters", "                    memory.write16(text + i * 2, static_cast<uint16_t>(spec_.title_to), 0);\n                    break;", "                    memory.write16(text + i * 2, static_cast<uint16_t>(spec_.title_to), 0);"),
+    ("title: no buffer = done", "            if (text == 0) return false;", "            if (text == 0) return true;"),
+    ("title: never", "                if (c == spec_.title_from) {", "                if (false) {"),
+    ("destroy: flags", "        f.a1 = 3;\n", "        f.a1 = 1;\n"),
+    ("destroy: dead panel called", "        if (fn == 0) {  // not a live panel: forget it\n            third_ = 0;\n            return f;\n        }", ""),
+    ("destroy: dead panel remembered", "        if (fn == 0) {  // not a live panel: forget it\n            third_ = 0;", "        if (fn == 0) {  // not a live panel: forget it"),
+    ("orphan kept", "                if (third_ != 0) return destroy(memory, f, third_);\n", ""),
+]
+
+
+def main():
+    if len(sys.argv) < 2:
+        print(__doc__)
+        return 2
+    build = pathlib.Path(sys.argv[1]).resolve()
+    cxx = sys.argv[2] if len(sys.argv) > 2 else os.environ.get("CXX", "clang++")
+    ninja = (build / "build.ninja").read_text()
+    m = re.search(r"^build nWiiURuntime/extra_panel_test:.*?\n(?:  .*\n)*?  LINK_LIBRARIES = (.*)\n", ninja, re.M)
+    if not m:
+        # the shared build tree may be configured from a tree without this test: any runtime test links the same
+        # libraries (the code under test is header-only)
+        m = re.search(r"^build nWiiURuntime/mac_pcore_test:.*?\n(?:  .*\n)*?  LINK_LIBRARIES = (.*)\n", ninja, re.M) or \
+            re.search(r"^build nWiiURuntime/alarm_fire_test:.*?\n(?:  .*\n)*?  LINK_LIBRARIES = (.*)\n", ninja, re.M)
+    if not m:
+        print("no extra_panel_test link rule in build.ninja")
+        return 2
+    libs = []
+    for x in m.group(1).split():
+        framework = bool(libs) and libs[-1] in ("-framework", "-weak_framework")
+        libs.append(x if framework or x.startswith(("/", "-")) else str(build / x))
+    tmp = pathlib.Path(tempfile.mkdtemp(prefix="panel_mut_"))
+    inc = tmp / "include"
+    shutil.copytree(RT / "include", inc)
+    hdr = inc / REL
+    original = hdr.read_text()
+    exe = tmp / "t"
+    flags = ["-std=c++20", "-O1", f"-I{inc}", f"-I{RT.parent / 'nWiiUAnalyzer/include'}",
+             f"-I{RT.parent / 'nWiiUAnalyzer/tests'}", f"-I{RT / 'tests'}", "-I/opt/homebrew/include"]
+
+    def test():
+        r = subprocess.run([cxx, *flags, str(HERE / "extra_panel_test.cpp"), *libs, "-o", str(exe)],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        if r.returncode != 0:
+            return "build-fail: " + r.stderr.strip().splitlines()[-1][:120] if r.stderr.strip() else "build-fail"
+        return "pass" if subprocess.run([str(exe)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                        timeout=60).returncode == 0 else "fail"
+
+    try:
+        base = test()
+        assert base == "pass", f"the unmutated test must pass first ({base})"
+        killed = 0
+        missing = 0
+        for name, old, new in MUTANTS:
+            if old not in original:
+                print(f"MISSING  {name}")
+                missing += 1
+                continue
+            hdr.write_text(original.replace(old, new, 1))
+            r = test()
+            ok = r == "fail"
+            killed += ok
+            print(f"{'KILLED ' if ok else 'SURVIVED'} {name} ({r})")
+            hdr.write_text(original)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print(f"{killed}/{len(MUTANTS) - missing} killed, {missing} missing")
+    return 0 if killed == len(MUTANTS) - missing and missing == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -40,6 +40,7 @@
 #include <utility>
 #include <zlib.h>
 #include "runtime/pad_script.h"
+#include "runtime/extra_panel.h"
 #include "runtime/shadow_player.h"
 
 namespace nwii::runtime {
@@ -271,6 +272,98 @@ void shadow_dump(const GuestMemory& memory, const char* what, uint32_t obj) {
     }
     std::fprintf(stderr, "\n");
 }
+// yoshi3p-ui NWIIU_EXTRA_PANEL_SPEC (runtime/extra_panel.h): the third panel
+// of the title's two-panel controller screen, same thread and call pattern.
+struct PanelRun {
+    const void* owner = nullptr;
+    std::unique_ptr<xpanel::Panel> panel;
+    bool off = false;
+    uint64_t frames = 0;
+    uint64_t load_generation = 0;
+};
+PanelRun& panel_run(const void* owner) {
+    static PanelRun run;
+    if (run.owner != owner) run = PanelRun{owner};
+    return run;
+}
+// The player turned the third panel down on the last controller screen.
+bool panel_declined(const void* owner) {
+    const PanelRun& run = panel_run(owner);
+    return run.panel && run.panel->decision() == xpanel::Decision::declined;
+}
+// Once per GamePad read (channel 0). true = a guest call was set up.
+bool panel_frame(CPUContext& cpu, GuestMemory& memory, Machine& machine, CafePadscore& padscore,
+                 const void* owner) {
+    PanelRun& run = panel_run(owner);
+    if (run.off) return false;
+    if (!run.panel) {
+        const char* text = NWII_CACHED_GETENV("NWIIU_EXTRA_PANEL_SPEC");
+        if (text == nullptr || *text == '\0' || !xpanel::enabled_in(NWII_CACHED_GETENV("NWIIU_EXTRA_PANEL"))) {
+            run.off = true;  // no spec for this title, or switched off: the game's own screen
+            return false;
+        }
+        try {
+            run.panel = std::make_unique<xpanel::Panel>(xpanel::parse_spec(text));
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "PANEL3 off: %s\n", e.what());
+            run.off = true;
+            return false;
+        }
+        if (!run.panel->check_version(memory)) {
+            std::fprintf(stderr, "PANEL3 off: the guest word at %08X is not expect=%08X (other game version?)\n",
+                         run.panel->spec().ctor + run.panel->spec().expect_at, run.panel->spec().expect);
+            run.panel.reset();
+            run.off = true;
+            return false;
+        }
+        std::fprintf(stderr, "PANEL3 on: a third panel on the %s screen while two extra controllers are connected\n",
+                     run.panel->spec().screen.c_str());
+    }
+    xpanel::Panel& panel = *run.panel;
+    if (padscore.load_generation() != run.load_generation) {  // a savestate load: another guest world
+        run.load_generation = padscore.load_generation();
+        panel.reset();
+    }
+    uint32_t connected = 0;
+    for (uint32_t c = 0; c < 4; ++c) {
+        if (padscore.player_connected(c)) connected |= 1u << c;
+    }
+    const xpanel::Decision before = panel.decision();
+    const xpanel::Panel::Frame f = panel.on_frame(memory, connected);
+    const bool log = NWII_CACHED_GETENV("NWIIU_EXTRA_PANEL_LOG") != nullptr;
+    ++run.frames;
+    if (panel.decision() != before)
+        std::fprintf(stderr, "PANEL3 closed: player 3 %s\n",
+                     panel.decision() == xpanel::Decision::joined     ? "joined"
+                     : panel.decision() == xpanel::Decision::declined ? "declined"
+                                                                      : "was not asked");
+    if (log && f.screen != 0 && run.frames % 60 == 0)
+        std::fprintf(stderr, "PANEL3 frame=%llu screen=%08X third=%08X kpad=%X creates=%llu destroys=%llu claims=%llu tints=%llu\n",
+                     static_cast<unsigned long long>(run.frames), f.screen, f.third, connected,
+                     static_cast<unsigned long long>(panel.creates()), static_cast<unsigned long long>(panel.destroys()),
+                     static_cast<unsigned long long>(panel.claims()), static_cast<unsigned long long>(panel.tints()));
+    if (f.fn == 0) return false;
+    const bool quiet = std::strcmp(f.what, "press") == 0;  // every frame while the panel is free
+    if (log || !quiet)
+        std::fprintf(stderr, "PANEL3 %s: %08X(%08X, %08X, %08X, %08X)\n", f.what, f.fn, f.a0, f.a1, f.a2, f.a3);
+    try {
+        machine.call_guest_function(
+            cpu, f.fn, f.a0, f.a1,
+            [&memory, owner, log, quiet](CPUContext&, uint32_t result) {
+                PanelRun& r = panel_run(owner);
+                if (!r.panel) return;
+                r.panel->after_call(memory, result);
+                if (log || !quiet) std::fprintf(stderr, "PANEL3 -> %08X (third=%08X)\n", result, r.panel->third());
+            },
+            f.a2);
+    } catch (const GuestFault&) {
+        panel.call_failed();
+        std::fprintf(stderr, "PANEL3 %s: %08X is not guest code, no call\n", f.what, f.fn);
+        return false;
+    }
+    cpu.gpr[6] = f.a3;
+    return true;
+}
 // Once per GamePad read (channel 0). true = a guest SpawnPlayer call was set
 // up on this thread: the handler returns reschedule and the read's own result
 // (r3, the status buffer) is restored when the call returns.
@@ -307,6 +400,7 @@ bool shadow_frame(CPUContext& cpu, GuestMemory& memory, Machine& machine, CafePa
     for (uint32_t c = 0; c < 4; ++c) {
         if (padscore.player_connected(c)) connected |= 1u << c;
     }
+    if (panel_declined(owner)) connected = 0;  // player 3 said no on the controller screen: no body
     const shadow::Shadow::Frame f = sh.on_frame(memory, connected);
     const bool log = NWII_CACHED_GETENV("NWIIU_SHADOW_PLAYER_LOG") != nullptr;
     const bool dump = NWII_CACHED_GETENV("NWIIU_SHADOW_PLAYER_DUMP") != nullptr;
@@ -1847,6 +1941,7 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                              unsigned(channel == 0), samples, error);
             }
             if (channel == 0 && machine_ != nullptr && shadow::enabled_in(NWII_CACHED_GETENV("NWIIU_SHADOW_PLAYERS"))) {
+                if (panel_frame(cpu, memory, *machine_, padscore_, this)) return HleAction::reschedule;
                 if (shadow_frame(cpu, memory, *machine_, padscore_, this)) return HleAction::reschedule;
             }
             return HleAction::return_to_lr;

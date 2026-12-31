@@ -316,7 +316,18 @@ NWIIU_VSYNC_GRACE_RECOVER_US = "1000"
 # through unchecked) is P1's. The live count (stage +0xF4) stays 2, so every 2-slot array and count stays as the game
 # knows it. The game's own drop-in join (join=0211BB4C,slot=10C,slot_bytes=14) also works but leaves the co-op join
 # event waiting for its pull-in, which froze P2 too (yoshi3p c7-c14): not used. No generated-code change.
-NWIIU_SHADOW_PLAYER_SPEC = "stage=102A7714,count=F4,objmgr=102B473C,list=90,number=56C,device=574,spawn=02119998,expect=915E00F4,expect_at=80,source=1,channel=1,delay=30,partner=9A0,place=13C,vtable=8,pos=A0,activate=0280E398,area=D8,leash=24,start_delay=360"
+# yoshi3p-ui 2026-12-31 (USER playtest: "the third Yoshi is controlled by the player two joystick"): the pad reads of a
+# body use the controller id BYTE of its input object (Player +0x4E0 -> +0x394, sampler 02946C5C), which SpawnPlayer
+# copies from the number's spawn record (stage +0xF8 + number * 0x14: +8). input= / input_dev= give the shadow its own.
+NWIIU_SHADOW_PLAYER_SPEC = "stage=102A7714,count=F4,objmgr=102B473C,list=90,number=56C,device=574,input=4E0,input_dev=394,spawn=02119998,expect=915E00F4,expect_at=80,source=1,channel=1,delay=30,partner=9A0,place=13C,vtable=8,pos=A0,activate=0280E398,area=D8,leash=24,start_delay=360"
+# yoshi3p-ui 2026-12-31 (USER: "update the add player screen to support a third player by shrinking the other two and
+# make the panel green ... only shown when we have 3 controllers connected"): runtime/extra_panel.h. The co-op
+# Controller Settings screen (task EnvPlayStyle, two EnvPlayStyleInfo panels, all children of the EnvManager task at
+# [102A55B4]) gets a third panel built by the game's own panel constructor 02A22F34 (index 1 = player 2's settings,
+# which the shadow shares), the three panels at x -416 / 0 / 416 and 70 %, the third one's blue window textures with
+# green and blue swapped and its "Player 2" title as "Player 3". Inert unless NWIIU_SHADOW_PLAYERS=1 and two KPAD
+# controllers are connected; NWIIU_EXTRA_PANEL=0 keeps the game's two-panel screen.
+NWIIU_EXTRA_PANEL_SPEC = "root=102A55B4,screen=EnvPlayStyle,panel=EnvPlayStyleInfo,ctor=02A22F34,expect=3884AA44,expect_at=3C,ctx_fn=02B379BC,ctx_obj=1029AA20,ctx_arg=7,prio=91,index=1,claim_fn=02A22EC4,press_fn=0209BE00,press_arg=1,press_mask=20,tint=W_base_blue+W_playerbase_02,title=T_player_02,x2a=-296,x2b=296,x3a=-416,x3b=0,x3c=416,scale=70"
 # macyoshi-speedimpl (12-31) NWIIU_SO_GATHER + NWIIU_SO_LAND (so_cpu.h Op::Gather, so_land.h; active with the launcher's
 # SO_CPU/SO_FAST words): the bone-palette stream-out kernels run on the CPU instead of a GPU job + batch flush per frame,
 # landed with one write + indexed stream-cache invalidate per buffer. b1 A-B-B-A at 1-5 (yoshi-4k): SO GPU jobs 900 -> 0

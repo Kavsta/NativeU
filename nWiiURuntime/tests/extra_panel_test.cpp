@@ -1,0 +1,614 @@
+// yoshi3p-ui: the third controller-screen panel (runtime/extra_panel.h) on a synthetic guest heap.
+#include "runtime/extra_panel.h"
+#include "test_support.h"
+
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+
+namespace {
+namespace xp = nwii::runtime::xpanel;
+using nwii::runtime::GuestMemory;
+
+constexpr const char* kSpec =
+    "root=10000010,screen=Screen,panel=Panel,ctor=02000100,expect=3884AA44,expect_at=3C,ctx_fn=02000200,"
+    "ctx_obj=10000020,ctx_arg=7,prio=91,index=1,claim_fn=02000300,press_fn=02000400,press_arg=1,press_mask=20,"
+    "tint=W_blue+W_label,title=T_title,x2a=-296,x2b=296,x3a=-416,x3b=0,x3c=416,scale=70";
+
+constexpr uint32_t kThree = 0b11;  // KPAD 0 + KPAD 1 connected (with the main pad: three controllers)
+constexpr uint32_t kTwo = 0b01;    // only KPAD 0
+constexpr uint32_t kDtor = 0x02000500;
+
+uint32_t bits(float v) {
+    uint32_t w;
+    std::memcpy(&w, &v, sizeof w);
+    return w;
+}
+
+// Heap: [10000010] -> manager 10001000, its record 10002000; task records 0x28 apart from 10002028; the screen
+// object 10010000; panels 0x2000 apart from 10020000, each with a layout (+0x400), accessor (+0x500), layout
+// object (+0x540), group (+0x600) and panes 0x200 apart from +0x700: RootPane > N_base > { W_blue (window, two
+// frames), W_label (window, no frame), T_title (text "Player 2"), W_blue_s (a decoy the search meets first) }.
+struct Rig {
+    GuestMemory mem;
+    uint32_t records = 0, panels = 0;
+    static constexpr uint32_t kScreen = 0x10010000;
+    uint32_t next_panel() const { return 0x10020000 + panels * 0x2000; }
+    Rig() {
+        mem.map(0x02000000, 0x1000, {true, true, true});
+        mem.map(0x10000000, 0x100000, {true, true, false});
+        mem.write32(0x02000100 + 0x3C, 0x3884AA44, 0);
+        mem.write32(0x10000010, 0x10001000, 0);
+        mem.write32(0x10001000, 0x10002000, 0);
+        mem.write32(0x10000020, 0xC0DE0000, 0);       // the ctx object
+        mem.write32(0x10005000 + 0xC, kDtor, 0);      // the panels' vtable: destructor
+    }
+    uint32_t add_task(const char* name, uint32_t owner) {
+        const uint32_t rec = 0x10002028 + records++ * 0x28;
+        for (size_t i = 0; i <= std::strlen(name); ++i) mem.write8(rec + static_cast<uint32_t>(i), static_cast<uint8_t>(name[i]), 0);
+        mem.write32(rec + 0x24, owner, 0);
+        mem.write32(rec + 0x1C, 0, 0);
+        uint32_t at = 0x10002000 + 0x20;  // the root's first-child word, then next-sibling words
+        while (mem.read32(at, 0) != 0) at = mem.read32(at, 0) + 0x1C;
+        mem.write32(at, rec, 0);
+        mem.write32(owner, rec, 0);
+        return rec;
+    }
+    void remove_task(uint32_t owner) {
+        uint32_t at = 0x10002000 + 0x20;
+        while (mem.read32(at, 0) != 0) {
+            const uint32_t rec = mem.read32(at, 0);
+            if (mem.read32(rec + 0x24, 0) == owner) {
+                mem.write32(at, mem.read32(rec + 0x1C, 0), 0);
+                return;
+            }
+            at = rec + 0x1C;
+        }
+    }
+    uint32_t pane(uint32_t at, const char* name, uint32_t parent) {
+        for (size_t i = 0; i <= std::strlen(name); ++i) mem.write8(at + 0x80 + static_cast<uint32_t>(i), static_cast<uint8_t>(name[i]), 0);
+        mem.write32(at + 0x14, at + 0x14, 0);  // empty children ring
+        mem.write32(at + 0x34, bits(1.0f), 0);
+        mem.write32(at + 0x38, bits(1.0f), 0);
+        if (parent != 0) {  // append to the parent's ring (a child's first word is its link)
+            uint32_t last = parent + 0x14;
+            while (mem.read32(last, 0) != parent + 0x14) last = mem.read32(last, 0);
+            mem.write32(last, at, 0);
+            mem.write32(at, parent + 0x14, 0);
+        }
+        return at;
+    }
+    // What the game's panel constructor builds. `task`: also a task of the manager.
+    uint32_t make_panel(bool task = true) {
+        const uint32_t p = next_panel();
+        ++panels;
+        if (task) add_task("Panel", p);
+        mem.write32(p + 0x20, 0x10005000, 0);
+        mem.write32(p + 0x24, 3, 0);  // shown
+        mem.write32(p + 0x2C, 5, 0);  // step, delay, timer of an earlier phase
+        mem.write32(p + 0x30, 6, 0);
+        mem.write32(p + 0x34, 7, 0);
+        mem.write32(p + 0x70, p + 0x400, 0);
+        mem.write32(p + 0x400 + 0x38, bits(123.0f), 0);
+        mem.write32(p + 0x400 + 0x3C, bits(-5.0f), 0);
+        mem.write32(p + 0x400 + 0x58, p + 0x500, 0);
+        mem.write32(p + 0x500 + 4, p + 0x540, 0);
+        mem.write32(p + 0x540 + 0x7C, p + 0x600, 0);
+        mem.write32(p + 0x600 + 0xC, p + 0x700, 0);
+        const uint32_t root = pane(p + 0x700, "RootPane", 0);
+        const uint32_t base = pane(p + 0x900, "N_base", root);
+        const uint32_t blue = pane(p + 0xD00, "W_blue", base);
+        const uint32_t label = pane(p + 0xF00, "W_label", base);
+        const uint32_t title = pane(p + 0x1100, "T_title", base);
+        pane(p + 0xB00, "W_blue_s", base);  // a longer name with the same start, met first: not a match
+        // window W_blue: content material + two frame materials, each -> texmap -> texture
+        mem.write8(blue + 0xCD, 2, 0);
+        mem.write32(blue + 0xD0, blue + 0x100, 0);
+        for (uint32_t i = 0; i < 3; ++i) {
+            const uint32_t material = blue + 0x120 + i * 0x10, map = blue + 0x150 + i * 0x20, tex = p + 0x200 + i * 0x90;
+            if (i == 0) mem.write32(blue + 0xD4, material, 0);
+            else mem.write32(blue + 0x100 + (i - 1) * 8 + 4, material, 0);
+            mem.write32(material + 0xC, map, 0);
+            mem.write32(map + 0x18, tex, 0);
+            mem.write32(tex + 0x84, 0x00010203, 0);
+        }
+        mem.write8(label + 0xCD, 0, 0);
+        mem.write32(label + 0xD4, label + 0x120, 0);
+        mem.write32(label + 0x120 + 0xC, label + 0x150, 0);
+        mem.write32(label + 0x150 + 0x18, p + 0x200 + 3 * 0x90, 0);
+        mem.write32(p + 0x200 + 3 * 0x90 + 0x84, 0x00010203, 0);
+        mem.write32(title + 0xA4, title + 0x100, 0);
+        const char* text = "Player 2";
+        for (uint32_t i = 0; i <= 8; ++i) mem.write16(title + 0x100 + i * 2, static_cast<uint16_t>(text[i]), 0);
+        return p;
+    }
+    // The screen with its two panels, in the co-op mode, active.
+    void open_screen(uint32_t state = 2, uint32_t mode = 2) {
+        add_task("Screen", kScreen);
+        mem.write32(kScreen + 0x24, state, 0);
+        mem.write32(kScreen + 0x38, mode, 0);
+        const uint32_t p0 = make_panel(), p1 = make_panel();
+        mem.write32(kScreen + 0x70, p0, 0);
+        mem.write32(kScreen + 0x74, p1, 0);
+    }
+    uint32_t p0() { return mem.read32(kScreen + 0x70, 0); }
+    uint32_t p1() { return mem.read32(kScreen + 0x74, 0); }
+    void claim(uint32_t panel, uint32_t device, uint32_t state = 1) {
+        mem.write32(panel + 0x38, state, 0);
+        mem.write8(panel + 0x50, static_cast<uint8_t>(device), 0);
+    }
+    float x(uint32_t panel) {
+        float v;
+        const uint32_t w = mem.read32(panel + 0x400 + 0x38, 0);
+        std::memcpy(&v, &w, sizeof v);
+        return v;
+    }
+    uint32_t scale_bits(uint32_t panel, uint32_t axis = 0) { return mem.read32(panel + 0x700 + 0x34 + axis * 4, 0); }
+    uint32_t sel(uint32_t panel, uint32_t i) { return mem.read32(panel + 0x200 + i * 0x90 + 0x84, 0); }
+    uint16_t title_char(uint32_t panel, uint32_t i) { return mem.read16(panel + 0x1100 + 0x100 + i * 2, 0); }
+};
+
+// Plays the guest for the two creation calls; returns the third panel.
+uint32_t create_third(Rig& r, xp::Panel& s, uint32_t connected = kThree) {
+    auto f = s.on_frame(r.mem, connected);
+    test::require(f.fn == 0x02000200 && f.a0 == 0xC0DE0000 && f.a1 == 7 && std::strcmp(f.what, "ctx") == 0,
+                  "first the constructor's context");
+    s.after_call(r.mem, 0x10007000);
+    f = s.on_frame(r.mem, connected);
+    test::require(f.fn == 0x02000100 && f.a0 == 0 && f.a1 == 0x10007000 && f.a2 == 0x91 && f.a3 == 1 &&
+                      std::strcmp(f.what, "create") == 0,
+                  "then the game's constructor (it allocates: this = 0)");
+    const uint32_t third = r.make_panel();
+    s.after_call(r.mem, third);
+    return third;
+}
+
+void test_parse() {
+    const xp::Spec s = xp::parse_spec(kSpec);
+    test::require(s.root == 0x10000010 && s.ctor == 0x02000100 && s.ctx_fn == 0x02000200 && s.ctx_obj == 0x10000020 &&
+                      s.claim_fn == 0x02000300 && s.press_fn == 0x02000400,
+                  "addresses");
+    test::require(s.screen == "Screen" && s.panel == "Panel" && s.title == "T_title", "names");
+    test::require(s.tint.size() == 2 && s.tint[0] == "W_blue" && s.tint[1] == "W_label", "tint list");
+    test::require(s.x2a == -296 && s.x2b == 296 && s.x3a == -416 && s.x3b == 0 && s.x3c == 416 && s.scale == 70,
+                  "positions are decimal and signed");
+    test::require(s.has_expect && s.expect == 0x3884AA44 && s.expect_at == 0x3C, "expect");
+    test::require(s.state == 0x24 && s.hold == 0x34 && s.panels == 0x70 && s.p_claim == 0x38 && s.p_dev == 0x50 &&
+                      s.sel == 0x00020103 && s.close_frames == 0,
+                  "layout defaults");
+    const std::string base = "root=1,screen=S,panel=P,ctor=2,ctx_fn=3,ctx_obj=4,claim_fn=5,press_fn=6";
+    test::require(xp::parse_spec(base + ",p_claim=40, hold=30 ,").p_claim == 0x40, "offsets are keys; spaces, trailing comma");
+    test::require(xp::parse_spec(base).tint.empty() && xp::parse_spec(base).title.empty() && !xp::parse_spec(base).has_expect,
+                  "tint, title and expect are optional");
+    test::require_throws([] { xp::parse_spec("root=1,screen=S,panel=P,ctor=2,ctx_fn=3,ctx_obj=4,claim_fn=5"); },
+                         "needs root", "press_fn missing");
+    test::require_throws([] { xp::parse_spec("root=1,panel=P,ctor=2,ctx_fn=3,ctx_obj=4,claim_fn=5,press_fn=6"); },
+                         "needs root", "screen missing");
+    test::require_throws([&] { xp::parse_spec(base + ",foo=1"); }, "unknown key", "unknown key");
+    test::require_throws([&] { xp::parse_spec(base + ",ctor=XYZ"); }, "bad value", "bad hex");
+    test::require_throws([&] { xp::parse_spec(base + ",ctor"); }, "no '='", "no equals");
+    test::require_throws([&] { xp::parse_spec(base + ",scale=5"); }, "scale", "scale range low");
+    test::require_throws([&] { xp::parse_spec(base + ",scale=101"); }, "scale", "scale range high");
+    test::require_throws([&] { xp::parse_spec(base + ",hold=-4"); }, "bad value", "negative offset");
+    test::require_throws([&] { xp::parse_spec(base + ",close_frames=601"); }, "close_frames", "close bound");
+    test::require_throws([&] { xp::parse_spec(base + ",screen=ABCDEFGHIJKLMNOPQRST"); }, "19 characters", "long name");
+    test::require_throws([] { xp::parse_spec("root=0,screen=S,panel=P,ctor=2,ctx_fn=3,ctx_obj=4,claim_fn=5,press_fn=6"); },
+                         "must be addresses", "null root");
+}
+
+void test_enabled() {
+    test::require(xp::enabled_in(nullptr) && xp::enabled_in("") && xp::enabled_in("1"), "on unless switched off");
+    test::require(!xp::enabled_in("0"), "0 = off");
+}
+
+void test_version() {
+    Rig r;
+    xp::Panel s(xp::parse_spec(kSpec));
+    test::require(s.check_version(r.mem), "expected word");
+    r.mem.write32(0x02000100 + 0x3C, 0x60000000, 0);
+    test::require(!s.check_version(r.mem), "other word = other version");
+    xp::Panel unmapped(xp::parse_spec("root=1,screen=S,panel=P,ctor=30000000,ctx_fn=3,ctx_obj=4,claim_fn=5,press_fn=6,expect=1"));
+    test::require(!unmapped.check_version(r.mem), "unmapped = no");
+    xp::Panel none(xp::parse_spec("root=1,screen=S,panel=P,ctor=30000000,ctx_fn=3,ctx_obj=4,claim_fn=5,press_fn=6"));
+    test::require(none.check_version(r.mem), "no expect = yes");
+}
+
+// No screen, an empty manager, an unmapped root: nothing happens.
+void test_idle() {
+    Rig r;
+    xp::Panel s(xp::parse_spec(kSpec));
+    for (int i = 0; i < 5; ++i) test::require(s.on_frame(r.mem, kThree).fn == 0, "no screen: no call");
+    r.add_task("Other", 0x10040000);
+    test::require(s.on_frame(r.mem, kThree).fn == 0 && s.on_frame(r.mem, kThree).screen == 0, "another task only");
+    r.mem.write32(0x10000010, 0, 0);
+    test::require(s.on_frame(r.mem, kThree).fn == 0, "no manager");
+    r.mem.write32(0x10000010, 0x70000000, 0);
+    test::require(s.on_frame(r.mem, kThree).fn == 0, "unmapped manager: no fault");
+}
+
+// Two controllers (main pad + one): the game's screen is left exactly as it is.
+void test_two_controllers_untouched() {
+    Rig r;
+    r.open_screen();
+    xp::Panel s(xp::parse_spec(kSpec));
+    for (int i = 0; i < 10; ++i) {
+        const auto f = s.on_frame(r.mem, kTwo);
+        test::require(f.fn == 0 && f.screen == Rig::kScreen && f.third == 0, "no third panel");
+    }
+    test::require(s.on_frame(r.mem, 0).fn == 0 && s.on_frame(r.mem, 0b100).fn == 0, "none / one other channel");
+    test::require(r.x(r.p0()) == 123.0f && r.x(r.p1()) == 123.0f && r.scale_bits(r.p0()) == bits(1.0f), "panels untouched");
+    test::require(s.creates() == 0 && s.decision() == xp::Decision::unknown, "nothing created");
+}
+
+// Three controllers: the two panels shrink and move, the third is created by the game's constructor, placed,
+// opened, tinted and retitled.
+void test_three_controllers() {
+    Rig r;
+    r.open_screen();
+    xp::Panel s(xp::parse_spec(kSpec));
+    const uint32_t third = create_third(r, s);
+    test::require(r.x(r.p0()) == -416.0f && r.x(r.p1()) == 0.0f, "the game's panels moved before the third exists");
+    test::require(r.scale_bits(r.p0()) == bits(0.7f) && r.scale_bits(r.p0(), 1) == bits(0.7f) &&
+                      r.scale_bits(r.p1()) == bits(0.7f),
+                  "70 % on both axes");
+    test::require(r.mem.read32(r.p0() + 0x400 + 0x3C, 0) == bits(-5.0f), "y untouched");
+    test::require(s.creates() == 1 && s.third() == third, "created");
+    test::require(r.x(third) == 416.0f && r.scale_bits(third) == bits(0.7f) && r.scale_bits(third, 1) == bits(0.7f),
+                  "placed in the callback already (before its first update)");
+    test::require(r.mem.read32(third + 0x24, 0) == 1 && r.mem.read32(third + 0x28, 0) == 3 &&
+                      r.mem.read32(third + 0x2C, 0) == 0 && r.mem.read32(third + 0x30, 0) == 0 &&
+                      r.mem.read32(third + 0x34, 0) == 0,
+                  "opened the way the game's open() does");
+    test::require(r.sel(third, 0) == 0x00010203 && r.title_char(third, 7) == '2', "not dressed yet");
+    const auto f = s.on_frame(r.mem, kThree);
+    test::require(f.fn == 0 && f.third == third, "found by the task walk, nothing to call (panels unclaimed)");
+    test::require(r.sel(third, 0) == 0x00020103 && r.sel(third, 1) == 0x00020103 && r.sel(third, 2) == 0x00020103,
+                  "window content + both frames: green and blue swapped");
+    test::require(r.sel(third, 3) == 0x00020103, "the frameless label window too");
+    test::require(s.tints() == 4, "four textures");
+    test::require(r.title_char(third, 7) == '3' && r.title_char(third, 0) == 'P' && r.title_char(third, 8) == 0,
+                  "Player 2 -> Player 3");
+    test::require(r.sel(r.p0(), 0) == 0x00010203 && r.sel(r.p1(), 0) == 0x00010203 && r.title_char(r.p1(), 7) == '2',
+                  "the game's panels keep colour and title");
+    // the game's own setPosition (or an animation) moves the panels: put back every frame
+    r.mem.write32(third + 0x400 + 0x38, bits(296.0f), 0);
+    r.mem.write32(r.p1() + 0x700 + 0x34, bits(1.0f), 0);
+    s.on_frame(r.mem, kThree);
+    test::require(r.x(third) == 416.0f && r.scale_bits(r.p1()) == bits(0.7f), "kept in place");
+    // steady: no more calls, no more writes
+    for (int i = 0; i < 20; ++i) test::require(s.on_frame(r.mem, kThree).fn == 0, "steady");
+    test::require(s.tints() == 4 && s.creates() == 1, "dressed once");
+}
+
+// The screen opening (state 1) counts; loading (no panels yet) and other modes do not.
+void test_states_and_modes() {
+    {
+        Rig r;
+        r.open_screen(1);
+        xp::Panel s(xp::parse_spec(kSpec));
+        test::require(s.on_frame(r.mem, kThree).fn == 0x02000200, "opening: create");
+    }
+    {
+        Rig r;
+        r.open_screen(2, 0);
+        xp::Panel s(xp::parse_spec(kSpec));
+        for (int i = 0; i < 3; ++i) test::require(s.on_frame(r.mem, kThree).fn == 0, "settings mode: the game's screen");
+        test::require(r.x(r.p0()) == 123.0f, "untouched");
+    }
+    {
+        Rig r;
+        r.open_screen();
+        r.mem.write32(Rig::kScreen + 0x74, 0, 0);
+        xp::Panel s(xp::parse_spec(kSpec));
+        const auto f = s.on_frame(r.mem, kThree);
+        test::require(f.fn == 0 && f.screen == Rig::kScreen && f.third == 0, "a panel missing: still loading");
+        test::require(r.x(r.p0()) == 123.0f, "nothing moved while loading");
+        r.mem.write32(Rig::kScreen + 0x70, 0, 0);
+        test::require(s.on_frame(r.mem, kThree).fn == 0, "both missing");
+    }
+}
+
+// A failed constructor (0) is tried again from the context call.
+void test_create_failed() {
+    Rig r;
+    r.open_screen();
+    xp::Panel s(xp::parse_spec(kSpec));
+    test::require(s.on_frame(r.mem, kThree).fn == 0x02000200, "ctx");
+    s.after_call(r.mem, 0x10007000);
+    test::require(s.on_frame(r.mem, kThree).fn == 0x02000100, "create");
+    s.after_call(r.mem, 0);
+    test::require(s.creates() == 0 && s.third() == 0, "nothing");
+    test::require(s.on_frame(r.mem, kThree).fn == 0x02000200, "ctx again");
+    s.call_failed();
+    test::require(s.on_frame(r.mem, kThree).fn == 0x02000200, "a call that could not be made: again");
+    s.after_call(r.mem, 0x10007000);
+    test::require(s.on_frame(r.mem, kThree).fn == 0x02000100, "create");
+    s.call_failed();
+    test::require(s.on_frame(r.mem, kThree).fn == 0x02000200, "a constructor that could not be called: context again");
+}
+
+// Claim: the game's own two panels first; then a press on a free connected controller claims the third.
+void test_claim() {
+    Rig r;
+    r.open_screen();
+    xp::Panel s(xp::parse_spec(kSpec));
+    const uint32_t third = create_third(r, s);
+    for (int i = 0; i < 3; ++i) test::require(s.on_frame(r.mem, kThree).fn == 0, "both game panels free: no press read");
+    r.claim(r.p0(), 0);
+    test::require(s.on_frame(r.mem, kThree).fn == 0, "player 2's panel still free: the game's rule comes first");
+    r.claim(r.p1(), 2);  // the controller on KPAD 1 took player 2's panel
+    auto f = s.on_frame(r.mem, kThree);
+    test::require(f.fn == 0x02000400 && f.a0 == 1 && f.a1 == 1 && std::strcmp(f.what, "press") == 0,
+                  "the free controller is id 1 (KPAD 0)");
+    s.after_call(r.mem, 0x10);  // other buttons
+    f = s.on_frame(r.mem, kThree);
+    test::require(f.fn == 0x02000400 && f.a0 == 1, "not pressed: asked again");
+    s.after_call(r.mem, 0x30);
+    f = s.on_frame(r.mem, kThree);
+    test::require(f.fn == 0x02000300 && f.a0 == third && f.a1 == 1 && std::strcmp(f.what, "claim") == 0,
+                  "pressed: the game's claim(panel, controller)");
+    r.claim(third, 1);
+    s.after_call(r.mem, 0);
+    test::require(s.claims() == 1, "claimed");
+    for (int i = 0; i < 5; ++i) test::require(s.on_frame(r.mem, kThree).fn == 0, "claimed: no more press reads");
+}
+
+// The press read never asks a controller that owns a panel, an unplugged one, or the main pad; with two free
+// controllers they take turns.
+void test_claim_candidates() {
+    Rig r;
+    r.open_screen();
+    xp::Panel s(xp::parse_spec(kSpec));
+    create_third(r, s, 0b111);
+    r.claim(r.p0(), 0);
+    r.claim(r.p1(), 1);
+    uint32_t asked[4] = {};
+    for (int i = 0; i < 4; ++i) {
+        const auto f = s.on_frame(r.mem, 0b111);
+        test::require(f.fn == 0x02000400, "press read");
+        asked[i] = f.a0;
+        s.after_call(r.mem, 0);
+    }
+    test::require(asked[0] != asked[1] && asked[0] == asked[2] && asked[1] == asked[3], "turns");
+    test::require((asked[0] == 2 || asked[0] == 3) && (asked[1] == 2 || asked[1] == 3), "ids 2 and 3 only");
+    // a press, then that controller is unplugged before the claim: no claim
+    auto f = s.on_frame(r.mem, 0b111);
+    const uint32_t dev = f.a0;
+    s.after_call(r.mem, 0x20);
+    const uint32_t without = 0b111 & ~(1u << (dev - 1));
+    f = s.on_frame(r.mem, without);
+    test::require(f.fn == 0x02000400 && f.a0 != dev, "the unplugged controller does not claim; the other is asked");
+    s.after_call(r.mem, 0);
+    // a press, then the game gives that controller player 2's panel in the same frame: no double claim
+    f = s.on_frame(r.mem, 0b111);
+    const uint32_t dev2 = f.a0;
+    s.after_call(r.mem, 0x20);
+    r.claim(r.p1(), dev2);
+    f = s.on_frame(r.mem, 0b111);
+    test::require(f.fn == 0x02000400 && f.a0 != dev2 && f.a0 != 0, "no claim by a controller that owns a panel");
+}
+
+// While the third panel is claimed and not confirmed, the screen's all-confirmed timer is held at 0.
+void test_hold() {
+    Rig r;
+    r.open_screen();
+    xp::Panel s(xp::parse_spec(kSpec));
+    const uint32_t third = create_third(r, s);
+    r.claim(r.p0(), 0, 2);
+    r.claim(r.p1(), 2, 2);
+    r.mem.write32(Rig::kScreen + 0x34, 9, 0);
+    auto f = s.on_frame(r.mem, kThree);
+    test::require(r.mem.read32(Rig::kScreen + 0x34, 0) == 9, "third panel free: the game goes on without player 3");
+    s.after_call(r.mem, 0);
+    r.claim(third, 1);
+    s.on_frame(r.mem, kThree);
+    test::require(r.mem.read32(Rig::kScreen + 0x34, 0) == 0, "claimed, not confirmed: held");
+    r.mem.write32(Rig::kScreen + 0x34, 1, 0);
+    s.on_frame(r.mem, kThree);
+    test::require(r.mem.read32(Rig::kScreen + 0x34, 0) == 0, "every frame");
+    r.claim(third, 1, 2);
+    r.mem.write32(Rig::kScreen + 0x34, 5, 0);
+    f = s.on_frame(r.mem, kThree);
+    test::require(r.mem.read32(Rig::kScreen + 0x34, 0) == 5 && f.fn == 0, "confirmed: released");
+}
+
+// Closing: the decision is taken, the panel closes and is destroyed through its own destructor.
+void test_close_joined() {
+    Rig r;
+    r.open_screen();
+    xp::Panel s(xp::parse_spec(kSpec));
+    const uint32_t third = create_third(r, s);
+    s.on_frame(r.mem, kThree);
+    r.claim(third, 1, 2);
+    r.mem.write32(third + 0x24, 3, 0);
+    r.mem.write32(Rig::kScreen + 0x24, 3, 0);
+    const auto f = s.on_frame(r.mem, kThree);
+    test::require(s.decision() == xp::Decision::joined, "confirmed = joined");
+    test::require(f.fn == kDtor && f.a0 == third && f.a1 == 3 && std::strcmp(f.what, "destroy") == 0,
+                  "destructor(panel, 3) at once (close_frames 0)");
+    test::require(r.mem.read32(third + 0x24, 0) == 2 && r.mem.read32(third + 0x28, 0) == 3, "close phase stored");
+    r.remove_task(third);
+    s.after_call(r.mem, 0);
+    test::require(s.destroys() == 1 && s.third() == 0, "gone");
+    for (int i = 0; i < 5; ++i) test::require(s.on_frame(r.mem, kThree).fn == 0, "closing: no new panel");
+    test::require(s.decision() == xp::Decision::joined, "the decision stays while the screen closes");
+    r.remove_task(Rig::kScreen);
+    test::require(s.on_frame(r.mem, kThree).fn == 0 && s.decision() == xp::Decision::joined, "and after it");
+}
+
+void test_close_declined_and_unknown() {
+    {
+        Rig r;
+        r.open_screen();
+        xp::Panel s(xp::parse_spec(std::string(kSpec) + ",close_frames=2"));
+        const uint32_t third = create_third(r, s);
+        r.claim(third, 1, 1);  // claimed but never confirmed
+        r.mem.write32(Rig::kScreen + 0x24, 3, 0);
+        test::require(s.on_frame(r.mem, kThree).fn == 0 && s.decision() == xp::Decision::declined, "declined; closing");
+        r.mem.write32(third + 0x24, 7, 0);  // the panel's own close animation moves on
+        test::require(s.on_frame(r.mem, kThree).fn == 0, "close frame 2");
+        test::require(r.mem.read32(third + 0x24, 0) == 7, "the close phase is stored once");
+        test::require(s.on_frame(r.mem, kThree).fn == kDtor, "then destroyed");
+    }
+    {
+        Rig r;
+        r.open_screen();
+        xp::Panel s(xp::parse_spec(kSpec));
+        const uint32_t third = create_third(r, s);
+        r.mem.write32(Rig::kScreen + 0x24, 3, 0);
+        const auto f = s.on_frame(r.mem, kThree);
+        test::require(f.fn == kDtor && s.decision() == xp::Decision::declined, "shown and left free = declined");
+        r.remove_task(third);
+        s.after_call(r.mem, 0);
+        // the next screen without a third controller: not asked, so a later hot-plug may join
+        r.mem.write32(Rig::kScreen + 0x24, 2, 0);
+        s.on_frame(r.mem, kTwo);
+        r.mem.write32(Rig::kScreen + 0x24, 3, 0);
+        s.on_frame(r.mem, kTwo);
+        test::require(s.decision() == xp::Decision::unknown, "not on offer = unknown");
+    }
+}
+
+// Hot-plug while the screen is open, and the controller leaving again: the panel goes and the game's two return
+// to their own places.
+void test_hot_plug() {
+    Rig r;
+    r.open_screen();
+    xp::Panel s(xp::parse_spec(kSpec));
+    for (int i = 0; i < 5; ++i) test::require(s.on_frame(r.mem, kTwo).fn == 0, "two controllers");
+    const uint32_t third = create_third(r, s);  // the third controller arrives
+    s.on_frame(r.mem, kThree);
+    test::require(r.x(r.p0()) == -416.0f && r.x(third) == 416.0f, "three panels");
+    auto f = s.on_frame(r.mem, kTwo);
+    test::require(f.fn == kDtor && f.a0 == third, "unplugged: the third panel is destroyed");
+    test::require(s.decision() == xp::Decision::unknown, "no decision by unplugging");
+    r.remove_task(third);
+    s.after_call(r.mem, 0);
+    f = s.on_frame(r.mem, kTwo);
+    test::require(f.fn == 0 && r.x(r.p0()) == -296.0f && r.x(r.p1()) == 296.0f, "the game's places");
+    test::require(r.scale_bits(r.p0()) == bits(1.0f) && r.scale_bits(r.p0(), 1) == bits(1.0f) &&
+                      r.scale_bits(r.p1()) == bits(1.0f),
+                  "full size");
+    r.mem.write32(r.p0() + 0x400 + 0x38, bits(-300.0f), 0);  // the game moves a full-size panel: not ours to undo
+    s.on_frame(r.mem, kTwo);
+    test::require(r.x(r.p0()) == -300.0f, "only panels this code scaled are put back");
+    // and back in
+    const uint32_t again = create_third(r, s);
+    test::require(s.creates() == 2 && again != third, "created again");
+    // a context from before the unplug is not reused
+    f = s.on_frame(r.mem, kTwo);
+    r.remove_task(again);
+    s.after_call(r.mem, 0);
+    test::require(s.on_frame(r.mem, kThree).fn == 0x02000200, "ctx first");
+    s.after_call(r.mem, 0x10007000);
+    s.on_frame(r.mem, kTwo);
+    test::require(s.on_frame(r.mem, kThree).fn == 0x02000200, "ctx again after an unplug in between");
+}
+
+// The screen vanished with our panel still alive (an abort): destroyed, then nothing.
+void test_orphan() {
+    Rig r;
+    r.open_screen();
+    xp::Panel s(xp::parse_spec(kSpec));
+    const uint32_t third = create_third(r, s);
+    r.remove_task(Rig::kScreen);
+    auto f = s.on_frame(r.mem, kThree);
+    test::require(f.fn == kDtor && f.a0 == third && f.a1 == 3, "orphan destroyed");
+    r.remove_task(third);
+    s.after_call(r.mem, 0);
+    test::require(s.on_frame(r.mem, kThree).fn == 0 && s.destroys() == 1, "once");
+    // a remembered panel whose memory is no panel any more: forgotten, no call
+    Rig q;
+    q.open_screen();
+    xp::Panel t(xp::parse_spec(kSpec));
+    const uint32_t gone = create_third(q, t);
+    q.remove_task(Rig::kScreen);
+    q.mem.write32(gone + 0x20, 0, 0);
+    test::require(t.on_frame(q.mem, kThree).fn == 0 && t.third() == 0, "no vtable: forgotten");
+    // a destroy call that could not be made is not repeated
+    Rig u;
+    u.open_screen();
+    xp::Panel v(xp::parse_spec(kSpec));
+    create_third(u, v);
+    u.remove_task(Rig::kScreen);
+    test::require(v.on_frame(u.mem, kThree).fn == kDtor, "destroy");
+    v.call_failed();
+    test::require(v.third() == 0, "given up");
+}
+
+// After a savestate load (reset) a third panel in the loaded world is found by the task walk: not created twice.
+void test_adopt_after_load() {
+    Rig r;
+    r.open_screen();
+    xp::Panel s(xp::parse_spec(kSpec));
+    const uint32_t third = create_third(r, s);
+    s.on_frame(r.mem, kThree);
+    s.reset();
+    test::require(s.third() == 0 && s.creates() == 1 && s.tints() == 4 && s.decision() == xp::Decision::unknown,
+                  "reset keeps the counters only");
+    const auto f = s.on_frame(r.mem, kThree);
+    test::require(f.fn == 0 && f.third == third && s.third() == third && s.creates() == 1, "adopted");
+    // a loaded world with a third panel but two controllers now: destroyed
+    s.reset();
+    test::require(s.on_frame(r.mem, kTwo).fn == kDtor, "adopted and destroyed");
+}
+
+// The pane search is bounded and exact; a missing pane means "not dressed yet" (retried), never a fault.
+void test_dress_retry() {
+    Rig r;
+    r.open_screen();
+    xp::Panel s(xp::parse_spec(kSpec));
+    const uint32_t third = r.next_panel();
+    create_third(r, s);
+    r.mem.write32(third + 0x1100 + 0xA4, 0, 0);  // the title has no text buffer yet
+    s.on_frame(r.mem, kThree);
+    test::require(r.sel(third, 0) == 0x00020103 && r.title_char(third, 7) == '2', "tinted, title waits");
+    r.mem.write32(third + 0x1100 + 0xA4, third + 0x1100 + 0x100, 0);
+    s.on_frame(r.mem, kThree);
+    test::require(r.title_char(third, 7) == '3', "retried");
+    test::require(s.tints() == 4, "no double tint count");
+    // a layout that is not there yet: no fault
+    Rig q;
+    q.open_screen();
+    xp::Panel t(xp::parse_spec(kSpec));
+    const uint32_t p = create_third(q, t);
+    q.mem.write32(p + 0x70, 0, 0);
+    test::require(t.on_frame(q.mem, kThree).fn == 0, "no layout: nothing");
+    q.mem.write32(p + 0x70, p + 0x400, 0);
+    q.mem.write32(p + 0x500 + 4, 0, 0);
+    test::require(t.on_frame(q.mem, kThree).fn == 0 && q.sel(p, 0) == 0x00010203, "no layout object: nothing");
+    // only the first matching character changes
+    Rig w;
+    w.open_screen();
+    xp::Panel v(xp::parse_spec(kSpec));
+    const uint32_t p3 = w.next_panel();
+    create_third(w, v);
+    w.mem.write16(p3 + 0x1100 + 0x100 + 2, '2', 0);  // "P2ayer 2"
+    v.on_frame(w.mem, kThree);
+    test::require(w.title_char(p3, 1) == '3' && w.title_char(p3, 7) == '2', "the first only");
+}
+
+}  // namespace
+
+int main() {
+    test_parse();
+    test_enabled();
+    test_version();
+    test_idle();
+    test_two_controllers_untouched();
+    test_three_controllers();
+    test_states_and_modes();
+    test_create_failed();
+    test_claim();
+    test_claim_candidates();
+    test_hold();
+    test_close_joined();
+    test_close_declined_and_unknown();
+    test_hot_plug();
+    test_orphan();
+    test_adopt_after_load();
+    test_dress_retry();
+    std::puts("extra_panel_test: ok");
+    return 0;
+}

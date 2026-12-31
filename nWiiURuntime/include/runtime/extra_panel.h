@@ -1,0 +1,552 @@
+#pragma once
+
+// Extra player panel (yoshi3p-ui 2026-12-31): a third panel on a game's
+// two-panel "controller settings" screen, for the shadow player
+// (runtime/shadow_player.h). Title-neutral: every address, offset and name
+// comes from the spec; the defaults describe a Good-Feel task tree with NW4F
+// layouts. Nothing of the game is shipped: the third panel is the game's own
+// panel object, built by the game's own constructor at run time, then moved,
+// scaled, tinted (a texture component swap) and retitled in guest memory.
+//
+//   NWIIU_SHADOW_PLAYERS=1       the 3-player gate (shadow_player.h)
+//   NWIIU_EXTRA_PANEL=0          keeps the two-panel screen (default on with a spec)
+//   NWIIU_EXTRA_PANEL_SPEC=...   the title's layout (set by its env profile):
+//
+//     root=102A55B4      pointer to the UI manager object; its first word is
+//                        its task record, the screen and its panels are that
+//                        record's children
+//     screen=EnvPlayStyle      task name of the screen
+//     panel=EnvPlayStyleInfo   task name of a panel
+//     ctor=02A22F34      guest panel constructor (0, ctx, prio, index) -> panel
+//     ctx_fn=02B379BC    guest ctx = ctx_fn([ctx_obj], ctx_arg), the
+//     ctx_obj=1029AA20   constructor's second argument
+//     claim_fn=02A22EC4  guest claim(panel, controller id): the panel now
+//                        belongs to that controller
+//     press_fn=0209BE00  guest press_fn(controller id, press_arg) & press_mask
+//                        != 0 = the confirm button went down on it
+//     expect= expect_at= optional: the guest word at ctor + expect_at
+//     tint=A+B           optional: window panes of the third panel whose
+//                        textures get the component map `sel` (00020103 =
+//                        green and blue swapped: a blue panel turns green)
+//     title=T_player_02  optional: text pane whose first character
+//                        `title_from` becomes `title_to` ("Player 2" -> 3)
+//     x2a= x2b=          panel x positions with two panels (decimal)
+//     x3a= x3b= x3c=     and with three; scale= percent of the panel size
+//     close_frames=0     frames the third panel plays its closing animation
+//                        before it is destroyed (it must be gone before the
+//                        screen frees the shared resources)
+//   Layout defaults (hex offsets, each a key): screen state=24 (opening=1,
+//   active=2), mode=38 (only mode_is=2, the co-op start), hold=34 (the
+//   all-confirmed timer), panels=70 (two pointers); panel p_state=24
+//   (p_open=1, p_close=2; +4 previous, +8 step, +C delay, +10 timer),
+//   p_claim=38 (0 free, 1 claimed, 2 confirmed), p_dev=50 (byte), p_layout=70,
+//   p_vt=20, p_dtor=C (destructor(panel, 3)); task record t_child=20,
+//   t_next=1C, t_owner=24; layout l_pos=38, l_acc=58, l_lyt=4, l_group=7C,
+//   l_root=C; pane n_kids=14, n_tr=1C, n_sc=34, n_name=80; window w_n=CD,
+//   w_frames=D0, w_mat=D4, m_tex=C, tm_tex=18, tex_sel=84; text title_buf=A4.
+//
+// Behaviour (one guest call per frame at most, from the title's pad read):
+//   - The third panel exists only while the screen is open in the co-op mode
+//     and two extra controllers are connected (player 1 uses the main pad).
+//     A controller unplugged: the panel goes and the two game panels return
+//     to their own places.
+//   - The game's rule stays: a confirm press claims the first free panel.
+//     Once the game's two panels are claimed, a press on another connected
+//     controller claims the third.
+//   - While the third panel is claimed but not confirmed the screen's
+//     all-confirmed timer is held at 0, so the game waits for player 3.
+//   - The third panel shows the second player's settings (the shadow shares
+//     that player's record); nothing it changes is stored.
+//   - Closing: confirmed = player 3 joins; shown but not confirmed = declined
+//     (the caller keeps the shadow away until the screen is used again).
+
+#include "runtime/memory.h"
+
+#include <bit>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace nwii::runtime::xpanel {
+
+struct Spec {
+    uint32_t root = 0, ctor = 0, ctx_fn = 0, ctx_obj = 0, claim_fn = 0, press_fn = 0;
+    std::string screen, panel, title;
+    std::vector<std::string> tint;
+    uint32_t state = 0x24, opening = 1, active = 2, mode = 0x38, mode_is = 2, hold = 0x34, panels = 0x70;
+    uint32_t ctx_arg = 7, prio = 0x91, index = 1;
+    uint32_t p_state = 0x24, p_open = 1, p_close = 2, p_claim = 0x38, p_dev = 0x50, p_layout = 0x70, p_vt = 0x20,
+             p_dtor = 0xC;
+    uint32_t press_arg = 1, press_mask = 0x20;
+    uint32_t t_child = 0x20, t_next = 0x1C, t_owner = 0x24;
+    uint32_t l_pos = 0x38, l_acc = 0x58, l_lyt = 4, l_group = 0x7C, l_root = 0xC;
+    uint32_t n_kids = 0x14, n_tr = 0x1C, n_sc = 0x34, n_name = 0x80;
+    uint32_t w_n = 0xCD, w_frames = 0xD0, w_mat = 0xD4, m_tex = 0xC, tm_tex = 0x18, tex_sel = 0x84, sel = 0x00020103;
+    uint32_t title_buf = 0xA4, title_from = 0x32, title_to = 0x33;
+    int32_t x2a = -296, x2b = 296, x3a = -416, x3b = 0, x3c = 416;
+    uint32_t scale = 70, close_frames = 0;
+    uint32_t expect = 0, expect_at = 0;
+    bool has_expect = false;
+};
+
+// "k=v,k=v" (hex values; x*, scale and close_frames decimal; screen, panel,
+// title and tint are names, tint a '+' list). Throws std::runtime_error
+// naming the problem.
+inline Spec parse_spec(std::string_view text) {
+    Spec s;
+    unsigned seen = 0;
+    auto number = [](std::string_view key, std::string_view v, int base) -> long long {
+        if (v.empty()) throw std::runtime_error("panel spec: empty value for " + std::string(key));
+        std::string tmp(v);
+        char* end = nullptr;
+        const long long n = std::strtoll(tmp.c_str(), &end, base);
+        if (end == nullptr || *end != '\0' || n > 0xFFFFFFFFll || n < -0x7FFFFFFFll)
+            throw std::runtime_error("panel spec: bad value for " + std::string(key) + ": " + tmp);
+        return n;
+    };
+    while (!text.empty()) {
+        const size_t comma = text.find(',');
+        std::string_view item = text.substr(0, comma);
+        text = comma == std::string_view::npos ? std::string_view{} : text.substr(comma + 1);
+        while (!item.empty() && item.front() == ' ') item.remove_prefix(1);
+        while (!item.empty() && item.back() == ' ') item.remove_suffix(1);
+        if (item.empty()) continue;
+        const size_t eq = item.find('=');
+        if (eq == std::string_view::npos) throw std::runtime_error("panel spec: no '=' in " + std::string(item));
+        const std::string_view k = item.substr(0, eq), v = item.substr(eq + 1);
+        struct Key { std::string_view name; uint32_t Spec::*field; unsigned bit; int base; };
+        static constexpr Key keys[] = {
+            {"root", &Spec::root, 1, 16},         {"ctor", &Spec::ctor, 2, 16},
+            {"ctx_fn", &Spec::ctx_fn, 4, 16},     {"ctx_obj", &Spec::ctx_obj, 8, 16},
+            {"claim_fn", &Spec::claim_fn, 16, 16}, {"press_fn", &Spec::press_fn, 32, 16},
+            {"state", &Spec::state, 0, 16},       {"opening", &Spec::opening, 0, 16},
+            {"active", &Spec::active, 0, 16},     {"mode", &Spec::mode, 0, 16},
+            {"mode_is", &Spec::mode_is, 0, 16},   {"hold", &Spec::hold, 0, 16},
+            {"panels", &Spec::panels, 0, 16},     {"ctx_arg", &Spec::ctx_arg, 0, 16},
+            {"prio", &Spec::prio, 0, 16},         {"index", &Spec::index, 0, 16},
+            {"p_state", &Spec::p_state, 0, 16},   {"p_open", &Spec::p_open, 0, 16},
+            {"p_close", &Spec::p_close, 0, 16},   {"p_claim", &Spec::p_claim, 0, 16},
+            {"p_dev", &Spec::p_dev, 0, 16},       {"p_layout", &Spec::p_layout, 0, 16},
+            {"p_vt", &Spec::p_vt, 0, 16},         {"p_dtor", &Spec::p_dtor, 0, 16},
+            {"press_arg", &Spec::press_arg, 0, 16}, {"press_mask", &Spec::press_mask, 0, 16},
+            {"t_child", &Spec::t_child, 0, 16},   {"t_next", &Spec::t_next, 0, 16},
+            {"t_owner", &Spec::t_owner, 0, 16},   {"l_pos", &Spec::l_pos, 0, 16},
+            {"l_acc", &Spec::l_acc, 0, 16},       {"l_lyt", &Spec::l_lyt, 0, 16},
+            {"l_group", &Spec::l_group, 0, 16},   {"l_root", &Spec::l_root, 0, 16},
+            {"n_kids", &Spec::n_kids, 0, 16},     {"n_tr", &Spec::n_tr, 0, 16},
+            {"n_sc", &Spec::n_sc, 0, 16},         {"n_name", &Spec::n_name, 0, 16},
+            {"w_n", &Spec::w_n, 0, 16},           {"w_frames", &Spec::w_frames, 0, 16},
+            {"w_mat", &Spec::w_mat, 0, 16},       {"m_tex", &Spec::m_tex, 0, 16},
+            {"tm_tex", &Spec::tm_tex, 0, 16},     {"tex_sel", &Spec::tex_sel, 0, 16},
+            {"sel", &Spec::sel, 0, 16},           {"title_buf", &Spec::title_buf, 0, 16},
+            {"title_from", &Spec::title_from, 0, 16}, {"title_to", &Spec::title_to, 0, 16},
+            {"scale", &Spec::scale, 0, 10},       {"close_frames", &Spec::close_frames, 0, 10},
+            {"expect", &Spec::expect, 0, 16},     {"expect_at", &Spec::expect_at, 0, 16},
+        };
+        struct Pos { std::string_view name; int32_t Spec::*field; };
+        static constexpr Pos positions[] = {{"x2a", &Spec::x2a}, {"x2b", &Spec::x2b}, {"x3a", &Spec::x3a},
+                                            {"x3b", &Spec::x3b}, {"x3c", &Spec::x3c}};
+        bool known = false;
+        for (const Key& key : keys) {
+            if (key.name != k) continue;
+            const long long n = number(k, v, key.base);
+            if (n < 0) throw std::runtime_error("panel spec: bad value for " + std::string(k));
+            s.*key.field = static_cast<uint32_t>(n);
+            seen |= key.bit;
+            if (k == "expect") s.has_expect = true;
+            known = true;
+        }
+        for (const Pos& pos : positions) {
+            if (pos.name != k) continue;
+            const long long n = number(k, v, 10);
+            if (n < -100000 || n > 100000) throw std::runtime_error("panel spec: bad value for " + std::string(k));
+            s.*pos.field = static_cast<int32_t>(n);
+            known = true;
+        }
+        if (k == "screen" || k == "panel" || k == "title") {
+            if (v.empty()) throw std::runtime_error("panel spec: empty value for " + std::string(k));
+            (k == "screen" ? s.screen : k == "panel" ? s.panel : s.title) = std::string(v);
+            known = true;
+        }
+        if (k == "tint") {
+            std::string_view rest = v;
+            while (!rest.empty()) {
+                const size_t plus = rest.find('+');
+                if (plus != 0) s.tint.emplace_back(rest.substr(0, plus));
+                rest = plus == std::string_view::npos ? std::string_view{} : rest.substr(plus + 1);
+            }
+            known = true;
+        }
+        if (!known) throw std::runtime_error("panel spec: unknown key " + std::string(k));
+    }
+    if (seen != 63 || s.screen.empty() || s.panel.empty())
+        throw std::runtime_error("panel spec: needs root, screen, panel, ctor, ctx_fn, ctx_obj, claim_fn and press_fn");
+    if (s.root == 0 || s.ctor == 0 || s.ctx_fn == 0 || s.ctx_obj == 0 || s.claim_fn == 0 || s.press_fn == 0)
+        throw std::runtime_error("panel spec: root, ctor, ctx_fn, ctx_obj, claim_fn and press_fn must be addresses");
+    if (s.scale < 10 || s.scale > 100) throw std::runtime_error("panel spec: scale must be 10..100 (percent)");
+    if (s.close_frames > 600) throw std::runtime_error("panel spec: close_frames must be at most 600");
+    if (s.screen.size() > 19 || s.panel.size() > 19) throw std::runtime_error("panel spec: task names are at most 19 characters");
+    return s;
+}
+
+// NWIIU_EXTRA_PANEL: unset = on (with a spec), "0" = off.
+inline bool enabled_in(const char* env) { return env == nullptr || *env == '\0' || std::strtol(env, nullptr, 10) > 0; }
+
+enum class Decision { unknown, joined, declined };
+
+class Panel {
+public:
+    explicit Panel(Spec spec) : spec_(std::move(spec)) {}
+    const Spec& spec() const { return spec_; }
+
+    // The guest word at ctor + expect_at is the expected one (no expect = yes).
+    bool check_version(const GuestMemory& memory) const {
+        if (!spec_.has_expect) return true;
+        try {
+            return memory.read32(spec_.ctor + spec_.expect_at, 0) == spec_.expect;
+        } catch (const GuestFault&) {
+            return false;
+        }
+    }
+
+    struct Frame {
+        // one guest call now: fn(a0, a1, a2, a3); its result goes to after_call. fn 0 = none
+        uint32_t fn = 0, a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+        const char* what = "";
+        uint32_t screen = 0, third = 0;  // what was found (logs)
+    };
+
+    // Once per game frame, before the game's own update. `connected`: bit c =
+    // KPAD channel c has a controller (controller id c + 1).
+    Frame on_frame(GuestMemory& memory, uint32_t connected) {
+        Frame f;
+        step_ = Step::none;
+        try {
+            const uint32_t screen = find_screen(memory);
+            f.screen = screen;
+            if (screen == 0) {  // no screen: nothing of ours may stay
+                closing_ = false;
+                ctx_ = 0;
+                claim_dev_ = 0;
+                if (third_ != 0) return destroy(memory, f, third_);
+                return f;
+            }
+            if (memory.read32(screen + spec_.mode, 0) != spec_.mode_is) return f;
+            const uint32_t state = memory.read32(screen + spec_.state, 0);
+            const uint32_t p0 = memory.read32(screen + spec_.panels, 0);
+            const uint32_t p1 = memory.read32(screen + spec_.panels + 4, 0);
+            if (p0 == 0 || p1 == 0) return f;
+            const uint32_t third = find_third(memory, p0, p1);
+            third_ = third;
+            f.third = third;
+            const bool three = std::popcount(connected & 0xFu) >= 2;
+            if (state != spec_.opening && state != spec_.active) {  // closing, done
+                ctx_ = 0;
+                claim_dev_ = 0;
+                if (third == 0) {
+                    if (!closing_) decision_ = Decision::unknown;  // the third panel was not on offer
+                    closing_ = true;
+                    return f;
+                }
+                if (!closing_) {
+                    closing_ = true;
+                    close_age_ = 0;
+                    decision_ = memory.read32(third + spec_.p_claim, 0) == 2 ? Decision::joined : Decision::declined;
+                    set_phase(memory, third, spec_.p_close);
+                }
+                if (close_age_++ >= spec_.close_frames) return destroy(memory, f, third);
+                return f;
+            }
+            closing_ = false;
+            if (!three) {
+                ctx_ = 0;
+                claim_dev_ = 0;
+                if (third != 0) return destroy(memory, f, third);  // its controller left
+                place(memory, p0, spec_.x2a, 100, true);
+                place(memory, p1, spec_.x2b, 100, true);
+                return f;
+            }
+            place(memory, p0, spec_.x3a, spec_.scale, false);
+            place(memory, p1, spec_.x3b, spec_.scale, false);
+            if (third == 0) {
+                dressed_ = 0;
+                if (ctx_ == 0) {
+                    f.fn = spec_.ctx_fn;
+                    f.a0 = memory.read32(spec_.ctx_obj, 0);
+                    f.a1 = spec_.ctx_arg;
+                    f.what = "ctx";
+                    step_ = Step::ctx;
+                    return f;
+                }
+                f.fn = spec_.ctor;
+                f.a0 = 0;
+                f.a1 = ctx_;
+                f.a2 = spec_.prio;
+                f.a3 = spec_.index;
+                f.what = "create";
+                step_ = Step::create;
+                return f;
+            }
+            place(memory, third, spec_.x3c, spec_.scale, false);
+            if (dressed_ != third && dress(memory, third)) dressed_ = third;
+            const uint32_t claim = memory.read32(third + spec_.p_claim, 0);
+            if (claim == 1) memory.write32(screen + spec_.hold, 0, 0);  // the game waits for player 3
+            if (claim != 0 || state != spec_.active) {
+                claim_dev_ = 0;
+                return f;
+            }
+            const uint32_t c0 = memory.read32(p0 + spec_.p_claim, 0), c1 = memory.read32(p1 + spec_.p_claim, 0);
+            if (c0 == 0 || c1 == 0) {  // the game's own panels first (its rule: first free panel)
+                claim_dev_ = 0;
+                return f;
+            }
+            const uint32_t d0 = memory.read8(p0 + spec_.p_dev, 0), d1 = memory.read8(p1 + spec_.p_dev, 0);
+            if (claim_dev_ != 0) {
+                const uint32_t dev = claim_dev_;
+                claim_dev_ = 0;
+                if (dev != d0 && dev != d1 && ((connected >> (dev - 1)) & 1u)) {
+                    f.fn = spec_.claim_fn;
+                    f.a0 = third;
+                    f.a1 = dev;
+                    f.what = "claim";
+                    step_ = Step::claim;
+                    return f;
+                }
+            }
+            // one free connected controller a frame, in turn
+            for (uint32_t i = 0; i < 4; ++i) {
+                const uint32_t dev = (turn_ + i) % 4 + 1;
+                if (((connected >> (dev - 1)) & 1u) == 0 || dev == d0 || dev == d1) continue;
+                turn_ = dev % 4;
+                press_dev_ = dev;
+                f.fn = spec_.press_fn;
+                f.a0 = dev;
+                f.a1 = spec_.press_arg;
+                f.what = "press";
+                step_ = Step::press;
+                return f;
+            }
+        } catch (const GuestFault&) {
+            step_ = Step::none;
+            return {};
+        }
+        return f;
+    }
+
+    // The guest call of the last on_frame returned `result` (r3).
+    void after_call(GuestMemory& memory, uint32_t result) {
+        const Step step = step_;
+        step_ = Step::none;
+        try {
+            switch (step) {
+            case Step::ctx:
+                ctx_ = result;
+                break;
+            case Step::create:
+                ctx_ = 0;
+                if (result == 0) break;
+                third_ = result;
+                ++creates_;
+                place(memory, result, spec_.x3c, spec_.scale, false);
+                set_phase(memory, result, spec_.p_open);
+                break;
+            case Step::press:
+                if ((result & spec_.press_mask) != 0) claim_dev_ = press_dev_;
+                break;
+            case Step::claim:
+                ++claims_;
+                break;
+            case Step::destroy:
+                third_ = 0;
+                dressed_ = 0;
+                ++destroys_;
+                break;
+            case Step::none:
+                break;
+            }
+        } catch (const GuestFault&) {
+        }
+    }
+    // The guest call could not be made.
+    void call_failed() {
+        if (step_ == Step::destroy) third_ = 0;  // not ours to free any more
+        step_ = Step::none;
+        ctx_ = 0;
+    }
+
+    // After a savestate load: the guest world is another one (a third panel
+    // in it is found again by the task walk).
+    void reset() {
+        const uint64_t creates = creates_, destroys = destroys_, claims = claims_, tints = tints_;
+        *this = Panel(std::move(spec_));
+        creates_ = creates;
+        destroys_ = destroys;
+        claims_ = claims;
+        tints_ = tints;
+    }
+
+    Decision decision() const { return decision_; }
+    uint32_t third() const { return third_; }
+    uint64_t creates() const { return creates_; }
+    uint64_t destroys() const { return destroys_; }
+    uint64_t claims() const { return claims_; }
+    uint64_t tints() const { return tints_; }
+
+    static constexpr int kMaxTasks = 512;
+    static constexpr int kMaxPanes = 2048;
+
+private:
+    enum class Step { none, ctx, create, press, claim, destroy };
+
+    static uint32_t float_bits(float v) {
+        uint32_t w;
+        std::memcpy(&w, &v, sizeof w);
+        return w;
+    }
+    bool name_is(const GuestMemory& memory, uint32_t at, const std::string& name) const {
+        for (size_t i = 0; i < name.size(); ++i) {
+            if (memory.read8(at + static_cast<uint32_t>(i), 0) != static_cast<uint8_t>(name[i])) return false;
+        }
+        return memory.read8(at + static_cast<uint32_t>(name.size()), 0) == 0;
+    }
+    // The first child task of the root named `name` whose object is neither
+    // `not_a` nor `not_b`; 0 = none.
+    uint32_t find_task(const GuestMemory& memory, const std::string& name, uint32_t not_a, uint32_t not_b) const {
+        const uint32_t root = memory.read32(spec_.root, 0);
+        if (root == 0) return 0;
+        const uint32_t record = memory.read32(root, 0);
+        if (record == 0) return 0;
+        uint32_t child = memory.read32(record + spec_.t_child, 0);
+        for (int guard = 0; child != 0 && guard < kMaxTasks; ++guard) {
+            const uint32_t owner = memory.read32(child + spec_.t_owner, 0);
+            if (owner != 0 && owner != not_a && owner != not_b && name_is(memory, child, name)) return owner;
+            child = memory.read32(child + spec_.t_next, 0);
+        }
+        return 0;
+    }
+    uint32_t find_screen(const GuestMemory& memory) const { return find_task(memory, spec_.screen, 0, 0); }
+    uint32_t find_third(const GuestMemory& memory, uint32_t p0, uint32_t p1) const {
+        return find_task(memory, spec_.panel, p0, p1);
+    }
+    uint32_t root_pane(const GuestMemory& memory, uint32_t layout) const {
+        const uint32_t acc = memory.read32(layout + spec_.l_acc, 0);
+        if (acc == 0) return 0;
+        const uint32_t lyt = memory.read32(acc + spec_.l_lyt, 0);
+        if (lyt == 0) return 0;
+        const uint32_t group = memory.read32(lyt + spec_.l_group, 0);
+        if (group == 0) return 0;
+        return memory.read32(group + spec_.l_root, 0);
+    }
+    // A panel's x position and size. `only_scaled`: only a panel this code
+    // scaled before (its root pane is not at 100 %) is touched.
+    void place(GuestMemory& memory, uint32_t panel, int32_t x, uint32_t percent, bool only_scaled) {
+        const uint32_t layout = memory.read32(panel + spec_.p_layout, 0);
+        if (layout == 0) return;
+        const uint32_t root = root_pane(memory, layout);
+        if (root == 0) return;
+        const uint32_t one = float_bits(1.0f);
+        const uint32_t scale = float_bits(static_cast<float>(percent) / 100.0f);
+        if (only_scaled && memory.read32(root + spec_.n_sc, 0) == one) return;
+        const uint32_t xw = float_bits(static_cast<float>(x));
+        if (memory.read32(layout + spec_.l_pos, 0) != xw) memory.write32(layout + spec_.l_pos, xw, 0);
+        if (memory.read32(root + spec_.n_sc, 0) != scale) memory.write32(root + spec_.n_sc, scale, 0);
+        if (memory.read32(root + spec_.n_sc + 4, 0) != scale) memory.write32(root + spec_.n_sc + 4, scale, 0);
+    }
+    // The panel's open / close phase: what the game's own open() and close()
+    // store (previous phase, phase, step, delay and timer 0).
+    void set_phase(GuestMemory& memory, uint32_t panel, uint32_t phase) {
+        const uint32_t at = panel + spec_.p_state;
+        memory.write32(at + 4, memory.read32(at, 0), 0);
+        memory.write32(at, phase, 0);
+        memory.write32(at + 8, 0, 0);
+        memory.write32(at + 0xC, 0, 0);
+        memory.write32(at + 0x10, 0, 0);
+    }
+    // Depth-first search of the pane tree under `root` (children ring at
+    // n_kids, a child's first word is its ring link).
+    uint32_t find_pane(const GuestMemory& memory, uint32_t root, const std::string& name) const {
+        std::vector<uint32_t> stack{root};
+        for (int guard = 0; !stack.empty() && guard < kMaxPanes; ++guard) {
+            const uint32_t pane = stack.back();
+            stack.pop_back();
+            if (name_is(memory, pane + spec_.n_name, name)) return pane;
+            const uint32_t head = pane + spec_.n_kids;
+            uint32_t child = memory.read32(head, 0);
+            for (int n = 0; child != head && child != 0 && n < 256; ++n) {
+                stack.push_back(child);
+                child = memory.read32(child, 0);
+            }
+        }
+        return 0;
+    }
+    // Tint and title of the third panel. false = not all there yet (retry).
+    bool dress(GuestMemory& memory, uint32_t panel) {
+        const uint32_t layout = memory.read32(panel + spec_.p_layout, 0);
+        if (layout == 0) return false;
+        const uint32_t root = root_pane(memory, layout);
+        if (root == 0) return false;
+        for (const std::string& name : spec_.tint) {
+            const uint32_t pane = find_pane(memory, root, name);
+            if (pane == 0) return false;
+            const uint32_t frames = memory.read8(pane + spec_.w_n, 0);
+            const uint32_t list = memory.read32(pane + spec_.w_frames, 0);
+            for (uint32_t i = 0; i <= frames && i <= 16; ++i) {
+                const uint32_t material = i == 0 ? memory.read32(pane + spec_.w_mat, 0)
+                                                 : (list != 0 ? memory.read32(list + (i - 1) * 8 + 4, 0) : 0);
+                if (material == 0) continue;
+                const uint32_t map = memory.read32(material + spec_.m_tex, 0);
+                if (map == 0) continue;
+                const uint32_t texture = memory.read32(map + spec_.tm_tex, 0);
+                if (texture == 0) continue;
+                if (memory.read32(texture + spec_.tex_sel, 0) != spec_.sel) {
+                    memory.write32(texture + spec_.tex_sel, spec_.sel, 0);
+                    ++tints_;
+                }
+            }
+        }
+        if (!spec_.title.empty()) {
+            const uint32_t pane = find_pane(memory, root, spec_.title);
+            if (pane == 0) return false;
+            const uint32_t text = memory.read32(pane + spec_.title_buf, 0);
+            if (text == 0) return false;
+            for (uint32_t i = 0; i < 64; ++i) {
+                const uint32_t c = memory.read16(text + i * 2, 0);
+                if (c == 0) break;
+                if (c == spec_.title_from) {
+                    memory.write16(text + i * 2, static_cast<uint16_t>(spec_.title_to), 0);
+                    break;
+                }
+            }
+        }
+        return true;
+    }
+    Frame destroy(const GuestMemory& memory, Frame f, uint32_t panel) {
+        const uint32_t vtable = memory.read32(panel + spec_.p_vt, 0);
+        const uint32_t fn = vtable != 0 ? memory.read32(vtable + spec_.p_dtor, 0) : 0;
+        if (fn == 0) {  // not a live panel: forget it
+            third_ = 0;
+            return f;
+        }
+        f.fn = fn;
+        f.a0 = panel;
+        f.a1 = 3;
+        f.what = "destroy";
+        step_ = Step::destroy;
+        return f;
+    }
+
+    Spec spec_;
+    Step step_ = Step::none;
+    uint32_t third_ = 0, ctx_ = 0, dressed_ = 0;
+    uint32_t press_dev_ = 0, claim_dev_ = 0, turn_ = 0;
+    uint32_t close_age_ = 0;
+    bool closing_ = false;
+    Decision decision_ = Decision::unknown;
+    uint64_t creates_ = 0, destroys_ = 0, claims_ = 0, tints_ = 0;
+};
+
+}  // namespace nwii::runtime::xpanel
