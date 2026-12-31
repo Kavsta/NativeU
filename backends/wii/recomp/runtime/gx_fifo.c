@@ -314,6 +314,14 @@ static void write_bp(uint32_t value) {
     }
     return;
   }
+  if (reg == GX_TINT_HIDE_REGISTER) {  // The runtime's hide window (gx_tint.h): only which draws are left out changes.
+    gx_tint_hide_marked(data);
+    return;
+  }
+  if (reg == GX_TRACE_REGISTER) {  // A test word's trace mark (gx_tint.h): nothing is stored.
+    gx_trace_now = data;
+    return;
+  }
   gx_settings_written++;
   if (reg == BP_MASK) {
     gx.bp[BP_MASK] = data;

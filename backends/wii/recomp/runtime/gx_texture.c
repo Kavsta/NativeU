@@ -314,6 +314,17 @@ DecodedTexture gx_decode_texture(int map, TextureMemo *memo) {
   return texture;
 }
 
+// The texture key gx_tint.h's hides name: the map's format, size and level-0 texel bytes. 0 when there are none.
+uint64_t gx_texture_key(int map) {
+  uint32_t image = gx.bp[(map < 4 ? BP_IMAGE_LOW + map : BP_IMAGE_HIGH + map - 4)];
+  uint32_t address = gx.bp[(map < 4 ? BP_ADDRESS_LOW + map : BP_ADDRESS_HIGH + map - 4)] & 0xffffff;
+  uint32_t width = (image & 0x3ff) + 1, height = ((image >> 10) & 0x3ff) + 1;
+  uint32_t bytes = image_bytes((int)((image >> 20) & 15), width, height);
+  const uint8_t *source = host((address << 5) | 0x80000000u);
+  if (!source || !bytes || !host(((address << 5) + bytes - 1) | 0x80000000u)) return 0;
+  return gx_tint_texture_key(image, source, bytes);
+}
+
 // For gx_inspect: the first entries of the palette at a slot, big-endian 16-bit words.
 void gx_palette_peek(uint32_t slot, uint16_t *out, int count) {
   for (int i = 0; i < count; i++) {

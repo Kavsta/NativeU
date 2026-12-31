@@ -5,7 +5,7 @@
 // WII_RECOMP_SHADOW_PLAYERS=1 (or NX_WII_SHADOW_PLAYERS=1) turns it on; default off, and off the game runs exactly as
 // before (no pointer is set, no memory is touched). It needs a title translated with the players' profile
 // (--entry-hooks-extra configs/<title>/players3.txt): without one it says so and stays off.
-// WII_RECOMP_SHADOW_PLAYER_LOG=1 adds a line every few seconds (body, tinted draws, drawables).
+// WII_RECOMP_SHADOW_PLAYER_LOG=1 adds a line every few seconds (body, tinted draws, drawables); =2 the positions (`show`) twice a second too.
 // WII_RECOMP_SHADOW_PLAYER_PROFILE=<file> reads the `sp` lines from a file (trying values without a new translation);
 // WII_RECOMP_SHADOW_PLAYER_TINT_ALL=1 tints every draw of the frame (a test of the tint alone).
 //
@@ -204,9 +204,24 @@ static void log_line(void) {
   fprintf(stderr, "shadow: waiting:%s\n", line);
 }
 
+// SHADOW_PLAYER_LOG=2: the `show` values twice a second as well (positions over time), with the side counters.
+static void log_positions(void) {
+  char shown[400];
+  int at = 0;
+  for (int i = 0; i < spec.show_count && at < (int)sizeof shown - 40; i++) {
+    uint32_t v = 0;
+    float f = 0;
+    if (sp_evaluate(&state, &spec, &machine, spec.shows[i].text, 0, &v)) memcpy(&f, &v, 4), at += snprintf(shown + at, sizeof shown - (size_t)at, " %.2f", f);
+    else at += snprintf(shown + at, sizeof shown - (size_t)at, " ?");
+  }
+  fprintf(stderr, "shadow: pos %llu body %08x places %llu misses %llu pushes %llu leashes %llu:%s\n", frames, state.body, (unsigned long long)state.places,
+          (unsigned long long)state.place_misses, (unsigned long long)state.pushes, (unsigned long long)state.leashes, shown);
+}
+
 // A test word (SHADOW_PLAYER_TRACE=1): who makes drawables, as the guest's return addresses, for a while from just
 // before the shadow is made. Tells which of the game's entries build the body's parts.
-static int trace_on, trace_left;
+static int trace_on, trace_left, draw_trace, window_open;
+static uint32_t trace_seq;
 
 static void trace_new(Cpu *c) {
   if (!trace_on || trace_left <= 0 || !(state.body || state.owning)) return;
@@ -239,9 +254,15 @@ static void watch_hook(Cpu *c, uint32_t address) {
   } else if (address == spec.obj_del) {
     sp_own_remove(&state, c->r[3]);
   } else if (address == spec.frame) {
+    if (window_open) {  // a new frame: nothing carries over
+      hw_write(PIPE, COMMAND_BP, 1);
+      hw_write(PIPE, gx_tint_hide_mark_word(0), 4);
+      window_open = 0;
+    }
     sp_frame(&state, &spec, &machine, c->r[3]);
     if (tint_all == 1) mark(TINT_NUMBER);
     if (log_on && ++frames % 300 == 0) log_line();
+    else if (log_on == 2 && frames % 30 == 0) log_positions();
   } else if (address == spec.tick) {
     running = 1;
     SpEvent event = sp_tick(&state, &spec, &machine, c->r[3]);
@@ -275,7 +296,40 @@ static int skip_hook(Cpu *c, uint32_t address) {
     in_update = 0, state.owning--;
     sp_alias_leave(&state, &machine);
     shadow_updates++;
+    // Its own update done, before anything is drawn: the `update` list, the side check, the push apart. Its calls
+    // reach entries as the tick's do (running: only the drawables are followed).
+    running = 1, state.owning++;
+    sp_after_update(&state, &spec, &machine);
+    running = 0, state.owning--;
     return 1;
+  }
+  if (window_open && !in_draw) {  // the next draw entry, whoever's: the shadow's hide window closes
+    for (int i = 0; i < spec.draws; i++) {
+      if (address != spec.draw[i]) continue;
+      hw_write(PIPE, COMMAND_BP, 1);
+      hw_write(PIPE, gx_tint_hide_mark_word(0), 4);
+      window_open = 0;
+      break;
+    }
+  }
+  if (draw_trace && !in_draw) {  // the test word's trace: every draw entry, every object, marked in and out
+    for (int i = 0; i < spec.draws; i++) {
+      if (address != spec.draw[i]) continue;
+      uint32_t seq = (++trace_seq & 0x7fffff) ? trace_seq & 0x7fffff : (++trace_seq & 0x7fffff), table = 0;
+      machine_read(0, c->r[3], 4, &table);
+      gx_trace_notes[seq & (GX_TRACE_RING - 1)] = (GxTraceNote){c->r[3], table, (uint32_t)i, c->r[4], (uint32_t)(state.owned_count && sp_own_has(&state, c->r[3]))};
+      hw_write(PIPE, COMMAND_BP, 1);
+      hw_write(PIPE, (uint32_t)GX_TRACE_REGISTER << 24 | seq, 4);
+      int tint = !tint_all && gx_trace_notes[seq & (GX_TRACE_RING - 1)].owned && (spec.draw_any_pass[i] || sp_draw_pass(&spec, c->r[4]));
+      in_draw = 1;
+      if (tint) mark(TINT_NUMBER);
+      run_wrapped(c, address);
+      if (tint) mark(0);
+      in_draw = 0;
+      hw_write(PIPE, COMMAND_BP, 1);
+      hw_write(PIPE, (uint32_t)GX_TRACE_REGISTER << 24 | seq | 0x800000, 4);
+      return 1;
+    }
   }
   if (in_draw || tint_all == 1) return 0;
   if (tint_all != 2 && (!state.owned_count || !sp_own_has(&state, c->r[3]))) return 0;
@@ -288,6 +342,11 @@ static int skip_hook(Cpu *c, uint32_t address) {
     run_wrapped(c, address);
     mark(0);
     in_draw = 0;
+    if (spec.hide_count) {  // what the game draws for it straight after, outside the entry (gx_tint.h's hide window)
+      hw_write(PIPE, COMMAND_BP, 1);
+      hw_write(PIPE, gx_tint_hide_mark_word(TINT_NUMBER), 4);
+      window_open = 1;
+    }
     tinted_draws++, draws_by[i]++;
     if (log_on) note_kind(object);
     return 1;
@@ -331,15 +390,17 @@ int shadow_player_start(void) {
       fprintf(stderr, "shadow: refused: the tint is out of range\n");
       return 0;
     }
+    for (int i = 0; i < spec.hide_count; i++) gx_tint_hide(TINT_NUMBER, spec.hides[i]);
   }
   sp_state_init(&state);
   machine = (SpMachine){0, machine_reg, machine_read, machine_write, machine_call, machine_say, machine_span};
-  log_on = word("SHADOW_PLAYER_LOG") != 0;
-  trace_on = word("SHADOW_PLAYER_TRACE") != 0, trace_left = 400;
+  log_on = word("SHADOW_PLAYER_LOG") ? (atoi(word("SHADOW_PLAYER_LOG")) == 2 ? 2 : 1) : 0;
+  trace_on = word("SHADOW_PLAYER_TRACE") != 0, trace_left = 400, draw_trace = word("SHADOW_PLAYER_DRAW_TRACE") != 0;
   tint_all = spec.has_tint && word("SHADOW_PLAYER_TINT_ALL") ? atoi(word("SHADOW_PLAYER_TINT_ALL")) : 0;
   before_watch = *watch_at, before_skip = *skip_at;
   *watch_at = watch_hook, *skip_at = skip_hook;
-  fprintf(stderr, "shadow: on: tick %08x end %08x update %08x frame %08x, %d steps, %d aliases, %d draw entries, tint %s, leash %s\n", spec.tick, spec.end,
-          spec.update, spec.frame, spec.step_count, spec.alias_count, spec.draws, spec.has_tint ? "on" : "none", spec.has_leash ? "on" : "none");
+  fprintf(stderr, "shadow: on: tick %08x end %08x update %08x frame %08x, %d steps, %d aliases, %d draw entries, tint %s, leash %s, side %s, %d hidden parts\n",
+          spec.tick, spec.end, spec.update, spec.frame, spec.step_count, spec.alias_count, spec.draws, spec.has_tint ? "on" : "none", spec.has_leash ? "on" : "none",
+          spec.has_side ? (spec.has_apart ? "on, apart" : "on") : "none", spec.hide_count);
   return 1;
 }

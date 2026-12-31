@@ -197,6 +197,10 @@ static int take_step(SpSpec *spec, SpList list, char **words, int count, char *w
     }
     // The result's name exists from here on, not inside this step's own words.
     if (result && (step->result = add_name(spec, result)) < 0) return fail(why, size, "step: bad result name %s", result);
+  } else if (!strcmp(kind, "place")) {
+    if (count != 2 || !take_expression(spec, words[0], &step->target) || !take_expression(spec, words[1], &step->value))
+      return fail(why, size, "step: want `place FUNCTION OBJECT`%s", "");
+    step->kind = SP_STEP_PLACE;
   } else {
     return fail(why, size, "step: unknown kind %s", kind);
   }
@@ -315,7 +319,28 @@ int sp_spec_parse(const char *text, SpSpec *spec, char *why, size_t size) {
       // The exchange is worked out at the shadow's update, where there is no hook argument to speak of.
       if (names_word(rest[0], "arg") || names_word(rest[1], "arg")) return fail(why, size, "alias: `arg` has no meaning here%s", "");
       spec->aliases[spec->alias_count++].bytes = (uint32_t)v;
-    } else if (!strcmp(what, "spawn") || !strcmp(what, "end") || !strcmp(what, "live") || !strcmp(what, "leash")) {
+    } else if (!strcmp(what, "hide_texture")) {
+      char *end;
+      unsigned long long key = left == 1 ? strtoull(rest[0], &end, 16) : 0;
+      if (left != 1 || *end || !key || strlen(rest[0]) > 18 || spec->hide_count >= SP_HIDES) return fail(why, size, "hide_texture: want one key in hex, at most 4 lines%s", "");
+      spec->hides[spec->hide_count++] = (uint64_t)key;
+    } else if (!strcmp(what, "side")) {
+      if (left != 7 || !take_expression(spec, rest[0], &spec->side_self) || !take_expression(spec, rest[1], &spec->side_a) ||
+          !take_expression(spec, rest[2], &spec->side_b) || !real(rest[3], &spec->side_gap) || !real(rest[4], &spec->side_most) ||
+          !real(rest[5], &spec->side_rx) || !real(rest[6], &spec->side_ry) || spec->side_rx <= 0 || spec->side_ry <= 0 ||
+          spec->side_gap < spec->side_rx || spec->side_most < spec->side_gap || spec->side_most > 100)
+        return fail(why, size, "side: want `side SELF A B GAP MOST RX RY` (RX <= GAP <= MOST <= 100)%s", "");
+      spec->has_side = 1;
+    } else if (!strcmp(what, "side_check")) {
+      if (left != 3 || !number(rest[0], 1, 600, &v) || !real(rest[1], &spec->side_tol) || !real(rest[2], &spec->side_drop) || spec->side_tol <= 0 ||
+          spec->side_drop <= 0)
+        return fail(why, size, "side_check: want `side_check SETTLE TOL DROP` (1..600 frames)%s", "");
+      spec->side_settle = (int)v;
+    } else if (!strcmp(what, "apart")) {
+      if (left != 2 || !real(rest[0], &spec->apart_step) || spec->apart_step <= 0 || spec->apart_step > 1 || !number(rest[1], 1, 600, &v))
+        return fail(why, size, "apart: want `apart STEP FRAMES` (0 < STEP <= 1, 1..600 frames)%s", "");
+      spec->has_apart = 1, spec->apart_frames = (int)v;
+    } else if (!strcmp(what, "spawn") || !strcmp(what, "end") || !strcmp(what, "live") || !strcmp(what, "update") || !strcmp(what, "leash")) {
       // `leash` is both a list and, with six plain words, the leash's own line.
       float dx, dy;
       long frames, every;
@@ -326,7 +351,8 @@ int sp_spec_parse(const char *text, SpSpec *spec, char *why, size_t size) {
         spec->has_leash = 1, spec->leash_dx = dx, spec->leash_dy = dy, spec->leash_frames = (int)frames, spec->leash_every = (int)every;
         continue;
       }
-      SpList list = !strcmp(what, "spawn") ? SP_LIST_SPAWN : !strcmp(what, "end") ? SP_LIST_END : !strcmp(what, "live") ? SP_LIST_LIVE : SP_LIST_LEASH;
+      SpList list = !strcmp(what, "spawn") ? SP_LIST_SPAWN : !strcmp(what, "end") ? SP_LIST_END : !strcmp(what, "live") ? SP_LIST_LIVE
+                    : !strcmp(what, "update") ? SP_LIST_UPDATE : SP_LIST_LEASH;
       if (!take_step(spec, list, rest, left, why, size)) return 0;
     } else if (!strcmp(what, "leash_span")) {
       if (left != 1 || spec->has_leash_span || !take_expression(spec, rest[0], &spec->leash_c)) return fail(why, size, "leash_span: want one address, once%s", "");
@@ -369,6 +395,12 @@ int sp_spec_parse(const char *text, SpSpec *spec, char *why, size_t size) {
   if (spec->has_tint && (!spec->draws || !spec->obj_new || !spec->obj_del || (by_pass && !spec->pass_count)))
     return fail(why, size, "tint without sp_draw (or sp_paint), sp_obj_new, sp_obj_del and draw_pass lines%s", "");
   if (spec->has_leash_span && !spec->has_leash) return fail(why, size, "leash_span without a leash%s", "");
+  if (spec->hide_count && !spec->has_tint) return fail(why, size, "hide_texture without a tint (the hidden draws are the tinted ones)%s", "");
+  int places = 0;
+  for (int i = 0; i < spec->step_count; i++) places += spec->steps[i].kind == SP_STEP_PLACE;
+  if ((places || spec->has_apart || spec->side_settle) && !spec->has_side) return fail(why, size, "place, apart or side_check without a `side` line%s", "");
+  if (spec->side_settle && !places) return fail(why, size, "side_check without a place step%s", "");
+  if ((spec->has_apart || spec->side_settle) && !spec->update) return fail(why, size, "apart or side_check without `skip ADDR sp_update`%s", "");
   if (spec->has_leash) {
     int leash_steps = 0;
     for (int i = 0; i < spec->step_count; i++) leash_steps += spec->steps[i].list == SP_LIST_LEASH;
@@ -401,6 +433,75 @@ static void work_out_lets(SpState *state, const SpSpec *spec, const SpMachine *m
   }
 }
 
+static float as_float(uint32_t bits);
+static uint32_t as_bits(float f) {
+  uint32_t bits;
+  memcpy(&bits, &f, 4);
+  return bits;
+}
+
+// Three floats at the address an expression gives.
+static int read_vec(const SpState *state, const SpSpec *spec, const SpMachine *machine, const SpExpr *at, uint32_t arg, float out[3], uint32_t *address) {
+  uint32_t a, v[3];
+  if (!evaluate(state, spec, machine, at->text, arg, &a)) return 0;
+  for (int i = 0; i < 3; i++) {
+    if (!machine->read(machine->context, a + 4 * (uint32_t)i, 4, &v[i])) return 0;
+    out[i] = as_float(v[i]);
+  }
+  if (address) *address = a;
+  return 1;
+}
+
+int sp_side_overlaps(const SpSpec *spec, float x, float y, const float p[3]) {
+  return fabsf(x - p[0]) < spec->side_rx && fabsf(y - p[1]) < spec->side_ry;
+}
+
+void sp_side_spot(const SpSpec *spec, const float a[3], const float b[3], int b_known, int which, float out[3]) {
+  // The game's own offset from the first player to the second, in x, at least GAP and at most MOST (rightwards when
+  // the two are level); with one player, GAP to its right.
+  float d = b_known ? b[0] - a[0] : 0;
+  if (!(d == d)) d = 0;
+  float size = fabsf(d) < spec->side_gap ? spec->side_gap : fabsf(d) > spec->side_most ? spec->side_most : fabsf(d);
+  d = d < 0 ? -size : size;
+  float far = which >= 2 ? 2.0f : 1.0f;
+  // Even tries: past the second player, away from the first; odd: past the first, on the other side.
+  const float *near = (which & 1) || !b_known ? a : b;
+  float step = (which & 1) ? -d : d;
+  out[0] = near[0] + step * far, out[1] = near[1], out[2] = near[2];
+}
+
+// Places the shadow at spot state->place_try: x,y,z written at SELF, then FUNCTION(OBJECT, SELF) (the game's warp).
+static int place(SpState *state, const SpSpec *spec, const SpMachine *machine, uint32_t arg, uint32_t function, uint32_t object) {
+  float a[3], b[3], spot[3];
+  uint32_t self;
+  float self_now[3];
+  if (!read_vec(state, spec, machine, &spec->side_a, arg, a, 0) || !read_vec(state, spec, machine, &spec->side_self, arg, self_now, &self)) return 0;
+  int b_known = read_vec(state, spec, machine, &spec->side_b, arg, b, 0);
+  // The first try that is on nobody (each is by construction; a second player far off can still be in the way).
+  int which = state->place_try;
+  for (; which < SP_SPOTS; which++) {
+    sp_side_spot(spec, a, b, b_known, which, spot);
+    if (!sp_side_overlaps(spec, spot[0], spot[1], a) && !(b_known && sp_side_overlaps(spec, spot[0], spot[1], b))) break;
+  }
+  if (which == SP_SPOTS) which = state->place_try, sp_side_spot(spec, a, b, b_known, which, spot);
+  for (int i = 0; i < 3; i++) {
+    if (!machine->write(machine->context, self + 4 * (uint32_t)i, 4, as_bits(spot[i]))) return 0;
+  }
+  uint32_t arguments[2] = {object, self}, result;
+  if (!machine->call(machine->context, function, arguments, 2, &result)) return state->faults++, 0;
+  state->place_try = which;
+  state->place_x = spot[0], state->place_y = spot[1];
+  state->place_wait = spec->side_settle;
+  state->places++;
+  state->stacked = 0;
+  if (machine->say) {
+    char line[120];
+    snprintf(line, sizeof line, "placed beside the players (spot %d) at %.2f %.2f", which, spot[0], spot[1]);
+    machine->say(machine->context, line);
+  }
+  return 1;
+}
+
 // 1 when every step ran (a guard that doesn't hold skips its step; one that can't be read stops the list).
 static int run_list(SpState *state, const SpSpec *spec, const SpMachine *machine, SpList list, uint32_t arg) {
   for (int i = 0; i < spec->step_count; i++) {
@@ -413,6 +514,13 @@ static int run_list(SpState *state, const SpSpec *spec, const SpMachine *machine
     }
     uint32_t target, value = 0, arguments[SP_ARGUMENTS], result = 0;
     if (!evaluate(state, spec, machine, step->target.text, arg, &target)) return say(machine, "step %u: its target can't be read", (uint32_t)i, 0), 0;
+    if (step->kind == SP_STEP_PLACE) {
+      uint32_t object;
+      if (!evaluate(state, spec, machine, step->value.text, arg, &object)) return say(machine, "step %u: its object can't be read", (uint32_t)i, 0), 0;
+      state->place_try = 0;
+      if (!place(state, spec, machine, arg, target, object)) return say(machine, "step %u: the side spot can't be placed", (uint32_t)i, 0), 0;
+      continue;
+    }
     if (step->kind == SP_STEP_SET) {
       if (!evaluate(state, spec, machine, step->value.text, arg, &value) || !machine->write(machine->context, target, step->width, value))
         return say(machine, "step %u: set at %08x failed", (uint32_t)i, target), 0;
@@ -445,8 +553,67 @@ static void drop_body(SpState *state, const SpSpec *spec) {
   state->body = 0;
   state->known[spec->body] = 0;
   state->apart = state->since_leash = 0;
+  state->place_wait = state->stacked = state->push_dir = state->stuck = 0;
   memset(state->owned, 0, sizeof state->owned);
   state->owned_count = state->owned_graves = 0;
+}
+
+// The place step that placed last: the first one in the spawn or leash list (both name the same warp).
+static const SpStep *place_step(const SpSpec *spec) {
+  for (int i = 0; i < spec->step_count; i++) {
+    if (spec->steps[i].kind == SP_STEP_PLACE) return &spec->steps[i];
+  }
+  return 0;
+}
+
+void sp_after_update(SpState *state, const SpSpec *spec, const SpMachine *machine) {
+  if (!state->body) return;
+  work_out_lets(state, spec, machine, 0);
+  state->known[spec->body] = 1, state->values[spec->body] = state->body;
+  run_list(state, spec, machine, SP_LIST_UPDATE, 0);
+  if (!spec->has_side) return;
+  float self[3], a[3], b[3];
+  uint32_t self_at;
+  if (!read_vec(state, spec, machine, &spec->side_self, 0, self, &self_at) || !read_vec(state, spec, machine, &spec->side_a, 0, a, 0)) return;
+  int b_known = read_vec(state, spec, machine, &spec->side_b, 0, b, 0);
+  int on_a = sp_side_overlaps(spec, self[0], self[1], a), on_b = b_known && sp_side_overlaps(spec, self[0], self[1], b);
+  // A spot to check: kept, or the next one.
+  if (state->place_wait > 0 && --state->place_wait == 0) {
+    int kept = fabsf(self[0] - state->place_x) <= spec->side_tol && !(self[1] < state->place_y - spec->side_drop) && !on_a && !on_b;
+    const SpStep *step = place_step(spec);
+    uint32_t function, object;
+    if (!kept && state->place_try + 1 < SP_SPOTS && step && evaluate(state, spec, machine, step->target.text, 0, &function) &&
+        evaluate(state, spec, machine, step->value.text, 0, &object)) {
+      state->place_misses++;
+      state->place_try++;
+      say(machine, "the spot wasn't kept (try %u): the next one", (uint32_t)state->place_try, 0);
+      place(state, spec, machine, 0, function, object);
+      return;
+    }
+    if (!kept) state->place_misses++;
+  }
+  if (!spec->has_apart || state->place_wait > 0) return;
+  if (!on_a && !on_b) {
+    state->stacked = 0, state->stuck = 0;
+    return;
+  }
+  if (++state->stacked < spec->apart_frames) return;
+  // Away from the player it is on (the nearer in x when on both); the other way after a few frames that didn't move it.
+  const float *from = on_a && on_b ? (fabsf(self[0] - a[0]) <= fabsf(self[0] - b[0]) ? a : b) : on_a ? a : b;
+  int dir = self[0] > from[0] ? 1 : self[0] < from[0] ? -1 : (state->push_dir ? state->push_dir : 1);
+  if (state->push_dir && state->stacked > spec->apart_frames) {
+    // Last frame's push didn't hold (a wall put it back): after 8 of those, the other way.
+    if (fabsf(self[0] - state->push_from) > spec->apart_step * 0.75f) {
+      if (++state->stuck >= 8) state->push_dir = -state->push_dir, state->stuck = 0;
+    } else {
+      state->stuck = 0;
+    }
+    dir = state->push_dir;
+  }
+  state->push_dir = dir;
+  float x = self[0] + (float)dir * spec->apart_step;
+  state->push_from = x;
+  if (machine->write(machine->context, self_at, 4, as_bits(x))) state->pushes++;
 }
 
 void sp_frame(SpState *state, const SpSpec *spec, const SpMachine *machine, uint32_t arg) {

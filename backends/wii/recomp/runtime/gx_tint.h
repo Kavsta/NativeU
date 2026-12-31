@@ -42,5 +42,29 @@ void gx_tint_vertex_colors(float *first, size_t stride, int count, int each);
 typedef struct { unsigned long long textures, colors, changes, binds, copies, vertices; } GxTintStats;
 extern GxTintStats gx_tint_stats;
 
+// Parts a tint's draws leave out (kirby3p2: a shadow of a character without the character's crown): a draw made with
+// tint `number` on that samples a texture whose key is one of these is skipped; every other draw goes on as ever.
+// The key is the texture's own: its format, size and level-0 texel bytes as the game holds them (gx_tint_texture_key),
+// so the same on every machine and wherever the game loaded it. The game's thread, before any mark; 0 when full.
+// A part can also be drawn just after its owner's draws, by the game's own drawer and outside them: a hide window
+// (gx_tint_hide_mark_word) applies tint `number`'s hides to the draws after it until the next window mark, with no
+// colour change.
+// Another register no chip has; the low byte is the number, as for the tint's mark.
+enum { GX_TINT_HIDES = 8, GX_TINT_HIDE_REGISTER = 0x7b };
+static inline uint32_t gx_tint_hide_mark_word(int number) { return (uint32_t)GX_TINT_HIDE_REGISTER << 24 | (uint32_t)(number & 0xff); }
+void gx_tint_hide_marked(uint32_t data);  // The commands side, for a hide window's mark: nothing kept changes.
+int gx_tint_hide(int number, uint64_t key);
+int gx_tint_hides_any(void);           // Any hide for the tint or the hide window on now (the commands side: keys only then).
+int gx_tint_hiding(void);              // A hide window is open.
+int gx_tint_hidden(uint64_t key);      // The commands side: under the tint or window on now, whether this texture's draws are skipped.
+uint64_t gx_tint_texture_key(uint32_t image_register, const uint8_t *texels, uint32_t bytes);  // FNV-1a 64; never 0
+
+// A test word's trace (shadow_player.c, SHADOW_PLAYER_DRAW_TRACE=1): a sequence number marked into the command stream
+// at each scene object's draw entry, so a draw can be told apart by who made it. Another register no chip has.
+enum { GX_TRACE_REGISTER = 0x7c, GX_TRACE_RING = 4096 };
+typedef struct { uint32_t object, table, entry, pass, owned; } GxTraceNote;
+extern GxTraceNote gx_trace_notes[GX_TRACE_RING];  // by sequence number, the game's thread writes
+extern uint32_t gx_trace_now;                      // the commands side: the last mark (0x800000 set: after the entry)
+
 // The colour itself, for tests: one pixel through a tint.
 void gx_tint_apply(const GxTint *tint, float rgb[3]);

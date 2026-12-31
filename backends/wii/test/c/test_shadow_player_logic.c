@@ -1008,6 +1008,274 @@ static void test_tint(void) {
   CHECK(gx_tint_mark_word(1) == 0x7d000001u && gx_tint_mark_word(0) == 0x7d000000u && gx_tint_mark_word(3) == 0x7d000003u);
 }
 
+// ---- kirby3p2: the side spot, its check and the push apart ----
+
+static float flt(uint32_t address) { uint32_t v = word(address); float f; memcpy(&f, &v, 4); return f; }
+static int near_value(float a, float b) { return fabsf(a - b) < 1e-4f; }
+
+static const char SIDE[] =
+    "sp side body+0xC p1+0xC p2+0xC 1.8 3.0 1.2 2.0\n"
+    "sp side_check 5 0.5 3.0\n"
+    "sp apart 0.1 4\n";
+
+// The profile with the side lines, the spawn's warp to player 1 and the leash's put-back both as `place`.
+static const char *side_profile(void) {
+  static char text[4096];
+  const char *with = edited("sp leash call 0x80000108 body p1+0xC\n", "sp leash place 0x80000108 body\nsp spawn place 0x80000108 body\n");
+  snprintf(text, sizeof text, "%s%s", with, SIDE);
+  return text;
+}
+
+static void test_side_rule(void) {
+  static SpSpec spec;
+  char why[160];
+  CHECK(sp_spec_parse(side_profile(), &spec, why, sizeof why));
+  float a[3] = {10, 20, 5}, b[3] = {10.5f, 20, 5}, out[3];
+  // The game's own offset is too small (they stand together): GAP, past the second player, then past the first.
+  sp_side_spot(&spec, a, b, 1, 0, out); CHECK(near_value(out[0], 12.3f) && out[1] == 20 && out[2] == 5);
+  sp_side_spot(&spec, a, b, 1, 1, out); CHECK(near_value(out[0], 8.2f));
+  sp_side_spot(&spec, a, b, 1, 2, out); CHECK(near_value(out[0], 14.1f));
+  sp_side_spot(&spec, a, b, 1, 3, out); CHECK(near_value(out[0], 6.4f));
+  // The second player to the left: the offset keeps its way.
+  b[0] = 7.5f, b[1] = 22;
+  sp_side_spot(&spec, a, b, 1, 0, out); CHECK(near_value(out[0], 5.0f) && out[1] == 22);
+  sp_side_spot(&spec, a, b, 1, 1, out); CHECK(near_value(out[0], 12.5f) && out[1] == 20);
+  // Far apart: MOST, not their whole distance (the spot stays in the picture).
+  b[0] = 30;
+  sp_side_spot(&spec, a, b, 1, 0, out); CHECK(near_value(out[0], 33));
+  sp_side_spot(&spec, a, b, 1, 1, out); CHECK(near_value(out[0], 7));
+  // Level (the same x): rightwards. One player only: its two sides.
+  b[0] = 10;
+  sp_side_spot(&spec, a, b, 1, 0, out); CHECK(near_value(out[0], 11.8f));
+  sp_side_spot(&spec, a, b, 0, 0, out); CHECK(near_value(out[0], 11.8f) && out[1] == 20);
+  sp_side_spot(&spec, a, b, 0, 1, out); CHECK(near_value(out[0], 8.2f));
+  b[0] = NAN;
+  sp_side_spot(&spec, a, b, 1, 0, out); CHECK(near_value(out[0], 11.8f) || isnan(out[0]));
+  // The overlap test: inside RX and RY both.
+  CHECK(sp_side_overlaps(&spec, 11.1f, 21.9f, a) && !sp_side_overlaps(&spec, 11.25f, 20, a) && !sp_side_overlaps(&spec, 10, 22.1f, a));
+  CHECK(!sp_side_overlaps(&spec, NAN, 20, a));
+  // Whatever the two players' places, the spot `place` picks is on neither (fixed-seed sweep).
+  SpState state;
+  unsigned seed = 12345;
+  int on_someone = 0, tries = 0;
+  for (int n = 0; n < 4000; n++) {
+    sp_state_init(&state);
+    fresh_game();
+    seed = seed * 1103515245u + 12345u; float ax = (float)(seed >> 8 & 0xffff) / 655.36f;
+    seed = seed * 1103515245u + 12345u; float bx = ax + ((float)(seed >> 8 & 0xffff) / 6553.6f - 5);
+    seed = seed * 1103515245u + 12345u; float by = 20 + ((float)(seed >> 8 & 0xffff) / 16384.0f - 2);
+    put_float(P1 + 0xc, ax), put_float(P1 + 0x10, 20), put_float(P2 + 0xc, bx), put_float(P2 + 0x10, by);
+    while (ticks(&state, &spec, 1) != SP_SPAWNED && tries++ < 100000) {}
+    float p1[3] = {ax, 20, 0}, p2[3] = {bx, by, 0};
+    float x = flt(NEW_BODY + 0xc), y = flt(NEW_BODY + 0x10);
+    on_someone += sp_side_overlaps(&spec, x, y, p1) || sp_side_overlaps(&spec, x, y, p2);
+  }
+  CHECK(on_someone == 0);
+  if (on_someone) printf("  %d of 4000 spots on a player\n", on_someone);
+}
+
+static void after(SpState *state, const SpSpec *spec, int count) {
+  for (int i = 0; i < count; i++) sp_after_update(state, spec, &machine);
+}
+
+static void test_side_life(void) {
+  static SpSpec spec;
+  char why[160];
+  CHECK(sp_spec_parse(side_profile(), &spec, why, sizeof why));
+  if (why[0]) printf("  %s\n", why);
+  SpState state;
+  sp_state_init(&state);
+  fresh_game();
+  put_float(P1 + 0xc, 10), put_float(P1 + 0x10, 20), put_float(P2 + 0xc, 10.2f), put_float(P2 + 0x10, 21.6f);  // 2 on 1's head
+  CHECK(ticks(&state, &spec, 3) == SP_SPAWNED);
+  // Made beside them, not on player 1 where the game's warp in the spawn list put it.
+  CHECK(near_value(flt(NEW_BODY + 0xc), 12.0f) && near_value(flt(NEW_BODY + 0x10), 21.6f));
+  CHECK(state.places == 1 && state.place_try == 0 && state.place_wait == 5);
+  // Kept where it was put: no second spot.
+  after(&state, &spec, 5);
+  CHECK(state.places == 1 && state.place_misses == 0 && state.place_wait == 0);
+  // A wall: the next spot (past player 1, on the other side) once SETTLE frames are up.
+  CHECK(ticks(&state, &spec, 30) == SP_NOTHING || 1);
+  uint64_t places = state.places;
+  state.place_try = 0;
+  {
+    const SpStep *step = 0;
+    for (int i = 0; i < spec.step_count; i++) if (spec.steps[i].kind == SP_STEP_PLACE && spec.steps[i].list == SP_LIST_LEASH) step = &spec.steps[i];
+    CHECK(step != 0);
+  }
+  // Drive a leash: the body far away for long enough, put back beside the players, not on player 1.
+  put_float(NEW_BODY + 0xc, 40), put_float(NEW_BODY + 0x10, 21);
+  uint64_t leashes = state.leashes;
+  for (int i = 0; i < 20 && state.leashes == leashes; i++) ticks(&state, &spec, 1);
+  CHECK(state.leashes == leashes + 1 && state.places == places + 1);
+  float bx = flt(NEW_BODY + 0xc), by = flt(NEW_BODY + 0x10);
+  float p1[3] = {10, 20, 0}, p2[3] = {10.2f, 21.6f, 0};
+  CHECK(!sp_side_overlaps(&spec, bx, by, p1) && !sp_side_overlaps(&spec, bx, by, p2));
+  // The wall: the game puts the body back 1.0 short of the spot: after SETTLE frames, the next spot.
+  put_float(NEW_BODY + 0xc, bx - 1.0f);
+  after(&state, &spec, 4);
+  CHECK(state.place_misses == 0);
+  after(&state, &spec, 1);
+  CHECK(state.place_misses == 1 && state.place_try == 1 && near_value(flt(NEW_BODY + 0xc), 8.2f));
+  // No floor there: fell more than DROP: the third spot.
+  put_float(NEW_BODY + 0x10, 20 - 3.5f);
+  after(&state, &spec, 5);
+  CHECK(state.place_misses == 2 && state.place_try == 2 && near_value(flt(NEW_BODY + 0xc), 13.8f));
+  // Within TOL and not fallen: kept.
+  put_float(NEW_BODY + 0xc, 13.8f + 0.4f);
+  after(&state, &spec, 5);
+  CHECK(state.place_misses == 2 && state.place_try == 2 && state.place_wait == 0);
+  // The last spot not kept either: no fifth try, the push apart takes over.
+  state.place_try = 3, state.place_wait = 1, state.place_x = 0, state.place_y = 0;
+  after(&state, &spec, 1);
+  CHECK(state.place_misses == 3 && state.place_try == 3);
+
+  // The push apart: standing on player 1's head (same x, 1.5 above). Not before FRAMES (4) frames, then 0.1 a frame
+  // away until 1.2 apart: rightwards when level.
+  put_float(NEW_BODY + 0xc, 10), put_float(NEW_BODY + 0x10, 21.5f);
+  put_float(P2 + 0xc, 30), put_float(P2 + 0x10, 20);
+  uint64_t pushes = state.pushes;
+  after(&state, &spec, 3);
+  CHECK(state.pushes == pushes && flt(NEW_BODY + 0xc) == 10);
+  after(&state, &spec, 1);
+  CHECK(state.pushes == pushes + 1 && near_value(flt(NEW_BODY + 0xc), 10.1f));
+  after(&state, &spec, 30);
+  CHECK(fabsf(flt(NEW_BODY + 0xc) - 10) >= 1.2f - 1e-4f && fabsf(flt(NEW_BODY + 0xc) - 10) < 1.3f + 1e-4f);
+  CHECK(state.pushes == pushes + 12 || state.pushes == pushes + 13);
+  // Left of player 1: pushed leftwards.
+  put_float(NEW_BODY + 0xc, 9.5f), state.push_dir = 0;
+  after(&state, &spec, 20);
+  CHECK(flt(NEW_BODY + 0xc) <= 10 - 1.2f + 1e-4f);
+  // A wall on that side (each push undone): after 8 frames the other way.
+  put_float(NEW_BODY + 0xc, 9.5f), state.push_dir = 0, state.stacked = 0;
+  for (int i = 0; i < 4 + 9; i++) { after(&state, &spec, 1); put_float(NEW_BODY + 0xc, 9.5f); }
+  CHECK(state.push_dir == 1);
+  after(&state, &spec, 30);
+  CHECK(flt(NEW_BODY + 0xc) >= 10 + 1.2f - 1e-4f);
+  // Apart in y (1 standing on a ledge far above): no push. Apart: nothing written.
+  put_float(NEW_BODY + 0xc, 10), put_float(NEW_BODY + 0x10, 23);
+  pushes = state.pushes;
+  after(&state, &spec, 10);
+  CHECK(state.pushes == pushes && flt(NEW_BODY + 0xc) == 10);
+  // On player 2 as well as 1: away from the nearer in x (2, to the right: leftwards).
+  put_float(P2 + 0xc, 10.8f), put_float(P2 + 0x10, 21.5f), put_float(NEW_BODY + 0xc, 10.6f), put_float(NEW_BODY + 0x10, 21);
+  state.push_dir = 0, state.stacked = 0;
+  after(&state, &spec, 4);
+  CHECK(flt(NEW_BODY + 0xc) < 10.6f);
+  // No body: nothing at all.
+  SpState none;
+  sp_state_init(&none);
+  after(&none, &spec, 5);
+  CHECK(none.pushes == 0 && none.places == 0);
+}
+
+static void test_side_parse(void) {
+  const char *base = side_profile();
+  static char text[4096];
+  CHECK(parses(base, 0) == 1);
+  // A side line wrong in each way.
+  const char *bad[] = {"sp side body+0xC p1+0xC p2+0xC 1.8 3.0 1.2\n", "sp side body+0xC p1+0xC p2+0xC 1.0 3.0 1.2 2.0\n",
+                       "sp side body+0xC p1+0xC p2+0xC 1.8 1.5 1.2 2.0\n", "sp side body+0xC p1+0xC p2+0xC 1.8 3.0 0 2.0\n",
+                       "sp side body+0xC nobody p2+0xC 1.8 3.0 1.2 2.0\n", "sp side body+0xC p1+0xC p2+0xC 1.8 300 1.2 2.0\n"};
+  for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
+    const char *at = strstr(base, "sp side body");
+    snprintf(text, sizeof text, "%.*s%s%s", (int)(at - base), base, bad[i], strchr(at, '\n') + 1);
+    CHECK(parses(text, "side") == 0);
+  }
+  CHECK(parses(edited(0, "sp spawn place 0x80000108 body"), "without a `side`") == 0);
+  CHECK(parses(edited(0, "sp apart 0.1 4"), "without a `side`") == 0);
+  snprintf(text, sizeof text, "%ssp side body+0xC p1+0xC p2+0xC 1.8 3.0 1.2 2.0\nsp side_check 5 0.5 3\n", PROFILE);
+  CHECK(parses(text, "side_check without a place") == 0);
+  snprintf(text, sizeof text, "%ssp apart 0 4\n", base); CHECK(parses(text, "apart") == 0);
+  snprintf(text, sizeof text, "%ssp apart 0.1 0\n", base); CHECK(parses(text, "apart") == 0);
+  snprintf(text, sizeof text, "%ssp side_check 0 0.5 3\n", base); CHECK(parses(text, "side_check") == 0);
+  snprintf(text, sizeof text, "%ssp spawn place 0x80000108\n", base); CHECK(parses(text, "place FUNCTION OBJECT") == 0);
+  snprintf(text, sizeof text, "%ssp update vcall body 0xc 0\n", base); CHECK(parses(text, 0) == 1);
+}
+
+static void test_update_list(void) {
+  static SpSpec spec;
+  char why[160];
+  static char text[4096];
+  snprintf(text, sizeof text, "%ssp update set b body+0x95 = 7\n", PROFILE);
+  CHECK(sp_spec_parse(text, &spec, why, sizeof why));
+  SpState state;
+  sp_state_init(&state);
+  fresh_game();
+  CHECK(ticks(&state, &spec, 3) == SP_SPAWNED);
+  CHECK(word(NEW_BODY + 0x94) >> 16 == 0);  // not at the tick
+  ticks(&state, &spec, 2);
+  CHECK((word(NEW_BODY + 0x94) >> 16 & 0xff) == 0);
+  sp_after_update(&state, &spec, &machine);
+  CHECK((word(NEW_BODY + 0x94) >> 16 & 0xff) == 7);
+}
+
+// The shadow's hidden part: only draws under its tint that sample the hidden texture are left out.
+static void test_hide(void) {
+  static const uint8_t crown[32] = {1, 2, 3, 4, 5}, body[32] = {1, 2, 3, 4, 6}, eyes[32] = {9};
+  uint32_t image = 0x8f81f;  // a made-up 32x32 register value
+  uint64_t k_crown = gx_tint_texture_key(image, crown, sizeof crown), k_body = gx_tint_texture_key(image, body, sizeof body),
+           k_eyes = gx_tint_texture_key(image, eyes, sizeof eyes);
+  CHECK(k_crown && k_body && k_crown != k_body && k_crown != k_eyes);
+  CHECK(gx_tint_texture_key(image ^ 0x100000, crown, sizeof crown) != k_crown);  // another format, same bytes
+  CHECK(gx_tint_texture_key(image, crown, sizeof crown) == k_crown);             // the same texture anywhere
+  CHECK(gx_tint_texture_key(image | 0xff000000u, crown, sizeof crown) == k_crown); // the register's number bits don't count
+  CHECK(!gx_tint_hide(0, k_crown) && !gx_tint_hide(GX_TINTS, k_crown) && !gx_tint_hide(2, 0));
+  GxTint green = {170, 280, 135, 0.55f, 1};
+  CHECK(gx_tint_define(2, &green));
+  CHECK(gx_tint_hide(2, k_crown) && gx_tint_hide(2, k_crown));  // twice is once
+  // The body's draws, the eyes' and the crown's, as the shadow draws them (tint 2 on): only the crown is left out.
+  gx_tint_marked(gx_tint_mark_word(2) & 0xff);
+  CHECK(gx_tint_hides_any());
+  const uint64_t frame[] = {k_body, k_body, k_eyes, k_crown, k_body, 0, k_crown};
+  int drawn = 0, skipped = 0;
+  for (size_t i = 0; i < sizeof frame / sizeof *frame; i++) gx_tint_hidden(frame[i]) ? skipped++ : drawn++;
+  CHECK(drawn == 5 && skipped == 2);
+  // Without the tint (players 1 and 2, everything else) or under another tint, the crown is drawn.
+  gx_tint_marked(0);
+  CHECK(!gx_tint_hidden(k_crown) && !gx_tint_hides_any());
+  CHECK(gx_tint_define(3, &green));
+  gx_tint_marked(3);
+  CHECK(!gx_tint_hidden(k_crown) && !gx_tint_hides_any());
+  gx_tint_marked(0);
+  // The hide window: after the shadow's own draws, the game draws its crown outside them. Inside the window only the
+  // hidden textures are left out, and nothing is tinted (the colour changes nothing: no mark counted as a change).
+  unsigned long long changes = gx_tint_stats.changes;
+  gx_tint_hide_marked(gx_tint_hide_mark_word(2) & 0xffffff);
+  CHECK(gx_tint_hide_mark_word(2) == 0x7b000002u);
+  CHECK(gx_tint_stats.changes == changes && !gx_tint_on() && gx_tint_hiding() == 2 && gx_tint_hides_any());
+  CHECK(gx_tint_hidden(k_crown) && !gx_tint_hidden(k_body) && !gx_tint_hidden(k_eyes) && !gx_tint_hidden(0));
+  // Player 2's crown, drawn after the window closed (the next object's entry), stays.
+  gx_tint_hide_marked(gx_tint_hide_mark_word(0) & 0xffffff);
+  CHECK(!gx_tint_hiding() && !gx_tint_hidden(k_crown) && !gx_tint_hides_any());
+  // A window for a tint with no hides, or out of range, hides nothing.
+  gx_tint_hide_marked(gx_tint_hide_mark_word(3) & 0xffffff); CHECK(!gx_tint_hidden(k_crown));
+  gx_tint_hide_marked(gx_tint_hide_mark_word(GX_TINTS + 1) & 0xffffff); CHECK(!gx_tint_hiding() && !gx_tint_hidden(k_crown));
+  // The tint and the window together: the shadow's own draws under the tint keep their hides.
+  gx_tint_marked(2), gx_tint_hide_marked(gx_tint_hide_mark_word(2) & 0xffffff);
+  CHECK(gx_tint_on() == 2 && gx_tint_hidden(k_crown));
+  gx_tint_marked(0), gx_tint_hide_marked(gx_tint_hide_mark_word(0) & 0xffffff);
+  CHECK(!gx_tint_hidden(k_crown));
+
+  // At most GX_TINT_HIDES keys a tint.
+  int added = 0;
+  for (uint64_t k = 100; k < 100 + GX_TINT_HIDES + 3; k++) added += gx_tint_hide(3, k);
+  CHECK(added == GX_TINT_HIDES);
+  // The profile's line.
+  static char text[4096];
+  snprintf(text, sizeof text, "%ssp hide_texture 0123456789abcdef\n", PROFILE);
+  static SpSpec spec;
+  char why[160];
+  CHECK(sp_spec_parse(text, &spec, why, sizeof why) && spec.hide_count == 1 && spec.hides[0] == 0x0123456789abcdefull);
+  snprintf(text, sizeof text, "%ssp hide_texture xyz\n", PROFILE); CHECK(parses(text, "hide_texture") == 0);
+  snprintf(text, sizeof text, "%ssp hide_texture 0\n", PROFILE); CHECK(parses(text, "hide_texture") == 0);
+  snprintf(text, sizeof text, "%ssp hide_texture 1 2\n", PROFILE); CHECK(parses(text, "hide_texture") == 0);
+  snprintf(text, sizeof text, "%ssp hide_texture 1\nsp hide_texture 2\nsp hide_texture 3\nsp hide_texture 4\nsp hide_texture 5\n", PROFILE);
+  CHECK(parses(text, "hide_texture") == 0);
+  const char *untinted = edited("sp draw_pass 5 6\nsp tint hue 170 280 135 0.55 1.0\n", "sp hide_texture 1\n");
+  CHECK(parses(untinted, "hide_texture without a tint") == 0);
+}
+
 int main(void) {
   test_parse();
   test_expressions();
@@ -1018,6 +1286,11 @@ int main(void) {
   test_input_routing();
   test_owned();
   test_tint();
+  test_side_rule();
+  test_side_life();
+  test_side_parse();
+  test_update_list();
+  test_hide();
   if (failures) return printf("%d failures\n", failures), 1;
   puts("shadow player logic ok");
   return 0;

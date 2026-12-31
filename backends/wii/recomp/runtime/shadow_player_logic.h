@@ -32,10 +32,20 @@
 //   sp delay FRAMES
 //   sp poke b|h|w ADDR = VALUE  written at every sp_frame
 //   sp alias A B BYTES          two ranges of guest memory exchanged while the shadow's update runs (no `arg` in A, B)
-//   sp spawn|end|live|leash [if A OP B] STEP     the four lists: made, removed, every tick while alive, leash tripped
+//   sp spawn|end|live|update|leash [if A OP B] STEP   the lists: made, removed, every tick while alive, right after
+//                               the shadow's own update (before anything is drawn), leash tripped
 //       STEP = call [NAME =] FUNCTION ARG...     r3.. = the arguments (at most 8), NAME = what r3 came back as
 //            | vcall [NAME =] OBJECT SLOT ARG... the function at [[OBJECT]+SLOT], r3 = OBJECT, then the arguments
 //            | set b|h|w ADDR = VALUE
+//            | place FUNCTION OBJECT     the side spot (`side`) written into SELF's x,y,z, then FUNCTION(OBJECT, SELF)
+//   sp side SELF A B GAP MOST RX RY   SELF, A, B = addresses of float x,y,z: the shadow's and the two players'. The
+//                               shadow's spot is beside them, never on them: A->B's own offset in x (at least GAP, at
+//                               most MOST) once more past B, else the same past A on the other side, then twice as far.
+//                               Overlapping = less than RX apart in x and RY in y.
+//   sp side_check SETTLE TOL DROP   SETTLE frames after a `place`, a spot the shadow didn't keep (more than TOL from it
+//                               in x: a wall; more than DROP below: no floor; or on a player) gives way to the next
+//   sp apart STEP FRAMES        overlapping a player for FRAMES frames in a row (standing on one, say): the shadow's x
+//                               moves STEP a frame away from it until they are apart (the other way when it can't)
 //   sp body NAME                the name the spawn list leaves the new actor in (default `body`)
 //   sp leash A B DX DY FRAMES EVERY   A, B = addresses of two float x,y pairs: more than DX or DY apart for FRAMES
 //                               frames runs the leash list, at most once in EVERY frames
@@ -43,6 +53,8 @@
 //                               the game keeps on screen), so DX and DY are how far outside that box A may be
 //   sp draw_pass N...           the r4 values of a draw entry that draw (others pass untouched)
 //   sp tint hue LO HI TO VALUE SATURATION   hues LO..HI (degrees) become TO; value and saturation are multiplied
+//   sp hide_texture KEY        a part the shadow doesn't draw: its draws that sample the texture with this key
+//                               (gx_tint.h's gx_tint_texture_key, 16 hex digits; WII_RECOMP_TINT_DRAWS=1 lists them)
 //   sp show EXPR                the word there, in the log's line (WII_RECOMP_SHADOW_PLAYER_LOG=1), as hex and as a float
 // EXPR = NUMBER | NAME | [EXPR] (the word there) | [EXPR]b | [EXPR]h | EXPR+EXPR | EXPR-EXPR, left to right.
 // OP = == != < > <= >= (unsigned). Names: `sda`, `arg` (r3 at the hook), the lets, the lists' results.
@@ -52,11 +64,11 @@
 
 enum {
   SP_EXPR_CHARS = 64, SP_NAME_CHARS = 16, SP_NAMES = 24, SP_CONDITIONS = 8, SP_POKES = 8, SP_ALIASES = 4, SP_STEPS = 64,
-  SP_ARGUMENTS = 8, SP_PASSES = 4, SP_SHOWS = 8, SP_DRAWS = 8, SP_OWNED = 4096, SP_GIVE_UP = 6, SP_BACKOFF_MOST = 32,
+  SP_ARGUMENTS = 8, SP_PASSES = 4, SP_HIDES = 4, SP_SHOWS = 8, SP_DRAWS = 8, SP_OWNED = 4096, SP_GIVE_UP = 6, SP_BACKOFF_MOST = 32,
 };
 
-typedef enum { SP_LIST_SPAWN, SP_LIST_END, SP_LIST_LIVE, SP_LIST_LEASH, SP_LISTS } SpList;
-typedef enum { SP_STEP_CALL, SP_STEP_VCALL, SP_STEP_SET } SpStepKind;
+typedef enum { SP_LIST_SPAWN, SP_LIST_END, SP_LIST_LIVE, SP_LIST_LEASH, SP_LIST_UPDATE, SP_LISTS } SpList;
+typedef enum { SP_STEP_CALL, SP_STEP_VCALL, SP_STEP_SET, SP_STEP_PLACE } SpStepKind;
 typedef enum { SP_EQ, SP_NE, SP_LT, SP_GT, SP_LE, SP_GE } SpOp;
 
 typedef struct { char text[SP_EXPR_CHARS]; } SpExpr;
@@ -98,6 +110,11 @@ typedef struct {
   int show_count;
   int has_tint;
   float hue_low, hue_high, hue_to, tint_value, tint_saturation;
+  int has_side, side_settle, has_apart, apart_frames;
+  SpExpr side_self, side_a, side_b;
+  float side_gap, side_most, side_rx, side_ry, side_tol, side_drop, apart_step;
+  uint64_t hides[SP_HIDES];
+  int hide_count;
 } SpSpec;
 
 // What the logic asks of the running game. Each returns 0 when it can't (an address outside memory, a function
@@ -123,9 +140,21 @@ typedef struct {
   int owned_count, owned_graves;
   uint32_t swapped_a[SP_ALIASES], swapped_b[SP_ALIASES], swapped_bytes[SP_ALIASES];  // the ranges exchanged now
   int swapped;
+  // The side spot: the try that was placed, frames to its check (0: none due), where it was.
+  int place_try, place_wait, stacked, push_dir, stuck;
+  float place_x, place_y, push_from;
+  uint64_t places, place_misses, pushes;
 } SpState;
 
+enum { SP_SPOTS = 4 };
+// The side rule alone (for tests): spot `which` (0..3) beside players at a and b (b_known 0: a alone).
+void sp_side_spot(const SpSpec *spec, const float a[3], const float b[3], int b_known, int which, float out[3]);
+// Whether x,y overlaps a player at p (closer than RX in x and RY in y; anything not a number counts as apart).
+int sp_side_overlaps(const SpSpec *spec, float x, float y, const float p[3]);
+
 typedef enum { SP_NOTHING, SP_SPAWNED, SP_ENDED, SP_FORGOTTEN, SP_FAILED, SP_LEASHED } SpEvent;
+// Right after the shadow's own update: the `update` list, then the side check and the push apart.
+void sp_after_update(SpState *state, const SpSpec *spec, const SpMachine *machine);
 
 // 1 when the text is a whole profile for this module; else 0 and why. A text with no `sp` or sp_ line is refused.
 int sp_spec_parse(const char *text, SpSpec *spec, char *why, size_t size);

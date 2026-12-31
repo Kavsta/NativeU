@@ -396,6 +396,89 @@ void gx_draw_start(void) {
   if (!started) start();
 }
 
+// WII_RECOMP_TINT_DRAWS=1 (a test word): each tinted draw's textures (the keys gx_tint_hide takes), vertex count and
+// primitive, counted and listed every 600 frames, so a part to hide can be told from the rest.
+static int tint_capture = -1;
+static int tint_capture_on(void) {
+  if (tint_capture < 0) {
+    const char *on = getenv("WII_RECOMP_TINT_DRAWS");
+    tint_capture = on ? atoi(on) : 0;  // 2: every draw, tinted or not (marked "tinted" when it is)
+  }
+  return tint_capture;
+}
+
+static int tint_draw_hidden(unsigned maps, int primitive, int count) {
+  uint64_t keys[MAX_TEXTURE_MAPS] = {0};
+  int hidden = 0;
+  for (int map = 0; map < MAX_TEXTURE_MAPS; map++) {
+    if (!(maps & (1u << map))) continue;
+    keys[map] = gx_texture_key(map);
+    hidden |= gx_tint_hidden(keys[map]);
+  }
+  static uint64_t watch[16];
+  static int watching = -1;
+  if (watching < 0) {  // WII_RECOMP_TINT_WATCH=KEY,KEY...: with TINT_DRAWS=2, only the draws of these textures
+    watching = 0;
+    const char *list = getenv("WII_RECOMP_TINT_WATCH");
+    for (char *end; list && *list && watching < 16; list = *end ? end + 1 : end) {
+      watch[watching] = strtoull(list, &end, 16);
+      if (end == list) break;
+      watching++;
+    }
+  }
+  int watched = !watching || gx_tint_on();
+  for (int map = 0; map < MAX_TEXTURE_MAPS && !watched; map++)
+    for (int w = 0; w < watching && !watched; w++) watched = keys[map] && keys[map] == watch[w];
+  int listed = 0;
+  for (int map = 0; map < MAX_TEXTURE_MAPS && !listed; map++)
+    for (int w = 0; w < watching && !listed; w++) listed = keys[map] && keys[map] == watch[w];
+  if (tint_capture_on() == 3 && listed && gx_trace_now) {  // each watched draw as it comes, for a while
+    static int told;
+    if (told++ < 300) {
+      GxTraceNote n = gx_trace_notes[gx_trace_now & (GX_TRACE_RING - 1)];
+      fprintf(stderr, "tint order: frame %u tex %016llx verts %d mark %06x%s entry %u object %08x table %08x pass %u%s%s\n", frames,
+              (unsigned long long)keys[0], count, gx_trace_now & 0x7fffff, gx_trace_now & 0x800000 ? " (after)" : "", n.entry, n.object, n.table, n.pass,
+              n.owned ? " the shadow's" : "", hidden ? " HIDDEN" : "");
+    }
+  }
+  if (tint_capture_on() && watched) {
+    enum { SEEN = 1024 };
+    static struct { uint64_t key0, key1; uint32_t image0; int primitive, count, hidden, tinted; unsigned long long draws; float rgb[3]; uint32_t trace; } seen[SEEN];
+    static unsigned last_listed;
+    uint64_t k0 = 0, k1 = 0;
+    uint32_t image0 = 0;
+    for (int map = 0, n = 0; map < MAX_TEXTURE_MAPS && n < 2; map++) {
+      if (!(maps & (1u << map))) continue;
+      if (!n++) k0 = keys[map], image0 = gx.bp[(map < 4 ? BP_TEXTURE_IMAGE + map : BP_TEXTURE_IMAGE_HIGH + map - 4)];
+      else k1 = keys[map];
+    }
+    for (int i = 0; i < SEEN; i++) {
+      if (seen[i].draws && (seen[i].key0 != k0 || seen[i].key1 != k1 || seen[i].count != count || seen[i].primitive != primitive || seen[i].tinted != !!gx_tint_on() || seen[i].hidden != hidden)) continue;
+      if (!seen[i].draws) {
+        seen[i].key0 = k0, seen[i].key1 = k1, seen[i].image0 = image0, seen[i].primitive = primitive, seen[i].count = count, seen[i].tinted = !!gx_tint_on();
+        for (int v = 0; v < count; v++)  // the vertices' first colour, on average (after the tint)
+          for (int c = 0; c < 3; c++) seen[i].rgb[c] += gx_reserved[v].color[0][c] / (float)count;
+      }
+      seen[i].draws++, seen[i].hidden = hidden, seen[i].trace = gx_trace_now;
+      break;
+    }
+    if (frames >= last_listed + 600) {
+      last_listed = frames;
+      for (int i = 0; i < SEEN && seen[i].draws; i++)
+        fprintf(stderr, "tint draws: tex %016llx %016llx %ux%u fmt %u prim %d verts %d draws %llu colour %.2f %.2f %.2f%s%s\n", (unsigned long long)seen[i].key0,
+                (unsigned long long)seen[i].key1, (seen[i].image0 & 0x3ff) + 1, ((seen[i].image0 >> 10) & 0x3ff) + 1, (seen[i].image0 >> 20) & 15,
+                seen[i].primitive, seen[i].count, seen[i].draws, seen[i].rgb[0], seen[i].rgb[1], seen[i].rgb[2], seen[i].hidden ? " HIDDEN" : "", seen[i].tinted ? " tinted" : "");
+      for (int i = 0; i < SEEN && seen[i].draws; i++) {
+        if (!seen[i].trace) continue;
+        GxTraceNote n = gx_trace_notes[seen[i].trace & (GX_TRACE_RING - 1)];
+        fprintf(stderr, "tint trace: tex %016llx verts %d last mark %06x%s: entry %u object %08x table %08x pass %u%s\n", (unsigned long long)seen[i].key0,
+                seen[i].count, seen[i].trace & 0x7fffff, seen[i].trace & 0x800000 ? " (after)" : "", n.entry, n.object, n.table, n.pass, n.owned ? " the shadow's" : "");
+      }
+    }
+  }
+  return hidden;
+}
+
 // Draws the vertices just decoded into the reserved room.
 void gx_draw(int primitive, int count) {
   if (!gx_draw_wanted(primitive, count)) return;  // Too many were left out.
@@ -416,6 +499,13 @@ void gx_draw(int primitive, int count) {
   if (!same) {
     last.maps = gx_tev_apply(&last.tev);
     gx_transform_read(&last.tev, &last.vertex);  // Which reads nothing fog decides.
+  }
+  // A tint's hidden parts (gx_tint.h): a draw under the tint that samples a hidden texture is left out. The backend
+  // was told nothing of it, so the next draw works its state out afresh.
+  if ((gx_tint_on() || gx_tint_hiding() || tint_capture_on() == 2) && (gx_tint_hides_any() || tint_capture_on()) && tint_draw_hidden(last.maps, primitive, count)) {
+    last.valid = 0;
+    gx_zone_leave(zone);
+    return;
   }
   static int keep_fog = -1;
   if (keep_fog < 0) keep_fog = getenv("WII_RECOMP_KEEP_FOG") != 0;

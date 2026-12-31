@@ -11,6 +11,8 @@ static GxTint tints[GX_TINTS];
 static uint8_t defined[GX_TINTS];
 static int now;  // The commands side's: the tint the draws after the last mark have.
 GxTintStats gx_tint_stats;
+GxTraceNote gx_trace_notes[GX_TRACE_RING];
+uint32_t gx_trace_now;
 
 int gx_tint_define(int number, const GxTint *tint) {
   if (number < 1 || number >= GX_TINTS) return 0;
@@ -20,6 +22,13 @@ int gx_tint_define(int number, const GxTint *tint) {
   tints[number] = *tint;
   defined[number] = 1;
   return 1;
+}
+
+static int hiding;  // The commands side: the tint whose hides the open hide window applies, or 0.
+
+void gx_tint_hide_marked(uint32_t data) {
+  int number = (int)(data & 0xff);
+  hiding = number > 0 && number < GX_TINTS ? number : 0;
 }
 
 int gx_tint_marked(uint32_t data) {
@@ -32,6 +41,42 @@ int gx_tint_marked(uint32_t data) {
 }
 
 int gx_tint_on(void) { return now; }
+
+static uint64_t hides[GX_TINTS][GX_TINT_HIDES];
+static int hide_count[GX_TINTS];
+
+int gx_tint_hide(int number, uint64_t key) {
+  if (number < 1 || number >= GX_TINTS || !key || hide_count[number] >= GX_TINT_HIDES) return 0;
+  for (int i = 0; i < hide_count[number]; i++) {
+    if (hides[number][i] == key) return 1;
+  }
+  hides[number][hide_count[number]++] = key;
+  return 1;
+}
+
+int gx_tint_hiding(void) { return hiding; }
+
+int gx_tint_hides_any(void) { return (now && hide_count[now] > 0) || (hiding && hide_count[hiding] > 0); }
+
+int gx_tint_hidden(uint64_t key) {
+  if (!key) return 0;
+  for (int pass = 0; pass < 2; pass++) {
+    int number = pass ? hiding : now;
+    if (!number) continue;
+    for (int i = 0; i < hide_count[number]; i++) {
+      if (hides[number][i] == key) return 1;
+    }
+  }
+  return 0;
+}
+
+uint64_t gx_tint_texture_key(uint32_t image_register, const uint8_t *texels, uint32_t bytes) {
+  // Width, height and format (the register's low 24 bits), then the bytes.
+  uint64_t hash = 1469598103934665603ull;
+  for (int i = 0; i < 3; i++) hash = (hash ^ ((image_register >> (8 * i)) & 0xff)) * 1099511628211ull;
+  for (uint32_t i = 0; texels && i < bytes; i++) hash = (hash ^ texels[i]) * 1099511628211ull;
+  return hash ? hash : 1;
+}
 
 uint64_t gx_tint_identity(void) {
   if (!now) return 0;
