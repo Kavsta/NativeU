@@ -223,7 +223,11 @@ void plan_textures(const State& s, const DrawUse& use, const PlanOptions& o, Add
     }
     for (uint32_t slot = 0; slot < s.vertex_texture_addresses.size() && slot < 32; ++slot) {
         const uint32_t a = s.vertex_texture_addresses[slot];
-        if (a != 0 && ((use.vs_slots >> slot) & 1u)) add(kSnapTex, a, 0x9C);
+        if (a != 0 && ((use.vs_slots >> slot) & 1u)) {
+            add(kSnapTex, a, 0x9C);
+            if (slot < s.vertex_sampler_addresses.size() && s.vertex_sampler_addresses[slot] != 0)
+                add(kSnapSampler, s.vertex_sampler_addresses[slot], 0x0C);  // NWIIU_VS_SAMPLER
+        }
     }
 }
 

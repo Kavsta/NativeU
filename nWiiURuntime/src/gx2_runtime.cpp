@@ -6675,6 +6675,22 @@ runtime.register_handler(
                 read_words(cpu.gpr[3]), read_words, write_words);
             return HleAction::return_to_lr;
         });
+    // macyoshi-sponge NWIIU_VS_SAMPLER (gx2_vs_sampler.h): the vertex-stage
+    // sampler struct (r3) for slot r4. Gate off: a no-op as before.
+    runtime.register_handler(
+        "gx2", "GX2SetVertexSampler",
+        [this](CPUContext& cpu, GuestMemory&) {
+            if (!vs_sampler_enabled()) return HleAction::return_to_lr;
+            const uint32_t id = cpu.gpr[4];
+            if (id >= state_.vertex_sampler_addresses.size()) {
+                throw GuestFault("invalid GX2 vertex sampler id", id, 4,
+                                 cpu.pc, MemoryAccess::read);
+            }
+            memory_.validate_range(cpu.gpr[3], 0x0C, cpu.pc,
+                                   MemoryAccess::read);
+            state_.vertex_sampler_addresses[id] = cpu.gpr[3];
+            return HleAction::return_to_lr;
+        });
     runtime.register_handler(
         "gx2", "GX2CalcColorBufferAuxInfo",
         [this](CPUContext& cpu, GuestMemory&) {
@@ -8473,7 +8489,6 @@ runtime.register_handler(
           "GX2SetGeometryShaderOutputRingBuffer", "GX2SetGeometryTexture",
           "GX2SetLineWidth", "GX2SetPixelSamplerBorderColor",
           "GX2SetPointSize",
-          "GX2SetVertexSampler",
           "GX2SetVertexSamplerBorderColor"}) {
         // wwhd5: real handler registered above when NWIIU_BLEND_CONSTANT is on
         if (blend_constant_enabled() &&

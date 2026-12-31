@@ -310,9 +310,16 @@ public:
         std::span<const Texture> mrt;
         std::span<SDL_GPUSampler* const> ps_samplers;
         uint32_t first_instance;
+        // macyoshi-sponge NWIIU_VS_SAMPLER: one per vertex sampler slot (nullptr = default)
+        std::span<SDL_GPUSampler* const> vs_samplers;
         DrawExtras(std::span<const Texture> targets = {},
-                   std::span<SDL_GPUSampler* const> samplers = {}, uint32_t base = 0)
-            : mrt(targets), ps_samplers(samplers), first_instance(base) {}
+                   std::span<SDL_GPUSampler* const> samplers = {}, uint32_t base = 0,
+                   std::span<SDL_GPUSampler* const> vertex_samplers = {})
+            : mrt(targets), ps_samplers(samplers), first_instance(base),
+              vs_samplers(vertex_samplers) {}
+        SDL_GPUSampler* vs_sampler(size_t i, SDL_GPUSampler* fallback) const {
+            return i < vs_samplers.size() && vs_samplers[i] != nullptr ? vs_samplers[i] : fallback;
+        }
     };
 
     static SDL_GPUTextureFormat sdl_format(HostFormat f) {
@@ -1476,8 +1483,8 @@ public:
         }
         rec.vs_first = static_cast<uint32_t>(stream_.tex_pool().size());
         rec.vs_count = static_cast<uint32_t>(vertex_sampled.size());
-        for (const auto& t : vertex_sampled) {
-            stream_.push_tex(t.handle, sampler_);
+        for (size_t i = 0; i < vertex_sampled.size(); ++i) {
+            stream_.push_tex(vertex_sampled[i].handle, extras.vs_sampler(i, sampler_));
         }
         rec.ps_first = static_cast<uint32_t>(stream_.tex_pool().size());
         rec.ps_count = static_cast<uint32_t>(sampled.size());
@@ -1953,6 +1960,7 @@ public:
                           const Raster* raster) {
         if (target.format != HostFormat::rgba8 || raster != nullptr || !extras.mrt.empty()) return false;
         for (auto* s : extras.ps_samplers) if (s != nullptr) return false;
+        for (auto* s : extras.vs_samplers) if (s != nullptr) return false;
         return true;
     }
 
@@ -2117,8 +2125,9 @@ public:
                                SDL_GPU_INDEXELEMENTSIZE_32BIT);
         std::vector<SDL_GPUTextureSamplerBinding> vertex_sampler_bindings;
         vertex_sampler_bindings.reserve(vertex_sampled.size());
-        for (const auto texture : vertex_sampled) {
-            vertex_sampler_bindings.push_back({texture.handle, sampler_});
+        for (size_t i = 0; i < vertex_sampled.size(); ++i) {
+            vertex_sampler_bindings.push_back(
+                {vertex_sampled[i].handle, extras.vs_sampler(i, sampler_)});
         }
         if (!vertex_sampler_bindings.empty()) {
             SDL_BindGPUVertexSamplers(pass, 0, vertex_sampler_bindings.data(),
@@ -2214,8 +2223,9 @@ public:
                                SDL_GPU_INDEXELEMENTSIZE_32BIT);
         std::vector<SDL_GPUTextureSamplerBinding> vertex_sampler_bindings;
         vertex_sampler_bindings.reserve(vertex_sampled.size());
-        for (const auto texture : vertex_sampled) {
-            vertex_sampler_bindings.push_back({texture.handle, sampler_});
+        for (size_t i = 0; i < vertex_sampled.size(); ++i) {
+            vertex_sampler_bindings.push_back(
+                {vertex_sampled[i].handle, extras.vs_sampler(i, sampler_)});
         }
         if (!vertex_sampler_bindings.empty()) {
             SDL_BindGPUVertexSamplers(pass, 0, vertex_sampler_bindings.data(),

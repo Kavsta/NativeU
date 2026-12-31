@@ -2384,6 +2384,40 @@ void test_set_pixel_sampler_tracks_slot_and_rejects_invalid_id() {
                   "GX2SetPixelSampler rejects an invalid slot atomically");
 }
 
+// macyoshi-sponge NWIIU_VS_SAMPLER: GX2SetVertexSampler is a no-op with the
+// gate off; with it on it tracks the sampler struct per slot like the pixel one.
+void test_set_vertex_sampler_gated() {
+    constexpr uint32_t kSetVertexSamplerImport = 0xC0006F80;
+    auto image = make_image();
+    image.memory.map(kSampler, 0x0C, {true, true, false});
+    image.imports.emplace(
+        kSetVertexSamplerImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2SetVertexSampler"});
+    CafeRuntime runtime(image);
+    Executor executor(image);
+    runtime.register_imports(executor);
+    const auto call = [&](uint32_t sampler, uint32_t id) {
+        CPUContext cpu;
+        cpu.pc = kSetVertexSamplerImport;
+        cpu.lr = kReturn;
+        cpu.gpr[3] = sampler;
+        cpu.gpr[4] = id;
+        return executor.run(cpu, 1).category;
+    };
+    nwii::runtime::vs_sampler_set_for_test(0);
+    test::require(call(kSampler, 0) == StopCategory::instruction_budget &&
+                      runtime.gx2().state().vertex_sampler_addresses[0] == 0,
+                  "GX2SetVertexSampler gate off: no-op");
+    nwii::runtime::vs_sampler_set_for_test(1);
+    test::require(call(kSampler, 17) == StopCategory::instruction_budget &&
+                      runtime.gx2().state().vertex_sampler_addresses[17] == kSampler,
+                  "GX2SetVertexSampler tracks a validated sampler slot");
+    test::require(call(kSampler, 18) == StopCategory::guest_fault &&
+                      runtime.gx2().state().vertex_sampler_addresses[17] == kSampler,
+                  "GX2SetVertexSampler rejects an invalid slot atomically");
+    nwii::runtime::vs_sampler_set_for_test(-1);
+}
+
 void test_get_current_display_list_returns_active_buffer() {
     auto image = make_image();
     image.memory.map(kDisplayList, 0x200, {true, true, false});
@@ -5780,6 +5814,7 @@ int main() {
     test_set_pixel_shader_tracks_shader();
     test_set_fetch_shader_tracks_shader();
     test_set_pixel_sampler_tracks_slot_and_rejects_invalid_id();
+    test_set_vertex_sampler_gated();
     test_get_current_display_list_returns_active_buffer();
     test_nested_display_list_restores_outer_buffer();
     test_calc_surface_struct_fault_is_atomic();
