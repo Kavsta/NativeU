@@ -501,6 +501,24 @@ int nx_wii_log_put(FILE *stream, int flush, const char *format, va_list list) {
   return bad ? -1 : 0;
 }
 
+int nx_wii_log_direct(FILE *stream, int fd, const char *text, size_t n, unsigned wait_ms,
+                      long (*write_fd)(int fd, const void *data, size_t n), void (*sleep_ms)(unsigned ms)) {
+  if (fd < 0) return -1;
+  int locked = 0;
+  for (unsigned waited = 0;; waited++) {
+    if (!ftrylockfile(stream)) {
+      locked = 1;
+      break;
+    }
+    if (waited >= wait_ms) break;
+    sleep_ms(1);
+  }
+  if (locked) fflush(stream);
+  (void)write_fd(fd, text, n);
+  if (locked) funlockfile(stream);
+  return locked ? 0 : 1;
+}
+
 // ---- dev-only words (nx_dev.h) ----
 const char *nx_wii_dev_word(const char *name) { return NX_WII_DEV ? getenv(name) : 0; }
 

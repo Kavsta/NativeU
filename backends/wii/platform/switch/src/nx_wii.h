@@ -26,6 +26,14 @@ void nx_wii_request_close(void);
 // nx_portable.c, tested on the host:
 // One log line into `stream`, then a line end; written out at once only with `flush`. 0, or -1 on an error.
 int nx_wii_log_put(FILE *stream, int flush, const char *format, va_list list);
+// A line written straight to the stream's file (nxremote's say: the exit and crash paths). It waits up to `wait_ms`
+// for stdio's lock, pushes out what stdio holds and writes `text` while it holds the lock, so it never writes beside
+// the log writer's push: on the Switch two writes at once on one file can take the same offset (HW 711, kirbyhitch-1231:
+// "[exit] leaving" behind 17 stray bytes, the run judged NOEXIT). If the lock stays taken (a crashed thread holds it),
+// it writes without it. `fd` is the stream's, taken once beforehand: fileno itself waits for the lock (newlib, macOS).
+// 0 = written under the lock, 1 = without it, -1 = no file.
+int nx_wii_log_direct(FILE *stream, int fd, const char *text, size_t n, unsigned wait_ms, long (*write_fd)(int fd, const void *data, size_t n),
+                      void (*sleep_ms)(unsigned ms));
 typedef struct { const char *overlay, *remote_home; } NxWiiLaunch;
 int nx_wii_launch_words(int count, char **words, NxWiiLaunch *launch);
 int nx_wii_run_folder(char *out, size_t size, const char *runs, const char *name, long long unix_time);
