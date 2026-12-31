@@ -24,6 +24,7 @@
 #include "runtime/tex_preload.h"
 #include "runtime/flightrec.h"
 #include "runtime/gx2_runtime.h"
+#include "runtime/gx2_gs_emu.h"
 #include "runtime/ctx_host_keep.h"
 #include "runtime/gx2_state_regions.h"
 #include "runtime/gx2_list_xfer.h"
@@ -3926,6 +3927,10 @@ void Gx2Runtime::apply_prepared_command(
     switch (kind) {
     case PreparedCommand::vertex_shader:
         bind_shader(memory_, a[0], 0x134, pc, state_.vertex_shader_address);
+        if (state_.geometry_pm4 != 0 && a[1] != gsemu::kPm4BindMarker) {  // macyoshi-gs: as the handler
+            state_.geometry_shader_address = 0;
+            state_.geometry_pm4 = 0;
+        }
         break;
     case PreparedCommand::pixel_shader:
         bind_shader(memory_, a[0], 0xE8, pc, state_.pixel_shader_address);
@@ -6192,8 +6197,43 @@ runtime.register_handler(
             return false;
         };
         bool any = false;
-        const auto vs_local = plan ? std::nullopt : pm4::synth_vertex(decoded);
-        if (const auto& vs = plan ? plan->vs : vs_local) {  // SQ_PGM_START_VS block
+        // macyoshi-gs NWIIU_GS_EMU: a GS-mode list (SQ_PGM_START_GS) binds a synthesised GX2GeometryShader and its
+        // VS block is the copy shader (not a vertex shader); an ES block (SQ_PGM_START_ES) is the vertex shader;
+        // a plain VS block unbinds the GS. Word off: unchanged.
+        bool gs_list = false;
+        if (gsemu::enabled()) {
+            gs_list = decoded.has(0x21B);
+            const auto issue_marked = [&](const char* wanted, uint32_t object) {
+                for (size_t index = lean_copydl ? lean_first_index(wanted) : 0;
+                     index < display_list_handler_names_.size(); ++index) {
+                    if (display_list_handler_names_[index] != wanted) continue;
+                    CPUContext issue = cpu;
+                    issue.gpr[3] = object;
+                    issue.gpr[4] = gsemu::kPm4BindMarker;
+                    if (!record_display_list_command(static_cast<uint32_t>(index + 1), issue)) {
+                        display_list_handlers_[index](issue, memory_);
+                    }
+                    return true;
+                }
+                return false;
+            };
+            // A plain VS list unbinds only once a GS list was seen: titles (and levels before one) without
+            // GS lists record no extra command.
+            static std::atomic<bool> gs_seen{false};
+            if (gs_list) {
+                if (const auto gs = pm4::synth_geometry(decoded)) {
+                    gs_seen.store(true, std::memory_order_relaxed);
+                    any |= issue_marked("GX2SetGeometryShader", synth(gs->words, gs->size_word, gs->ptr_word));
+                }
+            } else if (decoded.has(0x216) && gs_seen.load(std::memory_order_relaxed)) {
+                any |= issue_marked("GX2SetGeometryShader", 0);
+            }
+            if (const auto es = pm4::synth_es(decoded)) {  // SQ_PGM_START_ES block: the vertex shader (keeps the GS)
+                any |= issue_marked("GX2SetVertexShader", synth(es->words, es->size_word, es->ptr_word));
+            }
+        }
+        const auto vs_local = plan || gs_list ? std::nullopt : pm4::synth_vertex(decoded);
+        if (const auto& vs = gs_list ? vs_local : plan ? plan->vs : vs_local) {  // SQ_PGM_START_VS block
             any |= issue_shader("GX2SetVertexShader",
                                 synth(vs->words, vs->size_word, vs->ptr_word));
         }
@@ -6611,6 +6651,11 @@ runtime.register_handler(
         [this](CPUContext& cpu, GuestMemory&) {
             bind_shader(memory_, cpu.gpr[3], 0x134, cpu.pc,
                         state_.vertex_shader_address);
+            // macyoshi-gs: a vertex shader bound other than as a PM4 list's ES ends a PM4-bound GS
+            if (state_.geometry_pm4 != 0 && cpu.gpr[4] != gsemu::kPm4BindMarker) {
+                state_.geometry_shader_address = 0;
+                state_.geometry_pm4 = 0;
+            }
             if (NWII_CACHED_GETENV("NWIIU_SHADER_SET_TRACE") != nullptr) std::fprintf(stderr, "SHSET VS=%08X draws=%llu pc=%08X lr=%08X\n", cpu.gpr[3], static_cast<unsigned long long>(state_.draw_count), cpu.pc, cpu.lr);
             return HleAction::return_to_lr;
         });
@@ -7356,9 +7401,15 @@ runtime.register_handler(
             }
             return HleAction::return_to_lr;
         });
+    // macyoshi-gs NWIIU_GS_EMU (gx2_gs_emu.h): the GS blocks (kcache banks of
+    // the geometry shader). Word off: a no-op as before.
     runtime.register_handler(
         "gx2", "GX2SetGeometryUniformBlock",
-        [](CPUContext&, GuestMemory&) {
+        [this](CPUContext& cpu, GuestMemory&) {
+            if (!gsemu::enabled()) return HleAction::return_to_lr;
+            gsemu::g_set_block_calls.fetch_add(1, std::memory_order_relaxed);
+            bind_uniform_block(memory_, cpu.gpr[3], cpu.gpr[4], cpu.gpr[5],
+                               cpu.pc, state_.geometry_uniform_blocks);
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
@@ -8493,6 +8544,21 @@ runtime.register_handler(
         // wwhd5: real handler registered above when NWIIU_BLEND_CONSTANT is on
         if (blend_constant_enabled() &&
             std::string_view(symbol) == "GX2SetBlendConstantColorReg") {
+            continue;
+        }
+        // macyoshi-gs NWIIU_GS_EMU (gx2_gs_emu.h): GX2SetGeometryShader(gs) binds the
+        // object (the renderer reads its registers, GS and copy programs at the
+        // draw). Same registration slot either way; word off = the no-op as before.
+        if (std::string_view(symbol) == "GX2SetGeometryShader") {
+            runtime.register_handler("gx2", symbol, [this](CPUContext& cpu, GuestMemory&) {
+                if (!gsemu::enabled()) return HleAction::return_to_lr;
+                gsemu::g_set_shader_calls.fetch_add(1, std::memory_order_relaxed);
+                if (cpu.gpr[3] != 0)
+                    memory_.validate_range(cpu.gpr[3], gsemu::kGsObjectSize, cpu.pc, MemoryAccess::read);
+                state_.geometry_shader_address = cpu.gpr[3];
+                state_.geometry_pm4 = cpu.gpr[3] != 0 && cpu.gpr[4] == gsemu::kPm4BindMarker ? 1u : 0u;
+                return HleAction::return_to_lr;
+            });
             continue;
         }
         runtime.register_handler(
