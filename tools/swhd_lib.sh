@@ -22,7 +22,7 @@ t0=$(date +%s)
 printf '%s\n' "${srcs[@]}" | xargs -P "$JOBS" -I{} bash -c '
   s="{}"; o="'"$OBJ"'/$(basename "$s" .c).o"
   read -r -a F <<< "$FLAGS_STR"
-  if [ ! -f "$o" ] || [ "$s" -nt "$o" ] || [ "$SWHD/ppc.h" -nt "$o" ] || [ "$GEN/funcs.h" -nt "$o" ]; then
+  if [ ! -f "$o" ] || [ "$s" -nt "$o" ] || [ "$SWHD/ppc.h" -nt "$o" ] || [ "$SWHD/recomp_table.h" -nt "$o" ] || [ "$SWHD/guest_addr.h" -nt "$o" ] || [ "$GEN/funcs.h" -nt "$o" ] || [ "$0" -nt "$o" ]; then
     "$CC" "${F[@]}" -c "$s" -o "$o.tmp" && mv "$o.tmp" "$o" || { echo "swhd_lib: compile failed: $s" >&2; exit 255; }
   fi'
 objs=(); for s in "${srcs[@]}"; do objs+=("$OBJ/$(basename "$s" .c).o"); done

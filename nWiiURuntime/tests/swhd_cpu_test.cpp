@@ -220,7 +220,7 @@ struct World {
         Executor& e = *executor;
         e.register_hle(kLeaf, [this](CPUContext& cpu, GuestMemory&) {
             ++leaf_calls;
-            if (leaf_calls % 97 == 0) {  // nothing done yet: runs again after the reschedule
+            if (leaf_calls % 997 == 0) {  // nothing done yet: runs again after the reschedule
                 ++retries;
                 return HleAction::reschedule;
             }
@@ -285,7 +285,7 @@ void test_threads() {
     sw::test_force_on(true);
     World w;
     Executor& e = *w.executor;
-    constexpr uint32_t kRounds = 3000;
+    constexpr uint32_t kRounds = 20000;
     constexpr uint32_t kSpinN = 40000000;
     CPUContext a;
     a.pc = kMain;
@@ -363,7 +363,7 @@ void test_threads() {
     test::require(st.yields_loop > 0 && b_quanta > 2, "B: loop yields ended slices");
     test::require(st.yields_wait >= w.retries, "reschedules yield");
     test::require(st.injected == w.injected, "every injected callback seen");
-    test::require(st.interp_steps >= 2u * kRounds, "interpreter ran kInterp");
+    test::require(st.interp_steps >= kRounds, "the block path ran kInterp");
     test::require(st.fibers == 3 && st.fibers_freed == 3, "fibers: A, B, B again; all freed");
 }
 

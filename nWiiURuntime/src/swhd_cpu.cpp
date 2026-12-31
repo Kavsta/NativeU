@@ -1,8 +1,10 @@
 // macyoshi-swhdcpu (2026-12-31): the SWHD CPU tier (runtime/swhd_cpu.h).
+#if defined(__APPLE__) && defined(__aarch64__)  // the tier: macOS arm64 only (swhd_cpu.h)
 #define NWIIU_SWHD 1
 #include "../swhd/ppc.h"
 
 #include "runtime/swhd_cpu.h"
+#include "runtime/guest_cores.h"
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics_inl.h"
 #include "runtime/savestate.h"
@@ -200,6 +202,9 @@ std::atomic<Cpu*> g_running{nullptr};
 std::atomic<uint64_t> g_deadline{0};
 std::atomic<uint64_t> g_loop_deadline{0};
 std::once_flag g_ticker_once;
+// Held by the ticker across its load of g_running and the store to that Cpu, and by every free of a fiber (whose
+// Cpu g_running may have pointed at): no store into a freed ThreadFiber.
+std::mutex g_tick_mutex;
 void start_ticker() {
     std::call_once(g_ticker_once, [] {
         const double us = word_num("NWIIU_SWHD_TICK_US", 200);
@@ -207,6 +212,7 @@ void start_ticker() {
             const auto period = std::chrono::nanoseconds(static_cast<int64_t>(us * 1000));
             for (;;) {
                 std::this_thread::sleep_for(period);
+                std::lock_guard<std::mutex> hold(g_tick_mutex);
                 Cpu* c = g_running.load(std::memory_order_acquire);
                 if (c == nullptr) continue;
                 const uint64_t t = now_ns();
@@ -235,10 +241,19 @@ inline void (*lookup(uint32_t pc))(Cpu*) {
 // Guest instructions of this slice so far (host time x IPNS), at least what the interpreter counted.
 void sync_count(ThreadFiber* tf) {
     CPUContext& ctx = *tf->ctx;
+    const uint64_t t = now_ns();
     const uint64_t credit =
-        static_cast<uint64_t>(static_cast<double>(now_ns() - tf->slice_t0) * st().ipns);
+        static_cast<uint64_t>(static_cast<double>(t - std::min(tf->slice_t0, t)) * st().ipns);
     const uint64_t at = tf->slice_count0 + credit;
     if (at > ctx.instruction_count) ctx.instruction_count = at;
+}
+
+// Time inside an HLE handler (GX2, waits on the host) is not guest execution: it moves the slice start (credit)
+// and the deadlines later.
+void exclude_host_time(ThreadFiber* tf, uint64_t dt) {
+    tf->slice_t0 += dt;
+    g_deadline.fetch_add(dt, std::memory_order_relaxed);
+    g_loop_deadline.fetch_add(dt, std::memory_order_relaxed);
 }
 
 void yield_with(ThreadFiber* tf, int outcome) {
@@ -287,7 +302,9 @@ int hle_at(ThreadFiber* tf) {
     State& s = st();
     sync_count(tf);
     CPUContext& ctx = *tf->ctx;
+    const uint64_t h0 = now_ns();
     const int r = s.executor->swhd_call_import(ctx, tf->thread, tf->stop);
+    exclude_host_time(tf, now_ns() - h0);
     if (r == 0) return 0;
     ++s.stats.imports;
     if (r == 3) die(tf);
@@ -330,7 +347,14 @@ void run_until(ThreadFiber* tf, uint32_t sentinel) {
         if (hle_at(tf) != 0) continue;
         // Not translated and not HLE: the interpreter, one instruction (counted; a slice end checks time).
         ++s.stats.interp_steps;
-        if (s.executor->swhd_step(ctx, tf->stop) == 3) die(tf);
+        sync_count(tf);
+        const int r = s.executor->swhd_step(ctx, tf->stop);
+        if (r == 3) die(tf);
+        if (r == 2) {
+            ++s.stats.yields_wait;
+            yield_with(tf, 2);
+            continue;
+        }
         if ((++steps & 63u) == 0) {
             const Cpu* c = &tf->cpu;
             if (c->preempt != 0 || now_ns() >= g_deadline.load(std::memory_order_relaxed)) {
@@ -476,7 +500,8 @@ bool on(Executor& executor, GuestMemory& memory) {
     }
     if (!linked()) why = "no SWHD module (NWIIU_SWHD_LIB / swhd-game.dylib next to the exe; tools/swhd_lib.sh)";
     else if (st().module->mem_base == nullptr) why = "module without a memory base slot";
-    else if (word("NWIIU_HOST_THREADS", false)) why = "NWIIU_HOST_THREADS is on (cooperative scheduler only)";
+    else if (guestcores::host_threads_from(std::getenv("NWIIU_GUEST_CORES"), std::getenv("NWIIU_HOST_THREADS")) != 0)
+        why = "parallel host workers (NWIIU_GUEST_CORES / NWIIU_HOST_THREADS): the tier needs the serial scheduler";
     // A state LOADS at boot, before any guest code (savestate.cpp at_run_boundary; a later load relaunches the
     // process), so loading is fine. A SAVE would write the contexts of preempted fibers, which are not complete
     // (registers live in C locals): saves are refused while the tier runs (savestate::request_save checks).
@@ -522,11 +547,15 @@ ExecutionSlice run_slice(Executor& executor, CPUContext& cpu, uint64_t endpoint,
     State& s = st();
     s.executor = &executor;
     // Fibers that ended (exit / finished elsewhere): free them here, on the scheduler's stack.
-    s.graveyard.clear();
+    if (!s.graveyard.empty()) {
+        std::lock_guard<std::mutex> hold(g_tick_mutex);
+        s.graveyard.clear();
+    }
     auto& slot = s.fibers[thread];
     if (!slot || slot->dead) {
         if (slot) {
             ++s.stats.fibers_freed;
+            std::lock_guard<std::mutex> hold(g_tick_mutex);
             slot.reset();
         }
         slot = std::make_unique<ThreadFiber>();
@@ -554,7 +583,7 @@ ExecutionSlice run_slice(Executor& executor, CPUContext& cpu, uint64_t endpoint,
     s.current = nullptr;
     g_running.store(nullptr, std::memory_order_release);
     // Credit the slice's guest instructions (host time x IPNS, at least 1).
-    const uint64_t credit = static_cast<uint64_t>(static_cast<double>(now_ns() - t0) * s.ipns);
+    const uint64_t credit = static_cast<uint64_t>(static_cast<double>(now_ns() - std::min(tf->slice_t0, now_ns())) * s.ipns);
     const uint64_t at = tf->slice_count0 + std::max<uint64_t>(credit, 1);
     if (at > cpu.instruction_count) cpu.instruction_count = at;
     print_line(false);
@@ -591,6 +620,7 @@ void thread_finished(uint32_t thread) {
 void reset_all() {
     State& s = st();
     if (s.current != nullptr) std::abort();
+    std::lock_guard<std::mutex> hold(g_tick_mutex);
     s.fibers.clear();
     s.graveyard.clear();
 }
@@ -599,6 +629,7 @@ Stats stats() { return st().stats; }
 
 void test_reset() {
     State& s = st();
+    std::lock_guard<std::mutex> hold(g_tick_mutex);
     s.fibers.clear();
     s.graveyard.clear();
     s.table.clear();
@@ -695,3 +726,4 @@ double nwii_swhd_rt_fres(double x) { return nwii::runtime::ppc::approximate_reci
 double nwii_swhd_rt_frsqrte(double x) { return nwii::runtime::ppc::approximate_rsqrt(x); }
 
 }  // extern "C"
+#endif  // __APPLE__ && __aarch64__

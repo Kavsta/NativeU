@@ -2001,17 +2001,15 @@ int Executor::swhd_call_import(CPUContext& cpu, uint32_t active_thread, std::opt
 }
 
 int Executor::swhd_step(CPUContext& cpu, std::optional<ExecutionStop>& stop) {
-    try {
-        step(cpu);
-    } catch (const GuestFault& fault) {
-        stop = with_faulting_word(make_guest_fault_stop(fault, cpu));
+    // One block of the normal path (shards, else the interpreter): code the module has no entry for, e.g. the rest
+    // of a function a loaded state stopped in. thread 0: the SWHD hook stays out. 1 ran, 2 reschedule, 3 terminal.
+    auto slice = run_slice(cpu, cpu.instruction_count + 1, 0);
+    if (slice.category == SliceCategory::terminal) {
+        stop = std::move(slice.terminal);
+        if (!stop) stop = make_stop(StopCategory::guest_exit, "guest requested exit", cpu);
         return 3;
     }
-    if (!cpu.running) {
-        stop = make_stop(StopCategory::guest_exit, "guest requested exit", cpu);
-        return 3;
-    }
-    return 1;
+    return slice.category == SliceCategory::reschedule ? 2 : 1;
 }
 
 // cschain F1 (NWIIU_NATIVE_CHAIN): the next transfer after a native dispatch,
