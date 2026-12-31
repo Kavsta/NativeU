@@ -137,13 +137,14 @@ int hud_hint_canvas(const ThrowMeterView *view, const GxRectangle *from, HudCanv
   if (!view->hint || view->visible || !view->button[0]) return 0;
   GxRectangle area = visible(from);
   if (area.width < 64 || area.height < 96) return 0;
-  // "Hold R" over "to throw", in a dark box where the meter will be.
+  // "Hold R" over "to throw", in a dark box where the meter will be, in the bar's unit: larger
+  // than the label, as it's read once.
   char first[32];
   int length = snprintf(first, sizeof first, "Hold ");
   for (const char *c = view->button; *c && length < (int)sizeof first - 1; c++) first[length++] = (char)toupper((unsigned char)*c);
   first[length] = 0;
   const char *second = "to throw";
-  int size = text_size_of(area.height), line = GLYPH_ROWS * size + size;
+  int size = unit_of(area.height), line = GLYPH_ROWS * size + size;
   int first_width = text_width(first, size), second_width = text_width(second, size);
   int width = (first_width > second_width ? first_width : second_width) + 6 * size, height = 2 * line + 3 * size;
   int x = area.x + area.width - area.width / 40 - width, y = area.y + (area.height - height) / 2;
