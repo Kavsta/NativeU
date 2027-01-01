@@ -848,6 +848,7 @@ ExecutionSlice run_slice(Executor& executor, CPUContext& cpu, uint64_t endpoint,
     std::optional<ExecutionStop> stop;
     const int outcome = tf->outcome;
     if (ended) stop = std::move(tf->stop);
+    if (stop) print_line(true);  // pmcs-mac-swhdcpu 8b1002d4: the counters at a fault / exit, not only every 2 s
     {
         std::lock_guard<std::mutex> hold(g_fib_mutex);
         // thread_finished may have marked it dead after the look above (it left the fiber to us: running)
