@@ -61,12 +61,18 @@ void test_clear() {
     mem.write32(c[1] + sp.counter, 0x4B1, 0);
     r = bh::clear_idle(mem, b, sp);
     require(r.cleared == 0 && r.odd == 1 && mem.read32(c[1] + sp.counter, 0) == 0x4B1, "odd value left alone");
-    // missing body, null display pointer, unmapped display: skipped, no throw
+    // missing body, null display pointer, unmapped display: skipped, no throw. Page 0 reads here, so a body of 0 or a
+    // null display pointer would be followed if they were not checked.
+    mem.map(0x00000000, 0x1000, {true, true, false});
+    mem.write32(sp.ctrl, 0x10004000, 0);     // "body 0" -> c[0]
+    mem.write32(c[0] + sp.counter, 3, 0);
+    mem.write32(sp.counter, 4, 0);           // "display 0" + counter
     const uint32_t some[3] = {0, 0x10003000, 0x10007000};
     mem.write32(0x10003000 + sp.ctrl, 0, 0);
     mem.write32(0x10007000 + sp.ctrl, 0x20000000, 0);  // unmapped
     r = bh::clear_idle(mem, some, sp);
     require(r.cleared == 0 && r.odd == 0, "missing / null / unmapped skipped");
+    require(mem.read32(c[0] + sp.counter, 0) == 3 && mem.read32(sp.counter, 0) == 4, "nothing followed through 0");
     // a custom layout
     const bh::Spec other = bh::parse_spec("ctrl=10,counter=8,max=5");
     const uint32_t one[3] = {0x10008000, 0, 0};
