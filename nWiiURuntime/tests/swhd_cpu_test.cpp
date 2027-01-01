@@ -766,6 +766,8 @@ void test_code_patch_sites() {
     c.cr[0] = 0;
     nwii_swhd_site(&c, 0x02100030);
     test::require(c.cr[0] == 0 && c.cr[5] == 7, "site without a patch changes nothing");
+    // the installed words are process-wide: test_task_site's unsited_rows count must not see these two
+    nwii::runtime::code_patch::reset_for_tests();
 }
 
 // ASA (asa-mac-swhdcpu): the generated code stores straight into the arena; a checked read (an HLE handler: the
