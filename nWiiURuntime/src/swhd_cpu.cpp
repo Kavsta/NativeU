@@ -617,6 +617,7 @@ ExecutionSlice run_slice(Executor& executor, CPUContext& cpu, uint64_t endpoint,
     }
     if (tf->dead || tf->outcome == 3) {
         std::optional<ExecutionStop> stop = std::move(tf->stop);
+        if (stop) print_line(true);  // pmcs-mac-swhdcpu: the counters at a fault / exit, not only every 2 s
         s.graveyard.push_back(std::move(slot));
         s.fibers.erase(thread);
         ++s.stats.fibers_freed;
