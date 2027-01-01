@@ -147,6 +147,10 @@ bool active();
 // only with NWIIU_SWHD_PARALLEL=1. Decided once per process (first call, any worker); prints one SWHD-CPU line
 // with the verdict and why. False on a nested call (a slice started from inside a running fiber's handler).
 bool on(Executor& executor, GuestMemory& memory);
+// The generated code reads and writes the arena directly and never marks a page touched, while the checked accessors
+// (HLE) read an untouched page as zeros: on() switches the memory to fault-mode coherence (every mapped page touched,
+// now and at each later map). False: no arena that takes unchecked accesses (the tier stays off).
+bool prepare_memory(GuestMemory& memory);
 // Executor::run_slice with the word on: run `thread`'s fiber until the endpoint (instructions -> ns), a
 // reschedule, exit or fault. thread 0 (no scheduler thread) is refused: the caller uses the block path.
 ExecutionSlice run_slice(Executor& executor, CPUContext& cpu, uint64_t endpoint, uint32_t thread);
