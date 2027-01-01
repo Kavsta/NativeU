@@ -199,101 +199,6 @@ int gx_screen_copy_went_to(uint32_t address) {
 }
 static enum { RUNNING, WAITING_FOR_RETRACE, RESUME_DUE } resume_state;
 
-// WII_RECOMP_FIFO_TRACE=1 (a diagnostic, off by default; boomblox-abortfix-0101): the FIFO's register writes
-// (with the caller), reads of the token and status, tokens and draw-dones as the chip comes to them and as
-// their interrupts are raised, and what each pump hands the chip, kept in a ring of the last events. Printed
-// at each of the first aborts (the events since the last print), 1.5 s after the last abort and in the stall
-// report. WII_RECOMP_FIFO_TRACE_PEEK=r13-5ee0,8064e908x4,... adds guest words to each print (r13-relative or
-// absolute, xN for N words).
-enum { TRACE_EVENTS = 2048 };
-enum { T_WRITE = 1, T_READ, T_ABORT, T_TOKEN, T_TOKEN_NOW, T_DONE, T_RAISE_TOKEN, T_RAISE_DONE, T_PUMP, T_STALL };
-typedef struct { uint64_t ns; uint32_t kind, a, b, c; } TraceEvent;
-static TraceEvent trace_ring[TRACE_EVENTS];
-static _Atomic uint64_t trace_count;
-static int trace_on = -1;
-static uint64_t trace_printed, trace_last_abort_ns;
-static int trace_after_printed = 1;
-static uint32_t trace_last_read_address, trace_last_read_value;
-
-static int tracing(void) {
-  if (trace_on < 0) {
-    const char *word = getenv("WII_RECOMP_FIFO_TRACE");
-    trace_on = word && !strcmp(word, "1");
-    if (trace_on) fprintf(stderr, "gx: FIFO trace on (WII_RECOMP_FIFO_TRACE=1)\n");
-  }
-  return trace_on;
-}
-
-static void trace(uint32_t kind, uint32_t a, uint32_t b, uint32_t c) {
-  if (trace_on <= 0 && !tracing()) return;
-  uint64_t n = atomic_fetch_add(&trace_count, 1);
-  trace_ring[n % TRACE_EVENTS] = (TraceEvent){host_nanoseconds(), kind, a, b, c};
-}
-
-static void trace_peeks(void) {
-  const char *list = getenv("WII_RECOMP_FIFO_TRACE_PEEK");
-  if (!list) return;
-  char copy[512];
-  snprintf(copy, sizeof copy, "%s", list);
-  fprintf(stderr, "fifo trace peek:");
-  for (char *save = 0, *item = strtok_r(copy, ",", &save); item; item = strtok_r(0, ",", &save)) {
-    uint32_t address, count = 1;
-    char *times = strchr(item, 'x');
-    if (times) count = (uint32_t)strtoul(times + 1, 0, 10), *times = 0;
-    if (!strncmp(item, "r13", 3)) address = cpu.r[13] + (uint32_t)strtol(item + 3, 0, 16);
-    else address = (uint32_t)strtoul(item, 0, 16);
-    fprintf(stderr, " %s=", item);
-    for (uint32_t i = 0; i < count && i < 16; i++) fprintf(stderr, "%s%08x", i ? "," : "", host(address + 4 * i) ? rd32(address + 4 * i) : 0xdeadbeefu);
-  }
-  fprintf(stderr, "\n");
-}
-
-static void trace_print(const char *why, unsigned most) {
-  if (trace_on <= 0) return;
-  uint64_t end = atomic_load(&trace_count), start = trace_printed;
-  if (end - start > most) start = end - most;
-  if (end - start > TRACE_EVENTS) start = end - TRACE_EVENTS;
-  static const char *const names[] = {"?", "write", "read", "abort", "token", "token-now", "draw-done", "raise-token", "raise-done", "pump", "stall"};
-  fprintf(stderr, "fifo trace (%s): events %llu..%llu\n", why, (unsigned long long)start, (unsigned long long)end);
-  uint64_t first_ns = trace_ring[start % TRACE_EVENTS].ns;
-  for (uint64_t i = start; i < end; i++) {
-    TraceEvent e = trace_ring[i % TRACE_EVENTS];
-    fprintf(stderr, "ft %8.3f %-11s %08x %08x %08x\n", (double)(e.ns - first_ns) / 1e6, e.kind < sizeof names / sizeof *names ? names[e.kind] : "?", e.a, e.b, e.c);
-  }
-  trace_peeks();
-  trace_printed = end;
-}
-
-// WII_RECOMP_GX_STALL_TEST=<ms>@<picture>[t<token>][@...] (a test word, off by default): the commands thread
-// sleeps that long once, at the first copy to the screen from that picture on (or with t<token>, at the first
-// token of that value, hex), as a real chip never would: the game's frame watchdog then aborts the frame, the
-// way a first host shader compile on an emulator made it (boomblox-abortfix-0101). Up to 8 stalls.
-static void stall_test(int token) {
-  static int read;
-  static unsigned ms, pictures[8], tokens[8], done[8], count;
-  if (!read) {
-    read = 1;
-    const char *word = getenv("WII_RECOMP_GX_STALL_TEST");
-    if (word) {
-      ms = (unsigned)strtoul(word, 0, 10);
-      for (const char *at = strchr(word, '@'); at && count < 8; at = strchr(at + 1, '@')) {
-        char *rest;
-        pictures[count] = (unsigned)strtoul(at + 1, &rest, 10);
-        tokens[count++] = *rest == 't' ? (unsigned)strtoul(rest + 1, 0, 16) : 0;
-      }
-      fprintf(stderr, "gx: the chip stalls %u ms at %u places (WII_RECOMP_GX_STALL_TEST)\n", ms, count);
-    }
-  }
-  for (unsigned i = 0; i < count; i++) {
-    if (!done[i] && gx_stats.to_screen >= pictures[i] && (unsigned)token == tokens[i]) {
-      done[i] = 1;
-      trace(T_STALL, ms, gx_stats.to_screen, (uint32_t)token);
-      struct timespec pause = {ms / 1000, (long)(ms % 1000) * 1000000L};
-      nanosleep(&pause, 0);
-    }
-  }
-}
-
 static uint32_t big32(const uint8_t *p) {
   return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
 }
@@ -433,19 +338,16 @@ static void write_bp(uint32_t value) {
   if (reg == BP_DRAW_DONE) {
     TIMELINE_MOMENT("draw done read");
     gx_stats.draw_done++;
-    trace(T_DONE, 0, 0, 0);
     signal_add(1, 0);
     interrupts_signal_sent();
   }
   else if (reg == BP_TOKEN || reg == BP_TOKEN_NOW) {
     atomic_store(&token_parsed, data & 0xffff);
-    trace(reg == BP_TOKEN ? T_TOKEN : T_TOKEN_NOW, data & 0xffff, atomic_load(&tokens_waiting), 0);
     // With no interrupt for it, the value shows at once unless a handler is on its way.
     if (reg == BP_TOKEN_NOW && !atomic_load(&tokens_waiting) && !(pe_status & PE_TOKEN_DONE)) pe_token = data & 0xffff;
     TIMELINE_MOMENT("token read");
     if (reg == BP_TOKEN) signal_add(0, data & 0xffff);
     interrupts_signal_sent();
-    if (reg == BP_TOKEN && (data & 0xffff)) stall_test((int)(data & 0xffff));
     if (reg == BP_TOKEN && paces_by_token) {
       held_at_token = 1;
       token_seen = retraces_held = 0;
@@ -469,7 +371,6 @@ static void write_bp(uint32_t value) {
     }
     // The chip copies the picture out first, then clears for the next frame.
     if (data & (1u << COPY_TO_SCREEN_BIT)) {
-      stall_test(0);
       hold_for_field(gx.bp[BP_COPY_ADDRESS] << 5);
       gx_bounding_box_off();  // As Dolphin does at a copy to the screen.
       uint64_t present_start = time_base();
@@ -653,58 +554,11 @@ static uint64_t ring_added;  // Every byte handed to the commands thread, for th
 #define EMPTY_SLEEP_NANOSECONDS 50000
 static uint8_t *ring;
 static _Atomic uint64_t ring_written, ring_parsed;
-// Where GXAbortFrame reset the FIFO, in the ring's bytes, oldest first. A command begun before a cut
-// but not finished there is dropped, as Dolphin's PI_FIFO_RESET resets the video thread's buffer:
-// what came after it is the game's fresh FIFO, not the rest of that command, and a draw waiting for
-// vertices that will never come stopped the picture for good. Every cut the commands thread hasn't
-// reached is kept (boomblox-abortfix-0101): with one place, a second reset while the thread was still
-// held up before the first moved it, the command cut short at the first ran on into the fresh FIFO,
-// and the parser lost its place ("unknown command", a token swallowed, the game's frame queue stuck:
-// Boom Blox's level card on the Switch and its rig). Added by the game's thread, passed by the
-// commands thread; a full queue moves its newest cut, as the one place did (the old hazard, for that cut only,
-// after 32 resets the thread never reached; and if the thread passes every cut just as the newest moves, that
-// move can be missed: both need a thread stuck through 32 give-ups).
-enum { CUTS = 32 };
-static _Atomic uint64_t cut_at[CUTS];
-static _Atomic unsigned cuts_added, cuts_passed;
-static uint64_t cuts_merged;
-
-static void cut_add(uint64_t at) {
-  unsigned added = atomic_load_explicit(&cuts_added, memory_order_relaxed);
-  unsigned passed = atomic_load_explicit(&cuts_passed, memory_order_acquire);
-  if (added != passed && atomic_load_explicit(&cut_at[(added - 1) % CUTS], memory_order_relaxed) >= at) return;  // Nothing new since.
-  if (added - passed >= CUTS) {
-    cuts_merged++;
-    atomic_store_explicit(&cut_at[(added - 1) % CUTS], at, memory_order_release);
-    return;
-  }
-  atomic_store_explicit(&cut_at[added % CUTS], at, memory_order_relaxed);
-  atomic_store_explicit(&cuts_added, added + 1, memory_order_release);
-}
-
-// The commands thread: the first cut after `parsed`, or 0 with none; the ones it has passed are let go.
-static uint64_t cut_after(uint64_t parsed) {
-  unsigned passed = atomic_load_explicit(&cuts_passed, memory_order_relaxed), first = passed;
-  unsigned added = atomic_load_explicit(&cuts_added, memory_order_acquire);
-  while (passed != added && atomic_load_explicit(&cut_at[passed % CUTS], memory_order_acquire) <= parsed) passed++;
-  if (passed != first) atomic_store_explicit(&cuts_passed, passed, memory_order_release);
-  return passed != added ? atomic_load_explicit(&cut_at[passed % CUTS], memory_order_acquire) : 0;
-}
-// How long a reset waits for the commands thread to run what it was sent before it (ms):
-// WII_RECOMP_ABORT_WAIT_MS, default 2000; 20 is the old wait.
-static int abort_wait_ms = -1;
-// After a reset gave up on a stuck thread, later resets wait only ABORT_WAIT_AFTER_GIVE_UP_MS until it has passed
-// that cut (review: a chip stuck for good made every watchdog abort a 2 s freeze). Counts for the stream report.
-enum { ABORT_WAIT_AFTER_GIVE_UP_MS = 20 };
-static uint64_t abandoned_cut, abort_waits, abort_give_ups, abort_wait_ns_total, abort_wait_ns_most;
-// WII_RECOMP_ABORT_DROP_ALL=1 (default off; boomblox-opt-0101): a reset drops every byte the commands
-// thread hasn't parsed by the cut, whole commands too, as Dolphin's Fifo::ResetVideoBuffer empties the
-// video buffer (read, write and the preprocessor's pointers back to its start). Without it, whole
-// commands before the cut still run and only the one cut short is dropped. Not a cure for Boom Blox's
-// level-card freeze (boomblox-abortfix-0101): its "unknown command" was a cut moved while the thread was
-// held up (cut_add), and dropping the frame's end token leaves the game's frame queue stuck for good.
-// Read at the first reset: -1 unread, 0 off, 1 on.
-static int abort_drop_all = -1;
+// Where GXAbortFrame last reset the FIFO, in the ring's bytes. A command begun before it
+// but not finished there is dropped, as Dolphin's PI_FIFO_RESET resets the video thread's
+// buffer: what came after it is the game's fresh FIFO, not the rest of that command, and a
+// draw waiting for vertices that will never come stopped the picture for good.
+static _Atomic uint64_t ring_cut;
 #ifdef __SWITCH__
 int nx_gx_thread_wanted(void);   // NX_WII_GX_THREAD=1; asked on the game's thread.
 void nx_gx_thread_placed(void);  // On the commands thread: its core (NX_WII_GX_CORE) and a log line.
@@ -862,11 +716,9 @@ static uint32_t ring_parse(uint64_t parsed, uint32_t left) {
 // when the next command isn't all there yet. `written`: ring_written as the caller read it. Before a reset's cut, a command that doesn't
 // end by the cut is dropped whole.
 static uint32_t ring_step(uint64_t parsed, uint64_t written) {
-  uint64_t cut = cut_after(parsed);
+  uint64_t cut = atomic_load_explicit(&ring_cut, memory_order_acquire);
   if (cut > parsed) {
-    uint32_t left = (uint32_t)(cut - parsed);
-    if (abort_drop_all > 0) return left;  // Everything before the cut goes, whole commands too.
-    uint32_t used = ring_parse(parsed, left);
+    uint32_t left = (uint32_t)(cut - parsed), used = ring_parse(parsed, left);
     return used ? used : left;
   }
   return written == parsed ? 0 : ring_parse(parsed, (uint32_t)(written - parsed));
@@ -1305,7 +1157,6 @@ static void pump(void) {
       read = read + count >= limit ? base : read + count;
     }
     CENSUS_ADD(PIPE_PUMP, census, read >= from ? read - from : (limit - from) + (read - base));
-    if (read != from) trace(T_PUMP, from, read, control);
     write_pair(CP_FIFO_READ, read);
     return;
   }
@@ -1702,10 +1553,6 @@ void graphics_retrace(double field_rate) {
 
 void graphics_update(void) {
   graphics_show_commands();
-  if (!trace_after_printed && host_nanoseconds() - trace_last_abort_ns > 1500000000ull) {
-    trace_after_printed = 1;
-    trace_print("1.5 s after the last abort", 600);
-  }
   if (held_at_token && token_seen) {
     held_at_token = 0;
     pump();
@@ -1721,7 +1568,6 @@ void graphics_update(void) {
   if (!signal_take(time_base(), &signal)) return;
   // The waiting count stays up until the status shows it, so a token written meanwhile
   // can't take the value this one's handler is about to read.
-  trace(signal.finish ? T_RAISE_DONE : T_RAISE_TOKEN, signal.token, pe_enabled, atomic_load(&tokens_waiting));
   if (signal.finish) {
     raise_pe(PE_FINISH_DONE, 2, IRQ_PE_FINISH);
     atomic_fetch_sub(&finishes_waiting, 1);
@@ -1734,7 +1580,6 @@ void graphics_update(void) {
 
 void gx_stream_report(void) {
   gx_linear_settle(0);
-  trace_print("stall report", 1200);
   fprintf(stderr, "linear pipe: on %d, wanted %d, entries %llu, leaves %llu, block shows %llu\n", gx_linear_active, lin.wanted,
           (unsigned long long)lin.entries, (unsigned long long)lin.leaves, (unsigned long long)lin.shows);
   fprintf(stderr, "stream: %u bytes waiting, control %x, read %x, write %x, cpu write %x:", stream_used,
@@ -1752,9 +1597,6 @@ void gx_stream_report(void) {
     fprintf(stderr, "\n  the commands thread has %llu bytes it hasn't parsed:", (unsigned long long)(written - parsed));
     for (uint64_t i = 0; i < 24 && parsed + i < written; i++) fprintf(stderr, " %02x", ring[(parsed + i) & (RING_BYTES - 1)]);
   }
-  fprintf(stderr, "\n  resets waited %llu times (%.1f ms in all, longest %.1f), gave up %llu times, cuts merged %llu",
-          (unsigned long long)abort_waits, (double)abort_wait_ns_total / 1e6, (double)abort_wait_ns_most / 1e6,
-          (unsigned long long)abort_give_ups, (unsigned long long)cuts_merged);
   fprintf(stderr, "\n  vertex format %x %x, needs %u for one vertex of format 0\n", gx.cp[0x50], gx.cp[0x60], gx_vertices_size(0, 1));
 }
 
@@ -1763,16 +1605,7 @@ void gx_stream_report(void) {
 // not run are dropped, and the chip's FIFO control goes back to linked, with reads and
 // interrupts off and the marks at their limits. Whole commands already handed to the
 // commands thread count as drawn, as this chip is never behind by more; one it has only
-// part of is dropped there (cut_add). So the reset waits until the thread has run them
-// (boomblox-abortfix-0101): a real chip is never most of a second behind, but this one can
-// be, held up by a first shader compile, and Boom Blox aborts a frame whose end token hasn't
-// come after 10 retraces. Its frame queue moves on only at that token: run late, after the
-// game had gone on, the same tokens came while it aborted again and again, and its queue
-// fell out of step with the chip for good. Waiting, they come in the order the game sent
-// them, parsed before it goes on (their interrupts are raised after, by graphics_update, in that order). At most WII_RECOMP_ABORT_WAIT_MS (2000), then the cut stands and
-// the thread runs them when it can, as before. WII_RECOMP_ABORT_DROP_ALL=1: every command
-// not yet parsed by the cut is dropped, whole ones too (Dolphin's ResetVideoBuffer), without
-// a wait; Boom Blox's end token goes with them, so its queue never moves again.
+// part of is dropped there (ring_cut).
 static void fifo_reset(void) {
   static int told;
   if (told++ < 8) {
@@ -1781,49 +1614,19 @@ static void fifo_reset(void) {
             hw_peek(CP_CONTROL, 2), read_pair(CP_FIFO_READ), read_pair(CP_FIFO_WRITE), hw_peek(PI_FIFO_WRITE, 4), at_breakpoint,
             held_at_token, (int)resume_state, (unsigned)pe_status, atomic_load(&tokens_waiting), atomic_load(&finishes_waiting), (unsigned long long)atomic_load(&signals_merged));
   }
-  trace(T_ABORT, (uint32_t)(threaded > 0 ? atomic_load(&ring_written) - atomic_load(&ring_parsed) : 0), cpu.lr, hw_peek(CP_CONTROL, 2));
-  if (told <= 6) trace_print("abort", 400);
-  trace_last_abort_ns = host_nanoseconds();
-  trace_after_printed = trace_on <= 0;
   burst_used = 0;
   stream_used = 0;
-  if (abort_drop_all < 0) {
-    const char *word = getenv("WII_RECOMP_ABORT_DROP_ALL");
-    abort_drop_all = word && !strcmp(word, "1");
-    if (abort_drop_all) fprintf(stderr, "gx: a frame the game aborts drops every command not yet parsed (WII_RECOMP_ABORT_DROP_ALL=1)\n");
-  }
-  if (abort_wait_ms < 0) {
-    const char *word = getenv("WII_RECOMP_ABORT_WAIT_MS");
-    char *end = 0;
-    long ms = word ? strtol(word, &end, 10) : 2000;
-    abort_wait_ms = (!word || (end != word && !*end)) && ms >= 0 && ms <= 60000 ? (int)ms : 2000;  // Else the default.
-  }
   if (threaded > 0) {
-    uint64_t cut = atomic_load_explicit(&ring_written, memory_order_relaxed);
-    cut_add(cut);
-    wake_idle();
-    // Dropping everything, the thread drops up to the cut at once: no wait.
-    if (abort_drop_all <= 0 && atomic_load_explicit(&ring_parsed, memory_order_acquire) < cut) {
-      int ms = atomic_load_explicit(&ring_parsed, memory_order_acquire) < abandoned_cut && abort_wait_ms > ABORT_WAIT_AFTER_GIVE_UP_MS
-                   ? ABORT_WAIT_AFTER_GIVE_UP_MS : abort_wait_ms;
-      uint64_t give_up = host_nanoseconds() + (uint64_t)ms * 1000000u, began = host_nanoseconds();
-      int zone = gx_zone_enter(ZONE_HAND_WAIT);
-      while (atomic_load_explicit(&ring_parsed, memory_order_acquire) < cut && host_nanoseconds() < give_up) {
-        wake_idle();
-        wait_briefly();
-      }
-      gx_zone_leave(zone);
-      int gave_up = atomic_load_explicit(&ring_parsed, memory_order_acquire) < cut;
-      uint64_t waited = host_nanoseconds() - began;
-      abort_waits++, abort_wait_ns_total += waited;
-      if (waited > abort_wait_ns_most) abort_wait_ns_most = waited;
-      if (gave_up) abort_give_ups++, abandoned_cut = cut;
-      static int waits_told, give_ups_told;
-      if (gave_up ? give_ups_told++ < 20 : waited > 5000000u && waits_told++ < 20) {
-        fprintf(stderr, "gx: the reset waited %.1f ms for the chip to run what it was sent before it%s\n",
-                (double)waited / 1e6, gave_up ? ", and gave up (the cut stands)" : "");
-      }
+    // A cut the commands thread hasn't reached yet must not move: the command cut short
+    // there would run on into the fresh commands. It is microseconds behind at most; a
+    // thread held up longer (a picture held for its field) gets some 20 ms, then the new cut.
+    uint64_t earlier = atomic_load_explicit(&ring_cut, memory_order_relaxed), waited = 0;
+    while (atomic_load_explicit(&ring_parsed, memory_order_acquire) < earlier && waited++ < 400) {
+      wake_idle();
+      wait_briefly();
     }
+    atomic_store_explicit(&ring_cut, atomic_load_explicit(&ring_written, memory_order_relaxed), memory_order_release);
+    wake_idle();
   }
   at_breakpoint = 0;
   resume_state = RUNNING;
@@ -1836,10 +1639,6 @@ static void fifo_reset(void) {
 
 int graphics_write(uint32_t address, uint32_t value, int bytes) {
   if (!(address >= PIPE_FIRST && address <= PIPE_LAST)) graphics_show_commands();
-  if (trace_on != 0 && ((address >= CP_STATUS && address < CP_REGISTERS_END) || (address >= 0xcc001000u && address < 0xcc001010u) ||
-                        (address >= PI_FIFO_BASE && address <= PI_FIFO_RESET))) {
-    trace(T_WRITE, address, value, cpu.lr);
-  }
   if (address == PI_FIFO_RESET) {
     if (value & FIFO_RESET) fifo_reset();
     return 1;
@@ -1896,18 +1695,7 @@ static uint32_t fifo_distance(void) {
   return write >= read ? write - read : (limit - read) + (write - base);
 }
 
-static int graphics_read_now(uint32_t address, uint32_t *value);
 int graphics_read(uint32_t address, uint32_t *value) {
-  int known = graphics_read_now(address, value);
-  if (trace_on != 0 && ((address >= CP_STATUS && address < CP_REGISTERS_END) || address == PE_STATUS || address == PE_TOKEN_VALUE)) {
-    uint32_t seen = known ? *value : hw_peek(address, 2);
-    if (address != trace_last_read_address || seen != trace_last_read_value) trace(T_READ, address, seen, cpu.lr);
-    trace_last_read_address = address, trace_last_read_value = seen;
-  }
-  return known;
-}
-
-static int graphics_read_now(uint32_t address, uint32_t *value) {
   graphics_show_commands();
   if (address == CP_DISTANCE_LOW) *value = fifo_distance() & 0xffff;
   else if (address == CP_DISTANCE_HIGH) *value = fifo_distance() >> 16;
