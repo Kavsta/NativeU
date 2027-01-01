@@ -567,11 +567,15 @@ bool on(Executor& executor, GuestMemory& memory) {
     State& s = st();
     if (s.forced >= 0) {
         if (s.forced == 1 && s.executor != &executor) {
-            s.executor = &executor;
-            load_words();
-            add_stops(executor);
-            if (uint8_t* p = memory.checked_span(0x02000000u, 4, 0, MemoryAccess::read))
-                if (s.module != nullptr && s.module->mem_base != nullptr) *s.module->mem_base = p - 0x02000000u;
+            std::lock_guard<std::mutex> decide(g_on_mutex);
+            if (s.executor != &executor) {
+                load_words();
+                add_stops(executor);
+                if (uint8_t* p = memory.checked_span(0x02000000u, 4, 0, MemoryAccess::read))
+                    if (s.module != nullptr && s.module->mem_base != nullptr) *s.module->mem_base = p - 0x02000000u;
+                std::atomic_thread_fence(std::memory_order_release);
+                s.executor = &executor;
+            }
         }
         return s.forced == 1 && t_current == nullptr;
     }

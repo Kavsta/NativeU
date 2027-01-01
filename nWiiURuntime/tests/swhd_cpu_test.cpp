@@ -474,6 +474,7 @@ void test_parallel() {
     sw::test_force_on(true);
     World w;
     Executor& e = *w.executor;
+    sw::prepare_executor(e);  // as the Executor constructor does with NWIIU_SWHD_CPU=1, before any worker
     constexpr int kThreads = 6, kWorkers = 3;
     constexpr uint32_t kR = 3000;
     w.image.memory.write32(kShared, 0, 0);
@@ -517,7 +518,11 @@ void test_parallel() {
             t.last_worker = wid;
             const auto s = e.run_slice(t.ctx, t.ctx.instruction_count + 20000, t.id);
             if (s.category == SliceCategory::terminal) {
-                if (!(s.terminal && s.terminal->category == StopCategory::guest_exit)) failed = true;
+                if (!(s.terminal && s.terminal->category == StopCategory::guest_exit)) {
+                    failed = true;
+                    std::printf("parallel: thread %08X stopped: %s pc=%08X\n", t.id,
+                                s.terminal ? s.terminal->reason.c_str() : "(no stop)", s.terminal ? s.terminal->pc : 0);
+                }
                 t.done = true;
                 finished.fetch_add(1);
                 continue;
@@ -535,6 +540,11 @@ void test_parallel() {
             queue.push_back(i);
         }
     };
+    // The first slice decides (as the first slice of a run does, before the workers fan out).
+    {
+        const auto s0 = e.run_slice(g[0].ctx, g[0].ctx.instruction_count + 20000, g[0].id);
+        test::require(s0.category != SliceCategory::terminal, "parallel: first slice");
+    }
     std::vector<std::thread> pool;
     for (int k = 0; k < kWorkers; ++k) pool.emplace_back(worker, k);
     for (auto& th : pool) th.join();
