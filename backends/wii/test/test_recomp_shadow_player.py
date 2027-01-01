@@ -78,7 +78,8 @@ class ShadowPlayerLogic(unittest.TestCase):
                               '           s.alias_count == 1 && s.aliases[0].bytes == 240 && s.poke_count == 2 && s.when_count == 4 &&\n'
                               '           s.delay == 60 && s.has_tint && s.hue_to == 135 && s.tint_value < 0.7f && s.has_leash && s.pass_count == 2 &&\n'
                               '           s.has_side && s.side_settle == 20 && s.has_apart && s.side_gap > s.side_rx &&\n'
-                              '           s.hide_count == 0); }\n'
+                              '           s.hide_count == 2 && s.hides[0] == 0x19dbf34c92e07fd5ull && s.hide_nth[0] == 2 &&\n'
+                              '           s.hides[1] == 0x2af67e6a3c78be49ull && s.hide_nth[1] == 2 && s.hide_near[0] == 0); }\n'
                               % entryhooks.c_string(lines))
             program = Path(folder) / "program"
             build([source, RUNTIME / "shadow_player_logic.c"], program)

@@ -1384,6 +1384,23 @@ static void test_side_more(void) {
     CHECK(!sp_side_overlaps(&spec, flt(NEW_BODY + 0xc), flt(NEW_BODY + 0x10), p1) && !sp_side_overlaps(&spec, flt(NEW_BODY + 0xc), flt(NEW_BODY + 0x10), p2));
   }
   after(&state, &spec, 6);
+  // Carried (the game puts it back on player 1 right after the warp): left there, no more pushes, until it is off.
+  {
+    SpState c = state;
+    c.warp_wait = 0, c.flips = 2, c.push_dir = -1, c.stacked = spec.apart_frames + 1, c.stuck = 7, c.push_from = 0;
+    uint64_t w0 = c.warps;
+    put_float(NEW_BODY + 0xc, flt(P1 + 0xc)), put_float(NEW_BODY + 0x10, flt(P1 + 0x10) + 1.2f);
+    after(&c, &spec, 1);  // the 8th undone push: it turns a second time, the warp
+    CHECK(c.warps == w0 + 1 && c.warped == 1);
+    for (int i = 0; i < 5; i++) { put_float(NEW_BODY + 0xc, flt(P1 + 0xc)), put_float(NEW_BODY + 0x10, flt(P1 + 0x10) + 1.2f); after(&c, &spec, 1); }
+    CHECK(c.carried == 1 && c.warped == 0);
+    uint64_t p0 = c.pushes, pl0 = c.places;
+    for (int i = 0; i < 50; i++) { put_float(NEW_BODY + 0xc, flt(P1 + 0xc)); after(&c, &spec, 1); }
+    CHECK(c.pushes == p0 && c.places == pl0);  // not fought
+    put_float(NEW_BODY + 0xc, flt(P1 + 0xc) + 5);  // thrown off: the rule is back
+    after(&c, &spec, 1);
+    CHECK(c.carried == 0);
+  }
   // Still riding after the warp: no second warp before SP_WARP_WAIT frames.
   CHECK(state.warp_wait > 0);
   warps = state.warps;
@@ -1474,6 +1491,20 @@ static void test_hide_edges(void) {
   CHECK(!gx_tint_hidden_at(kc, 3.5625f, 20) && !gx_tint_hidden_at(kc, 2.4375f, 20));
   gx_tint_marked(0), gx_tint_hide_marked(gx_tint_hide_mark_word(0) & 0xffffff);
   CHECK(!gx_tint_hidden_at(ka, 0, 20) && !gx_tint_hidden_at(kc, 3.0f, 20));
+  // `nth` counts the frame's every draw of the texture, under the tint or not (another object's draw between closed
+  // the window): player 2's crown first, the shadow's second, each frame.
+  for (unsigned frame = 30; frame < 33; frame++) {
+    CHECK(!gx_tint_hiding() && !gx_tint_on());
+    CHECK(!gx_tint_hidden_at(kb, 0, frame) && gx_tint_hidden_at(kb, 0, frame) && !gx_tint_hidden_at(kb, 0, frame));
+  }
+  // Where such a texture was is learnt; other places and keys are not.
+  CHECK(gx_tint_is_hidden_key(kb) && !gx_tint_is_hidden_key(kc) && !gx_tint_is_hidden_key(0));
+  gx_tint_learn_place(0x000123456789abull), gx_tint_learn_place(0x000123456789abull);
+  CHECK(gx_tint_known_place(0x000123456789abull) && !gx_tint_known_place(0x000123456789acull));
+  for (uint64_t w = 1; w <= 40; w++) gx_tint_learn_place(w << 5);  // more than it holds: still bounded, the last kept
+  CHECK(gx_tint_known_place(40ull << 5));
+  gx_tint_hides_clear(3);
+  CHECK(!gx_tint_known_place(40ull << 5) && !gx_tint_is_hidden_key(kb));
 }
 
 int main(void) {

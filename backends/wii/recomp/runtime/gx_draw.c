@@ -417,6 +417,13 @@ static void view_place(const Vertex *v, float out[2]) {
   }
 }
 
+// A draw whose texture comes from where an `nth`-hidden texture was seen (a compare per map, no key).
+static int from_hidden_place(unsigned maps) {
+  for (int map = 0; map < MAX_TEXTURE_MAPS; map++)
+    if ((maps & (1u << map)) && gx_tint_known_place(gx_texture_where(map))) return 1;
+  return 0;
+}
+
 static int tint_draw_hidden(unsigned maps, int primitive, int count) {
   uint64_t keys[MAX_TEXTURE_MAPS] = {0};
   int hidden = 0;
@@ -428,6 +435,7 @@ static int tint_draw_hidden(unsigned maps, int primitive, int count) {
   for (int map = 0; map < MAX_TEXTURE_MAPS; map++) {
     if (!(maps & (1u << map))) continue;
     keys[map] = gx_texture_key(map);
+    if (gx_tint_is_hidden_key(keys[map])) gx_tint_learn_place(gx_texture_where(map));
     int seen = 0;  // a texture on two maps of one draw counts once
     for (int before = 0; before < map; before++) seen |= keys[before] == keys[map];
     if (!seen) hidden |= gx_tint_hidden_at(keys[map], place[0], frames);
@@ -557,7 +565,8 @@ void gx_draw(int primitive, int count) {
   }
   // A tint's hidden parts (gx_tint.h): a draw under the tint that samples a hidden texture is left out. The backend
   // was told nothing of it, so the next draw works its state out afresh.
-  if ((gx_tint_on() || gx_tint_hiding() || tint_capture_on() >= 2) && (gx_tint_hides_any() || tint_capture_on()) && tint_draw_hidden(last.maps, primitive, count)) {
+  if (((gx_tint_on() || gx_tint_hiding() || tint_capture_on() >= 2) && (gx_tint_hides_any() || tint_capture_on()) || from_hidden_place(last.maps)) &&
+      tint_draw_hidden(last.maps, primitive, count)) {
     last.valid = 0;
     gx_zone_leave(zone);
     return;

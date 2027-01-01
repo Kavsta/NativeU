@@ -593,7 +593,7 @@ static void drop_body(SpState *state, const SpSpec *spec) {
   state->body = 0;
   state->known[spec->body] = 0;
   state->apart = state->since_leash = 0;
-  state->place_wait = state->stacked = state->push_dir = state->stuck = state->flips = state->warp_wait = 0;
+  state->place_wait = state->stacked = state->push_dir = state->stuck = state->flips = state->warp_wait = state->warped = state->carried = 0;
   memset(state->owned, 0, sizeof state->owned);
   state->owned_count = state->owned_graves = 0;
 }
@@ -621,6 +621,14 @@ void sp_after_update(SpState *state, const SpSpec *spec, const SpMachine *machin
   // A spot to check: kept, or the next one.
   if (state->place_wait > 0 && --state->place_wait == 0) {
     int kept = fabsf(self[0] - state->place_x) <= spec->side_tol && !(self[1] < state->place_y - spec->side_drop) && !on_a && !on_b;
+    if (!kept && state->warped && (on_a || on_b)) {
+      // Warped off a player and back on it a moment later: the game holds it there (carried, say). Left alone until
+      // it is off the players again.
+      state->warped = 0, state->carried = 1, state->place_misses++;
+      say(machine, "the game keeps it on a player: left there", 0, 0);
+      return;
+    }
+    state->warped = 0;
     const SpStep *step = place_step(spec);
     uint32_t function, object;
     if (!kept && state->place_try + 1 < SP_SPOTS && step && evaluate(state, spec, machine, step->target.text, 0, &function) &&
@@ -635,9 +643,10 @@ void sp_after_update(SpState *state, const SpSpec *spec, const SpMachine *machin
   }
   if (!spec->has_apart || state->place_wait > 0) return;
   if (!on_a && !on_b) {  // the episode is over: the next one starts without a direction
-    state->stacked = 0, state->stuck = 0, state->push_dir = 0, state->flips = 0;
+    state->stacked = 0, state->stuck = 0, state->push_dir = 0, state->flips = 0, state->carried = 0;
     return;
   }
+  if (state->carried) return;
   if (++state->stacked < spec->apart_frames) return;
   // Away from the player it is on (the nearer in x when on both); the other way after a few frames that didn't move it.
   const float *from = on_a && on_b ? (fabsf(self[0] - a[0]) <= fabsf(self[0] - b[0]) ? a : b) : on_a ? a : b;
@@ -653,7 +662,7 @@ void sp_after_update(SpState *state, const SpSpec *spec, const SpMachine *machin
           evaluate(state, spec, machine, step->value.text, 0, &object)) {
         state->flips = 0, state->stuck = 0, state->push_dir = 0, state->place_try = 0, state->warps++, state->warp_wait = SP_WARP_WAIT;
         say(machine, "pushes don't hold: put beside the players", 0, 0);
-        place(state, spec, machine, 0, function, object);
+        if (place(state, spec, machine, 0, function, object)) state->warped = 1;
         return;
       }
     } else {

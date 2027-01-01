@@ -62,6 +62,9 @@ void gx_tint_hides_clear(int number);  // The game's thread, before the tint's f
 void gx_tint_note_body(float x, unsigned frame);  // The commands side: a tinted draw's place, this frame.
 int gx_tint_hides_near(void);                      // A hide in force needs places.
 int gx_tint_hidden_at(uint64_t key, float x, unsigned frame);
+int gx_tint_is_hidden_key(uint64_t key);       // A key an `nth` hide names (the commands side learns its place then).
+void gx_tint_learn_place(uint64_t where);      // Where such a texture was: gx_texture_where.
+int gx_tint_known_place(uint64_t where);       // A draw's texture from such a place: work its key out.
 int gx_tint_hides_any(void);           // Any hide for the tint or the hide window on now (the commands side: keys only then).
 int gx_tint_hiding(void);              // A hide window is open.
 int gx_tint_hidden(uint64_t key);      // The commands side: under the tint or window on now, whether this texture's draws are skipped.

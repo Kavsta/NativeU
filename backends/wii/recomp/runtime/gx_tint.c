@@ -39,6 +39,9 @@ int gx_tint_on(void) { return now; }
 
 typedef struct { uint64_t key; int nth; float near; int seen; } Hide;
 static Hide hides[GX_TINTS][GX_TINT_HIDES];
+enum { PLACES = 16 };
+static uint64_t places[PLACES];  // where the hidden textures were seen (gx_tint_learn_place)
+static int place_count;
 static int hide_count[GX_TINTS];
 static float body_sum, body_count;  // The commands side: the tinted draws' places this frame (gx_tint_note_body).
 static unsigned body_frame;
@@ -56,6 +59,7 @@ int gx_tint_hide(int number, uint64_t key) { return gx_tint_hide_rule(number, ke
 
 void gx_tint_hides_clear(int number) {
   if (number > 0 && number < GX_TINTS) hide_count[number] = 0;
+  place_count = 0;
 }
 
 void gx_tint_hide_marked(uint32_t data) {
@@ -90,12 +94,14 @@ int gx_tint_hidden_at(uint64_t key, float x, unsigned frame) {
   }
   if (!key) return 0;
   int hidden = 0;
-  for (int pass = 0; pass < 2; pass++) {
-    int number = pass ? hiding : now;
-    if (!number || (pass && hiding == now)) continue;
+  for (int number = 1; number < GX_TINTS; number++) {
+    int in_scope = number == now || number == hiding;
     for (int i = 0; i < hide_count[number]; i++) {
       Hide *h = &hides[number][i];
       if (h->key != key) continue;
+      // `nth` counts the texture's every draw in the frame, under the tint or not (another object's draw can come
+      // between the owner's and the part's); the others only under the tint or in its hide window.
+      if (!h->nth && !in_scope) continue;
       if (h->near > 0) {  // only near the shadow's own body this frame (none drawn yet: not its part)
         if (body_frame != frame || !body_count) continue;
         float d = x - body_sum / body_count;
@@ -106,6 +112,29 @@ int gx_tint_hidden_at(uint64_t key, float x, unsigned frame) {
     }
   }
   return hidden;
+}
+
+// Where the hidden textures were last seen (address and image register), so a draw outside the tint and the window
+// costs a compare, not a key: the key is worked out only for a draw from a place a hidden texture was at.
+
+int gx_tint_is_hidden_key(uint64_t key) {
+  for (int n = 1; n < GX_TINTS; n++)
+    for (int i = 0; key && i < hide_count[n]; i++)
+      if (hides[n][i].key == key && hides[n][i].nth) return 1;
+  return 0;
+}
+
+void gx_tint_learn_place(uint64_t where) {
+  for (int i = 0; i < place_count; i++)
+    if (places[i] == where) return;
+  if (place_count < PLACES) places[place_count++] = where;
+  else places[(where >> 5) % PLACES] = where;  // full: one replaced
+}
+
+int gx_tint_known_place(uint64_t where) {
+  for (int i = 0; i < place_count; i++)
+    if (places[i] == where) return 1;
+  return 0;
 }
 
 int gx_tint_hidden(uint64_t key) { return gx_tint_hidden_at(key, 0, body_frame); }

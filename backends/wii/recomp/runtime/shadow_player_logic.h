@@ -146,7 +146,11 @@ typedef struct {
   uint32_t swapped_a[SP_ALIASES], swapped_b[SP_ALIASES], swapped_bytes[SP_ALIASES];  // the ranges exchanged now
   int swapped;
   // The side spot: the try that was placed, frames to its check (0: none due), where it was.
-  int place_try, place_wait, stacked, push_dir, stuck, flips, warp_wait;  // warp_wait: frames to the next warp allowed  // flips: turns of the push that held neither way
+  int place_try, place_wait, stacked, push_dir, stuck;
+  int flips;      // turns of the push that held neither way
+  int warp_wait;  // frames to the next warp allowed
+  int warped;     // the last placement was a warp
+  int carried;    // the game put it back on a player right after a warp: left there until it is off
   float place_x, place_y, push_from;
   uint64_t places, place_misses, pushes, warps;  // warps: put beside the players when no push held
 } SpState;

@@ -325,6 +325,13 @@ uint64_t gx_texture_key(int map) {
   return gx_tint_texture_key(image, source, bytes);
 }
 
+// Where a map's texture is: its image register and address (gx_tint.h's places).
+uint64_t gx_texture_where(int map) {
+  uint32_t image = gx.bp[(map < 4 ? BP_IMAGE_LOW + map : BP_IMAGE_HIGH + map - 4)];
+  uint32_t address = gx.bp[(map < 4 ? BP_ADDRESS_LOW + map : BP_ADDRESS_HIGH + map - 4)] & 0xffffff;
+  return (uint64_t)(image & 0xffffff) << 32 | address;
+}
+
 // For gx_inspect: the first entries of the palette at a slot, big-endian 16-bit words.
 void gx_palette_peek(uint32_t slot, uint16_t *out, int count) {
   for (int i = 0; i < count; i++) {

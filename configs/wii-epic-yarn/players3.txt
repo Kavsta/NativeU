@@ -88,10 +88,12 @@ sp apart 0.06 10
 sp draw_pass 6 7
 sp tint hue 170 280 135 0.55 1.0
 
-# The crown (not yet left out): it is two quads of the 2P eye model, textures cr01_001.00 (key 19dbf34c92e07fd5)
-# and its shadow cr01sh_001.00 (2af67e6a3c78be49). The game draws both players' crowns together after the shadow's
-# own draws, so `sp hide_texture` with the hide window takes player 2's crown too: not used until the shadow's
-# crown can be told from player 2's.
+# The crown: only player 2 wears one. It is two quads of the 2P eye model, textures cr01_001.00 (key
+# 19dbf34c92e07fd5) and its shadow cr01sh_001.00 (2af67e6a3c78be49). The game draws both players' crowns together,
+# player 2's first, then the shadow's, in every frame (checked across join order, the shadow left or right of player 2,
+# player 2 removed and back, rejoins): the second draw of each in a frame is left out.
+sp hide_texture 19dbf34c92e07fd5 nth 2
+sp hide_texture 2af67e6a3c78be49 nth 2
 
 # For the log (WII_RECOMP_SHADOW_PLAYER_LOG=1): where the three are.
 sp show [p1+0xC]
