@@ -18,6 +18,8 @@
 #include "runtime/cpu_context.h"
 #include "runtime/executor.h"
 
+#include <atomic>
+
 #include <cstdint>
 
 extern "C" {
@@ -65,20 +67,22 @@ inline bool on(Executor&, GuestMemory&) { return false; }
 inline ExecutionSlice run_slice(Executor&, CPUContext&, uint64_t, uint32_t) { return {}; }
 inline void thread_finished(uint32_t) {}
 inline void reset_all() {}
+inline void prepare_executor(Executor&) {}
 }  // namespace nwii::runtime::swhd
 #else
 namespace nwii::runtime::swhd {
 
 // True once a generated module registered itself (the dylib written by tools/swhd_lib.sh, loaded by on()).
 bool linked();
-// -1 undecided, 0 off, 1 on (Executor::run_slice tests it on every slice: one load).
-extern int g_decided;
-inline bool maybe() { return g_decided != 0; }
+// -1 undecided, 0 off, 1 on (Executor::run_slice tests it on every slice: one relaxed load).
+extern std::atomic<int> g_decided;
+inline bool maybe() { return g_decided.load(std::memory_order_relaxed) != 0; }
 // The tier runs guest threads (savestate refuses saves then).
 bool active();
 // The word: NWIIU_SWHD_CPU=1, the module loaded (NWIIU_SWHD_LIB=<dylib>, default swhd-game.dylib next to the exe),
-// the executor's memory has an arena, no host threads, no save states. Decided once per process (first call);
-// prints one SWHD-CPU line with the verdict and why.
+// the executor's memory has an arena, no save states; parallel host workers (NWIIU_GUEST_CORES / HOST_THREADS)
+// only with NWIIU_SWHD_PARALLEL=1. Decided once per process (first call, any worker); prints one SWHD-CPU line
+// with the verdict and why. False on a nested call (a slice started from inside a running fiber's handler).
 bool on(Executor& executor, GuestMemory& memory);
 // Executor::run_slice with the word on: run `thread`'s fiber until the endpoint (instructions -> ns), a
 // reschedule, exit or fault. thread 0 (no scheduler thread) is refused: the caller uses the block path.
@@ -88,7 +92,7 @@ void thread_finished(uint32_t thread);
 // Save-state load / machine reset: drop every fiber (refused while one is running).
 void reset_all();
 
-// Counters for the SWHD-CPU line and tests.
+// Counters for the SWHD-CPU line and tests (live fibers summed + the totals of freed ones).
 struct Stats {
     uint64_t slices{}, yields_wait{}, yields_quantum{}, yields_loop{}, imports{}, import_slow{}, calls{},
         interp_steps{}, injected{}, nested_max{}, fibers{}, fibers_freed{};
@@ -104,6 +108,9 @@ void from_cpu(const Cpu* from, CPUContext& to);
 void test_reset();
 // Tests: force the word (skips the env and arena checks; base = the memory's arena).
 void test_force_on(bool on);
+// Executor construction with NWIIU_SWHD_CPU=1 (single-threaded, before any worker runs): the return sentinels
+// become stop addresses of the normal path (Executor::swhd_add_stops); on() does it too for tests.
+void prepare_executor(Executor& executor);
 
 // A host fiber (exposed for its unit test).
 class Fiber {
