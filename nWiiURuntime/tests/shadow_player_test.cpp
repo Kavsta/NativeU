@@ -414,6 +414,37 @@ void test_place_then_activate_then_leash() {
     for (int i = 0; i < 61; ++i) test::require(s.on_frame(r.mem, kBoth).call_fn == 0, "no vtable, no call");
 }
 
+// lane B: while the body is in the game's bubble (set_hold_leash) the leash
+// never moves it; the hold survives reset(), and releasing it lets the leash act.
+void test_leash_hold() {
+    Rig r;
+    sh::Shadow s(sh::parse_spec(std::string(kSpec) + ",place=13C,vtable=8,pos=A0,leash=24"));
+    const uint32_t p1 = r.add(0, 5);
+    put_xy(r, p1, 40.0f, 63.0f);
+    r.add(1, 1);
+    s.on_frame(r.mem, kBoth);
+    s.on_frame(r.mem, kBoth);
+    const auto f = s.on_frame(r.mem, kBoth);
+    const uint32_t body = r.add(1, 1);
+    r.mem.write32(body + 8, 0x10030000, 0);
+    r.mem.write32(0x10030000 + 0x13C, 0x02000300, 0);
+    put_xy(r, body, 40.0f, 63.0f);
+    test::require(f.spawn && s.after_spawn(r.mem, f.stage, body), "spawn");
+    test::require(std::string(s.on_frame(r.mem, kBoth).call_what) == "place", "place");
+    test::require(s.on_frame(r.mem, kBoth).call_fn == 0, "near: nothing");
+    test::require(!s.hold_leash(), "no hold by default");
+    put_xy(r, body, 40.0f, 200.0f);  // the bubble floats high above player 1
+    s.set_hold_leash(true);
+    for (int i = 0; i < 200; ++i) test::require(s.on_frame(r.mem, kBoth).call_fn == 0, "held: the bubble floats");
+    test::require(s.teleports() == 0, "no teleport while held");
+    s.reset();
+    test::require(s.hold_leash(), "the hold survives a reset");
+    s.set_hold_leash(false);
+    bool placed = false;
+    for (int i = 0; i < 5 && !placed; ++i) placed = s.on_frame(r.mem, kBoth).call_fn == 0x02000300;
+    test::require(placed && s.teleports() == 1, "released: the leash acts again");
+}
+
 void test_review_cases() {
     // a load resets the shadow; a failed call frees the next try (with backoff)
     Rig r;
@@ -1488,6 +1519,57 @@ void test_laneC_counters_survive_reset() {
 }
 } // namespace
 
+// yoshi3p int (lanes B + C): the gap leash (lane C) also waits while the bubble holds it (lane B)
+void test_int_gap_leash_waits_for_bubble() {
+    sh::Shadow t(sh::parse_spec(std::string(kSpec) + ",place=13C,vtable=8,pos=A0,leash=24,gap=40"));
+    Rig r;
+    const uint32_t p1 = r.add(0, 5);
+    r.add(1, 1);
+    const uint32_t c = r.add(1, 2);
+    r.mem.write32(c + 8, 0x10030000, 0);
+    r.mem.write32(0x10030000 + 0x13C, 0x02000300, 0);
+    put_xyz(r, p1, 10.0f, 5.0f, 0.0f);
+    put_xyz(r, c, 100.0f, 50.0f, 0.0f);
+    t.set_hold_leash(true);
+    for (int i = 0; i < 100; ++i) test::require(t.on_frame(r.mem, kBoth).call_fn == 0, "bubble hold: no gap leash");
+    test::require(t.teleports() == 0 && getf(r, c + 0xA0) == 100.0f, "untouched while held");
+    t.set_hold_leash(false);
+    const auto h = t.on_frame(r.mem, kBoth);
+    test::require(h.call_fn == 0x02000300 && getf(r, c + 0xA0) == 14.0f && t.teleports() == 1, "released: gap leash beside P1");
+}
+
+// yoshi3p int: the bubble call is not issued over the shadow's own work or while held
+void test_int_bubble_may_call() {
+    sh::Shadow::Frame f;
+    test::require(sh::bubble_may_call(f, true, false), "idle frame, same body: ok");
+    test::require(!sh::bubble_may_call(f, false, false), "other body: no");
+    test::require(!sh::bubble_may_call(f, true, true), "held with P2: no");
+    f.call_fn = 0x02000300;
+    test::require(!sh::bubble_may_call(f, true, false), "own call: no");
+    f.call_fn = 0;
+    f.spawn = true;
+    test::require(!sh::bubble_may_call(f, true, false), "spawn: no");
+    f.spawn = false;
+    f.intro = true;
+    test::require(!sh::bubble_may_call(f, true, false), "intro steps: no");
+    // held() follows the source's lock byte
+    sh::Shadow s(sh::parse_spec(fresh_spec(",lock=5F4")));
+    Start st(s);
+    const auto g = s.on_frame(st.r.mem, kBoth);
+    const uint32_t b = st.body();
+    test::require(g.spawn && s.after_spawn(st.r.mem, g.stage, b), "spawn");
+    while (s.intro_next(st.r.mem, 0).fn != 0) {
+    }
+    s.on_frame(st.r.mem, kBoth);
+    test::require(!s.held(), "not held");
+    st.r.mem.write8(st.p2 + 0x5F4, 1, 0);
+    s.on_frame(st.r.mem, kBoth);
+    test::require(s.held(), "held with P2");
+    st.r.mem.write8(st.p2 + 0x5F4, 0, 0);
+    s.on_frame(st.r.mem, kBoth);
+    test::require(!s.held(), "released with P2");
+}
+
 int main() {
     test_parse();
     test_enabled();
@@ -1509,6 +1591,7 @@ int main() {
     test_activate_once();
     test_start_delay();
     test_place_then_activate_then_leash();
+    test_leash_hold();
     test_review_cases();
     test_respawned_p2_adoption();
     test_device_follows_source();
@@ -1544,6 +1627,8 @@ int main() {
     test_lock_sync_and_mirror();
     test_lock_new_source_copied();
     test_review_fixes();
+    test_int_gap_leash_waits_for_bubble();
+    test_int_bubble_may_call();
     std::puts("shadow_player_test: ok");
     return 0;
 }

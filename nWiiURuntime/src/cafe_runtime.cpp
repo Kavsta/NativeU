@@ -43,6 +43,7 @@
 #include "runtime/extra_panel.h"
 #include "runtime/shadow_player.h"
 #include "runtime/player_trace.h"
+#include "runtime/shadow_bubble.h"
 #include "runtime/player_label.h"
 
 namespace nwii::runtime {
@@ -275,6 +276,91 @@ void shadow_dump(const GuestMemory& memory, const char* what, uint32_t obj) {
     }
     std::fprintf(stderr, "\n");
 }
+// yoshi3p lane B NWIIU_SHADOW_BUBBLE_SPEC (runtime/shadow_bubble.h): the shadow
+// body goes into the game's own bubble when it stays off screen; the leash
+// holds while the body is in the game's bubble / death / revive acts.
+struct BubbleRun {
+    const void* owner = nullptr;
+    std::unique_ptr<sbubble::Bubble> bubble;
+    bool off = false;
+    uint32_t last_act = 0xFFFFFFFFu;
+    sbubble::Screen last_screen = sbubble::Screen::unknown;
+};
+BubbleRun& bubble_run(const void* owner) {
+    static BubbleRun run;
+    if (run.owner != owner) run = BubbleRun{owner};
+    return run;
+}
+sbubble::Bubble* bubble_for(BubbleRun& run, const GuestMemory& memory) {
+    if (run.off) return nullptr;
+    if (!run.bubble) {
+        const char* text = NWII_CACHED_GETENV("NWIIU_SHADOW_BUBBLE_SPEC");
+        if (text == nullptr || *text == '\0' || !sbubble::enabled_in(NWII_CACHED_GETENV("NWIIU_SHADOW_BUBBLE"))) {
+            run.off = true;  // no spec for this title, or switched off: leash only
+            return nullptr;
+        }
+        try {
+            run.bubble = std::make_unique<sbubble::Bubble>(sbubble::parse_spec(text));
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "SBUBBLE off: %s\n", e.what());
+            run.off = true;
+            return nullptr;
+        }
+        const sbubble::Spec& sp = run.bubble->spec();
+        std::fprintf(stderr, "SBUBBLE on: the extra body is bubbled after %u frames off screen (the camera's %u clip planes, margin %u), "
+                             "leash fallback after %u more\n", sp.out, sp.nplanes, sp.margin, sp.grace);
+        (void)memory;
+    }
+    return run.bubble.get();
+}
+// NWIIU_SHADOW_PLAYER_TRACE=N (dev): every N frames one line per player body:
+// number, position, act, time in act (needs the bubble spec for the act path).
+void shadow_trace(const GuestMemory& memory, const shadow::Shadow& sh, const sbubble::Bubble* bub, uint64_t frame) {
+    const shadow::Spec& sp = sh.spec();
+    auto f32 = [](uint32_t w) { float v; std::memcpy(&v, &w, sizeof v); return v; };
+    try {
+        const uint32_t mgr = memory.read32(sp.objmgr, 0);
+        if (mgr == 0) return;
+        const uint32_t list = memory.read32(mgr + sp.list, 0);
+        if (list == 0) return;
+        const uint32_t sentinel = memory.read32(list + 8, 0);
+        if (sentinel == 0) return;
+        uint32_t node = memory.read32(sentinel, 0);
+        for (int guard = 0; node != sentinel && node != 0 && guard < shadow::Shadow::kMaxNodes; ++guard) {
+            const uint32_t obj = memory.read32(node + 8, 0);
+            node = memory.read32(node, 0);
+            if (obj == 0 || memory.read32(obj + 0xC, 0) != 1) continue;
+            uint32_t act = 0xFFFFFFFFu, t = 0;
+            int scr = -1;
+            if (bub != nullptr) {
+                const uint32_t ctrl = bub->act_ctrl(memory, obj);
+                if (ctrl != 0) {
+                    act = memory.read32(ctrl + bub->spec().act, 0);
+                    t = memory.read32(ctrl + bub->spec().act + 0x18, 0);
+                }
+                const sbubble::Screen s = bub->screen(memory, obj);
+                scr = s == sbubble::Screen::on ? 1 : s == sbubble::Screen::off ? 0 : -1;
+            }
+            std::fprintf(stderr, "STRACE f=%llu obj=%08X n=%u x=%.2f y=%.2f z=%.2f act=%X t=%u on=%d dev=%u\n",
+                         static_cast<unsigned long long>(frame), obj, memory.read32(obj + sp.number, 0),
+                         f32(memory.read32(obj + sp.pos, 0)), f32(memory.read32(obj + sp.pos + 4, 0)),
+                         f32(memory.read32(obj + sp.pos + 8, 0)), act, t, scr, memory.read32(obj + sp.device, 0));
+        }
+        if (bub != nullptr && frame % 300 == 0) {  // the camera's clip planes (layout check)
+            const sbubble::Spec& bs = bub->spec();
+            const uint32_t stage = memory.read32(bs.view, 0);
+            const uint32_t holder = stage != 0 ? memory.read32(stage + bs.view1, 0) : 0;
+            const uint32_t camera = holder != 0 ? memory.read32(holder + bs.view2, 0) : 0;
+            if (camera != 0) {
+                std::fprintf(stderr, "STRACE-PLANES f=%llu camera=%08X", static_cast<unsigned long long>(frame), camera);
+                for (uint32_t o = 0; o < 16 * bs.nplanes; o += 4)
+                    std::fprintf(stderr, " %g", f32(memory.read32(camera + bs.planes + o, 0)));
+                std::fprintf(stderr, "\n");
+            }
+        }
+    } catch (const GuestFault&) {
+    }
+}
 // yoshi3p-ui NWIIU_EXTRA_PANEL_SPEC (runtime/extra_panel.h): the third panel
 // of the title's two-panel controller screen, same thread and call pattern.
 struct PanelRun {
@@ -429,6 +515,8 @@ bool shadow_frame(CPUContext& cpu, GuestMemory& memory, Machine& machine, CafePa
     if (padscore.load_generation() != run.load_generation) {  // a savestate load: another guest world
         run.load_generation = padscore.load_generation();
         sh.reset();
+        run.body = 0;  // the old world's body: the bubble step must not read it
+        if (auto& b = bubble_run(owner).bubble) b->reset();
     }
     uint32_t connected = 0;
     for (uint32_t c = 0; c < 4; ++c) {
@@ -436,8 +524,58 @@ bool shadow_frame(CPUContext& cpu, GuestMemory& memory, Machine& machine, CafePa
     }
     if (panel_declined(owner)) connected = 0;  // player 3 said no on the controller screen: no body
     sh.set_preferred(panel_joined_device(owner));  // the controller that confirmed the third panel
+    BubbleRun& br = bubble_run(owner);
+    sbubble::Bubble* bub = bubble_for(br, memory);
+    sbubble::Bubble::Frame bf;
+    const uint32_t prev_body = run.body;
+    uint32_t prev_stage = 0;
+    try {
+        prev_stage = memory.read32(sh.spec().stage, 0);
+    } catch (const GuestFault&) {
+    }
+    if (bub != nullptr) {
+        bf = bub->step(memory, prev_body);  // the shadow body of the last frame
+        sh.set_hold_leash(bf.hold_leash);
+        if (run.body != 0 && (bf.act != br.last_act || bf.screen != br.last_screen)) {
+            if (NWII_CACHED_GETENV("NWIIU_SHADOW_PLAYER_LOG") != nullptr || bf.act != br.last_act)
+                std::fprintf(stderr, "SBUBBLE frame=%llu body=%08X act=%X screen=%s count=%u hold=%d\n",
+                             static_cast<unsigned long long>(run.frames), run.body, bf.act,
+                             bf.screen == sbubble::Screen::on ? "on" : bf.screen == sbubble::Screen::off ? "off" : "?",
+                             bf.count, bf.hold_leash ? 1 : 0);
+            br.last_act = bf.act;
+            br.last_screen = bf.screen;
+        }
+    }
     const shadow::Shadow::Frame f = sh.on_frame(memory, connected);
     run.body = f.bodies.shadow;
+    if (const char* tr = NWII_CACHED_GETENV("NWIIU_SHADOW_PLAYER_TRACE"); tr != nullptr) {
+        const long every = std::strtol(tr, nullptr, 10);
+        if (every > 0 && run.frames % static_cast<uint64_t>(every) == 0) shadow_trace(memory, sh, bub, run.frames);
+    }
+    uint32_t stage_now = 0;
+    try {
+        stage_now = memory.read32(sh.spec().stage, 0);
+    } catch (const GuestFault&) {
+    }
+    // the request was made for last frame's body: issue it only when this
+    // frame's scan still has that body in the same level and the shadow
+    // module has no call of its own; otherwise ask again next frame
+    const bool same_body = prev_body != 0 && f.bodies.shadow == prev_body && stage_now == prev_stage;
+    const bool bubble_ok = shadow::bubble_may_call(f, same_body, sh.held());
+    if (bf.call_fn != 0 && !bubble_ok) bub->not_taken();
+    if (bubble_ok && bf.call_fn != 0 && bf.call_a0 != 0) {
+        std::fprintf(stderr, "SBUBBLE bubble: %08X(%08X, %u) body=%08X after %u frames off screen (bubble #%llu)\n",
+                     bf.call_fn, bf.call_a0, bf.call_a1, run.body, bf.count,
+                     static_cast<unsigned long long>(bub->bubbles()));
+        ++run.frames;
+        try {
+            machine.call_guest_function(cpu, bf.call_fn, bf.call_a0, bf.call_a1, [](CPUContext&, uint32_t) {});
+        } catch (const GuestFault&) {
+            std::fprintf(stderr, "SBUBBLE bubble: %08X is not guest code, no call\n", bf.call_fn);
+            return false;
+        }
+        return true;
+    }
     const bool log = NWII_CACHED_GETENV("NWIIU_SHADOW_PLAYER_LOG") != nullptr;
     const bool dump = NWII_CACHED_GETENV("NWIIU_SHADOW_PLAYER_DUMP") != nullptr;
     ++run.frames;
