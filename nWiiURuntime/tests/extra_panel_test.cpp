@@ -1134,6 +1134,22 @@ void test_stale_screen_first() {
     r.mem.write32(Rig::kScreen + 0x24, 3, 0);
     f = s.on_frame(r.mem, kThree);
     test::require(f.screen == Rig::kScreen && f.fn == kDtor, "closing: the live screen's third panel is destroyed");
+    {   // a stale screen in the co-op mode but done, or open but in a mode not offered, is passed over too
+        for (int variant = 0; variant < 2; ++variant) {
+            Rig q;
+            const uint32_t old = 0x10018000;
+            q.add_task("Screen", old);
+            q.mem.write32(old + 0x24, variant == 0 ? 4 : 2, 0);
+            q.mem.write32(old + 0x38, variant == 0 ? 2 : 0, 0);
+            q.mem.write32(old + 0x70, q.make_panel(false), 0);
+            q.mem.write32(old + 0x74, q.make_panel(false), 0);
+            q.open_screen();
+            xp::Panel u(xp::parse_spec(kSpec));
+            const auto g = u.on_frame(q.mem, kThree);
+            test::require(g.screen == Rig::kScreen && std::strcmp(g.what, "ctx") == 0,
+                          variant == 0 ? "a done co-op screen first: the live one" : "an open menu screen first: the live one");
+        }
+    }
 }
 
 // yoshi3p-panelfix: the reasons a screen gets no third panel are reported.
@@ -1174,6 +1190,52 @@ void test_unclaimable_not_declined() {
     test::require(u.decision() == xp::Decision::declined, "a free controller was there: declined");
 }
 
+// yoshi3p-panelfix (USER 01-01, mode 0 screen): the game hands the third panel a controller one of its own
+// panels holds; it is re-claimed for the free connected controller, once.
+void test_reclaim_taken_controller() {
+    Rig r;
+    r.open_screen(2, 0);
+    xp::Panel s(xp::parse_spec(std::string(kSpec) + ",ctx_args=6+7+7"));
+    auto f = s.on_frame(r.mem, 0b11);
+    s.after_call(r.mem, 0x10007000);
+    f = s.on_frame(r.mem, 0b11);
+    const uint32_t third = r.make_panel();
+    s.after_call(r.mem, third);
+    r.claim(r.p0(), 5);
+    r.claim(r.p1(), 1);
+    r.claim(third, 1);  // the game's copy of player 2's controller
+    f = s.on_frame(r.mem, 0b11);
+    test::require(f.fn == 0x02000300 && f.a0 == third && f.a1 == 2 && std::strcmp(f.what, "reclaim") == 0, "re-claimed for controller 2");
+    test::require(f.claims[2] == 1 && f.devs[1] == 1 && f.devs[2] == 1, "claims and controllers reported");
+    s.after_call(r.mem, 1);
+    r.claim(third, 2);
+    test::require(s.on_frame(r.mem, 0b11).fn == 0, "its own controller now: left alone");
+    r.claim(third, 1);
+    test::require(s.on_frame(r.mem, 0b01).fn == kDtor, "no free controller: the taken one is not kept (replaced)");
+    {   // the game gave both KPAD controllers to its own panels: the third goes to the GamePad (id 0) and stays
+        Rig q;
+        q.open_screen(2, 0);
+        xp::Panel u(xp::parse_spec(std::string(kSpec) + ",ctx_args=6+7+7"));
+        u.on_frame(q.mem, 0b11);
+        u.after_call(q.mem, 0x10007000);
+        u.on_frame(q.mem, 0b11);
+        const uint32_t t = q.make_panel();
+        u.after_call(q.mem, t);
+        q.claim(q.p0(), 1);
+        q.claim(q.p1(), 2);
+        q.claim(t, 2);
+        auto g = u.on_frame(q.mem, 0b11);
+        test::require(g.fn == 0x02000300 && g.a0 == t && g.a1 == 0 && std::strcmp(g.what, "reclaim") == 0, "the GamePad");
+        u.after_call(q.mem, 1);
+        q.claim(t, 0);
+        test::require(u.on_frame(q.mem, 0b11).fn == 0, "kept on the GamePad (not destroyed as an unplugged owner)");
+        q.claim(q.p0(), 5);
+        q.claim(t, 2);
+        g = u.on_frame(q.mem, 0b11);
+        test::require(g.fn == 0x02000300 && g.a1 == 1, "player 1 on the main pad: the free KPAD controller, not the GamePad");
+    }
+}
+
 int main() {
     test_parse();
     test_enabled();
@@ -1206,6 +1268,7 @@ int main() {
     test_stale_screen_first();
     test_refusal_reasons();
     test_unclaimable_not_declined();
+    test_reclaim_taken_controller();
     std::puts("extra_panel_test: ok");
     return 0;
 }

@@ -275,6 +275,7 @@ public:
         uint32_t screen = 0, third = 0;  // what was found (logs)
         uint32_t mode = 0, state = 0, p0 = 0, p1 = 0;  // the screen's words (logs)
         const char* why = "";  // with a screen and no third panel on offer: the reason (logs)
+        uint32_t claims[3] = {0, 0, 0}, devs[3] = {0, 0, 0};  // claim word / controller of p0, p1, third (logs)
     };
 
     // Once per game frame, before the game's own update. `connected`: bit c =
@@ -292,8 +293,7 @@ public:
             if (screen == 0) {  // no screen: nothing of ours may stay
                 closing_ = false;
                 ctx_ = 0;
-                claim_dev_ = 0;
-                tries_ = 0;
+                claim_dev_ = 0;  // (the create count restarts with the next screen: screen_ above)
                 return drop(memory, f);
             }
             f.mode = memory.read32(screen + spec_.mode, 0);
@@ -395,9 +395,46 @@ public:
             level(memory, third, p0);
             if (dressed_ != third && dress(memory, third)) dressed_ = third;
             const uint32_t claim = memory.read32(third + spec_.p_claim, 0);
+            {
+                const uint32_t ids[3] = {p0, p1, third};
+                for (int i = 0; i < 3; ++i) {
+                    f.claims[i] = memory.read32(ids[i] + spec_.p_claim, 0);
+                    f.devs[i] = memory.read8(ids[i] + spec_.p_dev, 0);
+                }
+            }
+            // panelfix: a screen whose panels come claimed (the game's constructor hands each panel a controller,
+            // USER save, mode 0): the third one got a controller a game panel holds, so the third player's presses
+            // never reach it. It is given the free connected controller instead (one that left: replaced below).
+            if (claim == 1 && state == spec_.active) {
+                const uint32_t owner = f.devs[2];
+                const bool taken = owner >= 1 && owner <= 4 && (owner == f.devs[0] || owner == f.devs[1]);
+                if (taken) {
+                    for (uint32_t dev = 1; dev <= 4; ++dev) {
+                        if (((connected >> (dev - 1)) & 1u) == 0 || dev == f.devs[0] || dev == f.devs[1]) continue;
+                        f.fn = spec_.claim_fn;
+                        f.a0 = third;
+                        f.a1 = dev;
+                        f.what = "reclaim";
+                        step_ = Step::claim;
+                        return f;
+                    }
+                    // both KPAD controllers held by the game's panels (it gave them player 1 and 2): the GamePad
+                    // (controller id 0) is the free one, unless a game panel holds it (0, or 5 = the main pad)
+                    const auto gamepad_held = [](uint32_t d) { return d == 0 || d == 5; };
+                    if (!gamepad_held(f.devs[0]) && !gamepad_held(f.devs[1])) {
+                        f.fn = spec_.claim_fn;
+                        f.a0 = third;
+                        f.a1 = 0;
+                        f.what = "reclaim";
+                        step_ = Step::claim;
+                        return f;
+                    }
+                }
+            }
             if (claim != 0 && state == spec_.active) {  // its controller left (others still there): a fresh panel
                 const uint32_t owner = memory.read8(third + spec_.p_dev, 0);
-                if (owner < 1 || owner > 4 || ((connected >> (owner - 1)) & 1u) == 0) return destroy(memory, f, third);
+                const bool gamepad_ok = owner == 0 && f.devs[0] >= 1 && f.devs[0] <= 4 && f.devs[1] >= 1 && f.devs[1] <= 4;
+                if (!gamepad_ok && (owner < 1 || owner > 4 || ((connected >> (owner - 1)) & 1u) == 0)) return destroy(memory, f, third);
             }
             if (claim == 1) memory.write32(screen + spec_.hold, 0, 0);  // the game waits for player 3
             if (claim != 0 || state != spec_.active) {

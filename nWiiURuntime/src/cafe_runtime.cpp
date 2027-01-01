@@ -452,8 +452,9 @@ bool panel_frame(CPUContext& cpu, GuestMemory& memory, Machine& machine, CafePad
                      : panel.decision() == xpanel::Decision::declined ? "declined"
                                                                       : "was not asked");
     if (log && f.screen != 0 && run.frames % 60 == 0)
-        std::fprintf(stderr, "PANEL3 frame=%llu screen=%08X mode=%X state=%X panels=%08X,%08X third=%08X kpad=%X creates=%llu destroys=%llu claims=%llu tints=%llu fits=%llu\n",
+        std::fprintf(stderr, "PANEL3 frame=%llu screen=%08X mode=%X state=%X panels=%08X,%08X third=%08X kpad=%X claim=%X/%X/%X dev=%u/%u/%u creates=%llu destroys=%llu claims=%llu tints=%llu fits=%llu\n",
                      static_cast<unsigned long long>(run.frames), f.screen, f.mode, f.state, f.p0, f.p1, f.third, connected,
+                     f.claims[0], f.claims[1], f.claims[2], f.devs[0], f.devs[1], f.devs[2],
                      static_cast<unsigned long long>(panel.creates()), static_cast<unsigned long long>(panel.destroys()),
                      static_cast<unsigned long long>(panel.claims()), static_cast<unsigned long long>(panel.tints()),
                      static_cast<unsigned long long>(panel.fits()));
