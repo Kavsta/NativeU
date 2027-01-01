@@ -57,6 +57,7 @@ bool CafePadscore::player_connected(uint32_t chan) {
 
 void CafePadscore::players_state_loaded() {
     std::lock_guard lock(players_mu_);
+    ++load_generation_;
     notifier_.unknown.fill(true);
     chan_dropped_.fill(false);
     for (auto& r : chan_reader_) r = {};

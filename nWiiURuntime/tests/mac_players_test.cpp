@@ -258,6 +258,27 @@ void test_glue_fake_sdl() {
     synth.tick(3500);
     test::require(synth.read(1, in) && in.buttons == 0, "A released between presses");
     test::require(none.open_count.empty(), "the scripted player opens no device");
+    test::require(!synth.read(2, in), "one scripted player by default");
+
+    // yoshi3p NWIIU_P3_SYNTH: a second scripted player (P3), 0.9 s behind P2
+    FakeBackend none3;
+    mp::Players<FakeBackend> synth3(none3, 3);
+    synth3.start(1000, 3000, 2);
+    synth3.tick(3000);
+    test::require(synth3.assigner().device(1) == mp::kSynthId && synth3.assigner().device(2) == mp::kSynthId + 1,
+                  "scripted P2 + P3 plug in together");
+    test::require(synth3.read(2, in) && in.buttons == 0 && in.sticks[0] == 0.0f, "P3 idle for its first 0.9 s");
+    synth3.tick(3900);
+    test::require(synth3.read(2, in) && (in.buttons & nwii::runtime::vpad_button::a) != 0 && in.sticks[0] == 1.0f,
+                  "P3 runs P2's script 0.9 s later");
+    test::require(synth3.read(1, in) && in.buttons == 0, "P2 between presses at the same time");
+    test::require(synth3.p1_device() == 0 && none3.open_count.empty(), "neither takes P1 or opens a device");
+    FakeBackend two;
+    mp::Players<FakeBackend> synth2p(two, 2);
+    synth2p.start(1000, 3000, 2);
+    synth2p.tick(3000);
+    test::require(synth2p.assigner().device(1) == mp::kSynthId && !synth2p.read(2, in),
+                  "with 2 players the scripted P3 waits (no slot)");
 }
 
 // Playtest 12-30 (log of the USER's TV session): a virtual "Xbox Series X
