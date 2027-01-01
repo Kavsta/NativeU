@@ -624,7 +624,7 @@ bool shadow_frame(CPUContext& cpu, GuestMemory& memory, Machine& machine, CafePa
         std::fprintf(stderr, "SHADOW frame=%llu players=%u p1=%08X source=%08X (dev %u) shadow=%08X (dev %u) kpad=%X spawns=%llu "
                              "device_fixes=%llu partner_sets=%llu\n",
                      static_cast<unsigned long long>(run.frames), f.bodies.players, f.bodies.first, f.bodies.source,
-                     f.bodies.source_device, f.bodies.shadow, f.device, connected,
+                     f.bodies.source_device, f.bodies.shadow, shadow::Shadow::device_id(f.device), connected,
                      static_cast<unsigned long long>(sh.spawns()), static_cast<unsigned long long>(sh.device_fixes()),
                      static_cast<unsigned long long>(sh.partner_sets()));
     }
