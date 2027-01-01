@@ -454,6 +454,7 @@ void test_threads() {
     test::require(st.yields_wait >= w.retries, "reschedules yield");
     test::require(st.injected == w.injected, "every injected callback seen");
     test::require(st.interp_steps >= kRounds, "the block path ran kInterp");
+    test::require(st.step_ns > 0, "normal-path time is counted (SWHD-CPU step_ms)");
     test::require(st.fibers == 3 && st.fibers_freed == 3, "fibers: A, B, B again; all freed");
 }
 

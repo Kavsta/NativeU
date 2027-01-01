@@ -167,7 +167,7 @@ constexpr uint32_t kMaxDepth = kStopMaxDepth;           // sentinels up to this 
 // worker runs its guest thread's next slice.
 struct FiberStats {
     std::atomic<uint64_t> slices{}, yields_wait{}, yields_quantum{}, yields_loop{}, imports{}, calls{},
-        interp_steps{}, injected{}, nested_max{};
+        interp_steps{}, injected{}, nested_max{}, step_ns{};
 };
 inline void bump(std::atomic<uint64_t>& a, uint64_t n = 1) {
     a.store(a.load(std::memory_order_relaxed) + n, std::memory_order_relaxed);
@@ -420,7 +420,9 @@ void run_until(ThreadFiber* tf, uint32_t sentinel) {
         // Not translated and not HLE: the interpreter, one instruction (counted; a slice end checks time).
         bump(tf->st.interp_steps);
         sync_count(tf);
+        const uint64_t s0 = now_ns();
         const int r = s.executor->swhd_step(ctx, tf->stop, budget);
+        bump(tf->st.step_ns, now_ns() - s0);  // normal-path time (a loaded state's unfinished functions + their callees)
         if (r == 3) die(tf);
         if (r == 2) {
             bump(tf->st.yields_wait);
@@ -464,12 +466,13 @@ void print_line(bool force) {
     const Stats x = sum_stats();
     std::fprintf(stderr,
                  "SWHD-CPU slices=%llu wait=%llu quantum=%llu loop=%llu imports=%llu calls=%llu interp=%llu "
-                 "injected=%llu nested_max=%llu fibers=%llu freed=%llu workers=%d\n",
+                 "injected=%llu nested_max=%llu fibers=%llu freed=%llu workers=%d step_ms=%llu\n",
                  (unsigned long long)x.slices, (unsigned long long)x.yields_wait,
                  (unsigned long long)x.yields_quantum, (unsigned long long)x.yields_loop,
                  (unsigned long long)x.imports, (unsigned long long)x.calls, (unsigned long long)x.interp_steps,
                  (unsigned long long)x.injected, (unsigned long long)x.nested_max, (unsigned long long)x.fibers,
-                 (unsigned long long)x.fibers_freed, g_slot_count.load(std::memory_order_relaxed));
+                 (unsigned long long)x.fibers_freed, g_slot_count.load(std::memory_order_relaxed),
+                 (unsigned long long)(x.step_ns / 1000000ull));
 }
 
 void add_into(Stats& to, const FiberStats& f) {
@@ -483,6 +486,7 @@ void add_into(Stats& to, const FiberStats& f) {
     to.interp_steps += r(f.interp_steps);
     to.injected += r(f.injected);
     to.nested_max = std::max(to.nested_max, r(f.nested_max));
+    to.step_ns += r(f.step_ns);
 }
 
 Stats sum_stats() {

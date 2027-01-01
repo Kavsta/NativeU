@@ -109,6 +109,8 @@ void reset_all();
 struct Stats {
     uint64_t slices{}, yields_wait{}, yields_quantum{}, yields_loop{}, imports{}, import_slow{}, calls{},
         interp_steps{}, injected{}, nested_max{}, fibers{}, fibers_freed{};
+    uint64_t step_ns{};  // host ns in the normal path (swhd_step): ~0 after a cold boot, the rest of loaded states' functions
+
 };
 Stats stats();
 
