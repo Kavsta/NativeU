@@ -207,7 +207,14 @@ public:
     // handler left it); 3 = terminal (`stop` set: guest exit or a guest fault in the handler).
     int swhd_call_import(CPUContext& cpu, uint32_t active_thread, std::optional<ExecutionStop>& stop);
     // macyoshi-swhdcpu: the interpreter's single step with run_slice's fault handling (3 + stop on a fault).
-    int swhd_step(CPUContext& cpu, std::optional<ExecutionStop>& stop);
+    // budget: guest instructions the normal path may run (block boundaries; it stops earlier at a stop address).
+    // A reschedule that stopped at a swhd_add_stops address counts as 1 (ran).
+    int swhd_step(CPUContext& cpu, std::optional<ExecutionStop>& stop, uint32_t budget = 1);
+    // macyoshi-swhdcpu: addresses where the normal path stops and hands back (the SWHD tier's return sentinels):
+    // a page mapped there (execute) and an import whose handler reschedules with the pc left in place. Call once,
+    // before the tier runs (the import map is not guarded).
+    void swhd_add_stops(uint32_t base, uint32_t count, uint32_t stride);
+    bool swhd_is_stop(uint32_t pc) const { return swhd_stops_.contains(pc); }
 
 private:
     bool lean_import_one(CPUContext& cpu, bool leaf_imports, bool mem_ungated, bool mutex_thin, ImportTls& tls);
@@ -242,6 +249,7 @@ private:
         return next.fetch_add(1, std::memory_order_relaxed);
     }
     std::map<uint32_t, HleHandler> hle_handlers_;
+    std::set<uint32_t> swhd_stops_;  // macyoshi-swhdcpu swhd_add_stops
     std::array<HleCallTrace, kHleTraceCapacity> hle_trace_{};
     size_t hle_trace_size_{};
     size_t hle_trace_cursor_{};

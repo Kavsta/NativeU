@@ -160,6 +160,7 @@ double word_num(const char* name, double fallback) {
 constexpr uint32_t kNever = 0x00000001u;               // the fiber's top level: no return point
 constexpr uint32_t kPreemptBase = 0xFFFF0000u;         // + 8 * depth (+4: a loop yield)
 constexpr uint32_t kDynamicBase = 0xFFFE0000u;         // + 4 * depth: return point of a dynamic HLE call
+constexpr uint32_t kMaxDepth = 512;                    // sentinels up to this depth are stop addresses (add_stops)
 
 struct ThreadFiber {
     uint32_t thread{};
@@ -189,6 +190,7 @@ struct State {
     uint64_t loop_grace_ns{2000000};
     size_t stack_bytes{8u << 20};
     bool native_rows{};
+    uint32_t step_budget{256};  // NWIIU_SWHD_STEP: instructions per normal-path step (it stops at a sentinel)
     Stats stats{};
     uint64_t next_line_ns{};
 };
@@ -280,6 +282,7 @@ void preempt_yield(Cpu* c, bool loop) {
     // generated code writes r1 back only before calls and returns): keep a callback's frames 8 KiB clear of it.
     // At a function entry it is exact.
     if (loop) ctx.gpr[1] = (ctx.gpr[1] - 0x2000u) & ~0xFu;
+    if (tf->depth >= kMaxDepth) std::abort();  // deeper than the stop addresses (add_stops)
     const uint32_t sentinel = kPreemptBase + 8u * tf->depth + (loop ? 4u : 0u);
     ctx.pc = sentinel;
     sync_count(tf);
@@ -349,14 +352,15 @@ void run_until(ThreadFiber* tf, uint32_t sentinel) {
         // Not translated and not HLE: the interpreter, one instruction (counted; a slice end checks time).
         ++s.stats.interp_steps;
         sync_count(tf);
-        const int r = s.executor->swhd_step(ctx, tf->stop);
+        const int r = s.executor->swhd_step(ctx, tf->stop, s.step_budget);
         if (r == 3) die(tf);
         if (r == 2) {
             ++s.stats.yields_wait;
             yield_with(tf, 2);
             continue;
         }
-        if ((++steps & 63u) == 0) {
+        // The time check every step once a step is a run of blocks (every 64 single-block steps).
+        if (s.step_budget > 16 || (++steps & 63u) == 0) {
             const Cpu* c = &tf->cpu;
             if (c->preempt != 0 || now_ns() >= g_deadline.load(std::memory_order_relaxed)) {
                 tf->cpu.preempt = 0;
@@ -458,6 +462,14 @@ void load_words() {
     s.loop_grace_ns = static_cast<uint64_t>(word_num("NWIIU_SWHD_LOOP_US", 2000) * 1000);
     s.stack_bytes = static_cast<size_t>(word_num("NWIIU_SWHD_STACK_KB", 8192)) * 1024;
     s.native_rows = word("NWIIU_SWHD_NATIVE", false);
+    s.step_budget = static_cast<uint32_t>(word_num("NWIIU_SWHD_STEP", 256));
+}
+
+// The return sentinels the normal path can reach (a blr to a preempt / dynamic return point): there it stops and
+// hands back to run_until (Executor::swhd_add_stops), so a step can be a run of blocks.
+void add_stops(Executor& executor) {
+    executor.swhd_add_stops(kPreemptBase, 2 * kMaxDepth, 4);
+    executor.swhd_add_stops(kDynamicBase, kMaxDepth, 4);
 }
 }  // namespace
 
@@ -473,6 +485,7 @@ bool on(Executor& executor, GuestMemory& memory) {
         if (s.forced == 1 && s.executor != &executor) {
             s.executor = &executor;
             load_words();
+            add_stops(executor);
             if (uint8_t* p = memory.checked_span(0x02000000u, 4, 0, MemoryAccess::read))
                 if (s.module != nullptr && s.module->mem_base != nullptr) *s.module->mem_base = p - 0x02000000u;
         }
@@ -552,6 +565,7 @@ bool on(Executor& executor, GuestMemory& memory) {
     }
     s.executor = &executor;
     load_words();
+    add_stops(executor);
     g_decided = 1;
     start_ticker();
     std::fprintf(stderr,
@@ -709,7 +723,8 @@ void nwii_swhd_rt_dynamic(Cpu* c) {
         std::fprintf(stderr, "SWHD-CPU dynamic call to %08X from lr %08X (ctr %08X r3 %08X r12 %08X thread %08X)\n",
                      c->pc, real_lr, c->ctr, c->r[3], c->r[12], tf->thread);
     }
-    const uint32_t ret = kDynamicBase + 4u * (tf->depth & 0x3FFFu);
+    if (tf->depth >= kMaxDepth) std::abort();  // deeper than the stop addresses (add_stops)
+    const uint32_t ret = kDynamicBase + 4u * tf->depth;
     ctx.pc = c->pc;
     ctx.lr = ret;
     ++tf->depth;
