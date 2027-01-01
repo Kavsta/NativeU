@@ -305,8 +305,8 @@ inline void (*lookup(uint32_t pc))(Cpu*) {
     return s.table[(pc - s.lo) >> 2];
 }
 
-void print_recent(const ThreadFiber* tf) {
-    const unsigned n = std::min<unsigned>(tf->recent_n, static_cast<unsigned>(tf->recent.size()));
+void print_recent(const ThreadFiber* tf, unsigned most = 48) {
+    const unsigned n = std::min<unsigned>({tf->recent_n, static_cast<unsigned>(tf->recent.size()), most});
     for (unsigned i = 0; i < n; ++i) {
         const auto& e = tf->recent[(tf->recent_n - n + i) % tf->recent.size()];
         static const char* const kinds[] = {"?", "call fn/lr", "ret pc/c.lr", "step pc/after"};
@@ -563,6 +563,7 @@ void print_line(bool force) {
             }
         std::fprintf(stderr, "SWHD-CPU normal-path thread %08X: steps=%llu step pcs %08X-%08X (last 48 events)\n", id,
                      (unsigned long long)n, lo, hi);
+        if (told == 1) print_recent(tf.get(), 12);
     }
 }
 
