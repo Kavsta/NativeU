@@ -740,7 +740,7 @@ void test_code_patch_sites() {
                       sw::plausible_return(0xFFFF0FF8u, 0) && sw::plausible_return(0xC0000000u, 0xC0000000u),
                   "plausible returns: code, stop pages, sentinel");
     test::require(!sw::plausible_return(0x3F800000u, 0) && !sw::plausible_return(0x02000002u, 0) &&
-                      !sw::plausible_return(0xFFFD0000u, 0) && !sw::plausible_return(0, 0),
+                      !sw::plausible_return(0xFFFD0000u, 0) && !sw::plausible_return(0, 0xC0000000u),
                   "odd returns: a float, unaligned, beside the stop pages, zero");
     test::require(!sw::forced_cr(0x1000, 0x41880020, 0x48000020) && !sw::forced_cr(0x1000, 0x41930020, 0x48000020),
                   "cr2 / cr4 bits refused (nonvolatile)");
