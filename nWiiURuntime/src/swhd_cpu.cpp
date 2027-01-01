@@ -8,6 +8,7 @@
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics_inl.h"
 #include "runtime/savestate.h"
+#include "runtime/code_patch.h"
 
 #include <dlfcn.h>
 #include <sys/mman.h>
@@ -899,6 +900,38 @@ void nwii_swhd_rt_dynamic(Cpu* c) {
 }
 
 void nwii_swhd_rt_yield(Cpu* c, int loop) { preempt_yield(c, loop != 0); }
+
+// Site hooks: the installed code-patch words the tier can honour (forced_cr), built at the first site call (patches
+// install at boot, before guest code; save states, which revert / reapply them, are refused while the tier runs).
+void nwii_swhd_site(Cpu* c, uint32_t addr) {
+    struct Row {
+        uint32_t address;
+        std::optional<ForcedCr> force;
+        mutable std::atomic<bool> logged{false};
+    };
+    static const std::vector<std::unique_ptr<Row>>& rows = *[] {
+        auto* v = new std::vector<std::unique_ptr<Row>>;
+        for (const code_patch::Word& w : code_patch::installed()) {
+            auto r = std::make_unique<Row>();
+            r->address = w.address;
+            r->force = forced_cr(w.address, w.old_word, w.new_word);
+            v->push_back(std::move(r));
+        }
+        return v;
+    }();
+    for (const auto& r : rows) {
+        if (r->address != addr) continue;
+        if (r->force) c->cr[r->force->bit] = r->force->value;
+        if (!r->logged.exchange(true, std::memory_order_relaxed)) {
+            if (r->force)
+                std::fprintf(stderr, "SWHD-SITE %08X: code patch honoured (cr bit %u = %u before the branch)\n", addr,
+                             r->force->bit, r->force->value);
+            else
+                std::fprintf(stderr, "SWHD-SITE %08X: code patch NOT honoured (not a one-bit bc -> b / nop)\n", addr);
+        }
+        return;
+    }
+}
 
 // kind 0 unimplemented instruction, 1 trap, 2 failed check (abort)
 void nwii_swhd_rt_fault(Cpu* c, int kind, uint32_t addr, uint32_t insn) {
