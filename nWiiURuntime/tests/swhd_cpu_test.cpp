@@ -701,7 +701,7 @@ void test_task_site() {
 // Normal-path code (a loaded state's unfinished function) reaches a module epilogue helper by a plain b: the
 // dispatch loop goes on where the helper's blr went (c->lr), not at the LR the helper was entered with.
 void test_lr_after_module_call() {
-    setenv("NWIIU_SWHD_STEP", "1", 1);  // one block per step: the step ends at the callee's entry
+    unsetenv("NWIIU_SWHD_STEP");  // the default (1): one block per step, the step ends at the callee's entry
     sw::test_reset();
     nwii_swhd_register(&kModule);
     sw::test_force_on(true);
@@ -720,7 +720,6 @@ void test_lr_after_module_call() {
         test::require(c.gpr[9] == kLrCode + 4, "lr: went on at the helper's blr target (mflr reads it)");
         test::require(c.gpr[1] == 0x0200D030, "lr: the helper popped the frame (r1)");
     }
-    unsetenv("NWIIU_SWHD_STEP");
 }
 
 // Code patches under the tier: a bc on one CR bit made unconditional (or a nop) is honoured at a site hook.

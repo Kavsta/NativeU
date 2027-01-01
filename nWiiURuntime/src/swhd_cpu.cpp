@@ -606,7 +606,9 @@ void load_words() {
     s.loop_grace_ns = static_cast<uint64_t>(word_num("NWIIU_SWHD_LOOP_US", 2000) * 1000);
     s.stack_bytes = static_cast<size_t>(word_num("NWIIU_SWHD_STACK_KB", 8192)) * 1024;
     s.native_rows = word("NWIIU_SWHD_NATIVE", false);
-    s.step_budget = static_cast<uint32_t>(word_num("NWIIU_SWHD_STEP", 256));
+    // 1: the normal path (a loaded state's unfinished functions) hands back to the module at the next block
+    // boundary, so the next function entry it reaches runs translated (e1-w56-C: step_ms 5457 -> 57 of ~29 s).
+    s.step_budget = static_cast<uint32_t>(word_num("NWIIU_SWHD_STEP", 1));
 }
 
 // The return sentinels the normal path can reach (a blr to a preempt / dynamic return point): there it stops and
