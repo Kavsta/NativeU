@@ -5,7 +5,8 @@
 // WII_RECOMP_SHADOW_PLAYERS=1 (or NX_WII_SHADOW_PLAYERS=1) turns it on; default off, and off the game runs exactly as
 // before (no pointer is set, no memory is touched). It needs a title translated with the players' profile
 // (--entry-hooks-extra configs/<title>/players3.txt): without one it says so and stays off.
-// WII_RECOMP_SHADOW_PLAYER_SCAN=1 (test, with LOG=2): links between the shadow and players 1/2 in their bodies.
+// WII_RECOMP_SHADOW_PLAYER_SCAN=1 (test, with LOG=2): links between the shadow and players 1/2 in their bodies;
+// =2 every word in guest memory holding the shadow's or player 1's address or handle.
 // WII_RECOMP_SHADOW_PLAYER_LOG=1 adds a line every few seconds (body, tinted draws, drawables); =2 the positions (`show`) twice a second too.
 // WII_RECOMP_SHADOW_PLAYER_PROFILE=<file> reads the `sp` lines from a file (trying values without a new translation);
 // WII_RECOMP_SHADOW_PLAYER_TINT_ALL=1 tints every draw of the frame (a test of the tint alone).
@@ -172,9 +173,9 @@ static void log_line(void) {
   float fx = 0, fy = 0;
   if (state.body && spec.has_leash && sp_evaluate(&state, &spec, &machine, spec.leash_a.text, 0, &x) && machine_read(0, x + 4, 4, &y) && machine_read(0, x, 4, &x))
     memcpy(&fx, &x, 4), memcpy(&fy, &y, 4);
-  fprintf(stderr, "shadow: body %08x owner %08x at %.2f %.2f updates %llu tinted draws %llu (by entry %llu %llu %llu %llu %llu) drawables %d spawns %llu ends %llu leashes %llu held %d; tint: %llu textures, %llu colour sets, %llu changes\n",
+  fprintf(stderr, "shadow: body %08x owner %08x at %.2f %.2f updates %llu tinted draws %llu (by entry %llu %llu %llu %llu %llu) drawables %d spawns %llu ends %llu leashes %llu held %d rides broken %llu; tint: %llu textures, %llu colour sets, %llu changes\n",
           state.body, state.owner, fx, fy, shadow_updates, tinted_draws, draws_by[0], draws_by[1], draws_by[2], draws_by[3], draws_by[4], state.owned_count,
-          (unsigned long long)state.spawns, (unsigned long long)state.ends, (unsigned long long)state.leashes, state.held, gx_tint_stats.textures,
+          (unsigned long long)state.spawns, (unsigned long long)state.ends, (unsigned long long)state.leashes, state.held, (unsigned long long)state.rides_broken, gx_tint_stats.textures,
           gx_tint_stats.colors, gx_tint_stats.changes);
   char kind_text[600];
   int kind_at = 0;
@@ -215,8 +216,8 @@ static void log_positions(void) {
     if (sp_evaluate(&state, &spec, &machine, spec.shows[i].text, 0, &v)) memcpy(&f, &v, 4), at += snprintf(shown + at, sizeof shown - (size_t)at, " %.2f", f);
     else at += snprintf(shown + at, sizeof shown - (size_t)at, " ?");
   }
-  fprintf(stderr, "shadow: pos %llu body %08x places %llu misses %llu pushes %llu leashes %llu:%s\n", frames, state.body, (unsigned long long)state.places,
-          (unsigned long long)state.place_misses, (unsigned long long)state.pushes, (unsigned long long)state.leashes, shown);
+  fprintf(stderr, "shadow: pos %llu body %08x places %llu misses %llu pushes %llu leashes %llu rides %llu:%s\n", frames, state.body, (unsigned long long)state.places,
+          (unsigned long long)state.place_misses, (unsigned long long)state.pushes, (unsigned long long)state.leashes, (unsigned long long)state.rides_broken, shown);
 }
 
 // A test word (SHADOW_PLAYER_SCAN=1, with LOG=2): where in the shadow's body (its first 0x1400 bytes) a word holds
@@ -242,6 +243,106 @@ static void scan_body(void) {
       if (v >= state.body && v < state.body + 0x1400) at += snprintf(line + at, sizeof line - (size_t)at, " p%d+%x=self+%x", w + 1, off, v - state.body);
     }
   fprintf(stderr, "shadow: scan %llu:%s\n", frames, at ? line : " none");
+}
+
+// SHADOW_PLAYER_SCAN=2 (test): every word in guest memory that holds player 1's, player 2's or the shadow's address,
+// or their handle (the game's FlfHandleObj reference: the handle table slot at +4 followed by the serial at +8), once
+// a second, as what came and went since the last look (the first look in full); with SHADOW_PLAYER_SCAN_DUMP=<file>
+// the three bodies' bytes (0xF68 each) are appended there too (frame, then p1, p2, self). Diffing a second on a head
+// with one beside shows where a ride lives.
+enum { SCAN_MOST = 2048, SCAN_BODY = 0xF68 };
+static uint32_t scan_seen[6][SCAN_MOST];
+static int scan_count[6], scan_first = 1;
+static FILE *scan_dump;
+
+static void scan_where(char *line, int *at, int size, uint32_t address, const uint32_t bodies[3]) {
+  static const char *names[3] = {"p1", "p2", "self"};
+  if (*at > size - 24) return;
+  for (int w = 0; w < 3; w++)
+    if (bodies[w] && address >= bodies[w] && address < bodies[w] + SCAN_BODY) {
+      *at += snprintf(line + *at, (size_t)(size - *at), " %s+%x", names[w], address - bodies[w]);
+      return;
+    }
+  *at += snprintf(line + *at, (size_t)(size - *at), " %08x", address);
+}
+
+static int scan_has(const uint32_t *list, int count, uint32_t address) {
+  for (int i = 0; i < count; i++)
+    if (list[i] == address) return 1;
+  return 0;
+}
+
+static void scan_memory(void) {
+  uint32_t b[3] = {0, 0, state.body};
+  if (!state.body || !sp_evaluate(&state, &spec, &machine, "p1", 0, &b[0]) || !sp_evaluate(&state, &spec, &machine, "p2", 0, &b[1])) return;
+  static const struct { uint32_t base, size; } spans[2] = {{0x80000000u, 0x01800000u}, {0x90000000u, 0x04000000u}};
+  static const char *names[3] = {"p1", "p2", "self"};
+  static uint32_t now[6][SCAN_MOST];
+  int count[6] = {0};
+  uint32_t slot[3] = {0}, serial[3] = {0};
+  int handle_came = 0;
+  for (int w = 0; w < 3; w++)
+    if (!b[w] || !machine_read(0, b[w] + 4, 4, &slot[w]) || !machine_read(0, b[w] + 8, 4, &serial[w])) slot[w] = 0;
+  for (int s = 0; s < 2; s++) {
+    uint8_t *m = memory(spans[s].base, spans[s].size);
+    if (!m) continue;
+    for (uint32_t off = 0; off + 8 <= spans[s].size; off += 4) {
+      uint32_t v = (uint32_t)m[off] << 24 | (uint32_t)m[off + 1] << 16 | (uint32_t)m[off + 2] << 8 | m[off + 3];
+      for (int w = 0; w < 3; w++) {
+        if (b[w] && v == b[w] && count[w] < SCAN_MOST) now[w][count[w]++] = spans[s].base + off;
+        if (slot[w] && v == slot[w]) {
+          uint32_t next = (uint32_t)m[off + 4] << 24 | (uint32_t)m[off + 5] << 16 | (uint32_t)m[off + 6] << 8 | m[off + 7];
+          if (next == serial[w] && count[3 + w] < SCAN_MOST) now[3 + w][count[3 + w]++] = spans[s].base + off;
+        }
+      }
+    }
+  }
+  for (int k = 0; k < 6; k++) {
+    char line[1200];
+    int at = 0;
+    for (int i = 0; i < count[k]; i++)
+      if (scan_first || !scan_has(scan_seen[k], scan_count[k], now[k][i])) {
+        if (!scan_first && at < (int)sizeof line - 24) at += snprintf(line + at, sizeof line - (size_t)at, " +");
+        scan_where(line, &at, sizeof line, now[k][i], b);
+      }
+    for (int i = 0; !scan_first && i < scan_count[k]; i++)
+      if (!scan_has(now[k], count[k], scan_seen[k][i])) {
+        if (at < (int)sizeof line - 24) at += snprintf(line + at, sizeof line - (size_t)at, " -");
+        scan_where(line, &at, sizeof line, scan_seen[k][i], b);
+      }
+    if (scan_first || at)
+      fprintf(stderr, "shadow: scan2 %llu %s %s %d:%s\n", frames, names[k % 3], k < 3 ? "refs" : "handle", count[k], at ? line : " none");
+    if (!scan_first && k >= 3 && count[k] > scan_count[k]) handle_came = 1;
+    memcpy(scan_seen[k], now[k], sizeof(uint32_t) * (size_t)count[k]);
+    scan_count[k] = count[k];
+  }
+  scan_first = 0;
+  // SHADOW_PLAYER_SCAN_MEM=<prefix>: the whole of MEM1 into <prefix>.N.bin when a handle turns up somewhere new (a
+  // ride list taking a rider, say), at most 3 times, at least 5 s apart.
+  static int mem_dumps;
+  static unsigned long long mem_at;
+  const char *mem = word("SHADOW_PLAYER_SCAN_MEM");
+  if (mem && handle_came && mem_dumps < 3 && (!mem_at || frames >= mem_at + 300)) {
+    char name[400];
+    snprintf(name, sizeof name, "%s.%d.bin", mem, mem_dumps);
+    FILE *out = fopen(name, "wb");
+    uint8_t *m = memory(0x80000000u, 0x01800000u);
+    if (out && m) fwrite(m, 1, 0x01800000u, out), fprintf(stderr, "shadow: scan2 %llu mem dump %s (p1 %08x p2 %08x self %08x)\n", frames, name, b[0], b[1], b[2]);
+    if (out) fclose(out);
+    mem_dumps++, mem_at = frames;
+  }
+  const char *file = word("SHADOW_PLAYER_SCAN_DUMP");
+  if (file && !scan_dump) scan_dump = fopen(file, "wb");
+  if (scan_dump) {
+    uint32_t f = (uint32_t)frames;
+    fwrite(&f, 4, 1, scan_dump);
+    for (int w = 0; w < 3; w++) {
+      uint8_t *m = memory(b[w], SCAN_BODY);
+      static const uint8_t zero[SCAN_BODY];
+      fwrite(m ? m : zero, 1, SCAN_BODY, scan_dump);
+    }
+    fflush(scan_dump);
+  }
 }
 
 // A test word (SHADOW_PLAYER_TRACE=1): who makes drawables, as the guest's return addresses, for a while from just
@@ -290,7 +391,8 @@ static void watch_hook(Cpu *c, uint32_t address) {
     if (log_on && ++frames % 300 == 0) log_line();
     else if (log_on == 2 && frames % 30 == 0) {
       log_positions();
-      if (scan_on && frames % 60 == 0) scan_body();
+      if (scan_on == 1 && frames % 60 == 0) scan_body();
+      if (scan_on == 2 && frames % 60 == 0) scan_memory();
     }
   } else if (address == spec.tick) {
     running = 1;
@@ -312,6 +414,14 @@ static int skip_hook(Cpu *c, uint32_t address) {
   if (pass_armed && address == pass_address && c->r[3] == pass_object) {
     pass_armed = 0;
     return 0;
+  }
+  if (address == spec.ride) {  // the game moving a rider by what it stands on: not between the shadow and a player
+    machine.context = c;
+    if (!sp_ride_broken(&state, &spec, &machine, c->r[3], c->r[4])) return 0;
+    static const uint8_t none[12];  // the move it didn't make, where the caller wants it back
+    uint8_t *out = c->r[6] ? memory(c->r[6], sizeof none) : 0;
+    if (out) memcpy(out, none, sizeof none);
+    return 1;
   }
   if (address == spec.update) {
     if (!state.body || c->r[3] != state.body || in_update) return 0;
@@ -424,14 +534,14 @@ int shadow_player_start(void) {
   }
   sp_state_init(&state);
   machine = (SpMachine){0, machine_reg, machine_read, machine_write, machine_call, machine_say, machine_span};
-  scan_on = word("SHADOW_PLAYER_SCAN") && !strcmp(word("SHADOW_PLAYER_SCAN"), "1");
+  scan_on = word("SHADOW_PLAYER_SCAN") ? atoi(word("SHADOW_PLAYER_SCAN")) : 0;
   log_on = word("SHADOW_PLAYER_LOG") ? (atoi(word("SHADOW_PLAYER_LOG")) == 2 ? 2 : 1) : 0;
   trace_on = word("SHADOW_PLAYER_TRACE") != 0, trace_left = 400, draw_trace = word("SHADOW_PLAYER_DRAW_TRACE") != 0;
   tint_all = spec.has_tint && word("SHADOW_PLAYER_TINT_ALL") ? atoi(word("SHADOW_PLAYER_TINT_ALL")) : 0;
   before_watch = *watch_at, before_skip = *skip_at;
   *watch_at = watch_hook, *skip_at = skip_hook;
-  fprintf(stderr, "shadow: on: tick %08x end %08x update %08x frame %08x, %d steps, %d aliases, %d draw entries, tint %s, leash %s, side %s, %d hidden parts\n",
+  fprintf(stderr, "shadow: on: tick %08x end %08x update %08x frame %08x, %d steps, %d aliases, %d draw entries, tint %s, leash %s, side %s, %d hidden parts, ride %08x (%d unride)\n",
           spec.tick, spec.end, spec.update, spec.frame, spec.step_count, spec.alias_count, spec.draws, spec.has_tint ? "on" : "none", spec.has_leash ? "on" : "none",
-          spec.has_side ? (spec.has_apart ? "on, apart" : "on") : "none", spec.hide_count);
+          spec.has_side ? (spec.has_apart ? "on, apart" : "on") : "none", spec.hide_count, spec.ride, spec.unride_count);
   return 1;
 }

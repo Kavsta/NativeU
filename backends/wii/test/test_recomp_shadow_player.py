@@ -63,7 +63,7 @@ class ShadowPlayerLogic(unittest.TestCase):
         skips = []
         hooks, lines = entryhooks.read_profile(text, skips)
         self.assertEqual(sorted(r for _, r in hooks), ["sp_end", "sp_frame", "sp_obj_del", "sp_obj_new", "sp_tick"])
-        self.assertEqual(sorted(r for _, r in skips), ["sp_draw0", "sp_draw1", "sp_draw2", "sp_draw3", "sp_paint0", "sp_update"])
+        self.assertEqual(sorted(r for _, r in skips), ["sp_draw0", "sp_draw1", "sp_draw2", "sp_draw3", "sp_paint0", "sp_ride", "sp_update"])
         first_skips = []
         first_hooks, _ = entryhooks.read_profile((CONFIGS / "wii-epic-yarn/goto.txt").read_text(), first_skips)
         self.assertFalse({a for a, _ in hooks + skips} & {a for a, _ in first_hooks + first_skips})
@@ -79,7 +79,8 @@ class ShadowPlayerLogic(unittest.TestCase):
                               '           s.delay == 60 && s.has_tint && s.hue_to == 135 && s.tint_value < 0.7f && s.has_leash && s.pass_count == 2 &&\n'
                               '           s.has_side && s.side_settle == 20 && s.has_apart && s.side_gap > s.side_rx &&\n'
                               '           s.hide_count == 2 && s.hides[0] == 0x19dbf34c92e07fd5ull && s.hide_nth[0] == 2 &&\n'
-                              '           s.hides[1] == 0x2af67e6a3c78be49ull && s.hide_nth[1] == 2 && s.hide_near[0] == 0); }\n'
+                              '           s.hides[1] == 0x2af67e6a3c78be49ull && s.hide_nth[1] == 2 && s.hide_near[0] == 0 &&\n'
+                              '           s.ride == 0x8008BCF0u && s.unride_count == 2); }\n'
                               % entryhooks.c_string(lines))
             program = Path(folder) / "program"
             build([source, RUNTIME / "shadow_player_logic.c"], program)

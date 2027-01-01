@@ -1537,6 +1537,131 @@ static void test_hide_edges(void) {
   CHECK(!gx_tint_known_place(40ull << 5) && !gx_tint_is_hidden_key(kb) && !gx_tint_places_any());
 }
 
+// ---- kirby3p3: the game's ride broken between the shadow and the players ----
+
+static const char *unride_profile(void) {
+  static char text[4096];
+  snprintf(text, sizeof text, "%sskip 80000220 sp_ride\nsp unride p1 p2\n"
+           "sp update if [body+0x788] != 0 set b [[[body+0x788]+0xC]]+0x6A = 0\n"
+           "sp update if [body+0x788] != 0 set w [[[[body+0x788]+0xC]]+0xA8]+0x10 = 0\n", side_profile());
+  return text;
+}
+
+static void test_unride(void) {
+  static SpSpec spec;
+  static char text[4096];
+  char why[160];
+  CHECK(sp_spec_parse(unride_profile(), &spec, why, sizeof why));
+  if (why[0]) printf("  %s\n", why);
+  CHECK(spec.ride == 0x80000220u && spec.unride_count == 2 && !strcmp(spec.unride[0].text, "p1") && !strcmp(spec.unride[1].text, "p2"));
+  // Refused: one without the other, the wrong kind of entry, `arg`, an unknown name, more than 4 in all.
+  snprintf(text, sizeof text, "%ssp unride p1\n", side_profile()); CHECK(parses(text, "go together") == 0);
+  snprintf(text, sizeof text, "%sskip 80000220 sp_ride\n", side_profile()); CHECK(parses(text, "go together") == 0);
+  snprintf(text, sizeof text, "%shook 80000220 sp_ride\nsp unride p1\n", side_profile()); CHECK(parses(text, "wrong one of hook and skip") == 0);
+  snprintf(text, sizeof text, "%sskip 80000220 sp_ride\nsp unride arg\n", side_profile()); CHECK(parses(text, "unride") == 0);
+  snprintf(text, sizeof text, "%sskip 80000220 sp_ride\nsp unride nobody\n", side_profile()); CHECK(parses(text, "unride") == 0);
+  snprintf(text, sizeof text, "%sskip 80000220 sp_ride\nsp unride\n", side_profile()); CHECK(parses(text, "unride") == 0);
+  snprintf(text, sizeof text, "%sskip 80000220 sp_ride\nsp unride p1 p2 p1 p2\n", side_profile()); CHECK(parses(text, 0) == 1);
+  snprintf(text, sizeof text, "%sskip 80000220 sp_ride\nsp unride p1 p2 p1\nsp unride p2 p1\n", side_profile()); CHECK(parses(text, "unride") == 0);
+  snprintf(text, sizeof text, "%sskip 80000220 sp_ride\nskip 80000224 sp_ride\nsp unride p1\n", side_profile()); CHECK(parses(text, "named twice") == 0);
+
+  SpState state;
+  sp_state_init(&state);
+  fresh_game();
+  put_float(P1 + 0xc, 10), put_float(P1 + 0x10, 20), put_float(P2 + 0xc, 14), put_float(P2 + 0x10, 20);
+  // No shadow: nothing is left out.
+  CHECK(!sp_ride_broken(&state, &spec, &machine, NEW_BODY, P1) && state.rides_broken == 0);
+  CHECK(ticks(&state, &spec, 3) == SP_SPAWNED);
+  // Between the shadow and either player, both ways: left out, and counted. Anything else: the game's.
+  CHECK(sp_ride_broken(&state, &spec, &machine, NEW_BODY, P1) && state.rides_broken == 1);
+  CHECK(sp_ride_broken(&state, &spec, &machine, P1, NEW_BODY) && state.rides_broken == 2);
+  CHECK(sp_ride_broken(&state, &spec, &machine, NEW_BODY, P2) && sp_ride_broken(&state, &spec, &machine, P2, NEW_BODY) && state.rides_broken == 4);
+  CHECK(!sp_ride_broken(&state, &spec, &machine, P1, P2) && !sp_ride_broken(&state, &spec, &machine, P2, P1));  // players 1 and 2: stock
+  CHECK(!sp_ride_broken(&state, &spec, &machine, NEW_BODY, 0x80007000u) && !sp_ride_broken(&state, &spec, &machine, 0x80007000u, NEW_BODY));  // a lift
+  CHECK(!sp_ride_broken(&state, &spec, &machine, NEW_BODY, NEW_BODY) && !sp_ride_broken(&state, &spec, &machine, P1, P1));
+  CHECK(!sp_ride_broken(&state, &spec, &machine, 0x80007000u, P1));
+  CHECK(state.rides_broken == 4);
+  // Player 2 gone (0): a rider at 0 is nobody's.
+  wr(0, MGR + 0x78, 4, 0);
+  ticks(&state, &spec, 1);
+  CHECK(!sp_ride_broken(&state, &spec, &machine, NEW_BODY, 0) && sp_ride_broken(&state, &spec, &machine, NEW_BODY, P1));
+  wr(0, MGR + 0x78, 4, P2);
+  ticks(&state, &spec, 1);
+  // The shadow removed (the third controller gone): nothing is left out, not even for a rider at 0 (no body).
+  {
+    SpState gone = state;
+    wr(0, SDA - 0x30 + 2, 1, 0);
+    CHECK(ticks(&gone, &spec, 1) == SP_ENDED && !gone.body);
+    CHECK(!sp_ride_broken(&gone, &spec, &machine, 0, P1) && !sp_ride_broken(&gone, &spec, &machine, P1, 0) && gone.rides_broken == state.rides_broken);
+    wr(0, SDA - 0x30 + 2, 1, 1);
+    bodies_alive++;
+  }
+  // A profile without unride breaks nothing.
+  {
+    static SpSpec plain;
+    SpState s2;
+    CHECK(sp_spec_parse(side_profile(), &plain, why, sizeof why));
+    sp_state_init(&s2);
+    CHECK(ticks(&s2, &plain, 3) == SP_SPAWNED);
+    CHECK(!sp_ride_broken(&s2, &plain, &machine, NEW_BODY, P1) && s2.rides_broken == 0);
+  }
+
+  // The update list: the shadow's floor off and its riders let go (a made-up collision at 0x80007100: part list at
+  // +0xC -> [part], the part's on byte at +0x6A, its riders at +0xA8 -> count at +0x10).
+  wr(0, NEW_BODY + 0x788, 4, 0x80007100u), wr(0, 0x80007100u + 0xc, 4, 0x80007200u), wr(0, 0x80007200u, 4, 0x80007300u);
+  wr(0, 0x80007300u + 0x6a, 1, 1), wr(0, 0x80007300u + 0xa8, 4, 0x80007400u), wr(0, 0x80007400u + 0x10, 4, 3);
+  put_float(NEW_BODY + 0xc, 30), put_float(NEW_BODY + 0x10, 20);
+  state.place_wait = 0;
+  int said_before = said;
+  after(&state, &spec, 1);
+  CHECK((word(0x80007300u + 0x68) & 0xff00) == 0 && word(0x80007400u + 0x10) == 0);
+  wr(0, 0x80007300u + 0x6a, 1, 1);  // the game turns it back on
+  after(&state, &spec, 1);
+  CHECK((word(0x80007300u + 0x68) & 0xff00) == 0);
+  wr(0, NEW_BODY + 0x788, 4, 0);  // no collision: nothing written, nothing said
+  after(&state, &spec, 1);
+  CHECK(said == said_before);
+
+  // With unride, no head ride is left as the game has it: player 1 on the shadow's head, the shadow is pushed away.
+  put_float(NEW_BODY + 0xc, 10), put_float(NEW_BODY + 0x10, 18.8f);  // player 1 (10, 20) on its head
+  put_float(P2 + 0xc, 30);
+  state.stacked = 0, state.push_dir = 0, state.carried = 0, state.warp_wait = 0, state.place_wait = 0;
+  uint64_t pushes = state.pushes;
+  after(&state, &spec, 4);
+  CHECK(!state.carried && state.pushes == pushes + 1 && flt(NEW_BODY + 0xc) != 10);
+  // The shadow on player 1's head: pushed too (it was before as well).
+  put_float(NEW_BODY + 0xc, 10), put_float(NEW_BODY + 0x10, 21.2f);
+  state.stacked = 0, state.push_dir = 0;
+  pushes = state.pushes;
+  after(&state, &spec, 4);
+  CHECK(!state.carried && state.pushes == pushes + 1);
+  // Placed, then on a player's head a moment later: the next spot, not a head ride.
+  state.place_wait = 1, state.place_try = 0, state.place_x = 10, state.place_y = 21.2f;
+  put_float(NEW_BODY + 0xc, 10), put_float(NEW_BODY + 0x10, 21.2f);
+  uint64_t misses = state.place_misses, places = state.places;
+  after(&state, &spec, 1);
+  CHECK(!state.carried && state.place_misses == misses + 1 && state.place_try == 1 && state.places == places + 1 && state.warp_wait == 0);
+  // The same two without unride: the head ride is left (the old rule).
+  {
+    static SpSpec plain;
+    SpState s3;
+    CHECK(sp_spec_parse(side_profile(), &plain, why, sizeof why));
+    sp_state_init(&s3);
+    fresh_game();
+    put_float(P1 + 0xc, 10), put_float(P1 + 0x10, 20), put_float(P2 + 0xc, 30), put_float(P2 + 0x10, 20);
+    CHECK(ticks(&s3, &plain, 3) == SP_SPAWNED);
+    s3.place_wait = 1, s3.place_try = 0, s3.place_x = 10, s3.place_y = 21.2f;
+    put_float(NEW_BODY + 0xc, 10), put_float(NEW_BODY + 0x10, 21.2f);
+    after(&s3, &plain, 1);
+    CHECK(s3.carried == 1);
+    s3.carried = 0, s3.stacked = 0, s3.warp_wait = 0;
+    put_float(NEW_BODY + 0xc, 10), put_float(NEW_BODY + 0x10, 18.8f);
+    uint64_t p0 = s3.pushes;
+    after(&s3, &plain, 4);
+    CHECK(s3.carried == 1 && s3.pushes == p0);
+  }
+}
+
 int main(void) {
   test_parse();
   test_expressions();
@@ -1554,6 +1679,7 @@ int main(void) {
   test_hide();
   test_side_more();
   test_hide_edges();
+  test_unride();
   if (failures) return printf("%d failures\n", failures), 1;
   puts("shadow player logic ok");
   return 0;

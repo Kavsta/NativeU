@@ -24,6 +24,8 @@
 //   hook ADDR sp_obj_del        updates = the shadow's; the destructor forgets it
 //   skip ADDR sp_drawN          a drawable's draw entry, r3 = the object, r4 = the pass: the shadow's are tinted
 //   skip ADDR sp_paintN         the same for an entry that only draws (r3 = the object, no pass to look at)
+//   skip ADDR sp_ride           an actor moved by what it stands on (r3 = the rider, r4 = what carries it, r6 = 0 or
+//                               where the move is written back): left out between the shadow and an `unride` player
 //   sp sda REG                  the register NAME `sda` reads at a hook (13 on a Wii)
 //   sp let NAME = EXPR          a name, worked out again at every hook, in file order
 //   sp owner NAME               what the shadow's life is tied to: it is forgotten when this value changes
@@ -59,6 +61,9 @@
 //                               in its draws and the hide window after them; nth: only the Nth such draw in a window
 //                               (1..8); near: only one within D (0 < D <= 100) across of the shadow's own draws' centre
 //   sp show EXPR                the word there, in the log's line (WII_RECOMP_SHADOW_PLAYER_LOG=1), as hex and as a float
+//   sp unride EXPR...           (with sp_ride; 1..4 actors, the players) the game's ride between the shadow and these is
+//                               broken both ways: neither carries the other along. The side rule then pushes the shadow
+//                               off a player's head as any overlap (no head ride left as the game has it)
 // EXPR = NUMBER | NAME | [EXPR] (the word there) | [EXPR]b | [EXPR]h | EXPR+EXPR | EXPR-EXPR, left to right.
 // OP = == != < > <= >= (unsigned). Names: `sda`, `arg` (r3 at the hook), the lets, the lists' results.
 #pragma once
@@ -67,7 +72,7 @@
 
 enum {
   SP_EXPR_CHARS = 64, SP_NAME_CHARS = 16, SP_NAMES = 24, SP_CONDITIONS = 8, SP_POKES = 8, SP_ALIASES = 4, SP_STEPS = 64,
-  SP_ARGUMENTS = 8, SP_PASSES = 4, SP_HIDES = 4, SP_SHOWS = 8, SP_DRAWS = 8, SP_OWNED = 4096, SP_GIVE_UP = 6, SP_BACKOFF_MOST = 32,
+  SP_ARGUMENTS = 8, SP_PASSES = 4, SP_HIDES = 4, SP_SHOWS = 8, SP_DRAWS = 8, SP_UNRIDE = 4, SP_OWNED = 4096, SP_GIVE_UP = 6, SP_BACKOFF_MOST = 32,
 };
 
 typedef enum { SP_LIST_SPAWN, SP_LIST_END, SP_LIST_LIVE, SP_LIST_LEASH, SP_LIST_UPDATE, SP_LISTS } SpList;
@@ -87,7 +92,7 @@ typedef struct {
 
 typedef struct {
   // hooks (0 = not named)
-  uint32_t frame, tick, end, update, obj_new, obj_del, draw[SP_DRAWS];
+  uint32_t frame, tick, end, update, obj_new, obj_del, ride, draw[SP_DRAWS];
   uint8_t draw_any_pass[SP_DRAWS];  // an sp_paint entry: it only ever draws
   int draws;
   int sda;
@@ -111,6 +116,8 @@ typedef struct {
   int pass_count;
   SpExpr shows[SP_SHOWS];
   int show_count;
+  SpExpr unride[SP_UNRIDE];
+  int unride_count;
   int has_tint;
   float hue_low, hue_high, hue_to, tint_value, tint_saturation;
   int has_side, side_settle, has_apart, apart_frames;
@@ -153,6 +160,7 @@ typedef struct {
   int carried;    // a head ride (the game takes the rider along): left until they are apart or warp_wait ends
   float place_x, place_y, push_from;
   uint64_t places, place_misses, pushes, warps;  // warps: put beside the players when no push held
+  uint64_t rides_broken;                         // sp_ride calls left out (sp_ride_broken)
 } SpState;
 
 enum { SP_SPOTS = 4, SP_WARP_WAIT = 600 };  // warps 10 s apart when no push holds; a head ride is left that long
@@ -164,6 +172,9 @@ void sp_side_spot(const SpSpec *spec, const float a[3], const float b[3], int b_
 int sp_side_overlaps(const SpSpec *spec, float x, float y, const float p[3]);
 
 typedef enum { SP_NOTHING, SP_SPAWNED, SP_ENDED, SP_FORGOTTEN, SP_FAILED, SP_LEASHED } SpEvent;
+// At sp_ride: 1 when the game's move of `rider` by `mount` is to be left out (one is the shadow, the other an
+// `unride` actor); counted in rides_broken. Names are as the last hook worked them out (no memory is read but theirs).
+int sp_ride_broken(SpState *state, const SpSpec *spec, const SpMachine *machine, uint32_t rider, uint32_t mount);
 // Right after the shadow's own update: the `update` list, then the side check and the push apart.
 void sp_after_update(SpState *state, const SpSpec *spec, const SpMachine *machine);
 

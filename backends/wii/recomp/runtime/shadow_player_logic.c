@@ -239,6 +239,7 @@ static int take_hook(SpSpec *spec, const char *kind, const char *address_word, c
   else if (!strcmp(role, "sp_obj_new") && !skip) slot = &spec->obj_new;
   else if (!strcmp(role, "sp_obj_del") && !skip) slot = &spec->obj_del;
   else if (!strcmp(role, "sp_update") && skip) slot = &spec->update;
+  else if (!strcmp(role, "sp_ride") && skip) slot = &spec->ride;
   else if ((!strncmp(role, "sp_draw", 7) || !strncmp(role, "sp_paint", 8)) && skip) {
     if (spec->draws >= SP_DRAWS) return fail(why, size, "too many %s lines", "sp_draw and sp_paint");
     spec->draw_any_pass[spec->draws] = role[3] == 'p';
@@ -393,6 +394,12 @@ int sp_spec_parse(const char *text, SpSpec *spec, char *why, size_t size) {
     } else if (!strcmp(what, "show")) {
       if (left != 1 || spec->show_count >= SP_SHOWS || !take_expression(spec, rest[0], &spec->shows[spec->show_count])) return fail(why, size, "show: want one expression%s", "");
       spec->show_count++;
+    } else if (!strcmp(what, "unride")) {
+      if (left < 1 || left > SP_UNRIDE - spec->unride_count) return fail(why, size, "unride: want 1..4 expressions in all%s", "");
+      for (int i = 0; i < left; i++) {
+        if (!take_expression(spec, rest[i], &spec->unride[spec->unride_count]) || names_arg(rest[i])) return fail(why, size, "unride: bad expression %s", rest[i]);
+        spec->unride_count++;
+      }
     } else if (!strcmp(what, "draw_pass")) {
       if (left < 1 || left > SP_PASSES - spec->pass_count) return fail(why, size, "draw_pass: want 1..4 numbers in all%s", "");
       for (int i = 0; i < left; i++) {
@@ -427,6 +434,7 @@ int sp_spec_parse(const char *text, SpSpec *spec, char *why, size_t size) {
   for (int i = 0; i < spec->draws; i++) by_pass += !spec->draw_any_pass[i];
   if (spec->has_tint && (!spec->draws || !spec->obj_new || !spec->obj_del || (by_pass && !spec->pass_count)))
     return fail(why, size, "tint without sp_draw (or sp_paint), sp_obj_new, sp_obj_del and draw_pass lines%s", "");
+  if (!!spec->unride_count != !!spec->ride) return fail(why, size, "unride and `skip ADDR sp_ride` go together%s", "");
   if (spec->has_leash_span && !spec->has_leash) return fail(why, size, "leash_span without a leash%s", "");
   if (spec->hide_count && !spec->has_tint) return fail(why, size, "hide_texture without a tint (the hidden draws are the tinted ones)%s", "");
   int places = 0;
@@ -626,7 +634,7 @@ void sp_after_update(SpState *state, const SpSpec *spec, const SpMachine *machin
   // A spot to check: kept, or the next one.
   if (state->place_wait > 0 && --state->place_wait == 0) {
     int kept = fabsf(self[0] - state->place_x) <= spec->side_tol && !(self[1] < state->place_y - spec->side_drop) && !on_a && !on_b;
-    if (!kept && ((on_a && riding(self, a)) || (on_b && riding(self, b)))) {
+    if (!kept && !spec->unride_count && ((on_a && riding(self, a)) || (on_b && riding(self, b)))) {
       // Placed, and on a player again a moment later: the game's head ride (one stands on the other's head; a
       // placement, a push or a warp takes the rider along). Left alone until they are apart, at most SP_WARP_WAIT.
       state->warped = 0, state->carried = 1, state->place_misses++, state->warp_wait = SP_WARP_WAIT;
@@ -656,7 +664,7 @@ void sp_after_update(SpState *state, const SpSpec *spec, const SpMachine *machin
   if (++state->stacked < spec->apart_frames) return;
   // Away from the player it is on (the nearer in x when on both); the other way after a few frames that didn't move it.
   const float *from = on_a && on_b ? (fabsf(self[0] - a[0]) <= fabsf(self[0] - b[0]) ? a : b) : on_a ? a : b;
-  if (from[1] > self[1] && riding(self, from)) {
+  if (!spec->unride_count && from[1] > self[1] && riding(self, from)) {
     // A player stands on its head: the game's ride takes the rider along with any push or placement (a run on 01-01 showed it),
     // so the pair is left as it is (the players part it by jumping). On another's head, it is pushed off.
     if (!state->carried) say(machine, "a head ride: left as the game has it", 0, 0);
@@ -687,6 +695,20 @@ void sp_after_update(SpState *state, const SpSpec *spec, const SpMachine *machin
   float x = self[0] + (float)dir * spec->apart_step;
   state->push_from = x;
   if (machine->write(machine->context, self_at, 4, as_bits(x))) state->pushes++;
+}
+
+int sp_ride_broken(SpState *state, const SpSpec *spec, const SpMachine *machine, uint32_t rider, uint32_t mount) {
+  if (!state->body || !spec->unride_count || rider == mount || (rider != state->body && mount != state->body)) return 0;
+  uint32_t other = rider == state->body ? mount : rider;
+  state->known[spec->body] = 1, state->values[spec->body] = state->body;
+  for (int i = 0; i < spec->unride_count; i++) {
+    uint32_t actor;
+    if (evaluate(state, spec, machine, spec->unride[i].text, 0, &actor) && actor && actor == other) {
+      state->rides_broken++;
+      return 1;
+    }
+  }
+  return 0;
 }
 
 void sp_frame(SpState *state, const SpSpec *spec, const SpMachine *machine, uint32_t arg) {
