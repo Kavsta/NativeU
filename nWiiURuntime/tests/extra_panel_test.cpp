@@ -1212,6 +1212,28 @@ void test_reclaim_taken_controller() {
     test::require(s.on_frame(r.mem, 0b11).fn == 0, "its own controller now: left alone");
     r.claim(third, 1);
     test::require(s.on_frame(r.mem, 0b01).fn == kDtor, "no free controller: the taken one is not kept (replaced)");
+    {   // the game gave both KPAD controllers to its own panels: the third goes to the GamePad (id 0) and stays
+        Rig q;
+        q.open_screen(2, 0);
+        xp::Panel u(xp::parse_spec(std::string(kSpec) + ",ctx_args=6+7+7"));
+        u.on_frame(q.mem, 0b11);
+        u.after_call(q.mem, 0x10007000);
+        u.on_frame(q.mem, 0b11);
+        const uint32_t t = q.make_panel();
+        u.after_call(q.mem, t);
+        q.claim(q.p0(), 1);
+        q.claim(q.p1(), 2);
+        q.claim(t, 2);
+        auto g = u.on_frame(q.mem, 0b11);
+        test::require(g.fn == 0x02000300 && g.a0 == t && g.a1 == 0 && std::strcmp(g.what, "reclaim") == 0, "the GamePad");
+        u.after_call(q.mem, 1);
+        q.claim(t, 0);
+        test::require(u.on_frame(q.mem, 0b11).fn == 0, "kept on the GamePad (not destroyed as an unplugged owner)");
+        q.claim(q.p0(), 5);
+        q.claim(t, 2);
+        g = u.on_frame(q.mem, 0b11);
+        test::require(g.fn == 0x02000300 && g.a1 == 1, "player 1 on the main pad: the free KPAD controller, not the GamePad");
+    }
 }
 
 int main() {

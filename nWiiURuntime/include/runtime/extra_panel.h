@@ -418,11 +418,23 @@ public:
                         step_ = Step::claim;
                         return f;
                     }
+                    // both KPAD controllers held by the game's panels (it gave them player 1 and 2): the GamePad
+                    // (controller id 0) is the free one, unless a game panel holds it (0, or 5 = the main pad)
+                    const auto gamepad_held = [](uint32_t d) { return d == 0 || d == 5; };
+                    if (!gamepad_held(f.devs[0]) && !gamepad_held(f.devs[1])) {
+                        f.fn = spec_.claim_fn;
+                        f.a0 = third;
+                        f.a1 = 0;
+                        f.what = "reclaim";
+                        step_ = Step::claim;
+                        return f;
+                    }
                 }
             }
             if (claim != 0 && state == spec_.active) {  // its controller left (others still there): a fresh panel
                 const uint32_t owner = memory.read8(third + spec_.p_dev, 0);
-                if (owner < 1 || owner > 4 || ((connected >> (owner - 1)) & 1u) == 0) return destroy(memory, f, third);
+                const bool gamepad_ok = owner == 0 && f.devs[0] >= 1 && f.devs[0] <= 4 && f.devs[1] >= 1 && f.devs[1] <= 4;
+                if (!gamepad_ok && (owner < 1 || owner > 4 || ((connected >> (owner - 1)) & 1u) == 0)) return destroy(memory, f, third);
             }
             if (claim == 1) memory.write32(screen + spec_.hold, 0, 0);  // the game waits for player 3
             if (claim != 0 || state != spec_.active) {
