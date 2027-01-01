@@ -65,6 +65,8 @@ constexpr uint32_t kPar = 0x02000700;
 constexpr uint32_t kParImp = 0xC0000060;
 constexpr uint32_t kParRet = 0xC0000070;
 constexpr uint32_t kShared = 0x02008000;
+constexpr uint32_t kImpMain = 0x02000800;
+constexpr uint32_t kImpCode = 0x02000900;  // an import slot whose target is interpreter-only code: addi ; blr
 
 // ---- guest functions in the generator's form ----
 void imp_leaf(Cpu* c) { nwii_swhd_import(c, kLeaf); }
@@ -169,8 +171,21 @@ void f_par(Cpu* c) {
     imp_exit(c);
 }
 
+// A direct import to code only the interpreter has (no HLE handler at the slot), 50 times; the word after the
+// call site in guest memory is 0 (an illegal instruction): running on past the return would fault.
+void f_imp_main(Cpu* c) {
+    PPC_ENTER(kImpMain);
+    for (int i = 0; i < 50; ++i) {
+        c->lr = kImpMain + 0x40;
+        nwii_swhd_import(c, kImpCode);
+    }
+    c->lr = kImpMain + 0x44;
+    imp_exit(c);
+}
+
 const NwiiSwhdEntry kFuncs[] = {
     {kMain, &f_main}, {kAdd, &f_add}, {kCb, &f_cb}, {kSpinMain, &f_spin_main}, {kSpin, &f_spin}, {kPar, &f_par},
+    {kImpMain, &f_imp_main},
 };
 // As the glue's constructor registers a module (tools/swhd_glue.py); swhd_rt.c holds ppc_mem_base_var.
 const NwiiSwhdModule kModule = {kFuncs, sizeof kFuncs / sizeof kFuncs[0], "test", "-", 0, nullptr, &ppc_mem_base_var};
@@ -263,6 +278,8 @@ struct World {
         image.memory.write32(kLoop + 4, 0x39080001u, 0);
         image.memory.write32(kLoop + 8, 0x4200FFFCu, 0);
         image.memory.write32(kLoop + 12, 0x4E800020u, 0);
+        image.memory.write32(kImpCode, 0x39080001u, 0);
+        image.memory.write32(kImpCode + 4, 0x4E800020u, 0);
         for (uint32_t a : {kLeaf, kLeaf2, kExit, kCbRet, kInjRet, kParImp, kParRet})
             image.imports.emplace(a, nwii::runtime::ImportTarget{"test", "imp"});
         executor.emplace(image);
@@ -463,6 +480,20 @@ void test_block_runs() {
     test::require(done && w.exits_atomic.load() == 1, "block runs: the thread returned into its exit");
     test::require(c.gpr[8] == kN, "block runs: every iteration ran (r8)");
     test::require(st.interp_steps * 20 < kN, "block runs: steps are runs of blocks (NWIIU_SWHD_STEP)");
+    // A direct import into interpreter-only code returns exactly at its call site.
+    CPUContext d;
+    d.pc = kImpMain;
+    d.gpr[1] = 0x0200D000;
+    bool d_done = false;
+    for (int turn = 0; turn < 1000 && !d_done; ++turn) {
+        const auto s = w.executor->run_slice(d, d.instruction_count + 200000, 0x3001);
+        if (s.category == SliceCategory::terminal) {
+            d_done = true;
+            test::require(s.terminal && s.terminal->category == StopCategory::guest_exit,
+                          "import to interpreter code: exits (no run past the return)");
+        }
+    }
+    test::require(d_done && d.gpr[8] == 50, "import to interpreter code: 50 calls (r8)");
 }
 
 // Parallel workers (NWIIU_SWHD_PARALLEL): 3 host threads take guest threads from one queue (a thread's next slice
