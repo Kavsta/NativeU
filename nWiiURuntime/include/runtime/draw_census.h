@@ -45,13 +45,15 @@ inline uint32_t diff_groups(const Gx2State& a, const Gx2State& b) {
         m |= kPsBlk;
     }
     if (a.vertex_shader_address != b.vertex_shader_address ||
+        a.geometry_shader_address != b.geometry_shader_address || a.geometry_pm4 != b.geometry_pm4 ||
         a.pixel_shader_address != b.pixel_shader_address ||
         a.fetch_shader_address != b.fetch_shader_address) {
         m |= kShader;
     }
     if (a.vertex_texture_addresses != b.vertex_texture_addresses ||
         a.pixel_texture_addresses != b.pixel_texture_addresses ||
-        a.pixel_sampler_addresses != b.pixel_sampler_addresses) {
+        a.pixel_sampler_addresses != b.pixel_sampler_addresses ||
+        a.vertex_sampler_addresses != b.vertex_sampler_addresses) {
         m |= kTex;
     }
     if (a.attribute_buffers != b.attribute_buffers) m |= kAttr;

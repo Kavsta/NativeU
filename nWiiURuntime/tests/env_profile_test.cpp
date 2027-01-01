@@ -916,12 +916,49 @@ void test_yoshi_fast_profile() {
     }
     // macdirect: yoshi-direct = yoshi-fast + the two direct words; yoshi-fast itself does not carry them.
     const auto direct = title_profile_vars("yoshi-direct", path.c_str());
-    test::require(direct.found && direct.error.empty() && direct.vars.size() == fast.vars.size() + 2, "yoshi-direct parses");
+    test::require(direct.found && direct.error.empty() && direct.vars.size() == fast.vars.size() + 6, "yoshi-direct parses (+ UNIFORM_DIRECT, MTL_DRAW_DIRECT, PCORE, 3 cache rows)");
+    // macyoshi-speedimpl: long-session cache sizes, Mac play profiles only (yoshi-nx does not carry them)
+    test::require(has(direct.vars, "NWIIU_NX_DL_XFER_KB", "32768") && has(direct.vars, "NWIIU_TRANSLATION_CAP", "65536") &&
+                      has(direct.vars, "NWIIU_SHADER_CONTENT_FIRST", "1") && !has(fast.vars, "NWIIU_TRANSLATION_CAP", "65536"),
+                  "yoshi-direct: xfer memo 32 MB, translation cap 65536, content-first");
     for (const auto& [k, v] : fast.vars)
         test::require(has(direct.vars, k.c_str(), v.c_str()), "yoshi-direct keeps every yoshi-fast row: " + k);
     test::require(has(direct.vars, "NWIIU_UNIFORM_DIRECT", "1") && has(direct.vars, "NWIIU_MTL_DRAW_DIRECT", "1") &&
                       !has(fast.vars, "NWIIU_UNIFORM_DIRECT", "1") && !has(fast.vars, "NWIIU_MTL_DRAW_DIRECT", "1"),
                   "yoshi-direct adds UNIFORM_DIRECT + MTL_DRAW_DIRECT");
+    // macyoshi-1230: yoshi-4k = yoshi-direct + MetalFX spatial 3x present (opt-in) with the deferred present
+    // (USER 12-30, +1 frame latency); no internal res scale, and no other profile picks up the upscaler.
+    const auto k4 = title_profile_vars("yoshi-4k", path.c_str());
+    test::require(k4.found && k4.error.empty() && k4.vars.size() == direct.vars.size() + 7, "yoshi-4k parses");
+    for (const auto& [k, v] : direct.vars)
+        test::require(has(k4.vars, k.c_str(), v.c_str()), "yoshi-4k keeps every yoshi-direct row: " + k);
+    test::require(has(k4.vars, "NWIIU_UPSCALE", "metalfx") && has(k4.vars, "NWIIU_UPSCALE_SCALE", "3") &&
+                      has(k4.vars, "NWIIU_UPSCALE_ZEROCOPY", "1") && has(k4.vars, "NWIIU_UPSCALE_SHARPEN", "0.3") &&
+                      has(k4.vars, "NWIIU_UPSCALE_DEFER", "1"),
+                  "yoshi-4k: MetalFX 3x zero-copy, sharpen 0.3, deferred present");
+    // macyoshi2p: 2-4 players on the TV profile only (automatic; one controller = as before)
+    test::require(has(k4.vars, "NWIIU_PLAYERS", "4"), "yoshi-4k: NWIIU_PLAYERS=4");
+    // macyoshi-tvaudio: route-aware audio latency on the TV profile only (built-in speakers unchanged)
+    test::require(has(k4.vars, "NWIIU_AUDIO_LATENCY_MS", "auto"), "yoshi-4k: NWIIU_AUDIO_LATENCY_MS=auto");
+    for (const auto* vars : {&plain.vars, &fast.vars, &direct.vars})
+        for (const auto& [kk, vv] : *vars) test::require(kk != "NWIIU_AUDIO_LATENCY_MS", "only yoshi-4k sets NWIIU_AUDIO_LATENCY_MS");
+    test::require(!has(fast.vars, "NWIIU_PCORE", "1") && has(direct.vars, "NWIIU_PCORE", "1") && has(k4.vars, "NWIIU_PCORE", "1"),
+                  "yoshi-direct / -4k: NWIIU_PCORE=1 (P-core QoS, Mac only: not in yoshi-fast, which yoshi-nx carries)");
+    for (const auto* vars : {&plain.vars, &fast.vars, &direct.vars})
+        for (const auto& [kk, vv] : *vars) test::require(kk != "NWIIU_PLAYERS", "only yoshi-4k sets NWIIU_PLAYERS");
+    for (const char* k : {"NWIIU_RES_SCALE"})
+        for (const auto& [kk, vv] : k4.vars) test::require(kk != k, std::string("yoshi-4k does not set ") + k);
+    for (const auto* vars : {&plain.vars, &fast.vars, &direct.vars})
+        for (const auto& [kk, vv] : *vars) test::require(kk != "NWIIU_UPSCALE" && kk != "NWIIU_UPSCALE_DEFER", "only yoshi-4k sets NWIIU_UPSCALE / _DEFER");
+    // macyoshi-prewarm-start: full start prewarm on a changed build, Mac profiles only (the card), not the correctness set.
+    for (const auto* vars : {&fast.vars, &direct.vars, &k4.vars})
+        test::require(has(*vars, "NWIIU_PREWARM_FULL", "stale"), "yoshi Mac profiles: NWIIU_PREWARM_FULL=stale");
+    for (const auto& [kk, vv] : plain.vars) test::require(kk != "NWIIU_PREWARM_FULL", "plain yoshi does not set NWIIU_PREWARM_FULL");
+    {
+        const auto nx = title_profile_vars("yoshi-nx", path.c_str());
+        test::require(nx.found && nx.error.empty(), "yoshi-nx parses");
+        for (const auto& [kk, vv] : nx.vars) test::require(kk != "NWIIU_PREWARM_FULL", "yoshi-nx (Switch) does not set NWIIU_PREWARM_FULL");
+    }
     // macbest: the Mac play card (shared runtime words of the Switch card) + grid recovery, in yoshi-fast only.
     const auto card = title_profile_vars("yoshi-mac-card", path.c_str());
     test::require(card.found && card.error.empty() && card.vars.size() >= 40, "yoshi-mac-card parses");

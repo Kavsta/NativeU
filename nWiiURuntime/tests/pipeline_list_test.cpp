@@ -1502,6 +1502,241 @@ void test_prewarm_cancel_and_deadline() {
     unsetenv("NWIIU_PREWARM_LIST");
 }
 
+
+// macyoshi-livecomp: translate-only sidecar (<list>.nwtr) format, merge and prewarm.
+plist::TranslateRecord trec(uint64_t vs, uint64_t psf, uint32_t cube = 0, uint64_t key = 9) {
+    plist::TranslateRecord t;
+    t.key = {key, key + 1};
+    t.vs_id = {vs, vs + 1};
+    t.ps_id = {psf + 50, psf + 51};
+    t.ps_full = {psf, psf + 1};
+    t.ps_cube = cube;
+    return t;
+}
+
+void test_translate_only_format() {
+    const auto a = trec(1, 2, 0, 7), b = trec(3, 4, 5, 8);
+    auto dup = a;
+    dup.key = {99, 98};  // same pair, another session's key: the first one stays
+    const auto text = plist::serialize_translate_only({b, a, dup});
+    std::vector<plist::TranslateRecord> back;
+    test::require(plist::parse_translate_only(text, back).empty() && back.size() == 2, "nwtr round-trips, one per pair");
+    test::require(back[0] == a && back[1] == b, "sorted by identity, first key kept");
+    test::require(plist::serialize_translate_only({a, b}) == plist::serialize_translate_only({b, a}),
+                  "bytes do not depend on input order");
+    test::require(text.rfind("NWTR 1\n", 0) == 0, "header");
+    std::vector<plist::TranslateRecord> keep{a};
+    test::require(!plist::parse_translate_only("", keep).empty() && keep.empty(), "empty text refused, out cleared");
+    test::require(!plist::parse_translate_only("NWPR 1\n", back).empty(), "other header refused");
+    test::require(plist::parse_translate_only("NWTR 1\n", back).empty() && back.empty(), "header only = no records");
+    test::require(plist::parse_translate_only("NWTR 1\r\n\n", back).empty(), "CRLF and blank lines accepted");
+    auto line = text.substr(7, text.find('\n', 7) - 7);
+    const auto bad = [&](std::string l) {
+        std::vector<plist::TranslateRecord> o{a};
+        return !plist::parse_translate_only("NWTR 1\n" + l + "\n", o).empty() && o.empty();
+    };
+    test::require(bad(line.substr(0, line.size() - 1)), "short line refused");
+    test::require(bad(line + "0"), "long line refused");
+    auto x = line; x[0] = 'Q';
+    test::require(bad(x), "unknown tag refused");
+    x = line; x[5] = 'g';
+    test::require(bad(x), "non-hex key refused");
+    x = line; x[34] = '_';
+    test::require(bad(x), "missing separator refused");
+    x = line; x[x.size() - 1] = 'z';
+    test::require(bad(x), "non-hex cube refused");
+    x = line; for (size_t i = 35; i < 67; ++i) x[i] = '0';
+    test::require(bad(x), "zero vs_id refused");
+    x = line; for (size_t i = 101; i < 133; ++i) x[i] = '0';
+    test::require(bad(x), "zero ps_full refused");
+    test::require(bad(line) == false, "the line itself parses");
+    test::TempDir tmp;
+    const auto f = tmp.path() / "x.nwtr";
+    test::require(plist::write_translate_only(f, {a, b}) && plist::read_translate_only(f, back).empty() &&
+                      back.size() == 2,
+                  "file round-trips");
+    auto z = a;
+    z.vs_id = {};
+    test::require(!plist::write_translate_only(tmp.path() / "z.nwtr", {z}) &&
+                      !std::filesystem::exists(tmp.path() / "z.nwtr"),
+                  "a record the parser would refuse is not written");
+    test::require(!plist::read_translate_only(tmp.path() / "missing.nwtr", back).empty(), "missing file says why");
+    test::require(plist::translate_only_path("/a/b/l.nwpl") == "/a/b/l.nwtr", "sidecar path");
+    std::string why;
+    test::require(plist::translate_only_file(nullptr, "/a/l.nwpl", &why) == "/a/l.nwtr" &&
+                      plist::translate_only_file("1", "/a/l.nwpl", &why) == "/a/l.nwtr" &&
+                      plist::translate_only_file("", "/a/l.nwpl", &why) == "/a/l.nwtr",
+                  "unset / 1 / empty: the list's sidecar");
+    test::require(plist::translate_only_file("/x/o.nwtr", "", &why) == "/x/o.nwtr", "a path overrides, even without a list");
+    test::require(plist::translate_only_file("0", "/a/l.nwpl", &why).empty() && why == "off", "0 = off");
+    test::require(plist::translate_only_file(nullptr, "", &why).empty() && why == "no list" &&
+                      plist::translate_only_file(nullptr, "0", &why).empty(),
+                  "no list, no sidecar");
+    const auto p = plist::as_prewarm_record(b);
+    test::require(p.key == b.key && p.vs_id == b.vs_id && p.ps_id == b.ps_id && p.ps_full == b.ps_full &&
+                      p.ps_cube == 5 && p.pipeline_hash == 0 && p.streams.empty() && p.blend_word == 0,
+                  "prewarm form: ids + key, no pipeline state");
+    // merge: union, first wins per pair, minus pairs a pipeline record has (incl. its cube)
+    PipelineRecord pr = rec(5);
+    pr.vs_id = a.vs_id;
+    pr.ps_full = a.ps_full;
+    pr.ps_cube = a.ps_cube;
+    auto other_cube = a;
+    other_cube.ps_cube = 1;
+    const auto m = plist::merge_translate_only({{b}, {dup, b, other_cube}}, {pr});
+    test::require(m.size() == 2 && m[0] == other_cube && m[1] == b,
+                  "merge drops pairs the list builds, keeps another cube mask");
+    PipelineRecord noids = rec(6);  // a record without ids covers nothing
+    test::require(plist::merge_translate_only({{a}}, {noids}).size() == 1, "id-less pipeline record covers nothing");
+}
+
+void test_translate_only_prewarm() {
+    test::TempDir tmp, listdir;
+    ShaderCache cache(tmp.path(), "s", &stub);
+    unsetenv("NWIIU_RASTER_STATE");
+    unsetenv("NWIIU_RT_FORMATS");
+    unsetenv("NWIIU_PREWARM_TRANSLATE_ONLY");
+    // stages + exact index as the scan leaves them
+    const ShaderKey vs_stage{31, 32}, ps_stage{33, 34}, ps_stage2{35, 36};
+    test::require(cache.disk().store_stage(vs_stage, stage(1)) && cache.disk().store_stage(ps_stage, stage(2)) &&
+                      cache.disk().store_stage(ps_stage2, stage(3)),
+                  "stages stored");
+    const auto t_ok = trec(21, 23, 0, 70), t_listed = trec(21, 25, 0, 71), t_nostage = trec(41, 23, 0, 72);
+    plist::StageIndex idx;
+    idx.set_vs(t_ok.vs_id, vs_stage);
+    idx.set_psf(t_ok.ps_full, ps_stage);
+    idx.set_psf(t_listed.ps_full, ps_stage2);
+    test::require(idx.save(plist::StageIndex::path(tmp.path()), "s"), "index saved");
+    // the list builds one pipeline for t_listed's pair; the sidecar names it too (dropped) + two more
+    auto listed = rec(50, 1, 0, 0, 77);
+    listed.vs_id = t_listed.vs_id;
+    listed.ps_id = t_listed.ps_id;
+    listed.ps_full = t_listed.ps_full;
+    const auto list_file = listdir.path() / "pm.nwpl";
+    test::require(plist::write_list(list_file, {listed}, {}), "write list");
+    test::require(plist::write_translate_only(plist::translate_only_path(list_file), {t_ok, t_listed, t_nostage}),
+                  "write sidecar");
+    setenv("NWIIU_PREWARM_LIST", list_file.c_str(), 1);
+    std::string status;
+    const auto tr = cache.translate_only_records(&status);
+    test::require(tr.size() == 3 && status == "ok entries=3", "sidecar loaded beside the list");
+    std::mutex m;
+    std::vector<uint64_t> built;
+    const auto run = [&] {
+        built.clear();
+        return cache.prewarm(
+            [&](const PipelineRecord& r, const LatteTranslation&) {
+                std::lock_guard l(m);
+                built.push_back(r.pipeline_hash);
+                return true;
+            },
+            2);
+    };
+    auto res = run();
+    test::require(res.entries == 3 && res.translate_only == 2, "a pair the list builds is not repeated");
+    test::require(built.size() == 1 && built[0] == 50, "no pipeline is built for a translate-only record");
+    test::require(res.translate_only_ready == 1 && res.built == 2 && res.staged == 2,
+                  "the resolvable pair is assembled from the scan stages");
+    test::require(res.skipped == 1 && res.unresolved_vs == 1, "a pair without stages is skipped, not guessed");
+    test::require(cache.journal().read().empty() && cache.journal_ext().read().empty(), "no journal record is written for a translate-only pair");
+    setenv("NWIIU_PREWARM_TRANSLATE_ONLY", "0", 1);
+    test::require(cache.translate_only_records(&status).empty() && status == "off", "=0 turns it off");
+    res = run();
+    test::require(res.entries == 1 && res.translate_only == 0, "off: the list only");
+    unsetenv("NWIIU_PREWARM_TRANSLATE_ONLY");
+    {  // a cancelled prewarm: translate-only cuts are counted apart, so they never hold back complete() (the marker)
+        std::atomic<bool> stop{true};
+        const auto cut = cache.prewarm([](const PipelineRecord&, const LatteTranslation&) { return true; }, 1, 0, &stop);
+        test::require(cut.cancelled == 1 && cut.translate_only_cut == 2 && cut.skipped == 3,
+                      "cancel: the pipeline record is cancelled, the translate-only ones are cut");
+        stop = false;
+    }
+    setenv("NWIIU_PREWARM_TRANSLATE_ONLY", "0", 1);
+    const auto alt = listdir.path() / "alt.nwtr";
+    test::require(plist::write_translate_only(alt, {t_ok}), "explicit file");
+    setenv("NWIIU_PREWARM_TRANSLATE_ONLY", alt.c_str(), 1);
+    test::require(cache.translate_only_records(&status).size() == 1, "an explicit file is read");
+    unsetenv("NWIIU_PREWARM_TRANSLATE_ONLY");
+    {  // a damaged sidecar is refused whole, the list still prewarms
+        std::ofstream f(plist::translate_only_path(list_file), std::ios::trunc);
+        f << "NWTR 1\nR junk\n";
+    }
+    test::require(cache.translate_only_records(&status).empty() && status.rfind("refused", 0) == 0,
+                  "damaged sidecar refused");
+    res = run();
+    test::require(res.entries == 1 && built.size() == 1, "list unaffected by a refused sidecar");
+    std::filesystem::remove(plist::translate_only_path(list_file));
+    test::require(cache.translate_only_records(&status).empty() && status == "no sidecar", "no sidecar");
+    unsetenv("NWIIU_PREWARM_LIST");
+    test::require(cache.translate_only_records(&status).empty() && status == "no list", "no list");
+    {  // every pipeline record is tier 1: the translate-only records after them stay a background tail
+        test::require(plist::write_list(list_file, {listed}, {}) &&
+                          plist::write_translate_only(plist::translate_only_path(list_file), {t_ok}),
+                      "list + sidecar for the tier boundary");
+        setenv("NWIIU_PREWARM_LIST", list_file.c_str(), 1);
+        cache.set_prewarm_priority({plist::record_identity(listed)});
+        res = run();
+        test::require(res.entries == 2 && res.tail_threads != 0,
+                      "tier boundary kept after the pipeline records (translate-only = tail)");
+        cache.set_prewarm_priority({});
+        unsetenv("NWIIU_PREWARM_LIST");
+    }
+    {  // translate-only records lead the tail: a tail cut short (fresh cache: the pipeline tail outlasts the deadline)
+       // still has them done. Tail records take 600 ms each (test aid), tail cap 1 s after tier 1.
+        std::vector<PipelineRecord> list{listed, rec(60, 1, 0, 0, 90), rec(61, 1, 0, 0, 91), rec(62, 1, 0, 0, 92)};
+        test::require(plist::write_list(list_file, list, {}) &&
+                          plist::write_translate_only(plist::translate_only_path(list_file), {t_ok}),
+                      "list + sidecar for the tail order");
+        setenv("NWIIU_PREWARM_LIST", list_file.c_str(), 1);
+        setenv("NWIIU_PREWARM_TAIL_SLOW_MS", "600", 1);
+        setenv("NWIIU_PREWARM_TAIL_MAX_S", "1", 1);
+        cache.set_prewarm_priority({plist::record_identity(listed)});
+        const auto cut = cache.prewarm([](const PipelineRecord&, const LatteTranslation&) { return true; }, 1);
+        cache.set_prewarm_priority({});
+        unsetenv("NWIIU_PREWARM_TAIL_SLOW_MS");
+        unsetenv("NWIIU_PREWARM_TAIL_MAX_S");
+        unsetenv("NWIIU_PREWARM_LIST");
+        test::require(cut.deadline_skipped >= 1 && cut.translate_only_ready == 1 && cut.translate_only_cut == 0,
+                      "the tail cap cuts pipeline records, not the translate-only ones at its head");
+    }
+    {  // a sidecar alone (empty journals, empty list) still runs
+        test::require(plist::write_list(list_file, {}, {}), "empty list");
+        test::require(plist::write_translate_only(plist::translate_only_path(list_file), {t_ok}), "sidecar");
+        setenv("NWIIU_PREWARM_LIST", list_file.c_str(), 1);
+        res = run();
+        test::require(res.entries == 1 && res.translate_only_ready == 1 && built.empty(),
+                      "translate-only records prewarm with no pipeline record at all");
+        unsetenv("NWIIU_PREWARM_LIST");
+    }
+    {  // the harvesting box: a src blob under another stamp's key is translated (rekeyed) but never written
+       // back to the journal as a pipeline record (the S5 journal rewrite is for pipeline records only)
+        test::TempDir own;
+        ShaderCache c2(own.path(), "s", &stub);
+        ShaderSource src;
+        src.vs_program = {1, 2, 3, 4, 5, 6, 7, 8};
+        src.ps_program = {9, 10, 11, 12, 13, 14, 15, 16};
+        src.has_cube = true;
+        const ShaderKey old_key = content_key(src.input(), "old-stamp");
+        test::require(c2.disk().store_source(old_key, src), "src blob under an old key");
+        auto t = trec(61, 63, 0, 1);
+        t.key = old_key;
+        test::require(plist::write_list(list_file, {}, {}) &&
+                          plist::write_translate_only(plist::translate_only_path(list_file), {t}),
+                      "list + sidecar");
+        setenv("NWIIU_PREWARM_LIST", list_file.c_str(), 1);
+        setenv("NWIIU_JOURNAL_REWRITE", "1", 1);
+        const auto r2 = c2.prewarm([](const PipelineRecord&, const LatteTranslation&) { return true; }, 1);
+        unsetenv("NWIIU_JOURNAL_REWRITE");
+        unsetenv("NWIIU_PREWARM_LIST");
+        LatteTranslation got;
+        test::require(r2.translate_only_ready == 1 && r2.rekeyed == 1 &&
+                          c2.disk().load(content_key(src.input(), "s"), got) == ShaderDiskCache::Load::hit,
+                      "translated from the src blob under this build's key");
+        test::require(c2.journal().read().empty() && c2.journal_ext().read().empty() && r2.rewritten == 0,
+                      "no pipeline record is written back for a translate-only pair");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1534,6 +1769,8 @@ int main() {
     test_priority_prune();
     test_text_formats_edge_cases();
     test_atomic_writes();
+    test_translate_only_format();
+    test_translate_only_prewarm();
     std::puts("pipeline_list_test ok");
     return 0;
 }

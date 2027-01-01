@@ -15,6 +15,7 @@
 #include "runtime/ax_offload.h"
 
 #include <array>
+#include <optional>
 #include <exception>
 #include <atomic>
 #include <string_view>
@@ -160,6 +161,9 @@ public:
     void set_vpad_input(VpadInput input);
     void set_vpad_buttons(uint32_t buttons);
     void set_vpad_sticks(float lx, float ly, float rx = 0, float ry = 0);
+    // macyoshi2p NWIIU_PLAYERS: players 2-4 (index 0..2), set by the host once
+    // per frame; nullopt = no controller for that player.
+    void set_player_inputs(const std::array<std::optional<VpadInput>, 3>& players);
     // nu-pad fast path: a second, independently published pad sample (the pad
     // poll thread). VPADRead / KPAD read merge it with the main-thread sample
     // at read time, lock-free. nullptr = off (the main sample only).
@@ -301,6 +305,8 @@ private:
     // Writers (SDL main thread, tests) serialise on the mutex and publish the
     // shadow into the latch; guest reads are lock-free (SeqLatch).
     std::mutex vpad_input_mutex_;
+    std::mutex player_inputs_mutex_;  // macyoshi2p: main thread vs guest KPAD reads
+    std::array<std::optional<VpadInput>, 3> player_inputs_{};
     VpadInput vpad_input_{};
     SeqLatch<VpadInput> vpad_latch_;
     const SeqLatch<VpadInput>* fast_pad_{};

@@ -15,6 +15,7 @@
 // work of that window are flat (FRAME-COST-WIN gc=, hcw=, top FAULTS): the thread ran slower, not more.
 // Pure C++ (parse + tick maths, unit tested on every host); the Mach calls compile only on Apple.
 
+#include "runtime/mac_pcore.h"
 #include "runtime/thread_role.h"
 
 #include <cstdint>
@@ -130,6 +131,7 @@ inline void hook(threadrole::Role r) {
 // No-op (no hook) when off, and on every non-Apple platform.
 inline Mode install_from_env() {
 #if defined(__APPLE__)
+    macpcore::install_from_env();  // macyoshi2p NWIIU_PCORE (QoS first; this hook chains it)
     static const Mode m = [] {
         config() = parse(std::getenv("NWIIU_MAC_THREAD_RT"), std::getenv("NWIIU_FPS_CAP"),
                          std::getenv("NWIIU_MAC_THREAD_RT_COMP"));

@@ -133,6 +133,45 @@ LatteStreamOutProgram translate_streamout_compute(
 LatteStreamOutProgram translate_position_slice(
     std::span<const uint8_t> vs_program, std::span<const uint32_t> vs_regs,
     std::span<const LatteVertexInput> vertex_inputs);
+// macyoshi-gs NWIIU_GS_EMU (gx2_gs_emu.h): the GS expand kernel = the export shader (the game's VS) and the
+// geometry shader as one compute kernel, one invocation per input primitive. Bindings follow the stream-out kernel
+// (one readonly storage buffer, one read-write storage buffer, two uniform buffers):
+//   set 0 binding 0: vec4 soIn[]: row (prim * prim_verts + v) = so.y vec4s = the ES inputs in es_inputs order,
+//                    then one vec4 whose x holds the vertex id bits (R0.x of the ES);
+//   set 1 binding 0: uint soOut[]: [0, vert_dwords) = slot 0, the degenerate vertex (all 0, position w = 1.0);
+//                    slot s >= 1 at s * vert_dwords: output vertex (s - 1) % max_verts of primitive
+//                    (s - 1) / max_verts, in GSVS record layout; index_slots words per primitive at so.w (triangle
+//                    list of slots; unused = 0);
+//   set 2 binding 0: the ES uniform image (as translate_streamout_compute's VsRegs: c[256], b[max(1, refs)],
+//                    fbK) followed by the GS image in the same layout (gc, gb, gfbK);
+//   set 2 binding 1: uvec4 so (prims, row vec4s, vert_dwords, index base dword), two unused uvec4.
+struct LatteGsShape {
+    uint32_t prim_verts{};    // input vertices per primitive (gsemu::prim_vertices)
+    uint32_t out_prim{};      // VGT_GS_OUT_PRIM_TYPE (2 = triangle strip; the only one emulated)
+    uint32_t vert_dwords{};   // SQ_GS_VERT_ITEMSIZE
+    uint32_t max_verts{};     // GSVS ring item size / vert_dwords
+    uint32_t pos_dword{};     // the position's dword in a record (copy shader)
+    // Reference form only (tests, the offline compare): indexed MEM_RING writes are read as plain ones, the way
+    // Cemu's decompiler does (it drops the index and trusts the write order). Never set by the runtime.
+    bool ring_index_ignored{};
+};
+struct LatteGsKernel {
+    std::vector<uint32_t> spirv;
+    std::string glsl;
+    std::vector<LatteUniformBlockRef> es_uniform_blocks, gs_uniform_blocks;
+    std::vector<uint32_t> es_fetch_blocks, gs_fetch_blocks;
+    uint32_t es_vec4{}, prim_verts{}, vert_dwords{}, max_verts{}, index_slots{}, pos_dword{};
+    // vec4 per fetch block (fbN / gfbN) in the one 32 KiB image both stages share
+    uint32_t fetch_vectors{};
+    // gsfur: the GS has an indexed MEM_RING write (a loop that emits): its writes go to the invocation's GSVS
+    // ring by address (element = array base / 4 + index register), EMIT_VERTEX only counts.
+    bool ring_addressed{};
+};
+LatteGsKernel translate_gs_expand(std::span<const uint8_t> es_program, std::span<const uint32_t> es_regs,
+                                  std::span<const LatteVertexInput> es_inputs,
+                                  std::span<const uint8_t> gs_program, const LatteGsShape& shape,
+                                  bool with_spirv = true);
+std::string latte_gs_uniform_rename_for_test(const std::string& text);
 // The SPIR-V of a stream-out kernel text (shaderc, as translate_streamout_compute does).
 std::vector<uint32_t> latte_streamout_spirv(const std::string& glsl);
 

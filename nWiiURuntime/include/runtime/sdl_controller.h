@@ -17,9 +17,15 @@ public:
     SdlController(const SdlController&) = delete;
     SdlController& operator=(const SdlController&) = delete;
 
-    void initialize(const char* mappings) {
+    void initialize(const char* mappings, bool split_joycons = false) {
         // SDL defaults this driver to off because some bridges also expose HID.
         SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_WII, "1");
+        // macyoshi2p NWIIU_JOYCON_SPLIT=1: each Joy-Con of a pair is its own
+        // (sideways) controller instead of SDL's combined pair.
+        if (split_joycons) SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_COMBINE_JOY_CONS, "0");
+        // DualSense / Xbox: SDL defaults (HIDAPI + the GameController framework) are
+        // already on; the playtest log saw the Xbox pad. Duplicates are merged in
+        // mac_players (same_pad_other_driver).
         if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
             std::fprintf(stderr, "CONTROLLER SDL unavailable: %s\n", SDL_GetError());
             return;
@@ -78,6 +84,18 @@ public:
         return result;
     }
 
+    // macyoshi2p NWIIU_PLAYERS > 1: player 1's device is chosen by the player
+    // assignment (mac_players.h); 0 = none (keyboard only). Device events and
+    // select() no longer pick a device on their own.
+    void follow(SDL_JoystickID id) {
+        following_ = true;
+        if (id == id_ && gamepad_ && SDL_GamepadConnected(gamepad_)) return;
+        close();
+        if (id != 0) open(id);
+        if (gamepad_) SDL_SetGamepadPlayerIndex(gamepad_, 0);  // player 1 lights
+    }
+    bool following() const { return following_; }
+
     void select(std::string key) {
         requested_ = std::move(key);
         choose_device();
@@ -132,6 +150,7 @@ private:
     }
 
     void choose_device() {
+        if (following_) return;
         const auto available = devices();
         if (requested_.empty() && gamepad_ && SDL_GamepadConnected(gamepad_)) return;
         for (const auto& device : available) {
@@ -159,6 +178,7 @@ private:
     SDL_JoystickID id_{};
     bool initialized_{};
     std::string requested_;
+    bool following_{};
 };
 
 } // namespace nwii::runtime

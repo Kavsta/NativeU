@@ -256,6 +256,13 @@ NWIIU_COMPILE_OVERLAY = "1"
 # recovery pulls t0 back by <= 1 ms per flip: 58.53 -> 59.62 fps, p50 17.18 -> 16.74, p99 17.67 -> 17.01 (3 + 3 runs),
 # map (interval 2) unchanged, pictures bit-identical. The Switch gets its card from env.txt, not from here.
 [env_profile.yoshi-mac-card]
+# macyoshi-sponge 12-31: bind the guest vertex sampler (1-3 sponge holes; box8 A/B in research macyoshi-sponge-drift-1230)
+NWIIU_VS_SAMPLER = "1"
+# macyoshi-prewarm-start 12-31 (USER: "if changes get made, shaders should be invalidated at the beginning and recompiled
+# at the start, not in game"): a new runner / translator / profile / config holds the start behind the compile card for the
+# WHOLE list (no tier-1 early close, no background tail racing the first level); a later start with the same fingerprint
+# keeps the tiered fast start. Fingerprint in <cache>/prewarm-full.nwfm (runtime/prewarm_full.h). Dev: NWIIU_PREWARM_FULL=0.
+NWIIU_PREWARM_FULL = "stale"
 NWIIU_CB_UNGATED = "audio"
 NWIIU_DD_PIPE = "1"
 NWIIU_DD_SURFACE_TRUST = "8"
@@ -327,8 +334,44 @@ base = "nativeu-fast, nativeu-threaded, yoshi, yoshi-mac-card"
 # ring instead of pushed through SDL (NWIIU_MTL_DRAW_DIRECT: DD_UNI + DD_IDX). box8 (M2 8 GB): see nxslow "macdirect".
 [env_profile.yoshi-direct]
 base = "yoshi-fast"
+# macyoshi2p (USER 12-30 "lock Yoshi to performance cores"): guest / render / audio / resolve threads at QoS
+# user-interactive (runtime/mac_pcore.h; Apple Silicon has no hard affinity, this is the P-core lever). Mac only:
+# here, not in yoshi-fast, which the Switch profile yoshi-nx carries.
+NWIIU_PCORE = "1"
 NWIIU_UNIFORM_DIRECT = "1"
 NWIIU_MTL_DRAW_DIRECT = "1"
+# macyoshi-speedimpl (12-31): long-session cache sizes (USER 12-30 90-min TV log). The display-list xfer memo (2 MB
+# default) was full from swap 7500 and refused 200-380 lists/f (fast 99 -> 55-65 %); 32 MB keeps the exact path
+# (up to +30 MB RAM). The shader translation memo (512 default) let the draw-packet shader slot fall from 97 % hits
+# to 0-50 % at swap 28800; 65536 + content-first (as WWHD ships) keeps it. box8 1-5 run: pictures identical,
+# live 0, no change in a 30 s run (the gain needs a long session).
+NWIIU_NX_DL_XFER_KB = "32768"
+NWIIU_TRANSLATION_CAP = "65536"
+NWIIU_SHADER_CONTENT_FIRST = "1"
+
+# macyoshi-1230 (NWIIU_PROFILE=yoshi-4k, macOS Metal; opt-in, default off): yoshi-direct + MetalFX spatial upscale of
+# the presented 1280x720 TV frame to 3x = 3840x2160 (a 4K TV gets 1:1 pixels; smaller drawables are scaled down by the
+# SDL present). The game itself still renders at 720p (no RES_SCALE). Zero-copy IOSurface ring + our 0.3 sharpen as in
+# color-splash-fast. NWIIU_UPSCALE_DEFER=1 (USER 2026-12-30): the upscale is committed without a main-thread wait and the
+# previous frame is presented: +1 frame of present latency. Laptop 1-4 busy state: synchronous 45 fps (5.4 ms wait per
+# frame) vs deferred 53 fps (native 720p 56 on the same loaded laptop), about +2 ms GPU per frame. NWIIU_UPSCALE_DEFER=0
+# opts out. Same switch as the Mac menu "Upscaler > MetalFX (3x)", but with the zero-copy path the menu alone does not set.
+[env_profile.yoshi-4k]
+base = "yoshi-direct"
+NWIIU_UPSCALE = "metalfx"
+NWIIU_UPSCALE_SCALE = "3"
+NWIIU_UPSCALE_ZEROCOPY = "1"
+NWIIU_UPSCALE_SHARPEN = "0.3"
+NWIIU_UPSCALE_DEFER = "1"
+# macyoshi2p (12-30): up to 4 players for the TV. Controllers join in connection order (P1 = GamePad + keyboard,
+# P2-4 = Wii U Pro Controllers on KPAD 0-2 with connect callbacks); with one controller it plays exactly as before.
+# NWIIU_PLAYERS=1 opts out.
+NWIIU_PLAYERS = "4"
+# macyoshi-tvaudio (USER 12-30: crackle with the sound through the TV, fine on the laptop): on an HDMI / DisplayPort /
+# AirPlay / Bluetooth output the cushion goes 60 -> 100 ms and the HAL IO buffer 512 -> 1024 frames, re-applied when
+# the default output changes mid-game (runtime/audio_route.h). Built-in speakers keep the yoshi rows. Logs
+# AUDIO-ROUTE (device, transport, rate) and AUDIO-UNDERRUN lines. NWIIU_AUDIO_LATENCY_MS=0 opts out.
+NWIIU_AUDIO_LATENCY_MS = "auto"
 
 # nxspeed 2026-12-22: Switch play profile (NWIIU_PROFILE=yoshi-nx in sdmc:/switch/nxport-yoshi/env.txt). The same
 # Mac-validated speed sets as yoshi-fast, minus what has no deko3d meaning or costs Switch memory:

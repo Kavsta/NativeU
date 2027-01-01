@@ -1180,6 +1180,7 @@ struct TState {
     std::array<uint32_t, 32> vertex_texture_addresses{};
     std::array<uint32_t, 32> pixel_texture_addresses{};
     std::array<uint32_t, 18> pixel_sampler_addresses{};
+    std::array<uint32_t, 18> vertex_sampler_addresses{};  // NWIIU_VS_SAMPLER (snap_plan)
     std::array<TBlock, 16> vertex_uniform_blocks{};
     std::array<TBlock, 16> pixel_uniform_blocks{};
     std::array<TBuf, 16> attribute_buffers{};
