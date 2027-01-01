@@ -395,6 +395,8 @@ void test_int_settle_counts_as_on_screen() {
     Rig r;
     sb::Bubble b(sb::parse_spec(kSpec));
     r.pos(80, 0);  // off screen
+    for (int i = 0; i < 5; ++i) b.step(r.mem, kBody);
+    test::require(b.step(r.mem, kBody).count == 6, "counting before the level start");
     for (int i = 0; i < 200; ++i) {
         const auto f = b.step(r.mem, kBody, true);
         test::require(f.call_fn == 0 && f.count == 0 && f.hold_leash && f.screen == sb::Screen::on, "settling: as on screen");

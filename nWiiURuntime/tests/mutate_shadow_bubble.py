@@ -62,7 +62,7 @@ MUTANTS = [
     ("step: call without view", "if (f.screen != Screen::off || count_ < spec_.out", "if (count_ < spec_.out"),
     ("step: calm cap off", "f.hold_leash = calm_ <= spec_.calm_cap;", "f.hold_leash = true;"),
     ("step: calm cap early", "f.hold_leash = calm_ <= spec_.calm_cap;", "f.hold_leash = calm_ < spec_.calm_cap;"),
-    ("step: calm not reset", "        calm_ = 0;\n        f.screen = screen(memory, body);", "        f.screen = screen(memory, body);"),
+    ("step: calm not reset", "        calm_ = 0;\n        if (settle) {", "        if (settle) {"),
     ("step: level ignored", "if (body != body_ || level != level_) {", "if (body != body_) {"),
     ("parse: calm_cap hex", "{\"calm_cap\", &Spec::calm_cap, 0, 10}", "{\"calm_cap\", &Spec::calm_cap, 0, 16}"),
     ("not_taken: keeps wait", "            wait_ = 0;\n            --bubbles_;", "            --bubbles_;"),
