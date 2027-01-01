@@ -461,9 +461,33 @@ static int tint_draw_hidden(unsigned maps, int primitive, int count) {
     static int told;
     float at[2] = {0, 0};
     if (count) view_place(&gx_reserved[0], at);
-    if (told++ < 3000) {
+    if (told++ < 600) {
       fprintf(stderr, "tint place: frame %u tex %016llx at %.2f %.2f shadow body %.2f %.2f (%d)%s\n", frames, (unsigned long long)keys[0], at[0], at[1],
               body_n ? body_sum[0] / body_n : 0, body_n ? body_sum[1] / body_n : 0, (int)body_n, hidden ? " HIDDEN" : "");
+    }
+    // After those, one line when a frame's pattern changes (and every 600 frames): per watched draw, which key (A, B...),
+    // n/f = over the shadow's body or not (0.9 left of its centre to 0.1 right), H = left out; "-" = no body drawn.
+    static char sig[64], last_sig[64];
+    static unsigned sig_frame, last_print;
+    static int sig_at;
+    if (sig_frame != frames) {
+      sig[sig_at] = 0;
+      if (sig_at && (strcmp(sig, last_sig) || frames >= last_print + 600)) {
+        fprintf(stderr, "tint sig: frame %u %s\n", sig_frame, sig);
+        memcpy(last_sig, sig, sizeof sig), last_print = frames;
+      }
+      sig_frame = frames, sig_at = 0;
+    }
+    int which = 0;
+    for (int w = 0; w < watching; w++)
+      for (int map = 0; map < MAX_TEXTURE_MAPS; map++)
+        if (keys[map] && keys[map] == watch[w] && !which) which = w + 1;
+    float d = body_n ? at[0] - body_sum[0] / body_n : 99;
+    if (sig_at < (int)sizeof sig - 5) {
+      sig[sig_at++] = (char)('A' + which - 1);
+      sig[sig_at++] = !body_n ? '-' : (d > -0.9f && d < 0.1f) ? 'n' : 'f';
+      if (hidden) sig[sig_at++] = 'H';
+      sig[sig_at++] = ' ';
     }
     if (gx_trace_now && told < 300) {
       GxTraceNote n = gx_trace_notes[gx_trace_now & (GX_TRACE_RING - 1)];

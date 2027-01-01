@@ -146,12 +146,12 @@ typedef struct {
   uint32_t swapped_a[SP_ALIASES], swapped_b[SP_ALIASES], swapped_bytes[SP_ALIASES];  // the ranges exchanged now
   int swapped;
   // The side spot: the try that was placed, frames to its check (0: none due), where it was.
-  int place_try, place_wait, stacked, push_dir, stuck;
+  int place_try, place_wait, stacked, push_dir, stuck, flips, warp_wait;  // warp_wait: frames to the next warp allowed  // flips: turns of the push that held neither way
   float place_x, place_y, push_from;
-  uint64_t places, place_misses, pushes;
+  uint64_t places, place_misses, pushes, warps;  // warps: put beside the players when no push held
 } SpState;
 
-enum { SP_SPOTS = 4 };
+enum { SP_SPOTS = 4, SP_WARP_WAIT = 600 };  // at most one warp in 10 s (60 fps) when no push holds
 // The side rule alone (for tests): spot `which` (0..3) beside players at a and b (b_known 0: a alone).
 void sp_side_spot(const SpSpec *spec, const float a[3], const float b[3], int b_known, int which, float out[3]);
 // Whether x,y overlaps a player at p (closer than RX in x and RY in y; anything not a number counts as apart).

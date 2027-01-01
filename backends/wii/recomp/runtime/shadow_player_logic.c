@@ -494,6 +494,13 @@ void sp_side_spot(const SpSpec *spec, const float a[3], const float b[3], int b_
   // the two are level); with one player, GAP to its right.
   float d = b_known ? b[0] - a[0] : 0;
   if (!(d == d)) d = 0;
+  if (b_known && (fabsf(d) > spec->side_most || fabsf(b[1] - a[1]) > spec->side_most)) {
+    // The two far apart: beside the first (towards the second, then away), then beside the second likewise.
+    const float *p = which < 2 ? a : b;
+    float toward = (which < 2 ? d : -d) < 0 ? -1.0f : 1.0f;
+    out[0] = p[0] + ((which & 1) ? -toward : toward) * spec->side_gap, out[1] = p[1], out[2] = p[2];
+    return;
+  }
   float size = fabsf(d) < spec->side_gap ? spec->side_gap : fabsf(d) > spec->side_most ? spec->side_most : fabsf(d);
   d = d < 0 ? -size : size;
   float far = which >= 2 ? 2.0f : 1.0f;
@@ -586,7 +593,7 @@ static void drop_body(SpState *state, const SpSpec *spec) {
   state->body = 0;
   state->known[spec->body] = 0;
   state->apart = state->since_leash = 0;
-  state->place_wait = state->stacked = state->push_dir = state->stuck = 0;
+  state->place_wait = state->stacked = state->push_dir = state->stuck = state->flips = state->warp_wait = 0;
   memset(state->owned, 0, sizeof state->owned);
   state->owned_count = state->owned_graves = 0;
 }
@@ -605,6 +612,7 @@ void sp_after_update(SpState *state, const SpSpec *spec, const SpMachine *machin
   state->known[spec->body] = 1, state->values[spec->body] = state->body;
   run_list(state, spec, machine, SP_LIST_UPDATE, 0);
   if (!spec->has_side) return;
+  if (state->warp_wait > 0) state->warp_wait--;
   float self[3], a[3], b[3];
   uint32_t self_at;
   if (!read_vec(state, spec, machine, &spec->side_self, 0, self, &self_at) || !read_vec(state, spec, machine, &spec->side_a, 0, a, 0)) return;
@@ -627,7 +635,7 @@ void sp_after_update(SpState *state, const SpSpec *spec, const SpMachine *machin
   }
   if (!spec->has_apart || state->place_wait > 0) return;
   if (!on_a && !on_b) {  // the episode is over: the next one starts without a direction
-    state->stacked = 0, state->stuck = 0, state->push_dir = 0;
+    state->stacked = 0, state->stuck = 0, state->push_dir = 0, state->flips = 0;
     return;
   }
   if (++state->stacked < spec->apart_frames) return;
@@ -637,7 +645,17 @@ void sp_after_update(SpState *state, const SpSpec *spec, const SpMachine *machin
   if (state->push_dir && state->stacked > spec->apart_frames) {
     // Last frame's push didn't hold (a wall put it back): after 8 of those, the other way.
     if (fabsf(self[0] - state->push_from) > spec->apart_step * 0.75f) {
-      if (++state->stuck >= 8) state->push_dir = -state->push_dir, state->stuck = 0;
+      if (++state->stuck >= 8) state->push_dir = -state->push_dir, state->stuck = 0, state->flips++;
+      // Neither way holds (it rides on the other player, who carries it back): the game's warp, beside them.
+      const SpStep *step = place_step(spec);
+      uint32_t function, object;
+      if (state->flips >= 2 && state->warp_wait == 0 && step && evaluate(state, spec, machine, step->target.text, 0, &function) &&
+          evaluate(state, spec, machine, step->value.text, 0, &object)) {
+        state->flips = 0, state->stuck = 0, state->push_dir = 0, state->place_try = 0, state->warps++, state->warp_wait = SP_WARP_WAIT;
+        say(machine, "pushes don't hold: put beside the players", 0, 0);
+        place(state, spec, machine, 0, function, object);
+        return;
+      }
     } else {
       state->stuck = 0;
     }

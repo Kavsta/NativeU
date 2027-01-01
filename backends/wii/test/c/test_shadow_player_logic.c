@@ -1040,10 +1040,19 @@ static void test_side_rule(void) {
   b[0] = 7.5f, b[1] = 22;
   sp_side_spot(&spec, a, b, 1, 0, out); CHECK(near_value(out[0], 5.0f) && out[1] == 22);
   sp_side_spot(&spec, a, b, 1, 1, out); CHECK(near_value(out[0], 12.5f) && out[1] == 20);
-  // Far apart: MOST, not their whole distance (the spot stays in the picture).
+  // Far apart (more than MOST): beside the first, towards the second then away, then beside the second likewise.
   b[0] = 30;
-  sp_side_spot(&spec, a, b, 1, 0, out); CHECK(near_value(out[0], 33));
-  sp_side_spot(&spec, a, b, 1, 1, out); CHECK(near_value(out[0], 7));
+  sp_side_spot(&spec, a, b, 1, 0, out); CHECK(near_value(out[0], 11.8f) && out[1] == 20);
+  sp_side_spot(&spec, a, b, 1, 1, out); CHECK(near_value(out[0], 8.2f));
+  sp_side_spot(&spec, a, b, 1, 2, out); CHECK(near_value(out[0], 28.2f) && out[1] == 22);
+  sp_side_spot(&spec, a, b, 1, 3, out); CHECK(near_value(out[0], 31.8f));
+  // Just within MOST: the old rule (past the second).
+  b[0] = 13;
+  sp_side_spot(&spec, a, b, 1, 0, out); CHECK(near_value(out[0], 16));
+  // Far apart in height only (one on a ledge far above): beside the first.
+  b[0] = 11, b[1] = 30;
+  sp_side_spot(&spec, a, b, 1, 0, out); CHECK(near_value(out[0], 11.8f) && out[1] == 20);
+  b[1] = 22;
   // Level (the same x): rightwards. One player only: its two sides.
   b[0] = 10;
   sp_side_spot(&spec, a, b, 1, 0, out); CHECK(near_value(out[0], 11.8f));
@@ -1365,7 +1374,25 @@ static void test_side_more(void) {
   after(&state, &spec, 1);
   CHECK(state.stuck == 1);
   for (int i = 0; i < 7; i++) { put_float(NEW_BODY + 0xc, 9.5f); after(&state, &spec, 1); }
-  CHECK(state.push_dir == 1);
+  CHECK(state.push_dir == 1 && state.flips == 1 && state.warps == 0);
+  // Riding on player 1 (carried back whichever way): after it has turned twice, the game's warp puts it beside them.
+  uint64_t warps = state.warps, placed = state.places;
+  for (int i = 0; i < 8 && state.warps == warps; i++) { put_float(NEW_BODY + 0xc, 9.5f); after(&state, &spec, 1); }
+  CHECK(state.warps == warps + 1 && state.places == placed + 1 && state.flips == 0 && state.push_dir == 0);
+  {
+    float p1[3] = {flt(P1 + 0xc), flt(P1 + 0x10), 0}, p2[3] = {flt(P2 + 0xc), flt(P2 + 0x10), 0};
+    CHECK(!sp_side_overlaps(&spec, flt(NEW_BODY + 0xc), flt(NEW_BODY + 0x10), p1) && !sp_side_overlaps(&spec, flt(NEW_BODY + 0xc), flt(NEW_BODY + 0x10), p2));
+  }
+  after(&state, &spec, 6);
+  // Still riding after the warp: no second warp before SP_WARP_WAIT frames.
+  CHECK(state.warp_wait > 0);
+  warps = state.warps;
+  put_float(NEW_BODY + 0xc, flt(P1 + 0xc)), put_float(NEW_BODY + 0x10, flt(P1 + 0x10) + 1.2f);
+  for (int i = 0; i < 100; i++) { put_float(NEW_BODY + 0xc, flt(P1 + 0xc)); after(&state, &spec, 1); }
+  CHECK(state.warps == warps);
+  state.warp_wait = 1;
+  for (int i = 0; i < 40 && state.warps == warps; i++) { put_float(NEW_BODY + 0xc, flt(P1 + 0xc)); after(&state, &spec, 1); }
+  CHECK(state.warps == warps + 1);
 
   // A warp that isn't code: nothing placed, a fault, the body left where it was.
   static char text[4096];

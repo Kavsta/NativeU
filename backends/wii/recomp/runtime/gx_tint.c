@@ -61,8 +61,6 @@ void gx_tint_hides_clear(int number) {
 void gx_tint_hide_marked(uint32_t data) {
   int number = (int)(data & 0xff);
   hiding = number > 0 && number < GX_TINTS ? number : 0;
-  for (int n = 1; n < GX_TINTS; n++)
-    for (int i = 0; i < hide_count[n]; i++) hides[n][i].seen = 0;  // each window counts afresh
 }
 
 void gx_tint_note_body(float x, unsigned frame) {
@@ -84,6 +82,12 @@ int gx_tint_hiding(void) { return hiding; }
 int gx_tint_hides_any(void) { return (now && hide_count[now] > 0) || (hiding && hide_count[hiding] > 0); }
 
 int gx_tint_hidden_at(uint64_t key, float x, unsigned frame) {
+  static unsigned counted_frame;
+  if (frame != counted_frame) {  // `nth` counts each frame afresh: the game draws the same parts in the same order
+    counted_frame = frame;
+    for (int n = 1; n < GX_TINTS; n++)
+      for (int i = 0; i < hide_count[n]; i++) hides[n][i].seen = 0;
+  }
   if (!key) return 0;
   int hidden = 0;
   for (int pass = 0; pass < 2; pass++) {
