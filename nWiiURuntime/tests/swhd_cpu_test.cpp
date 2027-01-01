@@ -23,6 +23,7 @@
 #include "runtime/executor.h"
 #include "runtime/swhd_cpu.h"
 #include "runtime/code_patch.h"
+#include "runtime/patch_bypass.h"
 #include "test_support.h"
 
 #include <algorithm>
@@ -73,8 +74,12 @@ constexpr uint32_t kImpCode = 0x02000900;
 constexpr uint32_t kTaskMain = 0x02000A00;  // 5 rounds: the task site at kTaskHook, then r9 += 1
 constexpr uint32_t kTaskHook = 0x02000A10;
 constexpr uint32_t kTaskTramp = 0xC0000080;
+constexpr uint32_t kTaskLoop = 0x02000D00;  // interpreter-only worker loop: addi r9 ; bl kAdd | hook: addi r8 ; cmpwi r9,5 ; blt
+constexpr uint32_t kTaskLoopHook = kTaskLoop + 8;
+constexpr uint32_t kTaskTramp2 = 0xC0000090;
+constexpr uint32_t kNatCode = 0x02000E00;  // interpreter-only: 10 x addi r14,r14,1 | +0x28: mtlr r10 ; blr (a native hook at +0)
 constexpr uint32_t kLrFn = 0x02000B00;    // module epilogue helper: pops the caller's frame, LR from its save slot
-constexpr uint32_t kImpQ = 0x02000D00;    // r29 rounds of a direct HLE import (kLeaf2: r6 += r3), then exit
+constexpr uint32_t kImpQ = 0x02000F00;    // (best-0101: was 0x02000D00 = yoshi-bob kTaskLoop) r29 rounds of a direct HLE import (kLeaf2: r6 += r3), then exit
 constexpr uint32_t kLrCode = 0x02000C00;  // interpreter-only: b kLrFn | +4: mflr r9 ; mtlr r10 ; blr  // an import slot whose target is interpreter-only code: addi ; blr
 
 // ---- guest functions in the generator's form ----
@@ -321,6 +326,12 @@ struct World {
         image.memory.write32(kLoop + 4, 0x39080001u, 0);
         image.memory.write32(kLoop + 8, 0x4200FFFCu, 0);
         image.memory.write32(kLoop + 12, 0x4E800020u, 0);
+        const uint32_t bl_add = 0x48000001u | ((kAdd - (kTaskLoop + 4)) & 0x03FFFFFCu);
+        const uint32_t loop[] = {0x39290001u, bl_add, 0x39080001u, 0x2C090005u, 0x4180FFF0u, 0x7D4803A6u, 0x4E800020u};
+        for (uint32_t i = 0; i < 7; ++i) image.memory.write32(kTaskLoop + 4 * i, loop[i], 0);
+        for (uint32_t i = 0; i < 10; ++i) image.memory.write32(kNatCode + 4 * i, 0x39CE0001u, 0);
+        image.memory.write32(kNatCode + 0x28, 0x7D4803A6u, 0);
+        image.memory.write32(kNatCode + 0x2C, 0x4E800020u, 0);
         image.memory.write32(kLrCode, 0x4BFFFF00u, 0);      // b kLrFn
         image.memory.write32(kLrCode + 4, 0x7D2802A6u, 0);  // mflr r9
         image.memory.write32(kLrCode + 8, 0x7D4803A6u, 0);  // mtlr r10
@@ -328,7 +339,7 @@ struct World {
         image.memory.write32(kLrFn, 0x4E800020u, 0);        // (guest copy of the function: blr)
         image.memory.write32(kImpCode, 0x39080001u, 0);
         image.memory.write32(kImpCode + 4, 0x4E800020u, 0);
-        for (uint32_t a : {kLeaf, kLeaf2, kExit, kCbRet, kInjRet, kParImp, kParRet, kTaskTramp})
+        for (uint32_t a : {kLeaf, kLeaf2, kExit, kCbRet, kInjRet, kParImp, kParRet, kTaskTramp, kTaskTramp2})
             image.imports.emplace(a, nwii::runtime::ImportTarget{"test", "imp"});
         executor.emplace(image);
         Executor& e = *executor;
@@ -511,7 +522,7 @@ void test_threads() {
 // A thread whose context is in code the module has no entry for (a loaded state stopped mid-function): the block
 // path runs it in steps of NWIIU_SWHD_STEP instructions (a run of blocks each), not one block per step.
 void test_block_runs() {
-    setenv("NWIIU_SWHD_STEP", "256", 1);  // a run of blocks per step (the default is one block)
+    unsetenv("NWIIU_SWHD_STEP");  // the default: one block after a module call, doubling while none is reached
     sw::test_reset();
     nwii_swhd_register(&kModule);
     sw::test_force_on(true);
@@ -531,8 +542,7 @@ void test_block_runs() {
     std::printf("swhd_cpu_test block runs: r8=%u steps=%llu\n", c.gpr[8], (unsigned long long)st.interp_steps);
     test::require(done && w.exits_atomic.load() == 1, "block runs: the thread returned into its exit");
     test::require(c.gpr[8] == kN, "block runs: every iteration ran (r8)");
-    test::require(st.interp_steps * 20 < kN, "block runs: steps are runs of blocks (NWIIU_SWHD_STEP)");
-    unsetenv("NWIIU_SWHD_STEP");
+    test::require(st.interp_steps * 20 < kN, "block runs: a call-free loop runs in growing steps (NWIIU_SWHD_STEP_MAX)");
     // A direct import into interpreter-only code returns exactly at its call site.
     CPUContext d;
     d.pc = kImpMain;
@@ -765,6 +775,59 @@ void test_task_site() {
     sw::register_task_site(kTaskHook, 0);  // later tests: no row (a zero trampoline is never a site)
 }
 
+// A TaskWait-style native hook on the normal path (a loaded worker loop: a module call each round, the hook at its
+// return address), with the default growing steps: the hook goes to the trampoline (park, then hand back with a
+// bypass) and the hooked block runs once per round; busy, the hook hands the block back at once.
+uint32_t g_loop_tramp = 0, g_loop_parks = 0;
+bool g_loop_busy = false;
+void loop_hook(CPUContext& cpu, GuestMemory&) {
+    if (g_loop_busy) {
+        nwii::runtime::request_patch_bypass(cpu, cpu.pc);  // work queued: the guest block runs
+        return;
+    }
+    cpu.pc = kTaskTramp2;
+}
+void test_task_loop_native() {
+    for (const bool busy : {false, true}) {
+        unsetenv("NWIIU_SWHD_STEP");
+        unsetenv("NWIIU_SWHD_STEP_MAX");
+        sw::test_reset();
+        nwii_swhd_register(&kModule);
+        sw::test_force_on(true);
+        World w;
+        g_loop_tramp = g_loop_parks = 0;
+        g_loop_busy = busy;
+        w.executor->register_native(kTaskLoopHook, 3, &loop_hook);
+        w.executor->register_hle(kTaskTramp2, [](CPUContext& cpu, GuestMemory&) {
+            if (++g_loop_tramp % 2 == 1) {
+                ++g_loop_parks;
+                return HleAction::reschedule;
+            }
+            cpu.pc = kTaskLoopHook;
+            nwii::runtime::request_patch_bypass(cpu, kTaskLoopHook);
+            return HleAction::reschedule;
+        });
+        CPUContext l;
+        l.pc = kTaskLoop;
+        l.gpr[1] = 0x0200D000;
+        l.gpr[3] = 2;
+        l.gpr[10] = kExit;
+        bool done = false;
+        for (int t = 0; t < 1000 && !done; ++t)
+            done = w.executor->run_slice(l, l.instruction_count + 200000, 0x3102).category == SliceCategory::terminal;
+        const auto st = sw::stats();
+        std::printf("swhd_cpu_test task loop (%s): tramp=%u parks=%u r5=%u r8=%u r9=%u calls=%llu\n", busy ? "busy" : "idle",
+                    g_loop_tramp, g_loop_parks, l.gpr[5], l.gpr[8], l.gpr[9], (unsigned long long)st.calls);
+        test::require(done && w.exits_atomic.load() == 1, "task loop: the loop exits");
+        test::require(l.gpr[5] == 10 && st.calls >= 5, "task loop: the module function ran every round (r5, calls)");
+        test::require(l.gpr[8] == 5 && l.gpr[9] == 5, "task loop: the hooked block ran once per round");
+        if (busy)
+            test::require(g_loop_tramp == 0, "task loop: busy, no trampoline");
+        else
+            test::require(g_loop_tramp == 10 && g_loop_parks == 5, "task loop: idle, the trampoline each round (park, hand back)");
+    }
+}
+
 // Normal-path code (a loaded state's unfinished function) reaches a module epilogue helper by a plain b: the
 // dispatch loop goes on where the helper's blr went (c->lr), not at the LR the helper was entered with.
 void test_lr_after_module_call() {
@@ -861,6 +924,31 @@ void test_code_patch_sites() {
     nwii::runtime::code_patch::reset_for_tests();
 }
 
+// A native block registered at normal-path code (a native hook: BpeLoop, TaskWait) runs with one-block steps
+// (the default): the step widens to the block's size instead of handing it to the interpreter.
+void nat_hook(CPUContext& cpu, GuestMemory&) {
+    cpu.gpr[14] = 77;
+    cpu.instruction_count += 10;
+    cpu.pc = kNatCode + 0x28;
+}
+void test_native_hook_on_normal_path() {
+    unsetenv("NWIIU_SWHD_STEP");
+    sw::test_reset();
+    nwii_swhd_register(&kModule);
+    sw::test_force_on(true);
+    World w;
+    w.executor->register_native(kNatCode, 10, &nat_hook);
+    CPUContext c;
+    c.pc = kNatCode;
+    c.gpr[1] = 0x0200D000;
+    c.gpr[10] = kExit;
+    bool done = false;
+    for (int t = 0; t < 1000 && !done; ++t)
+        done = w.executor->run_slice(c, c.instruction_count + 200000, 0x3300).category == SliceCategory::terminal;
+    test::require(done && w.exits_atomic.load() == 1, "native hook: the code returned into its exit");
+    test::require(c.gpr[14] == 77, "native hook: the registered block ran (not the interpreter's words)");
+}
+
 // ASA (asa-mac-swhdcpu): the generated code stores straight into the arena; a checked read (an HLE handler: the
 // first FSOpenFileAsync's async data on a fresh stack page) saw zeros until prepare_memory touched every mapped page.
 // Last: fault-mode coherence is process-wide.
@@ -909,6 +997,8 @@ int main() {
     test_lr_after_module_call();
     test_import_quantum();
     test_untouched_pages();
+    test_native_hook_on_normal_path();
+    test_task_loop_native();
     std::printf("swhd_cpu_test: ok\n");
     return 0;
 }

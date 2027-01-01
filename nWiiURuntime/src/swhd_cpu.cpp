@@ -215,6 +215,7 @@ struct State {
     size_t stack_bytes{8u << 20};
     bool native_rows{};
     uint32_t step_budget{256};  // NWIIU_SWHD_STEP: instructions per normal-path step (it stops at a sentinel)
+    uint32_t step_max{256};     // NWIIU_SWHD_STEP_MAX: steps double up to this while no module entry is reached
     bool parallel{};            // NWIIU_SWHD_PARALLEL=1 with parallel host workers
     bool import_quantum{true};  // NWIIU_SWHD_IMPORT_QUANTUM (default 1): a quantum also ends at an import past the deadline
     std::atomic<uint64_t> next_line_ns{};
@@ -304,8 +305,8 @@ inline void (*lookup(uint32_t pc))(Cpu*) {
     return s.table[(pc - s.lo) >> 2];
 }
 
-void print_recent(const ThreadFiber* tf) {
-    const unsigned n = std::min<unsigned>(tf->recent_n, static_cast<unsigned>(tf->recent.size()));
+void print_recent(const ThreadFiber* tf, unsigned most = 48) {
+    const unsigned n = std::min<unsigned>({tf->recent_n, static_cast<unsigned>(tf->recent.size()), most});
     for (unsigned i = 0; i < n; ++i) {
         const auto& e = tf->recent[(tf->recent_n - n + i) % tf->recent.size()];
         static const char* const kinds[] = {"?", "call fn/lr", "ret pc/c.lr", "step pc/after"};
@@ -383,6 +384,17 @@ void preempt_yield(Cpu* c, bool loop) {
 
 // HLE at the context's pc (import / dynamic target): 0 none, 1 done (moved on), else does not return (dies) or
 // yields and returns 1 after the reschedule (the loop looks at the pc again).
+struct TaskSite {
+    uint32_t hook;
+    uint32_t trampoline;
+    std::function<bool(const CPUContext&)> enter;
+};
+std::vector<TaskSite>& task_sites() {
+    static auto* v = new std::vector<TaskSite>;
+    return *v;
+}
+
+
 int hle_at(ThreadFiber* tf) {
     State& s = st();
     sync_count(tf);
@@ -422,8 +434,13 @@ void run_until(ThreadFiber* tf, uint32_t sentinel) {
     // there is none (the fiber's top level). A real guest address (a direct import's caller) is noticed only
     // between steps, so those runs take one block per step: an import that returns, or a callback that ends in a
     // handler resuming the caller, must not run on into the caller's code.
-    const uint32_t budget =
-        sentinel == kNever || s.executor->swhd_is_stop(sentinel) ? s.step_budget : 1u;
+    const bool multi = sentinel == kNever || s.executor->swhd_is_stop(sentinel);
+    const uint32_t budget = multi ? s.step_budget : 1u;
+    // Adaptive: one block at a time after a module call (the next function entry runs translated), doubling up to
+    // NWIIU_SWHD_STEP_MAX while the normal path loops (each step ends on a short back-edge) (a loaded state's call-free loop runs chained, as the
+    // block path runs it: w51's loaded decompressor took 86 M one-block steps, 570-600 ms frames).
+    const uint32_t cap = multi ? s.step_max : 1u;
+    uint32_t cur = budget;
     if (tf->depth > tf->st.nested_max.load(std::memory_order_relaxed))
         tf->st.nested_max.store(tf->depth, std::memory_order_relaxed);
     uint32_t steps = 0;
@@ -453,6 +470,7 @@ void run_until(ThreadFiber* tf, uint32_t sentinel) {
             ++tf->depth;
             fn(&tf->cpu);
             --tf->depth;
+            cur = budget;
             CPUContext& after = *tf->ctx;
             from_cpu(&tf->cpu, after);
             // Go on where the function's blr went: c->lr (desktop builds keep it exact, PPC_SET_LR). Not the LR
@@ -469,7 +487,7 @@ void run_until(ThreadFiber* tf, uint32_t sentinel) {
         bump(tf->st.interp_steps);
         sync_count(tf);
         const uint64_t s0 = now_ns();
-        const int r = s.executor->swhd_step(ctx, tf->stop, budget);
+        const int r = s.executor->swhd_step(ctx, tf->stop, cur);
         tf->recent[tf->recent_n++ % tf->recent.size()] = {3, pc, ctx.pc, ctx.gpr[1]};
         bump(tf->st.step_ns, now_ns() - s0);  // normal-path time (a loaded state's unfinished functions + their callees)
         if (r == 3) {
@@ -482,7 +500,13 @@ void run_until(ThreadFiber* tf, uint32_t sentinel) {
             continue;
         }
         // The time check every step once a step is a run of blocks (every 64 single-block steps).
-        if (budget > 16 || (++steps & 63u) == 0) {
+        // Grow only on a loop: the step ended on a short backward branch (a back-edge). Anything else (a call, a
+        // forward run) goes back to one block, so multi-block steps do not run past module entries.
+        if (ctx.pc <= pc && pc - ctx.pc < 0x1000u)
+            cur = std::min(cap, cur * 2);
+        else
+            cur = budget;
+        if (cur > 16 || (++steps & 63u) == 0) {
             const Cpu* c = &tf->cpu;
             if (c->preempt != 0 || now_ns() >= g_slots[tf->slot].deadline.load(std::memory_order_relaxed)) {
                 tf->cpu.preempt = 0;
@@ -518,19 +542,19 @@ void print_line(bool force) {
     const Stats x = sum_stats();
     std::fprintf(stderr,
                  "SWHD-CPU slices=%llu wait=%llu quantum=%llu loop=%llu imports=%llu calls=%llu interp=%llu "
-                 "injected=%llu nested_max=%llu fibers=%llu freed=%llu workers=%d step_ms=%llu\n",
+                 "injected=%llu nested_max=%llu fibers=%llu freed=%llu workers=%d step_ms=%llu task_rows=%zu\n",
                  (unsigned long long)x.slices, (unsigned long long)x.yields_wait,
                  (unsigned long long)x.yields_quantum, (unsigned long long)x.yields_loop,
                  (unsigned long long)x.imports, (unsigned long long)x.calls, (unsigned long long)x.interp_steps,
                  (unsigned long long)x.injected, (unsigned long long)x.nested_max, (unsigned long long)x.fibers,
                  (unsigned long long)x.fibers_freed, g_slot_count.load(std::memory_order_relaxed),
-                 (unsigned long long)(x.step_ns / 1000000ull));
+                 (unsigned long long)(x.step_ns / 1000000ull), task_sites().size());
     // Threads that live on the normal path (a loaded state's call-free loop never reaches a module entry): which
     // code. Racy reads of the event ring (diagnostics only).
     std::lock_guard<std::mutex> hold(g_fib_mutex);
     int told = 0;
     for (const auto& [id, tf] : s.fibers) {
-        if (!tf || told >= 3) continue;
+        if (!tf || told >= 3 || tf->running.load(std::memory_order_acquire)) continue;  // its ring is being written
         const uint64_t n = tf->st.interp_steps.load(std::memory_order_relaxed);
         if (n < 5000000) continue;
         ++told;
@@ -542,6 +566,7 @@ void print_line(bool force) {
             }
         std::fprintf(stderr, "SWHD-CPU normal-path thread %08X: steps=%llu step pcs %08X-%08X (last 48 events)\n", id,
                      (unsigned long long)n, lo, hi);
+        if (told == 1) print_recent(tf.get(), 12);
     }
 }
 
@@ -646,6 +671,7 @@ void load_words() {
     // boundary, so the next function entry it reaches runs translated (e1-w56-C: step_ms 5457 -> 57 of ~29 s).
     s.step_budget = static_cast<uint32_t>(word_num("NWIIU_SWHD_STEP", 1));
     s.import_quantum = word("NWIIU_SWHD_IMPORT_QUANTUM", true);
+    s.step_max = std::max(s.step_budget, static_cast<uint32_t>(word_num("NWIIU_SWHD_STEP_MAX", 256)));
 }
 
 // The return sentinels the normal path can reach (a blr to a preempt / dynamic return point): there it stops and
@@ -669,15 +695,6 @@ bool prepare_memory(GuestMemory& memory) {
 bool active() { return g_decided.load(std::memory_order_acquire) == 1; }
 
 // Task sites (register_task_site): hook -> trampoline, filled at machine construction, read-only afterwards.
-struct TaskSite {
-    uint32_t hook;
-    uint32_t trampoline;
-    std::function<bool(const CPUContext&)> enter;
-};
-std::vector<TaskSite>& task_sites() {
-    static auto* v = new std::vector<TaskSite>;
-    return *v;
-}
 std::atomic<uint64_t> g_task_site_runs{0};
 
 void prepare_executor(Executor& executor) { add_stops(executor); }
@@ -701,6 +718,8 @@ std::vector<std::string> unsited_rows(const NwiiSwhdModule* module) {
         }
     return out;
 }
+
+bool is_module_entry(uint32_t pc) { return lookup(pc) != nullptr; }
 
 void register_task_site(uint32_t hook, uint32_t trampoline, std::function<bool(const CPUContext&)> enter) {
     auto& v = task_sites();

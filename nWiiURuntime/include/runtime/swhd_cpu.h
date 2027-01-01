@@ -131,6 +131,7 @@ inline void thread_finished(uint32_t) {}
 inline void reset_all() {}
 inline void prepare_executor(Executor&) {}
 inline void register_task_site(uint32_t, uint32_t, std::function<bool(const CPUContext&)> = {}) {}
+inline bool is_module_entry(uint32_t) { return false; }
 }  // namespace nwii::runtime::swhd
 #else
 namespace nwii::runtime::swhd {
@@ -187,6 +188,8 @@ void prepare_executor(Executor& executor);
 // otherwise the generated code goes on at once). Machine construction registers the installed rows (before any
 // guest thread runs).
 void register_task_site(uint32_t hook, uint32_t trampoline, std::function<bool(const CPUContext&)> enter = {});
+// A module function starts at pc (the normal path's multi-block steps end there: Executor::swhd_step).
+bool is_module_entry(uint32_t pc);
 // The installed code-patch words and task rows the module has no site for (on() prints them; tests).
 std::vector<std::string> unsited_rows(const NwiiSwhdModule* module);
 
