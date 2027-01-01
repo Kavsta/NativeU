@@ -32,7 +32,7 @@ typedef struct {
   int has_gyro, has_left_accel;
   SDL_SensorType motion_accel, motion_gyro;
   uint64_t last_gyro_ns;
-  uint32_t last_buttons, last_stick;
+  uint32_t last_buttons, last_stick, traced_stick;
   int rumbling;
   uint8_t lights_shown;
   uint64_t rumble_sent_ms, battery_ms;
@@ -42,7 +42,7 @@ typedef struct {
 static Pad pads[PADS];
 static int started, pad_count;
 static uint64_t last_poll_ns, stats_ms;
-static int stats_on;
+static int stats_on, trace_on;
 
 // Virtual controllers for the control pipe, made through SDL so tests take the real path.
 typedef struct {
@@ -77,7 +77,15 @@ void pads_start(void) {
   fprintf(stderr, "controllers: SDL %d.%d.%d is reading controllers\n", SDL_VERSIONNUM_MAJOR(version), SDL_VERSIONNUM_MINOR(version),
           SDL_VERSIONNUM_MICRO(version));
   stats_on = getenv("WII_RECOMP_INPUT_STATS") != 0;
+  trace_on = getenv("WII_RECOMP_PAD_TRACE") && !strcmp(getenv("WII_RECOMP_PAD_TRACE"), "1");
   started = 1;
+}
+
+// A test word (WII_RECOMP_PAD_TRACE=1): each pad's buttons and stick direction when they change, with the player it
+// drives and what that player's remote gets, so a pad that drives the wrong player (or none) shows at once.
+static void trace_pad(const Pad *pad, uint32_t buttons, uint32_t stick, uint32_t wii) {
+  fprintf(stderr, "pad trace: %s [id %u%s%s] -> player %d: buttons %08x stick %x wii %08x\n", pad->name, (unsigned)pad->id,
+          pad->serial[0] ? " serial " : "", pad->serial, pad->player + 1, buttons, stick, wii);
 }
 
 double pads_wait_seconds(void) { return pad_count ? POLL_CONNECTED : POLL_IDLE; }
@@ -155,6 +163,7 @@ static void pad_added(SDL_JoystickID id) {
     return;
   }
   input_connect(pad->player, 1);
+  if (trace_on) fprintf(stderr, "pad trace: %s [id %u] connected: player %d (%d pads)\n", pad->name, (unsigned)id, pad->player + 1, pad_count);
   fprintf(stderr, "controllers: %s%s%s is player %d%s\n", pad->name, pad->serial[0] ? " " : "", pad->serial, pad->player + 1,
           pad->has_gyro ? ", with its gyro as the pointer" : ", with no gyro");
 }
@@ -256,9 +265,12 @@ static void pass_to_player(Pad *pad, float seconds, uint64_t now_ms) {
   state.right[0] = axis(pad->gamepad, SDL_GAMEPAD_AXIS_RIGHTX, 0);
   state.right[1] = axis(pad->gamepad, SDL_GAMEPAD_AXIS_RIGHTY, 1);
   state.stick = pad->last_stick = pad_stick_dpad(state.left[0], state.left[1], pad->last_stick);
-  uint32_t pressed = state.buttons & ~pad->last_buttons;
-  pad->last_buttons = state.buttons;
-  input_pad_buttons(player, pad_wii_buttons_mapped(&state, layout, &settings->buttons));
+  uint32_t pressed = state.buttons & ~pad->last_buttons, old_stick = pad->traced_stick;
+  int changed = state.buttons != pad->last_buttons || state.stick != old_stick;
+  pad->last_buttons = state.buttons, pad->traced_stick = state.stick;
+  uint32_t wii = pad_wii_buttons_mapped(&state, layout, &settings->buttons);
+  if (trace_on && changed) trace_pad(pad, state.buttons, state.stick, wii);
+  input_pad_buttons(player, wii);
   if (layout == PAD_AS_CLASSIC) input_classic_sticks(player, state.left, state.right);
   else if (layout == PAD_AS_REMOTE) input_nunchuk_stick(player, state.left[0], state.left[1]);
   if (pressed & pad_shake_buttons(layout, &settings->buttons)) input_shake(player);  // R upright, or the player's own.

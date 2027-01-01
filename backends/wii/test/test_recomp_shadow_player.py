@@ -261,9 +261,25 @@ class ThreeControllers(unittest.TestCase):
             program = Path(folder) / "program"
             subprocess.run(["clang", *map(str, sources), "-w", "-O1", "-fwrapv", f"-I{RUNTIME}", f"-I{HERE}", f"-I{HERE / 'c'}", "-I/usr/local/include",
                             "-I/opt/homebrew/include", "-lm", *compile_flags.split(), *link_flags.split(), "-o", str(program)], check=True)
-            result = subprocess.run([str(program)], capture_output=True, text=True, timeout=60, env={**os.environ, "SDL_JOYSTICK_HIDAPI": "0", "SDL_JOYSTICK_MFI": "0", "SDL_JOYSTICK_IOKIT": "0"}, cwd=folder)
+            env = {**os.environ, "SDL_JOYSTICK_HIDAPI": "0", "SDL_JOYSTICK_MFI": "0", "SDL_JOYSTICK_IOKIT": "0"}
+            result = subprocess.run([str(program)], capture_output=True, text=True, timeout=60, env=env, cwd=folder)
+            traced = subprocess.run([str(program)], capture_output=True, text=True, timeout=60, env={**env, "WII_RECOMP_PAD_TRACE": "1"}, cwd=folder)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue(result.stdout.endswith("ok\n"), result.stdout)
+        self.assertNotIn("pad trace:", result.stderr)  # off unless asked
+        # The trace (WII_RECOMP_PAD_TRACE=1): every connect and every change, each pad to its own player only.
+        self.assertEqual(traced.returncode, 0, traced.stdout + traced.stderr)
+        import re
+        connects = re.findall(r"pad trace: Virtual Pro Controller \[id (\d+)\] connected: player (\d)", traced.stderr)
+        self.assertEqual([p for _, p in connects], ["1", "2", "3", "3"])  # the third comes back as player 3
+        owner = {}
+        for pad, player in connects:
+            owner[pad] = player
+        changes = re.findall(r"pad trace: Virtual Pro Controller \[id (\d+)\] -> player (\d): buttons ([0-9a-f]{8})", traced.stderr)
+        self.assertTrue(changes)
+        for pad, player, _ in changes:
+            self.assertEqual(owner[pad], player, pad)
+        self.assertEqual({p for _, p, b in changes if b != "00000000"}, {"1", "2", "3"})
         for player in (1, 2, 3):
             self.assertIn("controllers: Virtual Pro Controller is player %d" % player, result.stderr)
         self.assertIn("controllers: player 3's Virtual Pro Controller disconnected", result.stderr)
