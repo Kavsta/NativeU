@@ -118,7 +118,8 @@ MUTANTS = [
     ("task: owner filter a", "bool skip = owner == 0 || owner == p0 || owner == p1;", "bool skip = owner == 0 || owner == p1;"),
     ("task: owner filter b", "bool skip = owner == 0 || owner == p0 || owner == p1;", "bool skip = owner == 0 || owner == p0;"),
     # reviewfix 01-01: panels any screen task holds are never the third
-    ("third: held panels ignored", "            for (size_t i = 0; i < n && !skip; ++i) skip = owner == held[i];\n", ""),
+    ("third: held panels ignored", "            for (size_t i = 0; i < n && !skip && owner != third_; ++i) skip = owner == held[i];  // ours stays ours\n", ""),
+    ("third: ours skipped when held", "i < n && !skip && owner != third_; ++i)", "i < n && !skip; ++i)"),
     ("third: only the first held", "held[n++] = memory.read32(owner + spec_.panels, 0);\n                held[n++] = memory.read32(owner + spec_.panels + 4, 0);",
      "held[n++] = memory.read32(owner + spec_.panels, 0);\n                held[n++] = 0;"),
     ("third: held from any task", "if (owner != 0 && n + 2 <= 16 && name_is(memory, child, spec_.screen)) {", "if (owner != 0 && n + 2 <= 16) {"),
@@ -217,6 +218,8 @@ MUTANTS = [
     ("owner gone: free panel too", "if (claim != 0 && state == spec_.active) {  // its controller left", "if (state == spec_.active) {  // its controller left"),
     ("joined: controller not kept", "joined_dev_ = decision_ == Decision::joined ? memory.read8(third + spec_.p_dev, 0) : 0;", ""),
     ("declined: controller kept", "joined_dev_ = decision_ == Decision::joined ? memory.read8(third + spec_.p_dev, 0) : 0;", "joined_dev_ = memory.read8(third + spec_.p_dev, 0);"),
+    ("joined_gamepad: any decision", "return decision_ == Decision::joined && joined_dev_ == 0;", "return joined_dev_ == 0;"),
+    ("joined_gamepad: any controller", "return decision_ == Decision::joined && joined_dev_ == 0;", "return decision_ == Decision::joined;"),
 ]
 
 

@@ -825,10 +825,10 @@ void test_joined_device() {
     r.claim(r.p1(), 1, 2);
     r.claim(third, 3, 2);  // the third controller of three extra ones confirmed
     s.on_frame(r.mem, 0b111);
-    test::require(s.joined_device() == 0, "nothing while the screen is open");
+    test::require(s.joined_device() == 0 && !s.joined_gamepad(), "nothing while the screen is open");
     r.mem.write32(Rig::kScreen + 0x24, 3, 0);
     s.on_frame(r.mem, 0b111);
-    test::require(s.decision() == xp::Decision::joined && s.joined_device() == 3, "the controller that confirmed");
+    test::require(s.decision() == xp::Decision::joined && s.joined_device() == 3 && !s.joined_gamepad(), "the controller that confirmed");
     // the next screen is closed without a third panel: nobody chose
     Rig q;
     q.open_screen();
@@ -837,7 +837,19 @@ void test_joined_device() {
     q.claim(other, 2, 1);  // claimed, not confirmed
     q.mem.write32(Rig::kScreen + 0x24, 3, 0);
     t.on_frame(q.mem, kThree);
-    test::require(t.decision() == xp::Decision::declined && t.joined_device() == 0, "declined: no controller");
+    test::require(t.decision() == xp::Decision::declined && t.joined_device() == 0 && !t.joined_gamepad(), "declined: no controller");
+    {   // review 3: confirmed on the GamePad (controller id 0)
+        Rig g;
+        g.open_screen();
+        xp::Panel u(xp::parse_spec(kSpec));
+        const uint32_t p3 = create_third(g, u);
+        g.claim(g.p0(), 1, 2);
+        g.claim(g.p1(), 2, 2);
+        g.claim(p3, 0, 2);
+        g.mem.write32(Rig::kScreen + 0x24, 3, 0);
+        u.on_frame(g.mem, kThree);
+        test::require(u.decision() == xp::Decision::joined && u.joined_gamepad(), "joined on the GamePad");
+    }
     // joined, then a later screen with two controllers only closes: the old choice is gone
     r.remove_task(third);
     r.mem.write32(Rig::kScreen + 0x24, 2, 0);
@@ -845,7 +857,7 @@ void test_joined_device() {
     test::require(s.joined_device() == 3, "still the choice while the next screen is open");
     r.mem.write32(Rig::kScreen + 0x24, 3, 0);
     s.on_frame(r.mem, kTwo);
-    test::require(s.decision() == xp::Decision::unknown && s.joined_device() == 0, "not asked: no controller");
+    test::require(s.decision() == xp::Decision::unknown && s.joined_device() == 0 && !s.joined_gamepad(), "not asked: no controller");
 }
 
 // The manager took the third panel along (screen and panel records both gone, the memory still looks alive):
@@ -1209,14 +1221,29 @@ void test_kept_screen_panels_are_not_the_third() {
         test::require(f.screen == Rig::kScreen && f.third == 0 && std::strcmp(f.what, "ctx") == 0,
                       "nine kept screens: the live screen's panels are skipped by name");
     }
-    {   // a task of another name with a panel pointer at the same offset does not hide the third panel
+    {   // review 2: a kept screen still holding the address of a freed panel that our new third panel reuses
         Rig r;
         r.open_screen();
         xp::Panel s(xp::parse_spec(kSpec));
-        r.add_task("Other", 0x10040000);
-        r.mem.write32(0x10040000 + 0x70, r.next_panel(), 0);
+        const uint32_t old = 0x10018000;
+        r.add_task("Screen", old);
+        r.mem.write32(old + 0x24, 4, 0);
+        r.mem.write32(old + 0x70, r.next_panel(), 0);  // the address the constructor hands out next
+        r.mem.write32(old + 0x74, 0x10070000, 0);
         const uint32_t third = create_third(r, s);
-        test::require(s.on_frame(r.mem, kThree).third == third, "found: only screen tasks hold panels");
+        const auto g = s.on_frame(r.mem, kThree);
+        test::require(g.third == third && g.fn == 0 && s.creates() == 1, "our own panel is never skipped: no second create");
+    }
+    {   // a task of another name with a panel pointer at the same offset does not hide the third panel
+        // (after a savestate load: the third panel is adopted from the task walk, nothing is ours yet)
+        Rig r;
+        r.open_screen();
+        const uint32_t third = r.make_panel();
+        r.add_task("Other", 0x10040000);
+        r.mem.write32(0x10040000 + 0x70, third, 0);
+        xp::Panel s(xp::parse_spec(kSpec));
+        const auto f = s.on_frame(r.mem, kThree);
+        test::require(f.third == third && *f.what == '\0', "adopted: only screen tasks hold panels");
     }
 }
 

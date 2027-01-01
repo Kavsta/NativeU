@@ -196,9 +196,19 @@ MUTANTS = [
     ("gamepad: write unconverted", "        const uint32_t device = device_id(picked);", "        const uint32_t device = picked;"),
     # reviewfix 01-01
     ("pick: GamePad without a press", "if (spec_.gamepad != 0 && gamepad_pressed_ && first_device", "if (spec_.gamepad != 0 && first_device"),
-    ("GamePad press ignored", "if (held != 0) gamepad_pressed_ = true;", "(void)held;"),
-    ("GamePad: nothing held is a press", "if (held != 0) gamepad_pressed_ = true;", "gamepad_pressed_ = true;"),
-    ("GamePad: release forgets", "if (held != 0) gamepad_pressed_ = true;", "gamepad_pressed_ = held != 0;"),
+    ("GamePad joined ignored", "void gamepad_joined() { gamepad_pressed_ = true; }", "void gamepad_joined() {}"),
+    ("GamePad press ignored", "                gamepad_pressed_ = true;\n            gamepad_held_ = 0;", "                (void)0;\n            gamepad_held_ = 0;"),
+    ("GamePad press with P1 on no KPAD", "k1 && k2 && kpad(d1) && kpad(d2))", "k1 && k2 && kpad(d2))"),
+    ("GamePad press with P2 on no KPAD", "k1 && k2 && kpad(d1) && kpad(d2))", "k1 && k2 && kpad(d1))"),
+    ("GamePad: nothing held is a press", "else if (gamepad_held_ != 0 && k1", "else if (k1"),
+    ("GamePad: P1 on it not forgotten", "if ((k1 && main_pad(d1)) || (k2 && main_pad(d2)))", "if (k2 && main_pad(d2))"),
+    ("GamePad: P2 on it not forgotten", "if ((k1 && main_pad(d1)) || (k2 && main_pad(d2)))", "if (k1 && main_pad(d1))"),
+    ("GamePad: main pad 5 not the main pad", "return d == 0 || d == 5; };\n            if ((k1", "return d == 0; };\n            if ((k1"),
+    ("GamePad: held kept over frames", "            gamepad_held_ = 0;\n        }", "        }"),
+    ("GamePad: missing body = on the GamePad", "        if (body == 0) return false;\n        try {\n            if (spec_.input", "        if (body == 0) { *dev = 0; return true; }\n        try {\n            if (spec_.input"),
+    ("GamePad: no input object = on the GamePad", "if (spec_.input != 0 && memory.read32(body + spec_.input, 0) == 0) return false;", ""),
+    # (no "fault = on the GamePad" mutant: scan() already leaves out a body whose controller id faults)
+    # (no "P2 unknown arms" mutant: an unknown device stays 0 and kpad(0) is false, so k1/k2 there are equivalent)
     ("reset forgets the GamePad press", "        gamepad_pressed_ = pad;\n", ""),
     ("follow: source egg ignored", "        if (source_in_egg_) {  // its respawn spot", "        if (false) {  // its respawn spot"),
     ("follow: egg keeps the track", "            track_body_ = 0;\n            return false;\n        }\n        const float x", "            return false;\n        }\n        const float x"),

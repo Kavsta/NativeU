@@ -410,6 +410,10 @@ bool panel_declined(const void* owner) {
     const PanelRun& run = panel_run(owner);
     return run.panel && run.panel->decision() == xpanel::Decision::declined;
 }
+bool panel_joined_gamepad(const void* owner) {
+    const PanelRun& run = panel_run(owner);
+    return run.panel && run.panel->joined_gamepad();
+}
 uint32_t panel_joined_device(const void* owner) {
     const PanelRun& run = panel_run(owner);
     return run.panel ? run.panel->joined_device() : 0;
@@ -585,7 +589,8 @@ bool shadow_frame(CPUContext& cpu, GuestMemory& memory, Machine& machine, CafePa
         bf = bub->step(memory, prev_body, sh.settling());  // the shadow body of the last frame
         sh.set_hold_leash(bf.hold_leash);
         sh.set_in_egg(bub->calm_act(bf.act));
-        sh.set_source_in_egg(bub->calm_body(memory, run.source));  // reviewfix 01-01: a respawn is no door
+        // reviewfix 01-01: a respawn is no door (needs the bubble spec for the act path; bubble off = not covered)
+        sh.set_source_in_egg(bub->calm_body(memory, run.source));
         if (run.body != 0 && (bf.act != br.last_act || bf.screen != br.last_screen)) {
             if (NWII_CACHED_GETENV("NWIIU_SHADOW_PLAYER_LOG") != nullptr || bf.act != br.last_act)
                 std::fprintf(stderr, "SBUBBLE frame=%llu body=%08X act=%X screen=%s count=%u hold=%d\n",
@@ -596,7 +601,8 @@ bool shadow_frame(CPUContext& cpu, GuestMemory& memory, Machine& machine, CafePa
             br.last_screen = bf.screen;
         }
     }
-    sh.gamepad_buttons(gamepad_held);  // reviewfix 01-01: an idle GamePad is no player 3 (spec gamepad=1)
+    sh.gamepad_buttons(gamepad_held & 0xFFFFu);  // (buttons only: no stick-emulation bits) reviewfix 01-01: an idle GamePad is no player 3 (spec gamepad=1)
+    if (panel_joined_gamepad(owner)) sh.gamepad_joined();
     const shadow::Shadow::Frame f = sh.on_frame(memory, connected);
     run.body = f.bodies.shadow;
     run.source = f.bodies.source;

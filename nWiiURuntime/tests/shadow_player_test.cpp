@@ -1662,19 +1662,84 @@ void test_int_settle_after_level_start() {
 // shadow takes the GamePad (controller id 0), never without the word, never while player 1 is on the main pad.
 void test_gamepad_fallback() {
     sh::Shadow off(sh::parse_spec(kSpec));
-    off.gamepad_buttons(0x8000);
+    off.gamepad_joined();
     test::require(off.pick_device(0b11, 2, 1) == 0, "no word: nothing free");
     sh::Shadow s(sh::parse_spec(std::string(kSpec) + ",gamepad=1"));
     test::require(s.spec().gamepad == 1, "parsed");
     // reviewfix 01-01: an idle GamePad is nobody's player 3
     test::require(s.pick_device(0b11, 2, 1) == 0 && !s.gamepad_pressed(), "both on KPAD, GamePad never pressed: none");
-    s.gamepad_buttons(0);
-    test::require(s.pick_device(0b11, 2, 1) == 0, "nothing held is no press");
-    s.gamepad_buttons(0x8000);
-    s.gamepad_buttons(0);
-    test::require(s.gamepad_pressed(), "a press is remembered after the release");
+    s.gamepad_joined();  // the third panel confirmed on the GamePad
+    test::require(s.pick_device(0b11, 2, 1) == sh::Shadow::kGamePad, "both on KPAD, GamePad joined: the GamePad");
     s.reset();
-    test::require(s.pick_device(0b11, 2, 1) == sh::Shadow::kGamePad, "both on KPAD, GamePad pressed: the GamePad (kept over a load)");
+    test::require(s.gamepad_pressed(), "kept over a load");
+    {   // review 2: the press latch only counts while P1 and P2 are on KPAD controllers
+        Rig q;
+        const uint32_t a = q.add(0, 0);  // player 1 on the GamePad (id 0)
+        const uint32_t b = q.add(1, 2);
+        sh::Shadow t(sh::parse_spec(std::string(kSpec) + ",gamepad=1"));
+        t.gamepad_buttons(0x8000);
+        t.on_frame(q.mem, kBoth);
+        test::require(!t.gamepad_pressed(), "a press while P1 reads the GamePad is P1's");
+        q.mem.write32(a + 0x574, 1, 0);  // P1 moves to KPAD 1 (no new GamePad read: last frame's buttons are used up)
+        t.on_frame(q.mem, kBoth);
+        test::require(!t.gamepad_pressed() && t.on_frame(q.mem, kBoth).device == 0, "P1 moved to a KPAD: no GamePad P3 from the old press");
+        t.gamepad_buttons(0x8000);
+        t.on_frame(q.mem, kBoth);
+        test::require(t.gamepad_pressed(), "a press with P1 and P2 on KPAD: a third person");
+        t.gamepad_buttons(0);
+        t.on_frame(q.mem, kBoth);
+        test::require(t.gamepad_pressed(), "remembered after the release");
+        q.mem.write32(b + 0x574, 5, 0);  // P2 takes the main pad
+        t.on_frame(q.mem, kBoth);
+        test::require(!t.gamepad_pressed(), "P2 on the main pad: forgotten");
+        q.mem.write32(b + 0x574, 2, 0);
+        t.gamepad_buttons(0x8000);
+        t.on_frame(q.mem, kBoth);
+        test::require(t.gamepad_pressed(), "pressed again");
+        {   // review 3: a missing or unreadable P1 / P2 is unknown, not "on the GamePad"
+            sh::Shadow v(sh::parse_spec(std::string(kSpec) + ",gamepad=1"));
+            v.gamepad_buttons(0x8000);
+            v.on_frame(q.mem, kBoth);
+            test::require(v.gamepad_pressed(), "armed");
+            q.mem.write32(b + 0xC, 0, 0);  // P2 away (respawn): no source body
+            v.on_frame(q.mem, kBoth);
+            test::require(v.gamepad_pressed(), "P2 away: the press is kept");
+            q.mem.write32(a + 0xC, 0, 0);  // nobody (level change)
+            v.on_frame(q.mem, kBoth);
+            test::require(v.gamepad_pressed(), "no bodies: the press is kept");
+            q.mem.write32(a + 0xC, 1, 0);
+            q.mem.write32(b + 0xC, 1, 0);
+        }
+        {   // with input= (the Yoshi spec) a body without its input object yet is unknown too
+            sh::Shadow w(sh::parse_spec(std::string(kSpec) + kInputSpec + ",gamepad=1"));
+            w.gamepad_joined();
+            w.on_frame(q.mem, kBoth);  // +4E0 is 0 on both bodies
+            test::require(w.gamepad_pressed(), "no input objects: the press is kept");
+            q.mem.write32(a + 0x4E0, 0x30000000, 0);  // P1's input object unreadable (a guest fault)
+            q.mem.write32(b + 0x4E0, 0x30000000, 0);
+            w.on_frame(q.mem, kBoth);
+            test::require(w.gamepad_pressed(), "unreadable controller ids: the press is kept");
+            q.mem.write32(a + 0x4E0, 0, 0);
+            q.mem.write32(b + 0x4E0, 0, 0);
+        }
+        q.mem.write32(a + 0x574, 0, 0);  // P1 back on the GamePad
+        t.on_frame(q.mem, kBoth);
+        test::require(!t.gamepad_pressed(), "P1 on the GamePad: forgotten");
+        q.mem.write32(a + 0x574, 7, 0);  // an id that is no KPAD controller
+        t.gamepad_buttons(0x8000);
+        t.on_frame(q.mem, kBoth);
+        test::require(!t.gamepad_pressed(), "P1 on no KPAD controller: no third person");
+        q.mem.write32(a + 0x574, 1, 0);
+        q.mem.write32(b + 0x574, 7, 0);
+        t.gamepad_buttons(0x8000);
+        t.on_frame(q.mem, kBoth);
+        test::require(!t.gamepad_pressed(), "P2 on no KPAD controller: no third person");
+        sh::Shadow u(sh::parse_spec(std::string(kSpec) + ",gamepad=1"));
+        u.gamepad_buttons(0x8000);
+        Rig empty;
+        u.on_frame(empty.mem, kBoth);
+        test::require(!u.gamepad_pressed(), "a press with no bodies (menus) does not count");
+    }
     test::require(sh::Shadow::device_id(sh::Shadow::kGamePad) == 0 && sh::Shadow::device_id(2) == 2, "GamePad = id 0");
     test::require(s.pick_device(0b111, 2, 1) == 3, "a free KPAD controller comes first");
     test::require(s.pick_device(0b11, 1, 5) == 2, "player 1 on the main pad (5): the KPAD controller");
