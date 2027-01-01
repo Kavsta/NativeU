@@ -198,6 +198,95 @@ int gx_screen_copy_went_to(uint32_t address) {
 }
 static enum { RUNNING, WAITING_FOR_RETRACE, RESUME_DUE } resume_state;
 
+// WII_RECOMP_FIFO_TRACE=1 (a diagnostic, off by default; boomblox-abortfix-0101): the FIFO's register writes
+// (with the caller), reads of the token and status, tokens and draw-dones as the chip comes to them and as
+// their interrupts are raised, and what each pump hands the chip, kept in a ring of the last events. Printed
+// at each of the first aborts (the events since the last print), 1.5 s after the last abort and in the stall
+// report. WII_RECOMP_FIFO_TRACE_PEEK=r13-5ee0,8064e908x4,... adds guest words to each print (r13-relative or
+// absolute, xN for N words).
+enum { TRACE_EVENTS = 2048 };
+enum { T_WRITE = 1, T_READ, T_ABORT, T_TOKEN, T_TOKEN_NOW, T_DONE, T_RAISE_TOKEN, T_RAISE_DONE, T_PUMP, T_STALL };
+typedef struct { uint64_t ns; uint32_t kind, a, b, c; } TraceEvent;
+static TraceEvent trace_ring[TRACE_EVENTS];
+static _Atomic uint64_t trace_count;
+static int trace_on = -1;
+static uint64_t trace_printed, trace_last_abort_ns;
+static int trace_after_printed = 1;
+static uint32_t trace_last_read_address, trace_last_read_value;
+
+static int tracing(void) {
+  if (trace_on < 0) {
+    const char *word = getenv("WII_RECOMP_FIFO_TRACE");
+    trace_on = word && !strcmp(word, "1");
+    if (trace_on) fprintf(stderr, "gx: FIFO trace on (WII_RECOMP_FIFO_TRACE=1)\n");
+  }
+  return trace_on;
+}
+
+static void trace(uint32_t kind, uint32_t a, uint32_t b, uint32_t c) {
+  if (trace_on <= 0 && !tracing()) return;
+  uint64_t n = atomic_fetch_add(&trace_count, 1);
+  trace_ring[n % TRACE_EVENTS] = (TraceEvent){host_nanoseconds(), kind, a, b, c};
+}
+
+static void trace_peeks(void) {
+  const char *list = getenv("WII_RECOMP_FIFO_TRACE_PEEK");
+  if (!list) return;
+  char copy[512];
+  snprintf(copy, sizeof copy, "%s", list);
+  fprintf(stderr, "fifo trace peek:");
+  for (char *save = 0, *item = strtok_r(copy, ",", &save); item; item = strtok_r(0, ",", &save)) {
+    uint32_t address, count = 1;
+    char *times = strchr(item, 'x');
+    if (times) count = (uint32_t)strtoul(times + 1, 0, 10), *times = 0;
+    if (!strncmp(item, "r13", 3)) address = cpu.r[13] + (uint32_t)strtol(item + 3, 0, 16);
+    else address = (uint32_t)strtoul(item, 0, 16);
+    fprintf(stderr, " %s=", item);
+    for (uint32_t i = 0; i < count && i < 16; i++) fprintf(stderr, "%s%08x", i ? "," : "", host(address + 4 * i) ? rd32(address + 4 * i) : 0xdeadbeefu);
+  }
+  fprintf(stderr, "\n");
+}
+
+static void trace_print(const char *why, unsigned most) {
+  if (trace_on <= 0) return;
+  uint64_t end = atomic_load(&trace_count), start = trace_printed;
+  if (end - start > most) start = end - most;
+  if (end - start > TRACE_EVENTS) start = end - TRACE_EVENTS;
+  static const char *const names[] = {"?", "write", "read", "abort", "token", "token-now", "draw-done", "raise-token", "raise-done", "pump", "stall"};
+  fprintf(stderr, "fifo trace (%s): events %llu..%llu\n", why, (unsigned long long)start, (unsigned long long)end);
+  uint64_t first_ns = trace_ring[start % TRACE_EVENTS].ns;
+  for (uint64_t i = start; i < end; i++) {
+    TraceEvent e = trace_ring[i % TRACE_EVENTS];
+    fprintf(stderr, "ft %8.3f %-11s %08x %08x %08x\n", (double)(e.ns - first_ns) / 1e6, e.kind < sizeof names / sizeof *names ? names[e.kind] : "?", e.a, e.b, e.c);
+  }
+  trace_peeks();
+  trace_printed = end;
+}
+
+// WII_RECOMP_GX_STALL_TEST=<ms>@<picture>[@<picture>...] (a test word, off by default): the commands thread
+// sleeps that long at those pictures (copies to the screen), as a real chip never would: the game's frame
+// watchdog then aborts the frame, the way a first host shader compile on an emulator made it (boomblox-abortfix-0101).
+static void stall_test(void) {
+  static int read;
+  static unsigned ms, pictures[8], count;
+  if (!read) {
+    read = 1;
+    const char *word = getenv("WII_RECOMP_GX_STALL_TEST");
+    if (word) {
+      ms = (unsigned)strtoul(word, 0, 10);
+      for (const char *at = strchr(word, '@'); at && count < 8; at = strchr(at + 1, '@')) pictures[count++] = (unsigned)strtoul(at + 1, 0, 10);
+      fprintf(stderr, "gx: the chip stalls %u ms at %u pictures (WII_RECOMP_GX_STALL_TEST)\n", ms, count);
+    }
+  }
+  for (unsigned i = 0; i < count; i++) {
+    if (pictures[i] == gx_stats.to_screen) {
+      trace(T_STALL, ms, gx_stats.to_screen, 0);
+      struct timespec pause = {ms / 1000, (long)(ms % 1000) * 1000000L};
+      nanosleep(&pause, 0);
+    }
+  }
+}
+
 static uint32_t big32(const uint8_t *p) {
   return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
 }
@@ -322,11 +411,13 @@ static void write_bp(uint32_t value) {
   if (reg == BP_DRAW_DONE) {
     TIMELINE_MOMENT("draw done read");
     gx_stats.draw_done++;
+    trace(T_DONE, 0, 0, 0);
     signal_add(1, 0);
     interrupts_signal_sent();
   }
   else if (reg == BP_TOKEN || reg == BP_TOKEN_NOW) {
     atomic_store(&token_parsed, data & 0xffff);
+    trace(reg == BP_TOKEN ? T_TOKEN : T_TOKEN_NOW, data & 0xffff, atomic_load(&tokens_waiting), 0);
     // With no interrupt for it, the value shows at once unless a handler is on its way.
     if (reg == BP_TOKEN_NOW && !atomic_load(&tokens_waiting) && !(pe_status & PE_TOKEN_DONE)) pe_token = data & 0xffff;
     TIMELINE_MOMENT("token read");
@@ -355,6 +446,7 @@ static void write_bp(uint32_t value) {
     }
     // The chip copies the picture out first, then clears for the next frame.
     if (data & (1u << COPY_TO_SCREEN_BIT)) {
+      stall_test();
       hold_for_field(gx.bp[BP_COPY_ADDRESS] << 5);
       gx_bounding_box_off();  // As Dolphin does at a copy to the screen.
       uint64_t present_start = time_base();
@@ -1150,6 +1242,7 @@ static void pump(void) {
       read = read + count >= limit ? base : read + count;
     }
     CENSUS_ADD(PIPE_PUMP, census, read >= from ? read - from : (limit - from) + (read - base));
+    if (read != from) trace(T_PUMP, from, read, control);
     write_pair(CP_FIFO_READ, read);
     return;
   }
@@ -1546,6 +1639,10 @@ void graphics_retrace(double field_rate) {
 
 void graphics_update(void) {
   graphics_show_commands();
+  if (!trace_after_printed && host_nanoseconds() - trace_last_abort_ns > 1500000000ull) {
+    trace_after_printed = 1;
+    trace_print("1.5 s after the last abort", 600);
+  }
   if (held_at_token && token_seen) {
     held_at_token = 0;
     pump();
@@ -1561,6 +1658,7 @@ void graphics_update(void) {
   if (!signal_take(time_base(), &signal)) return;
   // The waiting count stays up until the status shows it, so a token written meanwhile
   // can't take the value this one's handler is about to read.
+  trace(signal.finish ? T_RAISE_DONE : T_RAISE_TOKEN, signal.token, pe_enabled, atomic_load(&tokens_waiting));
   if (signal.finish) {
     raise_pe(PE_FINISH_DONE, 2, IRQ_PE_FINISH);
     atomic_fetch_sub(&finishes_waiting, 1);
@@ -1573,6 +1671,7 @@ void graphics_update(void) {
 
 void gx_stream_report(void) {
   gx_linear_settle(0);
+  trace_print("stall report", 1200);
   fprintf(stderr, "linear pipe: on %d, wanted %d, entries %llu, leaves %llu, block shows %llu\n", gx_linear_active, lin.wanted,
           (unsigned long long)lin.entries, (unsigned long long)lin.leaves, (unsigned long long)lin.shows);
   fprintf(stderr, "stream: %u bytes waiting, control %x, read %x, write %x, cpu write %x:", stream_used,
@@ -1608,6 +1707,10 @@ static void fifo_reset(void) {
             hw_peek(CP_CONTROL, 2), read_pair(CP_FIFO_READ), read_pair(CP_FIFO_WRITE), hw_peek(PI_FIFO_WRITE, 4), at_breakpoint,
             held_at_token, (int)resume_state, (unsigned)pe_status, atomic_load(&tokens_waiting), atomic_load(&finishes_waiting), (unsigned long long)atomic_load(&signals_merged));
   }
+  trace(T_ABORT, (uint32_t)(threaded > 0 ? atomic_load(&ring_written) - atomic_load(&ring_parsed) : 0), cpu.lr, hw_peek(CP_CONTROL, 2));
+  if (told <= 6) trace_print("abort", 400);
+  trace_last_abort_ns = host_nanoseconds();
+  trace_after_printed = trace_on <= 0;
   burst_used = 0;
   stream_used = 0;
   if (abort_drop_all < 0) {
@@ -1639,6 +1742,10 @@ static void fifo_reset(void) {
 
 int graphics_write(uint32_t address, uint32_t value, int bytes) {
   if (!(address >= PIPE_FIRST && address <= PIPE_LAST)) graphics_show_commands();
+  if (trace_on != 0 && ((address >= CP_STATUS && address < CP_REGISTERS_END) || (address >= 0xcc001000u && address < 0xcc001010u) ||
+                        (address >= PI_FIFO_BASE && address <= PI_FIFO_RESET))) {
+    trace(T_WRITE, address, value, cpu.lr);
+  }
   if (address == PI_FIFO_RESET) {
     if (value & FIFO_RESET) fifo_reset();
     return 1;
@@ -1695,7 +1802,18 @@ static uint32_t fifo_distance(void) {
   return write >= read ? write - read : (limit - read) + (write - base);
 }
 
+static int graphics_read_now(uint32_t address, uint32_t *value);
 int graphics_read(uint32_t address, uint32_t *value) {
+  int known = graphics_read_now(address, value);
+  if (trace_on != 0 && ((address >= CP_STATUS && address < CP_REGISTERS_END) || address == PE_STATUS || address == PE_TOKEN_VALUE)) {
+    uint32_t seen = known ? *value : hw_peek(address, 2);
+    if (address != trace_last_read_address || seen != trace_last_read_value) trace(T_READ, address, seen, cpu.lr);
+    trace_last_read_address = address, trace_last_read_value = seen;
+  }
+  return known;
+}
+
+static int graphics_read_now(uint32_t address, uint32_t *value) {
   graphics_show_commands();
   if (address == CP_DISTANCE_LOW) *value = fifo_distance() & 0xffff;
   else if (address == CP_DISTANCE_HIGH) *value = fifo_distance() >> 16;
