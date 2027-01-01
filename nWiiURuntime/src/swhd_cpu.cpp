@@ -406,9 +406,11 @@ int hle_at(ThreadFiber* tf) {
     if (s.import_quantum && h1 >= g_slots[tf->slot].deadline.load(std::memory_order_relaxed)) {
         tf->cpu.preempt = 0;
         bump(tf->st.yields_quantum);
-        const uint32_t at = ctx.pc;
+        // pc and lr: the import may itself have started a callback (pc = its entry), and an injected one can start
+        // at the same entry; a callback start always sets lr to its return stub
+        const uint32_t at = ctx.pc, at_lr = ctx.lr;
         yield_with(tf, 1);
-        if (tf->ctx->pc != at) bump(tf->st.injected);
+        if (tf->ctx->pc != at || tf->ctx->lr != at_lr) bump(tf->st.injected);
     }
     return 1;
 }
