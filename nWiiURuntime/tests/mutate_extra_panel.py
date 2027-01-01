@@ -33,7 +33,7 @@ MUTANTS = [
     ("enabled: 0 is on", "return env == nullptr || *env == '\\0' || std::strtol(env, nullptr, 10) > 0;", "return true;"),
     ("version: no check", "return memory.read32(spec_.ctor + spec_.expect_at, 0) == spec_.expect;", "return true;"),
     ("version: fault = yes", "        } catch (const GuestFault&) {\n            return false;\n        }\n    }\n\n    struct Frame", "        } catch (const GuestFault&) {\n            return true;\n        }\n    }\n\n    struct Frame"),
-    ("mode ignored", "if (memory.read32(screen + spec_.mode, 0) != spec_.mode_is) {", "if (false) {"),
+    ("mode ignored", "if (spec_.mode_is != 0xFFFFFFFFu && f.mode != spec_.mode_is) {", "if (false) {"),
     ("loading ignored", "if (p0 == 0 || p1 == 0) {", "if (p0 == 0 && p1 == 0) {"),
     ("two controllers enough", "std::popcount(connected & 0xFu) >= 2", "std::popcount(connected & 0xFu) >= 1"),
     ("opening is not open", "if (state != spec_.opening && state != spec_.active) {  // closing, done", "if (state != spec_.active) {  // closing, done"),
@@ -168,8 +168,8 @@ MUTANTS = [
     ("orphan: destroyed though gone", "        if (!is_task(memory, third_)) {", "        if (false) {"),
     ("orphan: any task keeps it", "if (memory.read32(child + spec_.t_owner, 0) == object && name_is(memory, child, spec_.panel)) return true;", "if (name_is(memory, child, spec_.panel)) return true;"),
     ("orphan: any name keeps it", "if (memory.read32(child + spec_.t_owner, 0) == object && name_is(memory, child, spec_.panel)) return true;", "if (memory.read32(child + spec_.t_owner, 0) == object) return true;"),
-    ("mode change: kept", "            if (memory.read32(screen + spec_.mode, 0) != spec_.mode_is) {\n                ctx_ = 0;\n                return drop(memory, f);", "            if (memory.read32(screen + spec_.mode, 0) != spec_.mode_is) {\n                ctx_ = 0;\n                return f;"),
-    ("mode change: ctx kept", "            if (memory.read32(screen + spec_.mode, 0) != spec_.mode_is) {\n                ctx_ = 0;\n", "            if (memory.read32(screen + spec_.mode, 0) != spec_.mode_is) {\n"),
+    ("mode change: kept", "            if (spec_.mode_is != 0xFFFFFFFFu && f.mode != spec_.mode_is) {\n                ctx_ = 0;\n                return drop(memory, f);", "            if (spec_.mode_is != 0xFFFFFFFFu && f.mode != spec_.mode_is) {\n                ctx_ = 0;\n                return f;"),
+    ("mode change: ctx kept", "            if (spec_.mode_is != 0xFFFFFFFFu && f.mode != spec_.mode_is) {\n                ctx_ = 0;\n", "            if (spec_.mode_is != 0xFFFFFFFFu && f.mode != spec_.mode_is) {\n"),
     ("panel cleared: kept", "            if (p0 == 0 || p1 == 0) {\n                ctx_ = 0;\n                return drop(memory, f);", "            if (p0 == 0 || p1 == 0) {\n                ctx_ = 0;\n                return f;"),
     ("panel cleared: ctx kept", "            if (p0 == 0 || p1 == 0) {\n                ctx_ = 0;\n", "            if (p0 == 0 || p1 == 0) {\n"),
     ("foreign panel taken", "            if (third != 0 && third != third_ && !fresh_) return f;\n", ""),
@@ -185,6 +185,8 @@ MUTANTS = [
     ("owner gone: free panel too", "if (claim != 0 && state == spec_.active) {  // its controller left", "if (state == spec_.active) {  // its controller left"),
     ("joined: controller not kept", "joined_dev_ = decision_ == Decision::joined ? memory.read8(third + spec_.p_dev, 0) : 0;", ""),
     ("declined: controller kept", "joined_dev_ = decision_ == Decision::joined ? memory.read8(third + spec_.p_dev, 0) : 0;", "joined_dev_ = memory.read8(third + spec_.p_dev, 0);"),
+    ("int: any mode never", "if (spec_.mode_is != 0xFFFFFFFFu && f.mode", "if (f.mode"),
+    ("int: any mode always", "spec_.mode_is != 0xFFFFFFFFu && f.mode != spec_.mode_is", "false && f.mode != spec_.mode_is"),
 ]
 
 

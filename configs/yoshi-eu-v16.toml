@@ -323,7 +323,7 @@ NWIIU_VSYNC_GRACE_RECOVER_US = "1000"
 # game gives P1 id 1 green and P2 id 2 red; 3 = light blue, 4 = yellow). USER 12-31: P1 green and P2 red as in the
 # 2-player game (colour1 / colour2 not given = left to the game), P3 light blue (colour3=3). Later, a decorative Yoshi
 # per player: the ids are the game's design ids, so a per-player choice only has to end up in colour1..colour3.
-NWIIU_SHADOW_PLAYER_SPEC = "stage=102A7714,count=F4,objmgr=102B473C,list=90,number=56C,device=574,input=4E0,input_dev=394,spawn=02119998,expect=915E00F4,expect_at=80,source=1,channel=1,delay=30,partner=9A0,place=13C,vtable=8,pos=A0,activate=0280E398,area=D8,leash=24,start_delay=360,colour_fn=028F2DDC,colour_at=570,colour3=3,fresh=30,side=1,fall=120,drop=3,follow=8,gap=40,lock=5F4,face_fn=0280E0A0,face_at=D0,intro=028F00A0.me.#0+028F00A8.me.#0+0280E398.me.sD8+0293ACA4.m4EC+v13C.me.aA0+0280E0A0.me.sD0+0293AC5C.m4EC"
+NWIIU_SHADOW_PLAYER_SPEC = "stage=102A7714,count=F4,objmgr=102B473C,list=90,number=56C,device=574,input=4E0,input_dev=394,spawn=02119998,expect=915E00F4,expect_at=80,source=1,channel=1,delay=30,partner=9A0,place=13C,vtable=8,pos=A0,activate=0280E398,area=D8,leash=24,start_delay=360,colour_fn=028F2DDC,colour_at=570,colour3=3,fresh=30,side=1,fall=120,drop=3,follow=8,gap=40,lock=5F4,face_fn=0280E0A0,face_at=D0,settle=300,intro=028F00A0.me.#0+028F00A8.me.#0+0280E398.me.sD8+0293ACA4.m4EC+v13C.me.aA0+0280E0A0.me.sD0+0293AC5C.m4EC"
 # yoshi3p-laneC 2026-12-31 (USER: "on every level start P3 does exactly what P2 does ... to the side"): the level setup
 # 0211AE24 spawns all players in one loop (02119AE4: SpawnPlayer per number, +0xF4 reset to 0 first) and then places
 # them (02119E24, a walk of the player list): per body activate(body, area) 0280E398, [body+4EC] 0293ACA4, then
@@ -338,6 +338,8 @@ NWIIU_SHADOW_PLAYER_SPEC = "stage=102A7714,count=F4,objmgr=102B473C,list=90,numb
 # holds the bodies it knows by the byte +5F4 (1 = held) and releases only PLAYER_1/PLAYER_2 (list positions 0, 1), so
 # the shadow stayed held after the intro (box8 boss_map061 dumps: +5F4 P1 1->0, P2 1->0, P3 1->1). The shadow now takes
 # P2's byte on each change and, while held, mirrors P2's position (+ side offset) and facing (0280E0A0 with P2's +D0).
+# yoshi3p-int 2027-01-01: settle=300: the START drop camera is zoomed onto P1 + P2, so the shadow beside P2 is outside
+# it; for 300 frames after the level-start spawn the bubble (below) does not count it off screen (g11: egg at f=1702 without).
 # yoshi3p-laneB 2026-12-31 (USER: P3 off screen / dead comes back in the egg like P2, the egg floats like P2's):
 # runtime/shadow_bubble.h. The game's camera checks only its 2 players (020292F8 -> 02028550 loops 2 numbers) and
 # bubbles one the frame it is pushed past the screen edge (box8 lbb1: P2 act 0x26 revive_select on the first frame

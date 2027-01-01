@@ -55,7 +55,8 @@
 //                        before it is destroyed (it must be gone before the
 //                        screen frees the shared resources)
 //   Layout defaults (hex offsets, each a key): screen state=24 (opening=1,
-//   active=2), mode=38 (only mode_is=2, the co-op start), hold=34 (the
+//   active=2), mode=38 (only mode_is=2, the co-op start; mode_is=FFFFFFFF = any mode
+//   with two panels, yoshi3p int: the USER's screen showed 2 panels), hold=34 (the
 //   all-confirmed timer), panels=70 (two pointers); panel p_state=24
 //   (p_open=1, p_close=2; +4 previous, +8 step, +C delay, +10 timer),
 //   p_claim=38 (0 free, 1 claimed, 2 confirmed), p_dev=50 (byte), p_layout=70,
@@ -253,6 +254,7 @@ public:
         uint32_t fn = 0, a0 = 0, a1 = 0, a2 = 0, a3 = 0;
         const char* what = "";
         uint32_t screen = 0, third = 0;  // what was found (logs)
+        uint32_t mode = 0xFFFFFFFFu;     // the screen's mode word (logs; all ones = no screen)
     };
 
     // Once per game frame, before the game's own update. `connected`: bit c =
@@ -270,7 +272,8 @@ public:
                 tries_ = 0;
                 return drop(memory, f);
             }
-            if (memory.read32(screen + spec_.mode, 0) != spec_.mode_is) {
+            f.mode = memory.read32(screen + spec_.mode, 0);
+            if (spec_.mode_is != 0xFFFFFFFFu && f.mode != spec_.mode_is) {
                 ctx_ = 0;
                 return drop(memory, f);
             }

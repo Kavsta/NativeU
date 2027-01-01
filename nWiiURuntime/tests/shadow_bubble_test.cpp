@@ -390,6 +390,21 @@ void test_int_calm_act() {
     test::require(!b.calm_act(0x1F) && !b.calm_act(0x25) && !b.calm_act(0xFFFFFFFFu) && !b.calm_act(0x126), "others not");
 }
 
+// yoshi3p int: settling (the level-start spawn) counts as on screen: no count, no call, leash held
+void test_int_settle_counts_as_on_screen() {
+    Rig r;
+    sb::Bubble b(sb::parse_spec(kSpec));
+    r.pos(80, 0);  // off screen
+    for (int i = 0; i < 200; ++i) {
+        const auto f = b.step(r.mem, kBody, true);
+        test::require(f.call_fn == 0 && f.count == 0 && f.hold_leash && f.screen == sb::Screen::on, "settling: as on screen");
+    }
+    const auto g = b.step(r.mem, kBody, false);
+    test::require(g.count == 1 && g.screen == sb::Screen::off && g.call_fn == 0, "settled: the clock starts at 1");
+    r.act(0x26);
+    test::require(b.step(r.mem, kBody, true).act == 0x26, "calm acts still read while settling");
+}
+
 int main() {
     test_parse();
     test_enabled();
@@ -408,6 +423,7 @@ int main() {
     test_level_change();
     test_new_body_and_reset();
     test_int_calm_act();
+    test_int_settle_counts_as_on_screen();
     std::puts("shadow_bubble_test: ok");
     return 0;
 }

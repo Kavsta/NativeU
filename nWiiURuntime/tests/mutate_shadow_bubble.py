@@ -88,6 +88,9 @@ MUTANTS = [
     ("count: not counted", "        ++bubbles_;\n", ""),
     ("int: calm_act takes skip", "return act < 256 && spec_.calm.test(act); }", "return act < 256 && (spec_.calm.test(act) || spec_.skip.test(act)); }"),
     ("int: calm_act never", "return act < 256 && spec_.calm.test(act); }", "return false; }"),
+    ("int: settle ignored", "        if (settle) {  // the START", "        if (false) {  // the START"),
+    ("int: settle keeps the count", "        if (settle) {  // the START camera frames P1 + P2 only: not off screen yet\n            count_ = 0;\n", "        if (settle) {  // the START camera frames P1 + P2 only: not off screen yet\n"),
+    ("int: settle frees the leash", "            f.screen = Screen::on;\n            f.hold_leash = true;\n", "            f.screen = Screen::on;\n"),
 ]
 
 def main():

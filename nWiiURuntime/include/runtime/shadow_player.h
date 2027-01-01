@@ -132,6 +132,11 @@
 //                      player 1 (the level-start x distance, else gap) on the
 //                      side away from the source, not onto player 1 (bodies on
 //                      one spot stack: one rides on the other's head).
+//     settle=300       (decimal frames, 0 = off) yoshi3p int: after a level-start
+//                      spawn the shadow is `settling` this long (the START drop
+//                      camera is zoomed onto P1 + P2, so a shadow beside P2 is
+//                      outside it): the runtime's bubble does not count it off
+//                      screen meanwhile (runtime/shadow_bubble.h step(settle)).
 //
 // Each frame (the title's GamePad read on its game thread) the runtime calls
 // Shadow::on_frame. It walks the player list; when the source player is in
@@ -168,7 +173,7 @@ struct Spec {
     bool has_expect = false;
     uint32_t expect = 0;
     // level start (laneC)
-    uint32_t fresh = 0, side = 0, fall = 0, drop = 0, follow = 0, gap = 0;
+    uint32_t fresh = 0, side = 0, fall = 0, drop = 0, follow = 0, gap = 0, settle = 0;
     uint32_t lock = 0, face_fn = 0, face_at = 0;
     enum ArgKind : uint8_t { kNone, kMe, kSrc, kP1, kRet, kConst, kSrcWord, kMeWord, kMeAddr };
     struct Arg {
@@ -294,7 +299,7 @@ inline Spec parse_spec(std::string_view text) {
             {"colour3", &Spec::colour3, 0, 16},
             {"fresh", &Spec::fresh, 0, 10},   {"side", &Spec::side, 0, 10},
             {"fall", &Spec::fall, 0, 10},     {"drop", &Spec::drop, 0, 10},
-            {"follow", &Spec::follow, 0, 10}, {"gap", &Spec::gap, 0, 10},
+            {"follow", &Spec::follow, 0, 10}, {"gap", &Spec::gap, 0, 10}, {"settle", &Spec::settle, 0, 10},
             {"lock", &Spec::lock, 0, 16},     {"face_fn", &Spec::face_fn, 0, 16},
             {"face_at", &Spec::face_at, 0, 16},
         };
@@ -443,6 +448,8 @@ public:
     // the fall and follow placements leave it alone (they would pull the egg to P2). Set before each on_frame.
     void set_in_egg(bool egg) { in_egg_ = egg; }
     bool in_egg() const { return in_egg_; }
+    // yoshi3p int: true while a level-start shadow settles (spec settle=); counted down by on_frame.
+    bool settling() const { return settle_left_ != 0; }
     uint32_t preferred() const { return preferred_; }
 
     struct Frame {
@@ -475,6 +482,7 @@ public:
             fresh_due_ = false;
             intro_body_ = 0;
             fall_wait_ = 0;
+            settle_left_ = 0;
             have_side_ = false;  // review: the last level's offsets and holds do not carry over
             side_off_[0] = side_off_[1] = side_off_[2] = 0.0f;
             last_held_ = 0xFF;
@@ -484,6 +492,7 @@ public:
             cooldown_ = 0;
             track_body_ = 0;
         }
+        if (settle_left_ != 0) --settle_left_;
         f.bodies = scan(memory);
         if (f.bodies.source != 0 && f.bodies.source_device != 0) last_source_device_ = f.bodies.source_device;
         const bool source_new = f.bodies.source != source_seen_;
@@ -889,6 +898,7 @@ private:
         intro_step_ = 0;
         intro_placed_ = false;
         fall_wait_ = 0;
+        settle_left_ = spec_.settle;
     }
     uint32_t arg(const GuestMemory& memory, const Spec::Arg& a, uint32_t ret) const {
         switch (a.kind) {
@@ -1125,6 +1135,7 @@ private:
     bool have_side_ = false;
     float side_off_[3] = {};
     uint32_t fall_wait_ = 0;
+    uint32_t settle_left_ = 0;  // frames the level-start shadow is still settling (spec settle=)
     uint32_t track_body_ = 0;
     float last_src_[2] = {};
     uint64_t fresh_starts_ = 0, intros_ = 0, intro_faults_ = 0, fallbacks_ = 0, follows_ = 0;

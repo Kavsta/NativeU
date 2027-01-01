@@ -369,6 +369,7 @@ struct PanelRun {
     bool off = false;
     uint64_t frames = 0;
     uint64_t load_generation = 0;
+    uint32_t last_screen = 0, last_mode = 0xFFFFFFFFu;
 };
 PanelRun& panel_run(const void* owner) {
     static PanelRun run;
@@ -424,6 +425,13 @@ bool panel_frame(CPUContext& cpu, GuestMemory& memory, Machine& machine, CafePad
     }
     const xpanel::Decision before = panel.decision();
     const xpanel::Panel::Frame f = panel.on_frame(memory, connected);
+    if (f.screen != run.last_screen || f.mode != run.last_mode) {  // yoshi3p int: which screen / mode (USER: only 2 panels)
+        if (f.screen != 0)
+            std::fprintf(stderr, "PANEL3 screen=%08X mode=%X kpad=%X%s\n", f.screen, f.mode, connected,
+                         panel.spec().mode_is == 0xFFFFFFFFu || f.mode == panel.spec().mode_is ? "" : " (not the co-op mode: no third panel)");
+        run.last_screen = f.screen;
+        run.last_mode = f.mode;
+    }
     const bool log = NWII_CACHED_GETENV("NWIIU_EXTRA_PANEL_LOG") != nullptr;
     ++run.frames;
     if (panel.decision() != before)
@@ -534,7 +542,7 @@ bool shadow_frame(CPUContext& cpu, GuestMemory& memory, Machine& machine, CafePa
     } catch (const GuestFault&) {
     }
     if (bub != nullptr) {
-        bf = bub->step(memory, prev_body);  // the shadow body of the last frame
+        bf = bub->step(memory, prev_body, sh.settling());  // the shadow body of the last frame
         sh.set_hold_leash(bf.hold_leash);
         sh.set_in_egg(bub->calm_act(bf.act));
         if (run.body != 0 && (bf.act != br.last_act || bf.screen != br.last_screen)) {

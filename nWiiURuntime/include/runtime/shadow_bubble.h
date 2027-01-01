@@ -200,8 +200,9 @@ public:
         }
     }
 
-    // Once per game frame with the shadow body (0 = none).
-    Frame step(const GuestMemory& memory, uint32_t body) {
+    // Once per game frame with the shadow body (0 = none). settle (yoshi3p int): the body
+    // has just been placed at a level start (runtime/shadow_player.h settle=): counted as on screen.
+    Frame step(const GuestMemory& memory, uint32_t body, bool settle = false) {
         Frame f;
         uint32_t level = 0;  // the stage object: a new level starts from zero even at the same body address
         try {
@@ -235,6 +236,12 @@ public:
             return f;
         }
         calm_ = 0;
+        if (settle) {  // the START camera frames P1 + P2 only: not off screen yet
+            count_ = 0;
+            f.screen = Screen::on;
+            f.hold_leash = true;
+            return f;
+        }
         f.screen = screen(memory, body);
         if (f.screen == Screen::off) {
             if (count_ < 0xFFFFFFFFu) ++count_;

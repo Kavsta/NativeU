@@ -1594,6 +1594,40 @@ void test_int_egg_blocks_fall_and_follow() {
     test::require(g.call_fn == 0x02000300 && s.follows() == 1, "out of the egg: follow again");
 }
 
+// yoshi3p int: a level-start spawn settles `settle` frames (the START camera frames P1 + P2 only)
+void test_int_settle_after_level_start() {
+    test::require(sh::parse_spec(fresh_spec(",settle=300")).settle == 300 && sh::parse_spec(fresh_spec()).settle == 0,
+                  "settle parse, default off");
+    sh::Shadow s(sh::parse_spec(fresh_spec(",settle=5")));
+    Start st(s);
+    test::require(!s.settling(), "nothing before a spawn");
+    const auto f = s.on_frame(st.r.mem, kBoth);
+    const uint32_t b = st.body();
+    test::require(f.spawn && s.after_spawn(st.r.mem, f.stage, b), "spawn");
+    test::require(s.settling(), "settling from the level-start spawn");
+    while (s.intro_next(st.r.mem, 0).fn != 0) {
+    }
+    for (int i = 0; i < 4; ++i) {
+        s.on_frame(st.r.mem, kBoth);
+        test::require(s.settling(), "still settling");
+    }
+    s.on_frame(st.r.mem, kBoth);
+    test::require(!s.settling(), "settled after 5 frames");
+    // off: never settling
+    sh::Shadow t(sh::parse_spec(fresh_spec()));
+    Start s2(t);
+    const auto g = t.on_frame(s2.r.mem, kBoth);
+    test::require(g.spawn && t.after_spawn(s2.r.mem, g.stage, s2.body()) && !t.settling(), "settle=0: off");
+    // a new level clears it
+    sh::Shadow u(sh::parse_spec(fresh_spec(",settle=100")));
+    Start s3(u);
+    const auto h = u.on_frame(s3.r.mem, kBoth);
+    test::require(h.spawn && u.after_spawn(s3.r.mem, h.stage, s3.body()) && u.settling(), "settling (3)");
+    s3.r.mem.write32(0x10000000, 0, 0);  // the level is gone
+    u.on_frame(s3.r.mem, kBoth);
+    test::require(!u.settling(), "a new level: not settling");
+}
+
 int main() {
     test_parse();
     test_enabled();
@@ -1654,6 +1688,7 @@ int main() {
     test_int_gap_leash_waits_for_bubble();
     test_int_bubble_may_call();
     test_int_egg_blocks_fall_and_follow();
+    test_int_settle_after_level_start();
     std::puts("shadow_player_test: ok");
     return 0;
 }
