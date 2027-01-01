@@ -238,6 +238,14 @@ int main(int argc, char** argv) {
         [](const char* k, const char* v) { setenv(k, v, 0); });
     const std::string cmd = argv[1];
     if (cmd == "merge" || cmd == "sigs") {
+        // a named profile that loads nothing (no title config, no section, unreadable) would leave the gates
+        // off and every id wrong without a word (Pushmo World shipped such a list once): refuse
+        const char* profile = std::getenv("NWIIU_PROFILE");
+        const auto source = nwii::runtime::envprofile::describe(profile);
+        if (profile != nullptr && *profile != '\0' && (source.rfind("none", 0) == 0 || source.rfind("error", 0) == 0)) {
+            std::fprintf(stderr, "NWIIU_PROFILE=%s: %s\n", profile, source.c_str());
+            return 1;
+        }
         std::filesystem::path out;
         plist::Gates gates{true, true};
         std::vector<std::filesystem::path> inputs, lists;

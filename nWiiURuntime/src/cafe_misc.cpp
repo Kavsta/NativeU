@@ -34,6 +34,16 @@ void CafeMisc::register_handlers(CafeRuntime& runtime) {
     const auto channel = [this](uint32_t index) -> MiscState::VpadChannel* {
         return index < state_.vpad.size() ? &state_.vpad[index] : nullptr;
     };
+    // pushmo 12-31: gyro accelerometer-revision / init / angle setters. Cemu
+    // stubs them; the host gyro samples are raw, so there is nothing to apply.
+    for (const char* name : {"VPADEnableGyroAccRevise", "VPADInitGyroAccReviseParam",
+                             "VPADInitGyroDirReviseParam", "VPADInitGyroZeroDriftMode",
+                             "VPADInitGyroZeroPlayParam", "VPADSetGyroAccReviseParam",
+                             "VPADSetGyroAngle"}) {
+        runtime.register_handler("vpad", name, [](CPUContext&, GuestMemory&) {
+            return HleAction::return_to_lr;
+        });
+    }
     runtime.register_handler(
         "vpad", "VPADEnableGyroZeroPlay",
         [this, channel](CPUContext& cpu, GuestMemory&) {

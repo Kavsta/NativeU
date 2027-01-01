@@ -240,6 +240,29 @@ void CafePadscore::register_handlers(CafeRuntime& runtime) {
             state_.urcc_enabled = cpu.gpr[3] != 0;
             return HleAction::return_to_lr;
         });
+    // pushmo 12-31 (Pushmo World): WPADInit() starts the library (Cemu: no-op);
+    // WPADGetStatus() = 1 (WPAD_STATUS_INITIALIZED: Pushmo spins after WPADInit until
+    // it reads 1; 3 was a wrong guess and hung boot);
+    // WPADSetConnectCallback(chan, cb) records cb and returns the previous one
+    // (channels >= 4: nothing recorded, returns 0). No Wii Remote connects.
+    runtime.register_handler("padscore", "WPADInit",
+                             [](CPUContext&, GuestMemory&) { return HleAction::return_to_lr; });
+    runtime.register_handler("padscore", "WPADGetStatus", [](CPUContext& cpu, GuestMemory&) {
+        cpu.gpr[3] = 1;
+        return HleAction::return_to_lr;
+    });
+    runtime.register_handler(
+        "padscore", "WPADSetConnectCallback", [this](CPUContext& cpu, GuestMemory&) {
+            const uint32_t channel = cpu.gpr[3];
+            if (channel >= wpad_connect_callback_.size()) {
+                cpu.gpr[3] = 0;
+                return HleAction::return_to_lr;
+            }
+            const uint32_t previous = wpad_connect_callback_[channel];
+            wpad_connect_callback_[channel] = cpu.gpr[4];
+            cpu.gpr[3] = previous;
+            return HleAction::return_to_lr;
+        });
     // WUT: void WPADEnableWiiRemote(BOOL enable). Decaf stub; record the flag.
     runtime.register_handler(
         "padscore", "WPADEnableWiiRemote",

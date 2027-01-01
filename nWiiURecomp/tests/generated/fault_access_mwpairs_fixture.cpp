@@ -5547,7 +5547,7 @@ extern "C" void fa_leaf_46(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&fa_leaf_46_p, cpu, memory);
 }
-// case 47: stmw(pair across granule start)
+// case 47: lhbrx
 #include "runtime/pinned_args.h"
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
@@ -5560,13 +5560,8 @@ extern "C" NWII_PIN_CC void fa_pin_47_p(NWII_PIN_PARAMS) {
     nwii::runtime::pin::GuestMemoryView memory{nwii_pin_attr, nwii_pin_base};
     (void)memory;
     try {
-    // 0x02400BC0: 0xBFD4FBFC
-    cpu.pc = 0x02400BC0;
-    {
-        const uint32_t nwii_ea = cpu.gpr[20] + static_cast<uint32_t>(-1028);
-        nwii::runtime::pin::store2(memory, nwii_ea + 0u, static_cast<uint32_t>(cpu.gpr[30]), static_cast<uint32_t>(cpu.gpr[31]), cpu.pc);
-    }
-    cpu.pc += 4;
+    // 0x02400BC0: 0x7C74AE2C
+    cpu.gpr[3] = static_cast<uint16_t>(__builtin_bswap16(memory.read16(cpu.gpr[20] + cpu.gpr[21], 0x02400BC0)));
     // 0x02400BC4: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02400BC4);
     // 0x02400BC8: 0x48000019
@@ -5603,13 +5598,8 @@ extern "C" NWII_PIN_CC void fa_fault_47_p(NWII_PIN_PARAMS) {
     nwii::runtime::pin::fault::GuestMemoryView memory{nwii_pin_attr, nwii_pin_base};
     (void)memory;
     try {
-    // 0x02400BC0: 0xBFD4FBFC
-    cpu.pc = 0x02400BC0;
-    {
-        const uint32_t nwii_ea = cpu.gpr[20] + static_cast<uint32_t>(-1028);
-        nwii::runtime::pin::store2(memory, nwii_ea + 0u, static_cast<uint32_t>(cpu.gpr[30]), static_cast<uint32_t>(cpu.gpr[31]), cpu.pc);
-    }
-    cpu.pc += 4;
+    // 0x02400BC0: 0x7C74AE2C
+    cpu.gpr[3] = static_cast<uint16_t>(__builtin_bswap16(memory.read16(cpu.gpr[20] + cpu.gpr[21], 0x02400BC0)));
     // 0x02400BC4: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02400BC4);
     // 0x02400BC8: 0x48000019
@@ -5647,13 +5637,8 @@ extern "C" NWII_PIN_CC void fa_leaf_47_p(NWII_PIN_PARAMS) {
     nwii::runtime::pin::leaf::GuestMemoryView memory{nwii_pin_attr, nwii_pin_base, cpu, 0x02400BC0};
     (void)memory;
     try {
-    // 0x02400BC0: 0xBFD4FBFC
-    cpu.pc = 0x02400BC0;
-    {
-        const uint32_t nwii_ea = cpu.gpr[20] + static_cast<uint32_t>(-1028);
-        nwii::runtime::pin::store2(memory, nwii_ea + 0u, static_cast<uint32_t>(cpu.gpr[30]), static_cast<uint32_t>(cpu.gpr[31]), cpu.pc);
-    }
-    cpu.pc += 4;
+    // 0x02400BC0: 0x7C74AE2C
+    cpu.gpr[3] = static_cast<uint16_t>(__builtin_bswap16(memory.read16(cpu.gpr[20] + cpu.gpr[21], 0x02400BC0)));
     // 0x02400BC4: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02400BC4);
     // 0x02400BC8: 0x48000019
@@ -5677,7 +5662,7 @@ extern "C" void fa_leaf_47(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&fa_leaf_47_p, cpu, memory);
 }
-// case 48: lmw(pair across granule start)
+// case 48: sthbrx
 #include "runtime/pinned_args.h"
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
@@ -5690,13 +5675,8 @@ extern "C" NWII_PIN_CC void fa_pin_48_p(NWII_PIN_PARAMS) {
     nwii::runtime::pin::GuestMemoryView memory{nwii_pin_attr, nwii_pin_base};
     (void)memory;
     try {
-    // 0x02400C00: 0xBBD4FBFC
-    cpu.pc = 0x02400C00;
-    {
-        const uint32_t nwii_ea = cpu.gpr[20] + static_cast<uint32_t>(-1028);
-        { const uint64_t nwii_w = nwii::runtime::pin::load2(memory, nwii_ea + 0u, cpu.pc); cpu.gpr[30] = static_cast<uint32_t>(nwii_w >> 32); cpu.gpr[31] = static_cast<uint32_t>(nwii_w); }
-    }
-    cpu.pc += 4;
+    // 0x02400C00: 0x7C74AF2C
+    memory.write16(cpu.gpr[20] + cpu.gpr[21], static_cast<uint16_t>(__builtin_bswap16(static_cast<uint16_t>(cpu.gpr[3]))), 0x02400C00);
     // 0x02400C04: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02400C04);
     // 0x02400C08: 0x48000019
@@ -5733,13 +5713,8 @@ extern "C" NWII_PIN_CC void fa_fault_48_p(NWII_PIN_PARAMS) {
     nwii::runtime::pin::fault::GuestMemoryView memory{nwii_pin_attr, nwii_pin_base};
     (void)memory;
     try {
-    // 0x02400C00: 0xBBD4FBFC
-    cpu.pc = 0x02400C00;
-    {
-        const uint32_t nwii_ea = cpu.gpr[20] + static_cast<uint32_t>(-1028);
-        { const uint64_t nwii_w = nwii::runtime::pin::load2(memory, nwii_ea + 0u, cpu.pc); cpu.gpr[30] = static_cast<uint32_t>(nwii_w >> 32); cpu.gpr[31] = static_cast<uint32_t>(nwii_w); }
-    }
-    cpu.pc += 4;
+    // 0x02400C00: 0x7C74AF2C
+    memory.write16(cpu.gpr[20] + cpu.gpr[21], static_cast<uint16_t>(__builtin_bswap16(static_cast<uint16_t>(cpu.gpr[3]))), 0x02400C00);
     // 0x02400C04: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02400C04);
     // 0x02400C08: 0x48000019
@@ -5777,13 +5752,8 @@ extern "C" NWII_PIN_CC void fa_leaf_48_p(NWII_PIN_PARAMS) {
     nwii::runtime::pin::leaf::GuestMemoryView memory{nwii_pin_attr, nwii_pin_base, cpu, 0x02400C00};
     (void)memory;
     try {
-    // 0x02400C00: 0xBBD4FBFC
-    cpu.pc = 0x02400C00;
-    {
-        const uint32_t nwii_ea = cpu.gpr[20] + static_cast<uint32_t>(-1028);
-        { const uint64_t nwii_w = nwii::runtime::pin::load2(memory, nwii_ea + 0u, cpu.pc); cpu.gpr[30] = static_cast<uint32_t>(nwii_w >> 32); cpu.gpr[31] = static_cast<uint32_t>(nwii_w); }
-    }
-    cpu.pc += 4;
+    // 0x02400C00: 0x7C74AF2C
+    memory.write16(cpu.gpr[20] + cpu.gpr[21], static_cast<uint16_t>(__builtin_bswap16(static_cast<uint16_t>(cpu.gpr[3]))), 0x02400C00);
     // 0x02400C04: 0x83590000
     cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02400C04);
     // 0x02400C08: 0x48000019
@@ -5807,7 +5777,7 @@ extern "C" void fa_leaf_48(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&fa_leaf_48_p, cpu, memory);
 }
-// case 49: stmw(pairs + tail across granule start)
+// case 49: stmw(pair across granule start)
 #include "runtime/pinned_args.h"
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
@@ -5820,13 +5790,11 @@ extern "C" NWII_PIN_CC void fa_pin_49_p(NWII_PIN_PARAMS) {
     nwii::runtime::pin::GuestMemoryView memory{nwii_pin_attr, nwii_pin_base};
     (void)memory;
     try {
-    // 0x02400C40: 0xBF74FBF4
+    // 0x02400C40: 0xBFD4FBFC
     cpu.pc = 0x02400C40;
     {
-        const uint32_t nwii_ea = cpu.gpr[20] + static_cast<uint32_t>(-1036);
-        nwii::runtime::pin::store2(memory, nwii_ea + 0u, static_cast<uint32_t>(cpu.gpr[27]), static_cast<uint32_t>(cpu.gpr[28]), cpu.pc);
-        nwii::runtime::pin::store2(memory, nwii_ea + 8u, static_cast<uint32_t>(cpu.gpr[29]), static_cast<uint32_t>(cpu.gpr[30]), cpu.pc);
-        memory.write32(nwii_ea + 16u, cpu.gpr[31], cpu.pc);
+        const uint32_t nwii_ea = cpu.gpr[20] + static_cast<uint32_t>(-1028);
+        nwii::runtime::pin::store2(memory, nwii_ea + 0u, static_cast<uint32_t>(cpu.gpr[30]), static_cast<uint32_t>(cpu.gpr[31]), cpu.pc);
     }
     cpu.pc += 4;
     // 0x02400C44: 0x83590000
@@ -5865,13 +5833,11 @@ extern "C" NWII_PIN_CC void fa_fault_49_p(NWII_PIN_PARAMS) {
     nwii::runtime::pin::fault::GuestMemoryView memory{nwii_pin_attr, nwii_pin_base};
     (void)memory;
     try {
-    // 0x02400C40: 0xBF74FBF4
+    // 0x02400C40: 0xBFD4FBFC
     cpu.pc = 0x02400C40;
     {
-        const uint32_t nwii_ea = cpu.gpr[20] + static_cast<uint32_t>(-1036);
-        nwii::runtime::pin::store2(memory, nwii_ea + 0u, static_cast<uint32_t>(cpu.gpr[27]), static_cast<uint32_t>(cpu.gpr[28]), cpu.pc);
-        nwii::runtime::pin::store2(memory, nwii_ea + 8u, static_cast<uint32_t>(cpu.gpr[29]), static_cast<uint32_t>(cpu.gpr[30]), cpu.pc);
-        memory.write32(nwii_ea + 16u, cpu.gpr[31], cpu.pc);
+        const uint32_t nwii_ea = cpu.gpr[20] + static_cast<uint32_t>(-1028);
+        nwii::runtime::pin::store2(memory, nwii_ea + 0u, static_cast<uint32_t>(cpu.gpr[30]), static_cast<uint32_t>(cpu.gpr[31]), cpu.pc);
     }
     cpu.pc += 4;
     // 0x02400C44: 0x83590000
@@ -5911,13 +5877,11 @@ extern "C" NWII_PIN_CC void fa_leaf_49_p(NWII_PIN_PARAMS) {
     nwii::runtime::pin::leaf::GuestMemoryView memory{nwii_pin_attr, nwii_pin_base, cpu, 0x02400C40};
     (void)memory;
     try {
-    // 0x02400C40: 0xBF74FBF4
+    // 0x02400C40: 0xBFD4FBFC
     cpu.pc = 0x02400C40;
     {
-        const uint32_t nwii_ea = cpu.gpr[20] + static_cast<uint32_t>(-1036);
-        nwii::runtime::pin::store2(memory, nwii_ea + 0u, static_cast<uint32_t>(cpu.gpr[27]), static_cast<uint32_t>(cpu.gpr[28]), cpu.pc);
-        nwii::runtime::pin::store2(memory, nwii_ea + 8u, static_cast<uint32_t>(cpu.gpr[29]), static_cast<uint32_t>(cpu.gpr[30]), cpu.pc);
-        memory.write32(nwii_ea + 16u, cpu.gpr[31], cpu.pc);
+        const uint32_t nwii_ea = cpu.gpr[20] + static_cast<uint32_t>(-1028);
+        nwii::runtime::pin::store2(memory, nwii_ea + 0u, static_cast<uint32_t>(cpu.gpr[30]), static_cast<uint32_t>(cpu.gpr[31]), cpu.pc);
     }
     cpu.pc += 4;
     // 0x02400C44: 0x83590000
@@ -5943,7 +5907,7 @@ extern "C" void fa_leaf_49(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&fa_leaf_49_p, cpu, memory);
 }
-// case 50: lmw(pairs + tail across granule start)
+// case 50: lmw(pair across granule start)
 #include "runtime/pinned_args.h"
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
@@ -5956,13 +5920,11 @@ extern "C" NWII_PIN_CC void fa_pin_50_p(NWII_PIN_PARAMS) {
     nwii::runtime::pin::GuestMemoryView memory{nwii_pin_attr, nwii_pin_base};
     (void)memory;
     try {
-    // 0x02400C80: 0xBB74FBF4
+    // 0x02400C80: 0xBBD4FBFC
     cpu.pc = 0x02400C80;
     {
-        const uint32_t nwii_ea = cpu.gpr[20] + static_cast<uint32_t>(-1036);
-        { const uint64_t nwii_w = nwii::runtime::pin::load2(memory, nwii_ea + 0u, cpu.pc); cpu.gpr[27] = static_cast<uint32_t>(nwii_w >> 32); cpu.gpr[28] = static_cast<uint32_t>(nwii_w); }
-        { const uint64_t nwii_w = nwii::runtime::pin::load2(memory, nwii_ea + 8u, cpu.pc); cpu.gpr[29] = static_cast<uint32_t>(nwii_w >> 32); cpu.gpr[30] = static_cast<uint32_t>(nwii_w); }
-        cpu.gpr[31] = memory.read32(nwii_ea + 16u, cpu.pc);
+        const uint32_t nwii_ea = cpu.gpr[20] + static_cast<uint32_t>(-1028);
+        { const uint64_t nwii_w = nwii::runtime::pin::load2(memory, nwii_ea + 0u, cpu.pc); cpu.gpr[30] = static_cast<uint32_t>(nwii_w >> 32); cpu.gpr[31] = static_cast<uint32_t>(nwii_w); }
     }
     cpu.pc += 4;
     // 0x02400C84: 0x83590000
@@ -6001,13 +5963,11 @@ extern "C" NWII_PIN_CC void fa_fault_50_p(NWII_PIN_PARAMS) {
     nwii::runtime::pin::fault::GuestMemoryView memory{nwii_pin_attr, nwii_pin_base};
     (void)memory;
     try {
-    // 0x02400C80: 0xBB74FBF4
+    // 0x02400C80: 0xBBD4FBFC
     cpu.pc = 0x02400C80;
     {
-        const uint32_t nwii_ea = cpu.gpr[20] + static_cast<uint32_t>(-1036);
-        { const uint64_t nwii_w = nwii::runtime::pin::load2(memory, nwii_ea + 0u, cpu.pc); cpu.gpr[27] = static_cast<uint32_t>(nwii_w >> 32); cpu.gpr[28] = static_cast<uint32_t>(nwii_w); }
-        { const uint64_t nwii_w = nwii::runtime::pin::load2(memory, nwii_ea + 8u, cpu.pc); cpu.gpr[29] = static_cast<uint32_t>(nwii_w >> 32); cpu.gpr[30] = static_cast<uint32_t>(nwii_w); }
-        cpu.gpr[31] = memory.read32(nwii_ea + 16u, cpu.pc);
+        const uint32_t nwii_ea = cpu.gpr[20] + static_cast<uint32_t>(-1028);
+        { const uint64_t nwii_w = nwii::runtime::pin::load2(memory, nwii_ea + 0u, cpu.pc); cpu.gpr[30] = static_cast<uint32_t>(nwii_w >> 32); cpu.gpr[31] = static_cast<uint32_t>(nwii_w); }
     }
     cpu.pc += 4;
     // 0x02400C84: 0x83590000
@@ -6047,13 +6007,11 @@ extern "C" NWII_PIN_CC void fa_leaf_50_p(NWII_PIN_PARAMS) {
     nwii::runtime::pin::leaf::GuestMemoryView memory{nwii_pin_attr, nwii_pin_base, cpu, 0x02400C80};
     (void)memory;
     try {
-    // 0x02400C80: 0xBB74FBF4
+    // 0x02400C80: 0xBBD4FBFC
     cpu.pc = 0x02400C80;
     {
-        const uint32_t nwii_ea = cpu.gpr[20] + static_cast<uint32_t>(-1036);
-        { const uint64_t nwii_w = nwii::runtime::pin::load2(memory, nwii_ea + 0u, cpu.pc); cpu.gpr[27] = static_cast<uint32_t>(nwii_w >> 32); cpu.gpr[28] = static_cast<uint32_t>(nwii_w); }
-        { const uint64_t nwii_w = nwii::runtime::pin::load2(memory, nwii_ea + 8u, cpu.pc); cpu.gpr[29] = static_cast<uint32_t>(nwii_w >> 32); cpu.gpr[30] = static_cast<uint32_t>(nwii_w); }
-        cpu.gpr[31] = memory.read32(nwii_ea + 16u, cpu.pc);
+        const uint32_t nwii_ea = cpu.gpr[20] + static_cast<uint32_t>(-1028);
+        { const uint64_t nwii_w = nwii::runtime::pin::load2(memory, nwii_ea + 0u, cpu.pc); cpu.gpr[30] = static_cast<uint32_t>(nwii_w >> 32); cpu.gpr[31] = static_cast<uint32_t>(nwii_w); }
     }
     cpu.pc += 4;
     // 0x02400C84: 0x83590000
@@ -6079,7 +6037,7 @@ extern "C" void fa_leaf_50(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&fa_leaf_50_p, cpu, memory);
 }
-// case 51: lmw(pairs, 6 words)
+// case 51: stmw(pairs + tail across granule start)
 #include "runtime/pinned_args.h"
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
@@ -6092,13 +6050,13 @@ extern "C" NWII_PIN_CC void fa_pin_51_p(NWII_PIN_PARAMS) {
     nwii::runtime::pin::GuestMemoryView memory{nwii_pin_attr, nwii_pin_base};
     (void)memory;
     try {
-    // 0x02400CC0: 0xBB540040
+    // 0x02400CC0: 0xBF74FBF4
     cpu.pc = 0x02400CC0;
     {
-        const uint32_t nwii_ea = cpu.gpr[20] + static_cast<uint32_t>(64);
-        { const uint64_t nwii_w = nwii::runtime::pin::load2(memory, nwii_ea + 0u, cpu.pc); cpu.gpr[26] = static_cast<uint32_t>(nwii_w >> 32); cpu.gpr[27] = static_cast<uint32_t>(nwii_w); }
-        { const uint64_t nwii_w = nwii::runtime::pin::load2(memory, nwii_ea + 8u, cpu.pc); cpu.gpr[28] = static_cast<uint32_t>(nwii_w >> 32); cpu.gpr[29] = static_cast<uint32_t>(nwii_w); }
-        { const uint64_t nwii_w = nwii::runtime::pin::load2(memory, nwii_ea + 16u, cpu.pc); cpu.gpr[30] = static_cast<uint32_t>(nwii_w >> 32); cpu.gpr[31] = static_cast<uint32_t>(nwii_w); }
+        const uint32_t nwii_ea = cpu.gpr[20] + static_cast<uint32_t>(-1036);
+        nwii::runtime::pin::store2(memory, nwii_ea + 0u, static_cast<uint32_t>(cpu.gpr[27]), static_cast<uint32_t>(cpu.gpr[28]), cpu.pc);
+        nwii::runtime::pin::store2(memory, nwii_ea + 8u, static_cast<uint32_t>(cpu.gpr[29]), static_cast<uint32_t>(cpu.gpr[30]), cpu.pc);
+        memory.write32(nwii_ea + 16u, cpu.gpr[31], cpu.pc);
     }
     cpu.pc += 4;
     // 0x02400CC4: 0x83590000
@@ -6137,13 +6095,13 @@ extern "C" NWII_PIN_CC void fa_fault_51_p(NWII_PIN_PARAMS) {
     nwii::runtime::pin::fault::GuestMemoryView memory{nwii_pin_attr, nwii_pin_base};
     (void)memory;
     try {
-    // 0x02400CC0: 0xBB540040
+    // 0x02400CC0: 0xBF74FBF4
     cpu.pc = 0x02400CC0;
     {
-        const uint32_t nwii_ea = cpu.gpr[20] + static_cast<uint32_t>(64);
-        { const uint64_t nwii_w = nwii::runtime::pin::load2(memory, nwii_ea + 0u, cpu.pc); cpu.gpr[26] = static_cast<uint32_t>(nwii_w >> 32); cpu.gpr[27] = static_cast<uint32_t>(nwii_w); }
-        { const uint64_t nwii_w = nwii::runtime::pin::load2(memory, nwii_ea + 8u, cpu.pc); cpu.gpr[28] = static_cast<uint32_t>(nwii_w >> 32); cpu.gpr[29] = static_cast<uint32_t>(nwii_w); }
-        { const uint64_t nwii_w = nwii::runtime::pin::load2(memory, nwii_ea + 16u, cpu.pc); cpu.gpr[30] = static_cast<uint32_t>(nwii_w >> 32); cpu.gpr[31] = static_cast<uint32_t>(nwii_w); }
+        const uint32_t nwii_ea = cpu.gpr[20] + static_cast<uint32_t>(-1036);
+        nwii::runtime::pin::store2(memory, nwii_ea + 0u, static_cast<uint32_t>(cpu.gpr[27]), static_cast<uint32_t>(cpu.gpr[28]), cpu.pc);
+        nwii::runtime::pin::store2(memory, nwii_ea + 8u, static_cast<uint32_t>(cpu.gpr[29]), static_cast<uint32_t>(cpu.gpr[30]), cpu.pc);
+        memory.write32(nwii_ea + 16u, cpu.gpr[31], cpu.pc);
     }
     cpu.pc += 4;
     // 0x02400CC4: 0x83590000
@@ -6183,13 +6141,13 @@ extern "C" NWII_PIN_CC void fa_leaf_51_p(NWII_PIN_PARAMS) {
     nwii::runtime::pin::leaf::GuestMemoryView memory{nwii_pin_attr, nwii_pin_base, cpu, 0x02400CC0};
     (void)memory;
     try {
-    // 0x02400CC0: 0xBB540040
+    // 0x02400CC0: 0xBF74FBF4
     cpu.pc = 0x02400CC0;
     {
-        const uint32_t nwii_ea = cpu.gpr[20] + static_cast<uint32_t>(64);
-        { const uint64_t nwii_w = nwii::runtime::pin::load2(memory, nwii_ea + 0u, cpu.pc); cpu.gpr[26] = static_cast<uint32_t>(nwii_w >> 32); cpu.gpr[27] = static_cast<uint32_t>(nwii_w); }
-        { const uint64_t nwii_w = nwii::runtime::pin::load2(memory, nwii_ea + 8u, cpu.pc); cpu.gpr[28] = static_cast<uint32_t>(nwii_w >> 32); cpu.gpr[29] = static_cast<uint32_t>(nwii_w); }
-        { const uint64_t nwii_w = nwii::runtime::pin::load2(memory, nwii_ea + 16u, cpu.pc); cpu.gpr[30] = static_cast<uint32_t>(nwii_w >> 32); cpu.gpr[31] = static_cast<uint32_t>(nwii_w); }
+        const uint32_t nwii_ea = cpu.gpr[20] + static_cast<uint32_t>(-1036);
+        nwii::runtime::pin::store2(memory, nwii_ea + 0u, static_cast<uint32_t>(cpu.gpr[27]), static_cast<uint32_t>(cpu.gpr[28]), cpu.pc);
+        nwii::runtime::pin::store2(memory, nwii_ea + 8u, static_cast<uint32_t>(cpu.gpr[29]), static_cast<uint32_t>(cpu.gpr[30]), cpu.pc);
+        memory.write32(nwii_ea + 16u, cpu.gpr[31], cpu.pc);
     }
     cpu.pc += 4;
     // 0x02400CC4: 0x83590000
@@ -6215,7 +6173,7 @@ extern "C" void fa_leaf_51(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&fa_leaf_51_p, cpu, memory);
 }
-// case 52: stmw(pairs, 7 words)
+// case 52: lmw(pairs + tail across granule start)
 #include "runtime/pinned_args.h"
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
@@ -6228,14 +6186,13 @@ extern "C" NWII_PIN_CC void fa_pin_52_p(NWII_PIN_PARAMS) {
     nwii::runtime::pin::GuestMemoryView memory{nwii_pin_attr, nwii_pin_base};
     (void)memory;
     try {
-    // 0x02400D00: 0xBF340040
+    // 0x02400D00: 0xBB74FBF4
     cpu.pc = 0x02400D00;
     {
-        const uint32_t nwii_ea = cpu.gpr[20] + static_cast<uint32_t>(64);
-        nwii::runtime::pin::store2(memory, nwii_ea + 0u, static_cast<uint32_t>(cpu.gpr[25]), static_cast<uint32_t>(cpu.gpr[26]), cpu.pc);
-        nwii::runtime::pin::store2(memory, nwii_ea + 8u, static_cast<uint32_t>(cpu.gpr[27]), static_cast<uint32_t>(cpu.gpr[28]), cpu.pc);
-        nwii::runtime::pin::store2(memory, nwii_ea + 16u, static_cast<uint32_t>(cpu.gpr[29]), static_cast<uint32_t>(cpu.gpr[30]), cpu.pc);
-        memory.write32(nwii_ea + 24u, cpu.gpr[31], cpu.pc);
+        const uint32_t nwii_ea = cpu.gpr[20] + static_cast<uint32_t>(-1036);
+        { const uint64_t nwii_w = nwii::runtime::pin::load2(memory, nwii_ea + 0u, cpu.pc); cpu.gpr[27] = static_cast<uint32_t>(nwii_w >> 32); cpu.gpr[28] = static_cast<uint32_t>(nwii_w); }
+        { const uint64_t nwii_w = nwii::runtime::pin::load2(memory, nwii_ea + 8u, cpu.pc); cpu.gpr[29] = static_cast<uint32_t>(nwii_w >> 32); cpu.gpr[30] = static_cast<uint32_t>(nwii_w); }
+        cpu.gpr[31] = memory.read32(nwii_ea + 16u, cpu.pc);
     }
     cpu.pc += 4;
     // 0x02400D04: 0x83590000
@@ -6274,14 +6231,13 @@ extern "C" NWII_PIN_CC void fa_fault_52_p(NWII_PIN_PARAMS) {
     nwii::runtime::pin::fault::GuestMemoryView memory{nwii_pin_attr, nwii_pin_base};
     (void)memory;
     try {
-    // 0x02400D00: 0xBF340040
+    // 0x02400D00: 0xBB74FBF4
     cpu.pc = 0x02400D00;
     {
-        const uint32_t nwii_ea = cpu.gpr[20] + static_cast<uint32_t>(64);
-        nwii::runtime::pin::store2(memory, nwii_ea + 0u, static_cast<uint32_t>(cpu.gpr[25]), static_cast<uint32_t>(cpu.gpr[26]), cpu.pc);
-        nwii::runtime::pin::store2(memory, nwii_ea + 8u, static_cast<uint32_t>(cpu.gpr[27]), static_cast<uint32_t>(cpu.gpr[28]), cpu.pc);
-        nwii::runtime::pin::store2(memory, nwii_ea + 16u, static_cast<uint32_t>(cpu.gpr[29]), static_cast<uint32_t>(cpu.gpr[30]), cpu.pc);
-        memory.write32(nwii_ea + 24u, cpu.gpr[31], cpu.pc);
+        const uint32_t nwii_ea = cpu.gpr[20] + static_cast<uint32_t>(-1036);
+        { const uint64_t nwii_w = nwii::runtime::pin::load2(memory, nwii_ea + 0u, cpu.pc); cpu.gpr[27] = static_cast<uint32_t>(nwii_w >> 32); cpu.gpr[28] = static_cast<uint32_t>(nwii_w); }
+        { const uint64_t nwii_w = nwii::runtime::pin::load2(memory, nwii_ea + 8u, cpu.pc); cpu.gpr[29] = static_cast<uint32_t>(nwii_w >> 32); cpu.gpr[30] = static_cast<uint32_t>(nwii_w); }
+        cpu.gpr[31] = memory.read32(nwii_ea + 16u, cpu.pc);
     }
     cpu.pc += 4;
     // 0x02400D04: 0x83590000
@@ -6321,14 +6277,13 @@ extern "C" NWII_PIN_CC void fa_leaf_52_p(NWII_PIN_PARAMS) {
     nwii::runtime::pin::leaf::GuestMemoryView memory{nwii_pin_attr, nwii_pin_base, cpu, 0x02400D00};
     (void)memory;
     try {
-    // 0x02400D00: 0xBF340040
+    // 0x02400D00: 0xBB74FBF4
     cpu.pc = 0x02400D00;
     {
-        const uint32_t nwii_ea = cpu.gpr[20] + static_cast<uint32_t>(64);
-        nwii::runtime::pin::store2(memory, nwii_ea + 0u, static_cast<uint32_t>(cpu.gpr[25]), static_cast<uint32_t>(cpu.gpr[26]), cpu.pc);
-        nwii::runtime::pin::store2(memory, nwii_ea + 8u, static_cast<uint32_t>(cpu.gpr[27]), static_cast<uint32_t>(cpu.gpr[28]), cpu.pc);
-        nwii::runtime::pin::store2(memory, nwii_ea + 16u, static_cast<uint32_t>(cpu.gpr[29]), static_cast<uint32_t>(cpu.gpr[30]), cpu.pc);
-        memory.write32(nwii_ea + 24u, cpu.gpr[31], cpu.pc);
+        const uint32_t nwii_ea = cpu.gpr[20] + static_cast<uint32_t>(-1036);
+        { const uint64_t nwii_w = nwii::runtime::pin::load2(memory, nwii_ea + 0u, cpu.pc); cpu.gpr[27] = static_cast<uint32_t>(nwii_w >> 32); cpu.gpr[28] = static_cast<uint32_t>(nwii_w); }
+        { const uint64_t nwii_w = nwii::runtime::pin::load2(memory, nwii_ea + 8u, cpu.pc); cpu.gpr[29] = static_cast<uint32_t>(nwii_w >> 32); cpu.gpr[30] = static_cast<uint32_t>(nwii_w); }
+        cpu.gpr[31] = memory.read32(nwii_ea + 16u, cpu.pc);
     }
     cpu.pc += 4;
     // 0x02400D04: 0x83590000
@@ -6353,6 +6308,281 @@ extern "C" NWII_PIN_CC void fa_leaf_52_p(NWII_PIN_PARAMS) {
 extern "C" void fa_leaf_52(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&fa_leaf_52_p, cpu, memory);
+}
+// case 53: lmw(pairs, 6 words)
+#include "runtime/pinned_args.h"
+#include "runtime/cpu_context.h"
+#include "runtime/memory.h"
+#include "runtime/ppc_semantics.h"
+#include "runtime/batch_accounting.h"
+
+extern "C" NWII_PIN_CC void fa_pin_53_p(NWII_PIN_PARAMS) {
+    nwii::runtime::pin::CPUContextView cpu{nwii_pin_cpu, nwii_pin_budget,
+        nwii_pin_g0, nwii_pin_g1, nwii_pin_g2, nwii_pin_g3, nwii_pin_g4};
+    nwii::runtime::pin::GuestMemoryView memory{nwii_pin_attr, nwii_pin_base};
+    (void)memory;
+    try {
+    // 0x02400D40: 0xBB540040
+    cpu.pc = 0x02400D40;
+    {
+        const uint32_t nwii_ea = cpu.gpr[20] + static_cast<uint32_t>(64);
+        { const uint64_t nwii_w = nwii::runtime::pin::load2(memory, nwii_ea + 0u, cpu.pc); cpu.gpr[26] = static_cast<uint32_t>(nwii_w >> 32); cpu.gpr[27] = static_cast<uint32_t>(nwii_w); }
+        { const uint64_t nwii_w = nwii::runtime::pin::load2(memory, nwii_ea + 8u, cpu.pc); cpu.gpr[28] = static_cast<uint32_t>(nwii_w >> 32); cpu.gpr[29] = static_cast<uint32_t>(nwii_w); }
+        { const uint64_t nwii_w = nwii::runtime::pin::load2(memory, nwii_ea + 16u, cpu.pc); cpu.gpr[30] = static_cast<uint32_t>(nwii_w >> 32); cpu.gpr[31] = static_cast<uint32_t>(nwii_w); }
+    }
+    cpu.pc += 4;
+    // 0x02400D44: 0x83590000
+    cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02400D44);
+    // 0x02400D48: 0x48000019
+    cpu.pc = 0x02400D48;
+    nwii::runtime::pin::ppc::b(cpu, 0x02400D60, true);
+    } catch (const nwii::runtime::GuestFault& fault) {
+        cpu.flush_fault();
+        if (fault.pc != 0) cpu.pc = fault.pc;
+        nwii::runtime::batch_fault(cpu.real, 0x02400D40);
+        throw;
+    } catch (...) {
+        cpu.flush_fault();
+        nwii::runtime::batch_fault(cpu.real, 0x02400D40);
+        throw;
+    }
+    cpu.account(3);
+    cpu.flush_exit(3);
+}
+
+extern "C" void fa_pin_53(nwii::runtime::CPUContext& cpu,
+                               nwii::runtime::GuestMemory& memory) {
+    nwii::runtime::pin::enter(&fa_pin_53_p, cpu, memory);
+}
+#include "runtime/pinned_args.h"
+#include "runtime/fault_access.h"
+#include "runtime/cpu_context.h"
+#include "runtime/memory.h"
+#include "runtime/ppc_semantics.h"
+#include "runtime/batch_accounting.h"
+
+extern "C" NWII_PIN_CC void fa_fault_53_p(NWII_PIN_PARAMS) {
+    nwii::runtime::pin::CPUContextView cpu{nwii_pin_cpu, nwii_pin_budget,
+        nwii_pin_g0, nwii_pin_g1, nwii_pin_g2, nwii_pin_g3, nwii_pin_g4};
+    nwii::runtime::pin::fault::GuestMemoryView memory{nwii_pin_attr, nwii_pin_base};
+    (void)memory;
+    try {
+    // 0x02400D40: 0xBB540040
+    cpu.pc = 0x02400D40;
+    {
+        const uint32_t nwii_ea = cpu.gpr[20] + static_cast<uint32_t>(64);
+        { const uint64_t nwii_w = nwii::runtime::pin::load2(memory, nwii_ea + 0u, cpu.pc); cpu.gpr[26] = static_cast<uint32_t>(nwii_w >> 32); cpu.gpr[27] = static_cast<uint32_t>(nwii_w); }
+        { const uint64_t nwii_w = nwii::runtime::pin::load2(memory, nwii_ea + 8u, cpu.pc); cpu.gpr[28] = static_cast<uint32_t>(nwii_w >> 32); cpu.gpr[29] = static_cast<uint32_t>(nwii_w); }
+        { const uint64_t nwii_w = nwii::runtime::pin::load2(memory, nwii_ea + 16u, cpu.pc); cpu.gpr[30] = static_cast<uint32_t>(nwii_w >> 32); cpu.gpr[31] = static_cast<uint32_t>(nwii_w); }
+    }
+    cpu.pc += 4;
+    // 0x02400D44: 0x83590000
+    cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02400D44);
+    // 0x02400D48: 0x48000019
+    cpu.pc = 0x02400D48;
+    nwii::runtime::pin::fault::ppc::b(cpu, 0x02400D60, true);
+    } catch (const nwii::runtime::GuestFault& fault) {
+        cpu.flush_fault();
+        if (fault.pc != 0) cpu.pc = fault.pc;
+        nwii::runtime::batch_fault(cpu.real, 0x02400D40);
+        throw;
+    } catch (...) {
+        cpu.flush_fault();
+        nwii::runtime::batch_fault(cpu.real, 0x02400D40);
+        throw;
+    }
+    cpu.account(3);
+    cpu.flush_exit(3);
+}
+
+extern "C" void fa_fault_53(nwii::runtime::CPUContext& cpu,
+                               nwii::runtime::GuestMemory& memory) {
+    nwii::runtime::pin::enter(&fa_fault_53_p, cpu, memory);
+}
+#include "runtime/pinned_args.h"
+#include "runtime/fault_access.h"
+#include "runtime/leaf_access.h"
+#include "runtime/cpu_context.h"
+#include "runtime/memory.h"
+#include "runtime/ppc_semantics.h"
+#include "runtime/batch_accounting.h"
+
+extern "C" NWII_PIN_CC void fa_leaf_53_p(NWII_PIN_PARAMS) {
+    nwii::runtime::pin::CPUContextView cpu{nwii_pin_cpu, nwii_pin_budget,
+        nwii_pin_g0, nwii_pin_g1, nwii_pin_g2, nwii_pin_g3, nwii_pin_g4};
+    nwii::runtime::pin::leaf::GuestMemoryView memory{nwii_pin_attr, nwii_pin_base, cpu, 0x02400D40};
+    (void)memory;
+    try {
+    // 0x02400D40: 0xBB540040
+    cpu.pc = 0x02400D40;
+    {
+        const uint32_t nwii_ea = cpu.gpr[20] + static_cast<uint32_t>(64);
+        { const uint64_t nwii_w = nwii::runtime::pin::load2(memory, nwii_ea + 0u, cpu.pc); cpu.gpr[26] = static_cast<uint32_t>(nwii_w >> 32); cpu.gpr[27] = static_cast<uint32_t>(nwii_w); }
+        { const uint64_t nwii_w = nwii::runtime::pin::load2(memory, nwii_ea + 8u, cpu.pc); cpu.gpr[28] = static_cast<uint32_t>(nwii_w >> 32); cpu.gpr[29] = static_cast<uint32_t>(nwii_w); }
+        { const uint64_t nwii_w = nwii::runtime::pin::load2(memory, nwii_ea + 16u, cpu.pc); cpu.gpr[30] = static_cast<uint32_t>(nwii_w >> 32); cpu.gpr[31] = static_cast<uint32_t>(nwii_w); }
+    }
+    cpu.pc += 4;
+    // 0x02400D44: 0x83590000
+    cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02400D44);
+    // 0x02400D48: 0x48000019
+    cpu.pc = 0x02400D48;
+    nwii::runtime::pin::leaf::ppc::b(cpu, 0x02400D60, true);
+    } catch (const nwii::runtime::GuestFault& fault) {
+        cpu.flush_fault();
+        if (fault.pc != 0) cpu.pc = fault.pc;
+        nwii::runtime::batch_fault(cpu.real, 0x02400D40);
+        throw;
+    } catch (...) {
+        cpu.flush_fault();
+        nwii::runtime::batch_fault(cpu.real, 0x02400D40);
+        throw;
+    }
+    cpu.account(3);
+    cpu.flush_exit(3);
+}
+
+extern "C" void fa_leaf_53(nwii::runtime::CPUContext& cpu,
+                               nwii::runtime::GuestMemory& memory) {
+    nwii::runtime::pin::enter(&fa_leaf_53_p, cpu, memory);
+}
+// case 54: stmw(pairs, 7 words)
+#include "runtime/pinned_args.h"
+#include "runtime/cpu_context.h"
+#include "runtime/memory.h"
+#include "runtime/ppc_semantics.h"
+#include "runtime/batch_accounting.h"
+
+extern "C" NWII_PIN_CC void fa_pin_54_p(NWII_PIN_PARAMS) {
+    nwii::runtime::pin::CPUContextView cpu{nwii_pin_cpu, nwii_pin_budget,
+        nwii_pin_g0, nwii_pin_g1, nwii_pin_g2, nwii_pin_g3, nwii_pin_g4};
+    nwii::runtime::pin::GuestMemoryView memory{nwii_pin_attr, nwii_pin_base};
+    (void)memory;
+    try {
+    // 0x02400D80: 0xBF340040
+    cpu.pc = 0x02400D80;
+    {
+        const uint32_t nwii_ea = cpu.gpr[20] + static_cast<uint32_t>(64);
+        nwii::runtime::pin::store2(memory, nwii_ea + 0u, static_cast<uint32_t>(cpu.gpr[25]), static_cast<uint32_t>(cpu.gpr[26]), cpu.pc);
+        nwii::runtime::pin::store2(memory, nwii_ea + 8u, static_cast<uint32_t>(cpu.gpr[27]), static_cast<uint32_t>(cpu.gpr[28]), cpu.pc);
+        nwii::runtime::pin::store2(memory, nwii_ea + 16u, static_cast<uint32_t>(cpu.gpr[29]), static_cast<uint32_t>(cpu.gpr[30]), cpu.pc);
+        memory.write32(nwii_ea + 24u, cpu.gpr[31], cpu.pc);
+    }
+    cpu.pc += 4;
+    // 0x02400D84: 0x83590000
+    cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02400D84);
+    // 0x02400D88: 0x48000019
+    cpu.pc = 0x02400D88;
+    nwii::runtime::pin::ppc::b(cpu, 0x02400DA0, true);
+    } catch (const nwii::runtime::GuestFault& fault) {
+        cpu.flush_fault();
+        if (fault.pc != 0) cpu.pc = fault.pc;
+        nwii::runtime::batch_fault(cpu.real, 0x02400D80);
+        throw;
+    } catch (...) {
+        cpu.flush_fault();
+        nwii::runtime::batch_fault(cpu.real, 0x02400D80);
+        throw;
+    }
+    cpu.account(3);
+    cpu.flush_exit(3);
+}
+
+extern "C" void fa_pin_54(nwii::runtime::CPUContext& cpu,
+                               nwii::runtime::GuestMemory& memory) {
+    nwii::runtime::pin::enter(&fa_pin_54_p, cpu, memory);
+}
+#include "runtime/pinned_args.h"
+#include "runtime/fault_access.h"
+#include "runtime/cpu_context.h"
+#include "runtime/memory.h"
+#include "runtime/ppc_semantics.h"
+#include "runtime/batch_accounting.h"
+
+extern "C" NWII_PIN_CC void fa_fault_54_p(NWII_PIN_PARAMS) {
+    nwii::runtime::pin::CPUContextView cpu{nwii_pin_cpu, nwii_pin_budget,
+        nwii_pin_g0, nwii_pin_g1, nwii_pin_g2, nwii_pin_g3, nwii_pin_g4};
+    nwii::runtime::pin::fault::GuestMemoryView memory{nwii_pin_attr, nwii_pin_base};
+    (void)memory;
+    try {
+    // 0x02400D80: 0xBF340040
+    cpu.pc = 0x02400D80;
+    {
+        const uint32_t nwii_ea = cpu.gpr[20] + static_cast<uint32_t>(64);
+        nwii::runtime::pin::store2(memory, nwii_ea + 0u, static_cast<uint32_t>(cpu.gpr[25]), static_cast<uint32_t>(cpu.gpr[26]), cpu.pc);
+        nwii::runtime::pin::store2(memory, nwii_ea + 8u, static_cast<uint32_t>(cpu.gpr[27]), static_cast<uint32_t>(cpu.gpr[28]), cpu.pc);
+        nwii::runtime::pin::store2(memory, nwii_ea + 16u, static_cast<uint32_t>(cpu.gpr[29]), static_cast<uint32_t>(cpu.gpr[30]), cpu.pc);
+        memory.write32(nwii_ea + 24u, cpu.gpr[31], cpu.pc);
+    }
+    cpu.pc += 4;
+    // 0x02400D84: 0x83590000
+    cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02400D84);
+    // 0x02400D88: 0x48000019
+    cpu.pc = 0x02400D88;
+    nwii::runtime::pin::fault::ppc::b(cpu, 0x02400DA0, true);
+    } catch (const nwii::runtime::GuestFault& fault) {
+        cpu.flush_fault();
+        if (fault.pc != 0) cpu.pc = fault.pc;
+        nwii::runtime::batch_fault(cpu.real, 0x02400D80);
+        throw;
+    } catch (...) {
+        cpu.flush_fault();
+        nwii::runtime::batch_fault(cpu.real, 0x02400D80);
+        throw;
+    }
+    cpu.account(3);
+    cpu.flush_exit(3);
+}
+
+extern "C" void fa_fault_54(nwii::runtime::CPUContext& cpu,
+                               nwii::runtime::GuestMemory& memory) {
+    nwii::runtime::pin::enter(&fa_fault_54_p, cpu, memory);
+}
+#include "runtime/pinned_args.h"
+#include "runtime/fault_access.h"
+#include "runtime/leaf_access.h"
+#include "runtime/cpu_context.h"
+#include "runtime/memory.h"
+#include "runtime/ppc_semantics.h"
+#include "runtime/batch_accounting.h"
+
+extern "C" NWII_PIN_CC void fa_leaf_54_p(NWII_PIN_PARAMS) {
+    nwii::runtime::pin::CPUContextView cpu{nwii_pin_cpu, nwii_pin_budget,
+        nwii_pin_g0, nwii_pin_g1, nwii_pin_g2, nwii_pin_g3, nwii_pin_g4};
+    nwii::runtime::pin::leaf::GuestMemoryView memory{nwii_pin_attr, nwii_pin_base, cpu, 0x02400D80};
+    (void)memory;
+    try {
+    // 0x02400D80: 0xBF340040
+    cpu.pc = 0x02400D80;
+    {
+        const uint32_t nwii_ea = cpu.gpr[20] + static_cast<uint32_t>(64);
+        nwii::runtime::pin::store2(memory, nwii_ea + 0u, static_cast<uint32_t>(cpu.gpr[25]), static_cast<uint32_t>(cpu.gpr[26]), cpu.pc);
+        nwii::runtime::pin::store2(memory, nwii_ea + 8u, static_cast<uint32_t>(cpu.gpr[27]), static_cast<uint32_t>(cpu.gpr[28]), cpu.pc);
+        nwii::runtime::pin::store2(memory, nwii_ea + 16u, static_cast<uint32_t>(cpu.gpr[29]), static_cast<uint32_t>(cpu.gpr[30]), cpu.pc);
+        memory.write32(nwii_ea + 24u, cpu.gpr[31], cpu.pc);
+    }
+    cpu.pc += 4;
+    // 0x02400D84: 0x83590000
+    cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02400D84);
+    // 0x02400D88: 0x48000019
+    cpu.pc = 0x02400D88;
+    nwii::runtime::pin::leaf::ppc::b(cpu, 0x02400DA0, true);
+    } catch (const nwii::runtime::GuestFault& fault) {
+        cpu.flush_fault();
+        if (fault.pc != 0) cpu.pc = fault.pc;
+        nwii::runtime::batch_fault(cpu.real, 0x02400D80);
+        throw;
+    } catch (...) {
+        cpu.flush_fault();
+        nwii::runtime::batch_fault(cpu.real, 0x02400D80);
+        throw;
+    }
+    cpu.account(3);
+    cpu.flush_exit(3);
+}
+
+extern "C" void fa_leaf_54(nwii::runtime::CPUContext& cpu,
+                               nwii::runtime::GuestMemory& memory) {
+    nwii::runtime::pin::enter(&fa_leaf_54_p, cpu, memory);
 }
 
 using FaultBlock = void (*)(nwii::runtime::CPUContext&, nwii::runtime::GuestMemory&);
@@ -6410,5 +6640,7 @@ extern const FaultBlock fault_table[][3] = {
     {&fa_pin_50, &fa_fault_50, &fa_leaf_50},
     {&fa_pin_51, &fa_fault_51, &fa_leaf_51},
     {&fa_pin_52, &fa_fault_52, &fa_leaf_52},
+    {&fa_pin_53, &fa_fault_53, &fa_leaf_53},
+    {&fa_pin_54, &fa_fault_54, &fa_leaf_54},
 };
-extern const unsigned fault_table_size = 53;
+extern const unsigned fault_table_size = 55;

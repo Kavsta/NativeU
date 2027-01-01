@@ -44,6 +44,8 @@ struct Profile {
                                            // | "unity_assets" (Unity 4.x serialized files under the roots, found by
                                            //   their header: the Shader objects' "!!CAFE" pipeline blobs, keyed from
                                            //   the GX2 struct words like gfd; runtime/unity_assets.h)
+    // "fsha_gx2": *.bfsha files and *.bfres files whose FSHA archives hold GX2
+    // structs (no display lists); keyed like gfd (runtime/gfd.h).
     // gfd: file extensions (without dot, optionally wrapped in .lz) whose bytes
     // are searched for embedded "Gfx2" shader containers (default gsh, ptcl).
     // gfd shaders always key from the GX2 struct words (the runtime's

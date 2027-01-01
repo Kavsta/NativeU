@@ -261,6 +261,8 @@ if ((xo == 72 || xo == 136 || xo == 264) && instruction.ra() == 0) {
         case 20:
         case 534:
         case 662:
+        case 790:
+        case 918:
             if (!instruction.rc() &&
                 ((xo != 0 && xo != 32) ||
                  (instruction.rt() & 0x3) == 0)) {
@@ -976,6 +978,28 @@ void emit_instruction(std::ostringstream& output, bool paired,
                    << instruction.ra() << ", " << instruction.rb()
                    << ");\n";
             return;
+        case 790:
+        case 918: {
+            // lhbrx / sthbrx (Pushmo World's Cotton3.rpx): byte-reversed halfword
+            // load / store, written out here instead of a ppc:: helper so the
+            // shard ABI headers (ppc_semantics*.h) stay unchanged (no shard
+            // rebuild for titles without these words). Same text shape as the helpers (memory calls take
+            // cpu.pc, then `cpu.pc += 4`), so --lean-pc treats it like them.
+            const std::string ea = (instruction.ra() == 0
+                                        ? std::string{}
+                                        : "cpu.gpr[" + std::to_string(instruction.ra()) + "] + ") +
+                                   "cpu.gpr[" + std::to_string(instruction.rb()) + "]";
+            if (xo == 790) {
+                output << "    cpu.gpr[" << instruction.rt()
+                       << "] = static_cast<uint16_t>(__builtin_bswap16(memory.read16(" << ea
+                       << ", cpu.pc)));\n";
+            } else {
+                output << "    memory.write16(" << ea << ", static_cast<uint16_t>(__builtin_bswap16("
+                       << "static_cast<uint16_t>(cpu.gpr[" << instruction.rt() << "]))), cpu.pc);\n";
+            }
+            output << "    cpu.pc += 4;\n";
+            return;
+        }
         case 1014:
             output << "    nwii::runtime::ppc::dcbz(cpu, memory, "
                    << instruction.ra() << ", " << instruction.rb()

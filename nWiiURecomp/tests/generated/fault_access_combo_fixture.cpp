@@ -5884,6 +5884,254 @@ extern "C" void fa_leaf_46(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&fa_leaf_46_p, cpu, memory);
 }
+// case 47: lhbrx
+#include "runtime/pinned_args.h"
+#include "runtime/cpu_context.h"
+#include "runtime/memory.h"
+#include "runtime/ppc_semantics.h"
+#include "runtime/ppc_nopc.h"
+#include "runtime/batch_accounting.h"
+
+extern "C" NWII_PIN_CC void fa_pin_47_p(NWII_PIN_PARAMS) {
+    nwii::runtime::pin::CPUContextView cpu{nwii_pin_cpu, nwii_pin_budget,
+        nwii_pin_g0, nwii_pin_g1, nwii_pin_g2, nwii_pin_g3, nwii_pin_g4};
+    nwii::runtime::pin::GuestMemoryView memory{nwii_pin_attr, nwii_pin_base};
+    (void)memory;
+    uint32_t nwii_next = 0;
+    try {
+    // 0x02400BC0: 0x7C74AE2C
+    cpu.gpr[3] = static_cast<uint16_t>(__builtin_bswap16(memory.read16(cpu.gpr[20] + cpu.gpr[21], 0x02400BC0)));
+    // 0x02400BC4: 0x83590000
+    cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02400BC4);
+    // 0x02400BC8: 0x48000019
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02400BC8}; nwii::runtime::pin::ppc::nopc::b(nwii_v, 0x02400BE0, true); nwii_next = nwii_v.pc; }
+    } catch (const nwii::runtime::GuestFault& fault) {
+        cpu.flush_fault();
+        cpu.pc = fault.pc;
+        nwii::runtime::batch_fault(cpu.real, 0x02400BC0);
+        throw;
+    } catch (...) {
+        cpu.pc = 0x02400BC0;
+        cpu.flush_fault();
+        nwii::runtime::batch_fault(cpu.real, 0x02400BC0);
+        throw;
+    }
+    cpu.account(3);
+    cpu.pc = nwii_next;
+    cpu.flush_exit(3);
+}
+
+extern "C" void fa_pin_47(nwii::runtime::CPUContext& cpu,
+                               nwii::runtime::GuestMemory& memory) {
+    nwii::runtime::pin::enter(&fa_pin_47_p, cpu, memory);
+}
+#include "runtime/pinned_args.h"
+#include "runtime/fault_access.h"
+#include "runtime/cpu_context.h"
+#include "runtime/memory.h"
+#include "runtime/ppc_semantics.h"
+#include "runtime/ppc_nopc.h"
+#include "runtime/batch_accounting.h"
+
+extern "C" NWII_PIN_CC void fa_fault_47_p(NWII_PIN_PARAMS) {
+    nwii::runtime::pin::CPUContextView cpu{nwii_pin_cpu, nwii_pin_budget,
+        nwii_pin_g0, nwii_pin_g1, nwii_pin_g2, nwii_pin_g3, nwii_pin_g4};
+    nwii::runtime::pin::fault::GuestMemoryView memory{nwii_pin_attr, nwii_pin_base};
+    (void)memory;
+    uint32_t nwii_next = 0;
+    try {
+    // 0x02400BC0: 0x7C74AE2C
+    cpu.gpr[3] = static_cast<uint16_t>(__builtin_bswap16(memory.read16(cpu.gpr[20] + cpu.gpr[21], 0x02400BC0)));
+    // 0x02400BC4: 0x83590000
+    cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02400BC4);
+    // 0x02400BC8: 0x48000019
+    { nwii::runtime::pin::fault::ppc::nopc::Ctx nwii_v{cpu, 0x02400BC8}; nwii::runtime::pin::fault::ppc::nopc::b(nwii_v, 0x02400BE0, true); nwii_next = nwii_v.pc; }
+    } catch (const nwii::runtime::GuestFault& fault) {
+        cpu.flush_fault();
+        cpu.pc = fault.pc;
+        nwii::runtime::batch_fault(cpu.real, 0x02400BC0);
+        throw;
+    } catch (...) {
+        cpu.pc = 0x02400BC0;
+        cpu.flush_fault();
+        nwii::runtime::batch_fault(cpu.real, 0x02400BC0);
+        throw;
+    }
+    cpu.account(3);
+    cpu.pc = nwii_next;
+    cpu.flush_exit(3);
+}
+
+extern "C" void fa_fault_47(nwii::runtime::CPUContext& cpu,
+                               nwii::runtime::GuestMemory& memory) {
+    nwii::runtime::pin::enter(&fa_fault_47_p, cpu, memory);
+}
+#include "runtime/pinned_args.h"
+#include "runtime/fault_access.h"
+#include "runtime/leaf_access.h"
+#include "runtime/cpu_context.h"
+#include "runtime/memory.h"
+#include "runtime/ppc_semantics.h"
+#include "runtime/ppc_nopc.h"
+#include "runtime/batch_accounting.h"
+
+extern "C" NWII_PIN_CC void fa_leaf_47_p(NWII_PIN_PARAMS) {
+    nwii::runtime::pin::CPUContextView cpu{nwii_pin_cpu, nwii_pin_budget,
+        nwii_pin_g0, nwii_pin_g1, nwii_pin_g2, nwii_pin_g3, nwii_pin_g4};
+    nwii::runtime::pin::leaf::GuestMemoryView memory{nwii_pin_attr, nwii_pin_base, cpu, 0x02400BC0};
+    (void)memory;
+    uint32_t nwii_next = 0;
+    try {
+    // 0x02400BC0: 0x7C74AE2C
+    cpu.gpr[3] = static_cast<uint16_t>(__builtin_bswap16(memory.read16(cpu.gpr[20] + cpu.gpr[21], 0x02400BC0)));
+    // 0x02400BC4: 0x83590000
+    cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02400BC4);
+    // 0x02400BC8: 0x48000019
+    { nwii::runtime::pin::leaf::ppc::nopc::Ctx nwii_v{cpu, 0x02400BC8}; nwii::runtime::pin::leaf::ppc::nopc::b(nwii_v, 0x02400BE0, true); nwii_next = nwii_v.pc; }
+    } catch (const nwii::runtime::GuestFault& fault) {
+        cpu.flush_fault();
+        cpu.pc = fault.pc;
+        nwii::runtime::batch_fault(cpu.real, 0x02400BC0);
+        throw;
+    } catch (...) {
+        cpu.pc = 0x02400BC0;
+        cpu.flush_fault();
+        nwii::runtime::batch_fault(cpu.real, 0x02400BC0);
+        throw;
+    }
+    cpu.account(3);
+    cpu.pc = nwii_next;
+    cpu.flush_exit(3);
+}
+
+extern "C" void fa_leaf_47(nwii::runtime::CPUContext& cpu,
+                               nwii::runtime::GuestMemory& memory) {
+    nwii::runtime::pin::enter(&fa_leaf_47_p, cpu, memory);
+}
+// case 48: sthbrx
+#include "runtime/pinned_args.h"
+#include "runtime/cpu_context.h"
+#include "runtime/memory.h"
+#include "runtime/ppc_semantics.h"
+#include "runtime/ppc_nopc.h"
+#include "runtime/batch_accounting.h"
+
+extern "C" NWII_PIN_CC void fa_pin_48_p(NWII_PIN_PARAMS) {
+    nwii::runtime::pin::CPUContextView cpu{nwii_pin_cpu, nwii_pin_budget,
+        nwii_pin_g0, nwii_pin_g1, nwii_pin_g2, nwii_pin_g3, nwii_pin_g4};
+    nwii::runtime::pin::GuestMemoryView memory{nwii_pin_attr, nwii_pin_base};
+    (void)memory;
+    uint32_t nwii_next = 0;
+    try {
+    // 0x02400C00: 0x7C74AF2C
+    memory.write16(cpu.gpr[20] + cpu.gpr[21], static_cast<uint16_t>(__builtin_bswap16(static_cast<uint16_t>(cpu.gpr[3]))), 0x02400C00);
+    // 0x02400C04: 0x83590000
+    cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02400C04);
+    // 0x02400C08: 0x48000019
+    { nwii::runtime::pin::ppc::nopc::Ctx nwii_v{cpu, 0x02400C08}; nwii::runtime::pin::ppc::nopc::b(nwii_v, 0x02400C20, true); nwii_next = nwii_v.pc; }
+    } catch (const nwii::runtime::GuestFault& fault) {
+        cpu.flush_fault();
+        cpu.pc = fault.pc;
+        nwii::runtime::batch_fault(cpu.real, 0x02400C00);
+        throw;
+    } catch (...) {
+        cpu.pc = 0x02400C00;
+        cpu.flush_fault();
+        nwii::runtime::batch_fault(cpu.real, 0x02400C00);
+        throw;
+    }
+    cpu.account(3);
+    cpu.pc = nwii_next;
+    cpu.flush_exit(3);
+}
+
+extern "C" void fa_pin_48(nwii::runtime::CPUContext& cpu,
+                               nwii::runtime::GuestMemory& memory) {
+    nwii::runtime::pin::enter(&fa_pin_48_p, cpu, memory);
+}
+#include "runtime/pinned_args.h"
+#include "runtime/fault_access.h"
+#include "runtime/cpu_context.h"
+#include "runtime/memory.h"
+#include "runtime/ppc_semantics.h"
+#include "runtime/ppc_nopc.h"
+#include "runtime/batch_accounting.h"
+
+extern "C" NWII_PIN_CC void fa_fault_48_p(NWII_PIN_PARAMS) {
+    nwii::runtime::pin::CPUContextView cpu{nwii_pin_cpu, nwii_pin_budget,
+        nwii_pin_g0, nwii_pin_g1, nwii_pin_g2, nwii_pin_g3, nwii_pin_g4};
+    nwii::runtime::pin::fault::GuestMemoryView memory{nwii_pin_attr, nwii_pin_base};
+    (void)memory;
+    uint32_t nwii_next = 0;
+    try {
+    // 0x02400C00: 0x7C74AF2C
+    memory.write16(cpu.gpr[20] + cpu.gpr[21], static_cast<uint16_t>(__builtin_bswap16(static_cast<uint16_t>(cpu.gpr[3]))), 0x02400C00);
+    // 0x02400C04: 0x83590000
+    cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02400C04);
+    // 0x02400C08: 0x48000019
+    { nwii::runtime::pin::fault::ppc::nopc::Ctx nwii_v{cpu, 0x02400C08}; nwii::runtime::pin::fault::ppc::nopc::b(nwii_v, 0x02400C20, true); nwii_next = nwii_v.pc; }
+    } catch (const nwii::runtime::GuestFault& fault) {
+        cpu.flush_fault();
+        cpu.pc = fault.pc;
+        nwii::runtime::batch_fault(cpu.real, 0x02400C00);
+        throw;
+    } catch (...) {
+        cpu.pc = 0x02400C00;
+        cpu.flush_fault();
+        nwii::runtime::batch_fault(cpu.real, 0x02400C00);
+        throw;
+    }
+    cpu.account(3);
+    cpu.pc = nwii_next;
+    cpu.flush_exit(3);
+}
+
+extern "C" void fa_fault_48(nwii::runtime::CPUContext& cpu,
+                               nwii::runtime::GuestMemory& memory) {
+    nwii::runtime::pin::enter(&fa_fault_48_p, cpu, memory);
+}
+#include "runtime/pinned_args.h"
+#include "runtime/fault_access.h"
+#include "runtime/leaf_access.h"
+#include "runtime/cpu_context.h"
+#include "runtime/memory.h"
+#include "runtime/ppc_semantics.h"
+#include "runtime/ppc_nopc.h"
+#include "runtime/batch_accounting.h"
+
+extern "C" NWII_PIN_CC void fa_leaf_48_p(NWII_PIN_PARAMS) {
+    nwii::runtime::pin::CPUContextView cpu{nwii_pin_cpu, nwii_pin_budget,
+        nwii_pin_g0, nwii_pin_g1, nwii_pin_g2, nwii_pin_g3, nwii_pin_g4};
+    nwii::runtime::pin::leaf::GuestMemoryView memory{nwii_pin_attr, nwii_pin_base, cpu, 0x02400C00};
+    (void)memory;
+    uint32_t nwii_next = 0;
+    try {
+    // 0x02400C00: 0x7C74AF2C
+    memory.write16(cpu.gpr[20] + cpu.gpr[21], static_cast<uint16_t>(__builtin_bswap16(static_cast<uint16_t>(cpu.gpr[3]))), 0x02400C00);
+    // 0x02400C04: 0x83590000
+    cpu.gpr[26] = memory.read32(cpu.gpr[25] + static_cast<uint32_t>(0), 0x02400C04);
+    // 0x02400C08: 0x48000019
+    { nwii::runtime::pin::leaf::ppc::nopc::Ctx nwii_v{cpu, 0x02400C08}; nwii::runtime::pin::leaf::ppc::nopc::b(nwii_v, 0x02400C20, true); nwii_next = nwii_v.pc; }
+    } catch (const nwii::runtime::GuestFault& fault) {
+        cpu.flush_fault();
+        cpu.pc = fault.pc;
+        nwii::runtime::batch_fault(cpu.real, 0x02400C00);
+        throw;
+    } catch (...) {
+        cpu.pc = 0x02400C00;
+        cpu.flush_fault();
+        nwii::runtime::batch_fault(cpu.real, 0x02400C00);
+        throw;
+    }
+    cpu.account(3);
+    cpu.pc = nwii_next;
+    cpu.flush_exit(3);
+}
+
+extern "C" void fa_leaf_48(nwii::runtime::CPUContext& cpu,
+                               nwii::runtime::GuestMemory& memory) {
+    nwii::runtime::pin::enter(&fa_leaf_48_p, cpu, memory);
+}
 
 using FaultBlock = void (*)(nwii::runtime::CPUContext&, nwii::runtime::GuestMemory&);
 extern const FaultBlock fault_table[][3] = {
@@ -5934,5 +6182,7 @@ extern const FaultBlock fault_table[][3] = {
     {&fa_pin_44, &fa_fault_44, &fa_leaf_44},
     {&fa_pin_45, &fa_fault_45, &fa_leaf_45},
     {&fa_pin_46, &fa_fault_46, &fa_leaf_46},
+    {&fa_pin_47, &fa_fault_47, &fa_leaf_47},
+    {&fa_pin_48, &fa_fault_48, &fa_leaf_48},
 };
-extern const unsigned fault_table_size = 47;
+extern const unsigned fault_table_size = 49;

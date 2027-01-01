@@ -5,6 +5,9 @@
 #include "runtime/gpu_stream.h"
 #include "runtime/latte_shader.h"
 #include "runtime/msl_convert.h"
+#include "runtime/pipeline_list.h"
+#include "runtime/shader_scan.h"
+#include "runtime/title_config.h"
 #include "test_support.h"
 
 #include "runtime/frame_target.h"
@@ -1330,6 +1333,43 @@ void test_checked_in_title_profiles_parse() {
     std::printf("checked-in title configs: %zu file(s), %zu profile section(s)\n", files, sections);
 }
 
+// Pushmo World: the shipped list behind the compile card, and the scan that rebuilds its shaders.
+void test_pushmo_shader_list() {
+    if (!title_config_present("pushmo-us-v0.toml")) return;
+    const std::string path = std::string(NWIIU_CONFIGS_DIR) + "/pushmo-us-v0.toml";
+    const auto p = title_profile_vars("pushmo", path.c_str());
+    test::require(p.found && p.error.empty(), "pushmo profile parses");
+    test::require(has(p.vars, "NWIIU_SHADER_LIST", "1") && has(p.vars, "NWIIU_SHADER_OPT_CACHE", "1") &&
+                      has(p.vars, "NWIIU_SHADER_PREWARM", "1") && has(p.vars, "NWIIU_SHADER_PREWARM_THREADS", "auto") &&
+                      has(p.vars, "NWIIU_SHADER_ASYNC_DISK_HIT", "4096") &&
+                      has(p.vars, "NWIIU_RASTER_STATE", "1") && has(p.vars, "NWIIU_RT_FORMATS", "1"),
+                  "pushmo: list + prewarm rows, with the list's gates on");
+    test::require(has(p.vars, "NWIIU_AUDIO_WALL_CLOCK", "1") && has(p.vars, "NWIIU_AUDIO_CUSHION_MS", "60"),
+                  "pushmo: wall-clock audio with a host cushion");
+    test::require(has(p.vars, "NWIIU_DRC_TV_TOUCH", "1"), "pushmo: TV click is GamePad touch (mirror title)");
+    test::require(has(p.vars, "NWIIU_HEAP_FAST", "1") && has(p.vars, "NWIIU_HEAP_MIRROR_DELTA", "1") &&
+                      has(p.vars, "NWIIU_HEAP_MIRROR_DEFER", "1"),
+                  "pushmo: cheap expanded-heap mirroring (load screens)");
+    const auto scan = nwii::runtime::scan::load_profile(path);
+    test::require(scan.profile && nwii::runtime::scan::validate_profile(*scan.profile).empty() &&
+                      std::find(scan.profile->containers.begin(), scan.profile->containers.end(), "fsha_gx2") !=
+                          scan.profile->containers.end(),
+                  "pushmo: [shader_scan] reads the GX2-struct FSHA archives");
+    const auto cfg = nwii::runtime::titlecfg::load_shader_list(path);
+    test::require(cfg.error.empty() && cfg.shader_list && cfg.shader_list->gates == "raster,formats",
+                  "pushmo: [shader_list] parses");
+    std::vector<nwii::runtime::shcache::PipelineRecord> list;
+    std::vector<nwii::runtime::plist::SigRecord> sigs;
+    test::require(nwii::runtime::plist::read_list(cfg.shader_list->list, list).empty() && !list.empty(),
+                  "pushmo: shipped list reads with this build's versions");
+    test::require(nwii::runtime::plist::read_signatures(cfg.shader_list->signatures, sigs).empty() && !sigs.empty(),
+                  "pushmo: shipped signatures read");
+    for (const auto& r : list) {
+        test::require((r.vs_id.lo | r.vs_id.hi) != 0 && (r.ps_full.lo | r.ps_full.hi) != 0 && r.raster_key != 0,
+                      "pushmo: every record is resolvable (vs id, ps_full, raster word)");
+    }
+}
+
 // The shared base guards Paper Mario: gates that came with the other bring-ups
 // (all default off) stay out of both built-in profiles.
 void test_pm_keeps_title_gates_off() {
@@ -1552,6 +1592,7 @@ int main() {
     test_wwhd_rows_moved_unchanged();
     test_checked_in_title_profiles_parse();
     test_pm_keeps_title_gates_off();
+    test_pushmo_shader_list();
     test_tphd();
     test_block_chain_resolves_profile_row();
     test_trig_turns();

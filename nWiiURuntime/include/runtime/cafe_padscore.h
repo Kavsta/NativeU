@@ -155,5 +155,12 @@ private:
     mac_players::Notifier notifier_;
     std::array<bool, 4> chan_dropped_{};
     std::array<uint32_t, 4> player_samples_{};
+    // pushmo 12-31: WPADSetConnectCallback registrations (WPAD layer, apart from KPAD's). No
+    // Wii Remote ever connects through this path, so they are only recorded (not in the savestate).
+    std::array<uint32_t, 4> wpad_connect_callback_{};
+public:
+    uint32_t wpad_connect_callback(uint32_t channel) const {
+        return channel < wpad_connect_callback_.size() ? wpad_connect_callback_[channel] : 0;
+    }
 };
 } // namespace nwii::runtime

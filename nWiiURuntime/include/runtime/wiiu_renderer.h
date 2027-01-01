@@ -377,6 +377,8 @@ public:
         cafe_.set_fast_pad_downs(input_controls_.fast_downs());  // nxinput (NWIIU_PAD_MIN_READS)
         cafe_.set_fast_pad_down_counts(input_controls_.fast_down_counts());  // nxlatch (NWIIU_PAD_LATCH_FRAMES)
         gamepad_display_.initialize(window_, renderer_, initial_layout);
+        gamepad_display_.set_tv_touch(NWII_CACHED_GETENV("NWIIU_DRC_TV_TOUCH") != nullptr &&
+                                      std::strcmp(NWII_CACHED_GETENV("NWIIU_DRC_TV_TOUCH"), "0") != 0);
         gx2_.attach_event_callback(this, render_event);
         install_surface_hook();
         // NWIIU_ASYNC_RENDER=1 (default off) records GX2 events into
@@ -859,7 +861,10 @@ public:
                 }
             }
             input_controls_.handle(event, menu_controls_);
-            if (!gamepad_display_.handle(event)) {
+            // NWIIU_DRC_TV_TOUCH turns the TV picture into the touch area; a click on
+            // the Mute button stays the Mute button (it sits on top of the picture).
+            const bool audio_first = gamepad_display_.tv_touch() && over_audio_button(event);
+            if (audio_first || !gamepad_display_.handle(event)) {
                 handle_audio_button(event);
             }
         }
@@ -911,6 +916,20 @@ private:
                          unsigned(muted), SDL_GetAudioStreamGain(audio_));
         }
         return true;
+    }
+
+    bool over_audio_button(const SDL_Event& event) {
+#ifdef NWIIU_PLATFORM_SWITCH
+        (void)event;
+        return false;
+#endif
+        if (menu_controls_.attached()) return false;
+        if ((event.type != SDL_EVENT_MOUSE_BUTTON_DOWN && event.type != SDL_EVENT_MOUSE_BUTTON_UP) ||
+            event.button.button != SDL_BUTTON_LEFT ||
+            event.button.windowID != SDL_GetWindowID(window_)) return false;
+        const SDL_FRect rect = audio_button_rect();
+        const SDL_FPoint point{event.button.x, event.button.y};
+        return SDL_PointInRectFloat(&point, &rect);
     }
 
     void handle_audio_button(const SDL_Event& event) {
@@ -14147,6 +14166,14 @@ private:
             !gamepad_display_.draw_corner(drc.texture, drc.width, drc.height, destination,
                                          output_width, output_height)) {
             fail("SDL GX2 present");
+        }
+        if (gamepad_display_.tv_touch() && gamepad_display_.layout() == GamePadLayout::hidden) {
+            // NWIIU_DRC_TV_TOUCH: the TV picture is the touch area unless the loading card covers it.
+            if (source.texture != nullptr && !(load_view.show && load_view.alpha >= 1.0f)) {
+                gamepad_display_.draw_tv_touch(destination, output_width, output_height);
+            } else {
+                gamepad_display_.clear_touch_area();
+            }
         }
         if (load_view.show) {
             draw_load_card(load_view);

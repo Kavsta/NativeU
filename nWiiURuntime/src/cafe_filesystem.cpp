@@ -79,6 +79,10 @@ void movie_patch(F& file, GuestMemory& memory, uint64_t position, uint32_t dest,
                           file.movie_tail.data() + (lo - file.movie_tail_off), static_cast<size_t>(hi - lo), pc,
                           fsbulk::on());
 }
+// FSCmdBlock is 0xA80 opaque bytes (the SDK zeroes it in FSInitCmdBlock; titles
+// only reach it through the FS API). The runtime keeps FSSetUserData's word in
+// its last word.
+constexpr uint32_t kCmdBlockUserData = 0xA7C;
 constexpr int32_t kStatusOk = 0;
 constexpr int32_t kStatusEnd = -2;
 constexpr int32_t kStatusAlreadyOpen = -4;
@@ -1698,7 +1702,44 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
             commands_.insert(cpu.gpr[3]);
             command_priorities_[cpu.gpr[3]] = 16;
         }
+        if (cpu.gpr[3] != 0) {
+            abi::write_u32(memory_, cpu.gpr[3], kCmdBlockUserData, 0, cpu.pc);
+        }
         return kStatusOk;
+    });
+    // pushmo 12-31: FSSetUserData(block, data) / FSGetUserData(block): one
+    // word stored inside the guest command block (so it lives in guest memory
+    // and savestates), 0 after FSInitCmdBlock. Not FS commands: no client, no
+    // status.
+    runtime.register_handler(
+        "coreinit", "FSSetUserData", [this](CPUContext& cpu, GuestMemory&) {
+            if (cpu.gpr[3] != 0) {
+                abi::write_u32(memory_, cpu.gpr[3], kCmdBlockUserData, cpu.gpr[4], cpu.pc);
+            }
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "coreinit", "FSGetUserData", [this](CPUContext& cpu, GuestMemory&) {
+            cpu.gpr[3] = cpu.gpr[3] == 0
+                             ? 0
+                             : abi::read_u32(memory_, cpu.gpr[3], kCmdBlockUserData, cpu.pc);
+            return HleAction::return_to_lr;
+        });
+    // pushmo 12-31: FSGetFreeSpaceSize(client, block, path, u64* out, mask):
+    // a fixed 512 MiB for any path the volume knows (the host disk is not
+    // reported; a save that checks for room before writing proceeds).
+    bind("coreinit", "FSGetFreeSpaceSize", [this](CPUContext& cpu) {
+        const auto client = cpu.gpr[3];
+        const auto mask = cpu.gpr[7];
+        if (const auto failure = command_failure(client, cpu.gpr[4], mask)) {
+            return *failure;
+        }
+        const auto path = guest_string(cpu.gpr[5], kPathLimit, cpu.pc);
+        if (!path || cpu.gpr[6] == 0) {
+            return finish(client, path ? kErrorInvalidBuffer : kErrorInvalidPath, mask);
+        }
+        abi::write_u64(memory_, cpu.gpr[6], 0, uint64_t{512} << 20, cpu.pc);
+        return success(client);
     });
     bind("coreinit", "FSSetCmdPriority", [this](CPUContext& cpu) {
         if (!fs_initialized_ || !commands_.contains(cpu.gpr[3])) {
@@ -2202,6 +2243,24 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
     bind("coreinit", "FSWriteFileWithPos", [write_file](CPUContext& cpu) {
         return write_file(cpu, true);
     });
+    // pushmo 12-31: FSAppendFile(client, block, size, count, handle, mask)
+    // reserves space past the end of a file. Cemu (iosu_fsa appendFile) only
+    // returns `count` and leaves the file as it is; the writes that follow grow it.
+    bind("coreinit", "FSAppendFile", [this](CPUContext& cpu) {
+        const auto client = cpu.gpr[3];
+        const auto mask = cpu.gpr[8];
+        if (const auto failure = command_failure(client, cpu.gpr[4], mask)) {
+            return *failure;
+        }
+        const auto found = files_.find(cpu.gpr[7]);
+        if (found == files_.end() || found->second.client != client) {
+            return finish(client, kErrorInvalidFile, mask);
+        }
+        if (!found->second.write || !found->second.namespace_writable) {
+            return finish(client, kErrorPermission, mask);
+        }
+        return success(client, static_cast<int32_t>(cpu.gpr[6]));
+    });
     bind("coreinit", "FSFlushQuota", [this](CPUContext& cpu) {
         const auto client = cpu.gpr[3];
         const auto mask = cpu.gpr[6];
@@ -2431,6 +2490,77 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
         }
         return success(client);
     });
+    // pushmo 12-31: FSRemove(client, block, path, mask) and
+    // FSRename(client, block, from, to, mask) on /vol/save paths (the same
+    // resolution as FSMakeDir: slot 0, never the slot root); anything else is
+    // read-only (permission error).
+    const auto save_path = [this](uint32_t address, uint32_t pc, bool create,
+                                  int32_t& detail) -> std::optional<std::filesystem::path> {
+        const auto path = guest_string(address, kPathLimit, pc);
+        if (!path) {
+            detail = kErrorInvalidPath;
+            return std::nullopt;
+        }
+        constexpr std::string_view save_prefix = "/vol/save";
+        if (path->compare(0, save_prefix.size(), save_prefix) != 0 ||
+            (path->size() > save_prefix.size() && (*path)[save_prefix.size()] != '/')) {
+            detail = kErrorPermission;
+            return std::nullopt;
+        }
+        std::string relative = path->substr(save_prefix.size());
+        while (!relative.empty() && relative.front() == '/') relative.erase(relative.begin());
+        const auto resolved = resolve_save(0, relative, create, detail);
+        if (!resolved) return std::nullopt;
+        std::error_code error;
+        const auto root = save_slot(0, detail).value_or(std::filesystem::path{});
+        if (root.empty() || std::filesystem::equivalent(resolved->path, root, error)) {
+            detail = kErrorPermission;  // never the slot root
+            return std::nullopt;
+        }
+        return resolved->path;
+    };
+    // An open handle keeps its path (savestates reopen by path), so an entry
+    // that is open, or holds an open file, is not removed or renamed.
+    const auto in_use = [this](const std::filesystem::path& target) {
+        const auto root = canonical_root(target);
+        for (const auto& [handle, file] : files_) {
+            const auto path = canonical_root(file.path);
+            if (path == root || contains(root, path)) return true;
+        }
+        return false;
+    };
+    bind("coreinit", "FSRemove", [this, save_path, in_use](CPUContext& cpu) {
+        const auto client = cpu.gpr[3], mask = cpu.gpr[6];
+        if (const auto failure = command_failure(client, cpu.gpr[4], mask)) return *failure;
+        int32_t detail{};
+        const auto target = save_path(cpu.gpr[5], cpu.pc, false, detail);
+        if (!target) return finish(client, detail, mask);
+        if (in_use(*target)) return finish(client, kErrorAlreadyOpen, mask);
+        std::error_code error;
+        const bool removed = std::filesystem::remove(*target, error);
+        if (error) return finish(client, error_from_code(error), mask);
+        return removed ? success(client) : finish(client, kErrorNotFound, mask);
+    });
+    bind("coreinit", "FSRename", [this, save_path, in_use](CPUContext& cpu) {
+        const auto client = cpu.gpr[3], mask = cpu.gpr[7];
+        if (const auto failure = command_failure(client, cpu.gpr[4], mask)) return *failure;
+        int32_t detail{};
+        const auto from = save_path(cpu.gpr[5], cpu.pc, false, detail);
+        if (!from) return finish(client, detail, mask);
+        const auto to = save_path(cpu.gpr[6], cpu.pc, true, detail);
+        if (!to) return finish(client, detail, mask);
+        if (in_use(*from)) return finish(client, kErrorAlreadyOpen, mask);
+        std::error_code error;
+        if (!std::filesystem::exists(*from, error)) return finish(client, kErrorNotFound, mask);
+        if (std::filesystem::exists(*to, error)) return finish(client, kErrorExists, mask);
+        std::filesystem::rename(*from, *to, error);
+        if (error) return finish(client, error_from_code(error), mask);
+        return success(client);
+    });
+    // FSCancelAllCommands(client): commands complete synchronously (see
+    // FSCancelCommand), so there is never anything left to cancel.
+    runtime.register_handler("coreinit", "FSCancelAllCommands",
+                             [](CPUContext&, GuestMemory&) { return HleAction::return_to_lr; });
     // No removable volumes are exposed to the guest. Keep the existing
     // content and save roots private even if a title asks to mount an SD card.
     bind("coreinit", "FSGetMountSource", [this](CPUContext& cpu) {

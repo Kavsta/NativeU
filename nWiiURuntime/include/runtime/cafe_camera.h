@@ -80,6 +80,18 @@ inline void register_offline_camera(CafeRuntime& runtime) {
     runtime.register_handler("camera", "CAMOpen", device_result(detached));
     runtime.register_handler("camera", "CAMClose", device_result(uninitialized));
     runtime.register_handler("camera", "CAMSubmitTargetSurface", device_result(not_ready));
+    // pushmo 12-31: CAMGetState(handle, kind, u32* out) / CAMSetState(handle,
+    // kind, const u32* value). No device: a state reads as 0 and nothing is
+    // stored. Pushmo's wrappers ignore the status and use *out, so it is always
+    // written.
+    runtime.register_handler(
+        "camera", "CAMGetState",
+        [result = device_result(detached)](CPUContext& cpu, GuestMemory& memory) {
+            if (cpu.gpr[5]) memory.write32(cpu.gpr[5], 0, cpu.pc);
+            return result(cpu, memory);
+        });
+    const auto set_state = device_result(detached);
+    runtime.register_handler("camera", "CAMSetState", set_state);
     runtime.register_handler(
         "camera", "CAMExit",
         [initialized](CPUContext& cpu, GuestMemory&) {

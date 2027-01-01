@@ -169,7 +169,34 @@ void touch_case(int win_w, int win_h) {
     test::require(pad.draw_corner(scan, 854, 480, tv, out_w, out_h), "hidden: draw_corner is a no-op");
     e = button(window, true, at(0.5f, 0.5f).x, at(0.5f, 0.5f).y);
     test::require(!pad.handle(e), "hidden GamePad: no touch");
+    // pushmo 12-31 NWIIU_DRC_TV_TOUCH: hidden GamePad, the TV picture is the touch panel.
+    pad.draw_tv_touch(tv, out_w, out_h);
+    test::require(!pad.handle(button(window, true, at(0.5f, 0.5f).x, at(0.5f, 0.5f).y)),
+                  "tv touch off: still no touch");
+    pad.set_tv_touch(true);
+    pad.draw_tv_touch(tv, out_w, out_h);
+    const auto tv_at = [&](float fx, float fy) {
+        return SDL_FPoint{(tv.x + fx * tv.w) / out_w * pt_w, (tv.y + fy * tv.h) / out_h * pt_h};
+    };
+    p = tv_at(0.25f, 0.75f);
+    test::require(pad.handle(button(window, true, p.x, p.y)), "tv touch: a press on the TV picture is touch");
+    s = guest.read();
+    test::require(s.down && near(s.x, raw_x(0.25f), 4) && near(s.y, raw_y(0.75f), 4),
+                  "tv touch: TV fractions map to the whole panel");
+    test::require(pad.handle(button(window, false, p.x, p.y)), "tv touch: release");
+    test::require(!guest.read().down, "tv touch: released");
+    if (tv.x > 1.0f) {
+        p = tv_at(-0.02f, 0.5f);
+        test::require(!pad.handle(button(window, true, p.x, p.y)), "tv touch: the pillarbox bar is not touch");
+    }
+    pad.clear_touch_area();
+    test::require(!pad.handle(button(window, true, tv_at(0.5f, 0.5f).x, tv_at(0.5f, 0.5f).y)),
+                  "tv touch: cleared area (loading card) is not touch");
     pad.select_layout(GamePadLayout::corner);
+    pad.draw_tv_touch(tv, out_w, out_h);  // ignored outside the hidden layout
+    test::require(!pad.handle(button(window, true, tv_at(0.02f, 0.02f).x, tv_at(0.02f, 0.02f).y)),
+                  "tv touch: corner layout keeps the inset as the only touch area");
+    pad.set_tv_touch(false);
     test::require(pad.draw_corner(scan, 854, 480, tv, out_w, out_h), "corner again");
     test::require(pad.handle(button(window, true, at(0.5f, 0.5f).x, at(0.5f, 0.5f).y)), "touch again");
     pad.handle(button(window, false, at(0.5f, 0.5f).x, at(0.5f, 0.5f).y));

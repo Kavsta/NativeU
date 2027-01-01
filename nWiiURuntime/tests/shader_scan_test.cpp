@@ -1339,6 +1339,49 @@ void C2_rpx_gfd_container() {
     check(run_scan(o2).archives_failed == 1, "C2 unreadable rpx is reported");
 }
 
+// fsha_gx2: GX2 structs in *.bfsha and *.bfres, only when the container is named.
+void C2b_fsha_gx2_container() {
+    test::TempDir tmp;
+    const auto vp = fx::vertex_program(0), pp = fx::pixel_program();
+    const auto archive = [](const std::vector<uint8_t>& regs_and_ptr, const std::vector<uint8_t>& program) {
+        std::vector<uint8_t> a(0x400, 0);
+        std::copy_n("FSHA\3\4\0\2\xfe\xff", 10, a.begin());
+        a[14] = 4;
+        std::copy(regs_and_ptr.begin(), regs_and_ptr.end(), a.begin() + 0x40);
+        std::copy(program.begin(), program.end(), a.begin() + 0x200);
+        return a;
+    };
+    const auto vs = archive(rpx_fx::struct_bytes(rpx_fx::vs_regs(1, 0, 0x108), 52, static_cast<uint32_t>(vp.size()),
+                                                 0x200 - 0x40 - 53 * 4, 60), vp);
+    const auto ps = archive(rpx_fx::struct_bytes({2, 2, 0x14000002, 0, 1}, 41, static_cast<uint32_t>(pp.size()),
+                                                 0x200 - 0x40 - 42 * 4, 50), pp);
+    write_bytes(tmp.path() / "content/a.bfsha", vs);
+    std::vector<uint8_t> bfres(0x40, 0);
+    std::copy_n("FRES", 4, bfres.begin());
+    bfres.insert(bfres.end(), ps.begin(), ps.end());
+    write_bytes(tmp.path() / "content/b.bfres", bfres);
+    auto o = options(tmp.path(), tmp.path() / "c");
+    o.profile.containers = {"fsha_gx2"};
+    o.profile.roots = {"content"};
+    check(validate_profile(o.profile).empty(), "C2b fsha_gx2 container accepted");
+    plist::PsCatalog cat;
+    o.ps_catalog = &cat;
+    const auto rep = run_scan(o);
+    check(!rep.refused && rep.failures.empty() && rep.archives_failed == 0, "C2b scan succeeds");
+    check(rep.gfd_files == 2 && rep.unique_vs == 1 && rep.unique_ps == 1, "C2b one VS from bfsha, one PS from bfres");
+    check(cat.by_id.count(shcache::ps_stage_id(pp)) == 1, "C2b the PS lands in the catalog");
+    write_bytes(tmp.path() / "content/copy.bfres", bfres);
+    o.profile.containers = {"gfd"};
+    o.cache_dir = tmp.path() / "c2";
+    const auto off = run_scan(o);
+    check(off.unique_vs == 0 && off.unique_ps == 0 && off.archives_duplicate == 0,
+          "C2b other containers do not read bfsha / bfres");
+    o.profile.containers = {"fsha_gx2"};
+    o.profile.compression = {"lz11_wrapped"};
+    o.cache_dir = tmp.path() / "c3";
+    check(run_scan(o).unique_vs == 0, "C2b compression list gates raw files");
+}
+
 // The display list's program size and the record's own size can disagree; both programs are emitted.
 void C3_record_size_sibling() {
     test::TempDir tmp;
@@ -2048,6 +2091,22 @@ void M1_merge_refuses_unreadable_inputs() {
     check(run_merge(base + "--add " + q(list) + "--out " + q(out4) + q(dir2)) == 0 &&
               plist::read_list(out4, back).empty() && back.size() == 2,
           "M1 --add list records kept with the new dir's");
+    // a profile that loads no rows (no title config) is refused, merge and sigs alike
+    setenv("NWIIU_PROFILE", "no-such-title", 1);
+    unsetenv("NWIIU_TITLE_CONFIG");
+    const auto out5 = tmp.path() / "out5.nwpl";
+    check(run_merge(base + "--out " + q(out5) + q(dir)) == 1 && !std::filesystem::exists(out5) &&
+              run_merge("sigs --out " + q(tmp.path() / "s5.nwsg") + q(dir)) == 1,
+          "M1 an unloadable profile fails merge and sigs");
+    write_bytes(tmp.path() / "t.toml", {});
+    {
+        std::ofstream t(tmp.path() / "t.toml");
+        t << "[env_profile.no-such-title]\nNWIIU_CUBE = \"1\"\n";
+    }
+    setenv("NWIIU_TITLE_CONFIG", (tmp.path() / "t.toml").c_str(), 1);
+    check(run_merge(base + "--out " + q(out5) + q(dir)) == 0, "M1 the same profile with its config merges");
+    unsetenv("NWIIU_PROFILE");
+    unsetenv("NWIIU_TITLE_CONFIG");
 }
 
 void M2_merge_output_independent_of_argument_order() {
@@ -2129,6 +2188,7 @@ int main(int argc, char** argv) {
     P2_list_from_another_box_prewarms_from_scan_stages();
     C1_gfd_container();
     C2_rpx_gfd_container();
+    C2b_fsha_gx2_container();
     C4_gzip_pack();
     C8_gfac_container();
     C5_sharcfb_container();

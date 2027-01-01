@@ -5352,6 +5352,13 @@ runtime.register_handler(
         cpu.gpr[3] = mode;
         return HleAction::return_to_lr;
     });
+// pushmo 12-31: GX2_DRC_SINGLE (one GamePad), what Cemu reports.
+runtime.register_handler(
+    "gx2", "GX2GetSystemDRCMode",
+    [](CPUContext& cpu, GuestMemory&) {
+        cpu.gpr[3] = 1;
+        return HleAction::return_to_lr;
+    });
 runtime.register_handler(
     "gx2", "GX2GetSystemTVAspectRatio",
     [](CPUContext& cpu, GuestMemory&) {
@@ -5376,6 +5383,8 @@ runtime.register_handler(
             cpu.gpr[4] = static_cast<uint32_t>(state_.submitted_timestamp);
             return HleAction::return_to_lr;
         });
+    // pushmo 12-31's GX2GetRetiredTimeStamp (retire on every poll) folded into the one handler below
+    // (best-0101: ASA's non-blocking form; a guest spinning on it retires after kRetiredSpinPolls polls).
     runtime.register_handler(
         "gx2", "GX2WaitTimeStamp", [this](CPUContext& cpu, GuestMemory&) {
             const uint64_t value = (uint64_t{cpu.gpr[3]} << 32) | cpu.gpr[4];
@@ -7472,6 +7481,29 @@ runtime.register_handler(
             gx2_stream_out_advance(state_.stream_out);
             return HleAction::return_to_lr;
         });
+    // pushmo 12-31: GX2DrawStreamOut(mode, GX2StreamOutBuffer*): a non-indexed,
+    // one-instance draw of as many vertices as stream-out wrote into the buffer.
+    runtime.register_handler(
+        "gx2", "GX2DrawStreamOut",
+        [this, queries](CPUContext& cpu, GuestMemory&) {
+            if (queries->suppress || cpu.gpr[4] == 0) return HleAction::return_to_lr;
+            const uint32_t buffer = cpu.gpr[4];
+            const uint32_t context = memory_.read32(buffer + 0x1C, cpu.pc);
+            if (context == 0) return HleAction::return_to_lr;
+            const auto desc = gx2_stream_out_buffer(
+                memory_.read32(buffer, cpu.pc), memory_.read32(buffer + 4, cpu.pc),
+                memory_.read32(buffer + 0x10, cpu.pc), memory_.read32(buffer + 0x14, cpu.pc),
+                memory_.read32(buffer + 0x18, cpu.pc));
+            const uint32_t count = gx2_stream_out_draw_count(
+                memory_.read32(context, cpu.pc), desc.size, memory_.read32(buffer + 8, cpu.pc));
+            if (count == 0) return HleAction::return_to_lr;
+            state_.last_draw = {true, false, cpu.gpr[3], count, 0, 0, 0, 1};
+            ++state_.draw_count;
+            plan_stream_out(count, 1);
+            notify(Gx2Event::draw);
+            gx2_stream_out_advance(state_.stream_out);
+            return HleAction::return_to_lr;
+        });
     for (const bool extended : {false, true}) {
         runtime.register_handler(
             "gx2", extended ? "GX2DrawIndexedEx2" : "GX2DrawIndexedEx",
@@ -8608,6 +8640,9 @@ runtime.register_handler(
           "GX2SetGeometryShaderOutputRingBuffer", "GX2SetGeometryTexture",
           "GX2SetLineWidth", "GX2SetPixelSamplerBorderColor",
           "GX2SetPointSize",
+          // pushmo 12-31: the register-struct forms of the three above (same no-op).
+          "GX2SetLineWidthReg", "GX2SetPointLimitsReg", "GX2SetPointSizeReg",
+          "GX2SetVertexSampler",
           "GX2SetVertexSamplerBorderColor"}) {
         // wwhd5: real handler registered above when NWIIU_BLEND_CONSTANT is on
         if (blend_constant_enabled() &&
@@ -8632,6 +8667,27 @@ runtime.register_handler(
         runtime.register_handler(
             "gx2", symbol,
             [](CPUContext&, GuestMemory&) {
+                return HleAction::return_to_lr;
+            });
+    }
+    // pushmo 12-31: the GX2Perf performance-counter API (debug/profiling only). No counters
+    // exist here: one pass (a title drawing inside a per-pass loop still draws once);
+    // every other call returns 0 (FALSE / no result) and writes nothing.
+    runtime.register_handler(
+        "gx2", "GX2PerfGetNumPasses", [](CPUContext& cpu, GuestMemory&) {
+            cpu.gpr[3] = 1;
+            return HleAction::return_to_lr;
+        });
+    for (const char* symbol :
+         {"GX2PerfInit", "GX2PerfFree", "GX2PerfFrameStart", "GX2PerfFrameEnd",
+          "GX2PerfPassStart", "GX2PerfPassEnd", "GX2PerfTagStart", "GX2PerfTagEnd",
+          "GX2PerfTagEnable", "GX2PerfMetricEnable", "GX2PerfMetricsClear",
+          "GX2PerfSetCollectionMethod",
+          "GX2PerfGetResultByFrame", "GX2PerfGetResultByTagId"}) {
+        runtime.register_handler(
+            "gx2", symbol,
+            [](CPUContext& cpu, GuestMemory&) {
+                cpu.gpr[3] = 0;
                 return HleAction::return_to_lr;
             });
     }

@@ -4620,6 +4620,16 @@ runtime.register_handler(
             cpu.gpr[3] = 1;
             return HleAction::return_to_lr;
         });
+    // pushmo 12-31: system-config writes are accepted and not persisted (the
+    // host has no system settings store); 0 = UC_ERROR_OK.
+    for (const char* name : {"UCWriteSysConfig", "UCDeleteSysConfig"}) {
+        runtime.register_handler(
+            "coreinit", name,
+            [](CPUContext& cpu, GuestMemory&) {
+                cpu.gpr[3] = 0;
+                return HleAction::return_to_lr;
+            });
+    }
     runtime.register_handler(
         "coreinit", "UCClose",
         [](CPUContext& cpu, GuestMemory&) {
@@ -5282,12 +5292,35 @@ runtime.register_handler(
             memory.write32(cpu.gpr[3] + 8, cpu.gpr[5], cpu.pc);
             return HleAction::return_to_lr;
         });
+    // pushmo 12-31: MEMInitAllocatorForDefaultHeap(allocator) = the allocator
+    // form of the default heap (MEM2 base heap, 8-byte alignment), in the same
+    // {func*, heap, align} layout as above.
+    runtime.register_handler(
+        "coreinit", "MEMInitAllocatorForDefaultHeap",
+        [this](CPUContext& cpu, GuestMemory& memory) {
+            memory.write32(cpu.gpr[3] + 0, 0, cpu.pc);
+            memory.write32(cpu.gpr[3] + 4, image_.mem2_heap_base, cpu.pc);
+            memory.write32(cpu.gpr[3] + 8, 8, cpu.pc);
+            return HleAction::return_to_lr;
+        });
+    // MEMDumpHeap(heap): a debug print; nothing to print here.
+    runtime.register_handler(
+        "coreinit", "MEMDumpHeap",
+        [](CPUContext&, GuestMemory&) { return HleAction::return_to_lr; });
     runtime.register_handler(
         "coreinit", "MEMAllocFromAllocator",
         [this](CPUContext& cpu, GuestMemory& memory) {
             const uint32_t heap = memory.read32(cpu.gpr[3] + 4, cpu.pc);
             const int32_t align = static_cast<int32_t>(
                 memory.read32(cpu.gpr[3] + 8, cpu.pc));
+            // pushmo 12-31: the default-heap allocator goes through the
+            // (possibly title-replaced) default heap, like MEMAllocFromDefaultHeapEx.
+            if (heap == image_.mem2_heap_base && default_heap_hook(default_alloc_slot_) != 0) {
+                return allocate_default_heap(cpu, cpu.gpr[4], align,
+                                             [](CPUContext& caller, uint32_t address) {
+                                                 caller.gpr[3] = address;
+                                             });
+            }
             cpu.gpr[3] = allocate_expanded(heap, cpu.gpr[4], align, cpu.pc);
             return HleAction::return_to_lr;
         });
@@ -5296,6 +5329,13 @@ runtime.register_handler(
         [this](CPUContext& cpu, GuestMemory& memory) {
             const uint32_t heap = memory.read32(cpu.gpr[3] + 4, cpu.pc);
             if (cpu.gpr[4] != 0) {
+                const uint32_t free_hook = default_heap_hook(default_free_slot_);
+                if (heap == image_.mem2_heap_base && free_hook != 0 && machine_ != nullptr) {
+                    cpu.pc = cpu.lr;
+                    machine_->call_module_entry(cpu, free_hook, cpu.gpr[4], 0,
+                                                [](CPUContext&, uint32_t) {});
+                    return machine_->resume_or_reschedule();
+                }
                 free_expanded(heap, cpu.gpr[4], cpu.pc);
             }
             return HleAction::return_to_lr;
@@ -6290,6 +6330,20 @@ runtime.register_handler(
                 (pointer - base) / abi::kGhsIobEntrySize;
             cpu.gpr[3] = abi::kGhsFlocks + index * sizeof(uint32_t);
             return HleAction::return_to_lr;
+        });
+    // pushmo 12-31: __ghs_ftrylock_file(index): the non-blocking form of
+    // __ghs_flock_file; returns 0 when the lock was taken, non-zero when another
+    // thread holds it (ftrylockfile semantics, inverted OSTryLockMutex result).
+    runtime.register_handler(
+        "coreinit", "__ghs_ftrylock_file",
+        [this](CPUContext& cpu, GuestMemory&) {
+            if (cpu.gpr[3] >= abi::kGhsIobCount) {
+                fault("invalid GHS file lock index", cpu.gpr[3], 4, cpu.pc);
+            }
+            const auto action = try_lock_mutex(abi::kGhsMutex, cpu);
+            cpu.gpr[3] = cpu.gpr[3] != 0 ? 0u : 1u;
+            thin_flush();
+            return action;
         });
     runtime.register_handler(
         "coreinit", "__ghs_funlock_file",

@@ -1736,6 +1736,19 @@ uint32_t decode_latte_vertex_word(uint32_t word, uint32_t endian) {
     }
 }
 
+// Fetch instructions run in order and write the register their semantic maps
+// to, so of several with one semantic only the last has an effect (and one GLSL
+// input / vertex attribute may be declared per semantic).
+template <class Fetch>
+static void keep_last_per_semantic(std::vector<Fetch>& fetches) {
+    for (size_t i = 0; i < fetches.size();) {
+        const bool later = std::any_of(fetches.begin() + static_cast<std::ptrdiff_t>(i) + 1, fetches.end(),
+                                       [&](const Fetch& f) { return f.semantic == fetches[i].semantic; });
+        if (later) fetches.erase(fetches.begin() + static_cast<std::ptrdiff_t>(i));
+        else ++i;
+    }
+}
+
 std::vector<LatteFetchRate> latte_fetch_rates(std::span<const uint8_t> program) {
     std::vector<LatteFetchRate> out;
     if (program.size() < 16) return out;
@@ -1744,13 +1757,14 @@ std::vector<LatteFetchRate> latte_fetch_rates(std::span<const uint8_t> program) 
     for (const auto& [address, count] : fetch_clauses(program, latte_fetch_clauses_enabled())) {
         for (uint32_t i = 0; i < count; ++i) {
             const size_t offset = static_cast<size_t>(address) * 8 + i * 16;
-            if (offset + 8 > program.size()) return out;
+            if (offset + 8 > program.size()) { keep_last_per_semantic(out); return out; }
             const uint32_t w0 = word(program, offset, "fetch");
             const uint32_t w1 = word(program, offset + 4, "fetch");
-            if ((w0 & 0x1Fu) != 1) return out;
+            if ((w0 & 0x1Fu) != 1) { keep_last_per_semantic(out); return out; }
             out.push_back({w1 & 0xFFu, ((w0 >> 5) & 3u) == 1u, (w0 >> 24) & 3u});
         }
     }
+    keep_last_per_semantic(out);
     return out;
 }
 
@@ -1767,6 +1781,7 @@ uint32_t latte_fetch_clause_count(std::span<const uint8_t> program) {
 std::vector<LatteVertexInput> latte_vertex_inputs(
     std::span<const uint8_t> fetch_program, std::span<const uint32_t> vs_regs) {
     std::vector<LatteVertexInput> inputs = parse_fetch(fetch_program);
+    keep_last_per_semantic(inputs);
     if (vs_regs.size() > 17) {
         const size_t semantic_count =
             std::min<size_t>({vs_regs[16], 32, vs_regs.size() - 17});

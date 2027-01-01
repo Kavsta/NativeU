@@ -395,6 +395,8 @@ private:
     bool next_vpad_touch();
     // tphdgfx NWIIU_KPAD_PRO: host pad + pad script input for the Pro Controller.
     kpad_pro::Input kpad_pro_input();
+    // pushmo 12-31: offline nn_boss / nn_olv / nn_act / nn_ac extras (constructor helper).
+    void register_offline_social_extras();
     CafeProcUi proc_ui_;
     CafePadscore padscore_;
     CafeAct act_;

@@ -2650,7 +2650,46 @@ void test_ps_sum1_operand_lanes() {
 } // namespace
 
 
+// pushmo 12-31: lhbrx / sthbrx (Pushmo World's Cotton3.rpx stores with sthbrx).
+void test_halfword_byte_reversed_forms() {
+    auto image = make_image({0});
+    CPUContext cpu;
+    cpu.gpr[4] = kData;         // base
+    cpu.gpr[8] = 0x10;          // index
+    cpu.gpr[27] = 0xDEADA1B2;   // only the low halfword is stored
+    step_word(0x7F64472C, cpu, image); // sthbrx r27,r4,r8
+    test::require(image.memory.read8(kData + 0x10, 0) == 0xB2 &&
+                      image.memory.read8(kData + 0x11, 0) == 0xA1 &&
+                      image.memory.read8(kData + 0x12, 0) == 0x00 &&
+                      cpu.pc == kCode + 4,
+                  "sthbrx stores the low halfword little-endian at ra+rb");
+    cpu.gpr[3] = 0xFFFFFFFF;
+    step_word(0x7C64462C, cpu, image); // lhbrx r3,r4,r8
+    test::require(cpu.gpr[3] == 0x0000A1B2 && cpu.pc == kCode + 4,
+                  "lhbrx zero-extends the byte-reversed halfword");
+    // ra = 0 means a zero base, not r0's value.
+    cpu.gpr[0] = 0x100;
+    cpu.gpr[8] = kData + 0x20;
+    cpu.gpr[27] = 0x00003456;
+    step_word(0x7F60472C, cpu, image); // sthbrx r27,0,r8 (the Pushmo word)
+    test::require(image.memory.read16(kData + 0x20, 0) == 0x5634,
+                  "sthbrx with ra=0 uses rb alone");
+    step_word(0x7CA0462C, cpu, image); // lhbrx r5,0,r8
+    test::require(cpu.gpr[5] == 0x3456, "lhbrx with ra=0 uses rb alone");
+    for (const uint32_t word : {0x7F60472Du, 0x7CA0462Du}) { // Rc=1 is reserved
+        auto invalid_image = make_image({word});
+        CPUContext invalid_cpu;
+        invalid_cpu.pc = kCode;
+        invalid_cpu.gpr[5] = 0xA5A5A5A5;
+        const auto stop = Executor(invalid_image).run(invalid_cpu, 10);
+        require_guest_fault(stop, "low-bit byte-reversed halfword");
+        test::require(stop.pc == kCode && invalid_cpu.gpr[5] == 0xA5A5A5A5,
+                      "lhbrx./sthbrx. are rejected without mutation");
+    }
+}
+
 int main() {
+    test_halfword_byte_reversed_forms();
     test_guarded_first_entry();
     test_decoder_fields();
     test_integer_memory_and_spr_instructions();

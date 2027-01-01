@@ -225,6 +225,22 @@ public:
         return ok;
     }
 
+    // pushmo 12-31 (NWIIU_DRC_TV_TOUCH=1, default off): for titles whose GamePad shows the TV picture
+    // (mirror titles), a click on the TV picture is GamePad touch while the GamePad itself is hidden.
+    // The TV rectangle maps to the whole touch panel. Corner / popup layouts keep their own touch area.
+    void set_tv_touch(bool on) {
+        if (tv_touch_ != on && layout_ == GamePadLayout::hidden) clear_touch_area();
+        tv_touch_ = on;
+    }
+
+    bool tv_touch() const { return tv_touch_; }
+
+    void draw_tv_touch(const SDL_FRect& tv_rect, int output_width, int output_height) {
+        if (!tv_touch_ || layout_ != GamePadLayout::hidden) return;
+        if (tv_rect.w <= 0 || tv_rect.h <= 0 || output_width <= 0 || output_height <= 0) return;
+        show_touch_area(tv_, tv_rect, output_width, output_height);
+    }
+
     void present_popup(SDL_Texture* scan, uint32_t width, uint32_t height,
                        const std::vector<uint8_t>& pixels, uint64_t revision) {
         if (!popup_ || !scan || width == 0 || height == 0 ||
@@ -424,6 +440,7 @@ private:
     SDL_Window* visible_window_{};
     SDL_FRect visible_rect_{};
     SDL_WindowID drag_window_{};
+    bool tv_touch_{};
 };
 
 } // namespace nwii::runtime

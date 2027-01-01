@@ -18,9 +18,10 @@ int main() {
     image.memory.map(data, 0x2000, {true, true, false});
     const uint8_t blr[] = {0x4e, 0x80, 0x00, 0x20};
     image.memory.map(resume, 4, {true, false, true}, blr);
-    enum Api { query, init, open_device, submit, close_device, exit_device };
+    enum Api { query, init, open_device, submit, close_device, exit_device, get_state, set_state };
     constexpr std::array names{"CAMGetMemReq", "CAMInit", "CAMOpen",
-                               "CAMSubmitTargetSurface", "CAMClose", "CAMExit"};
+                               "CAMSubmitTargetSurface", "CAMClose", "CAMExit",
+                               "CAMGetState", "CAMSetState"};
     for (uint32_t i = 0; i < names.size(); ++i)
         image.imports.emplace(base + i * 4, ImportTarget{"camera", names[i]});
     CafeRuntime runtime(image);
@@ -71,7 +72,20 @@ int main() {
                       call(close_device, driver) == -8 &&
                       memory.read32(work, 0) == 0x87654321,
                   "detached camera cannot stream or alter surfaces");
+    const uint32_t state = data + 0x80;
+    memory.write32(state, 0x5A5A5A5A, 0);
+    test::require(call(get_state, driver, 1, state) == -9 && memory.read32(state, 0) == 0,
+                  "CAMGetState: detached, the state reads 0");
+    memory.write32(state, 0x5A5A5A5A, 0);
+    test::require(call(set_state, driver, 1, state) == -9 && memory.read32(state, 0) == 0x5A5A5A5A,
+                  "CAMSetState: detached, the input is not written");
+    test::require(call(get_state, driver + 1, 1, state) == -2 &&
+                      call(set_state, driver + 1, 1, state) == -2,
+                  "state calls check the handle");
+    test::require(call(get_state, driver, 1, 0) == -9, "a null output is not written");
     call(exit_device, driver);
+    test::require(call(get_state, driver, 1, state) == -8 && call(set_state, driver, 1, state) == -8,
+                  "state calls need an initialised driver");
     test::require(call(open_device, driver) == -8 && call(init, 0, data, errors) >= 0,
                   "exit releases the driver");
 }
