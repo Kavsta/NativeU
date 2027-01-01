@@ -122,7 +122,10 @@ class SmoothLogic(unittest.TestCase):
         self.assertIn("if (cpu_boost && cpu_mhz * 1000000u >= CPU_BOOST_HZ) {", clocks)
         # every crash path asks the clock thread to put the clocks back, before the run's own way out
         remote = (PLATFORM / "nx_remote_nx.c").read_text()
-        self.assertEqual(remote.count("  nx_clocks_crash_put_back();\n  if (remote) nx_remote_leave(NX_END_"), 3)
+        # best-0101: the crash handler stops the pads (nxinput) between the two; each crash path still puts the clocks
+        # back first and then leaves.
+        self.assertEqual(len(re.findall(r"  nx_clocks_crash_put_back\(\);\n(?:  nx_pads_stop_quiet\(\);[^\n]*\n)?"
+                                        r"  if \(remote\) nx_remote_leave\(NX_END_", remote)), 3)
         self.assertEqual(remote.count('say("[crash] %s, picture %u", detail, nx_census_pictures());'), 3)
         crash = clocks[clocks.index("void nx_clocks_crash_put_back(void)"):clocks.index("void nx_clocks_start(void)")]
         self.assertIn("if (!running || atomic_exchange(&crash_asked, 1)) return;", crash)

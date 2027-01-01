@@ -47,6 +47,8 @@ int gx_draw_expanded(int p, int f, const uint8_t *d, int c) { return 0; }
 int gx_tint_marked(uint32_t d) { return 0; }
 int gx_tint_on(void) { return 0; }
 void gx_tint_vertex_colors(float *f, size_t s, int c, int e) {}
+void gx_tint_hide_marked(uint32_t d) {}  // (kirby 3p) a hide window's mark: nothing here
+uint32_t gx_trace_now;
 int gx_vertex_format;
 GxCalledList gx_called_list;
 int gx_read_list_vertices(const uint8_t *d, int f, int c, Vertex *o) { return c; }

@@ -10,7 +10,8 @@ WII = HERE.parents[2]
 SRC = WII / "platform/switch/src"
 RUNTIME = WII / "recomp/runtime"
 REAL = [RUNTIME / "pad_map.c", RUNTIME / "swing.c", SRC / "nx_portable.c", SRC / "nx_remote_logic.c"]
-FLAGS = ["clang", "-std=gnu11", "-O0", "-w", "-Werror=implicit-function-declaration", "-Werror=incompatible-pointer-types"]
+# -DNX_WII_DEV=1 (best-0101): a dev build, as the golden runs before nx_dev.h read the shot chord with getenv.
+FLAGS = ["clang", "-std=gnu11", "-O0", "-DNX_WII_DEV=1", "-w", "-Werror=implicit-function-declaration", "-Werror=incompatible-pointer-types"]
 
 
 def objects(folder):
@@ -27,7 +28,7 @@ def program(folder, name, harness, nx_pads_text, objs):
     src, runtime = tree / "platform/switch/src", tree / "recomp/runtime"
     src.mkdir(parents=True)
     runtime.mkdir(parents=True)
-    for header in ("nx_remote.h", "nx_wii.h", "nxplayers.h", "nxpointer.h", "nxmeter.h"):
+    for header in ("nx_remote.h", "nx_wii.h", "nxplayers.h", "nxpointer.h", "nxmeter.h", "nx_dev.h"):
         shutil.copy(SRC / header, src / header)
     for header in RUNTIME.glob("*.h"):
         shutil.copy(header, runtime / header.name)

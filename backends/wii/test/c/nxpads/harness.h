@@ -54,6 +54,15 @@ void nx_wii_log(const char *format, ...) {
   va_end(ap);
   rec("log %s", line);
 }
+// (best-0101) the buffered log of the hot threads (nx_wii.h): recorded like the plain one here.
+void nx_wii_log_soon(const char *format, ...) {
+  char line[560];
+  va_list ap;
+  va_start(ap, format);
+  vsnprintf(line, sizeof line, format, ap);
+  va_end(ap);
+  rec("log %s", line);
+}
 static void bad_player(int p) {
   if (p < 0 || p >= PLAYERS) {
     printf("FAIL: a runtime call for player %d\n", p);
