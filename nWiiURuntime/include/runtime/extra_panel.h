@@ -436,6 +436,14 @@ public:
                 const bool gamepad_ok = owner == 0 && f.devs[0] >= 1 && f.devs[0] <= 4 && f.devs[1] >= 1 && f.devs[1] <= 4;
                 if (!gamepad_ok && (owner < 1 || owner > 4 || ((connected >> (owner - 1)) & 1u) == 0)) return destroy(memory, f, third);
             }
+            // a third panel held by the GamePad: its next confirm edge confirms it (the game's panel code may only
+            // poll KPAD controllers on this screen)
+            if (claim == 1 && f.devs[2] == 0 && state == spec_.active && gamepad_edge_) {
+                gamepad_edge_ = false;
+                memory.write32(third + spec_.p_claim, 2, 0);
+                ++claims_;
+                return f;
+            }
             if (claim == 1) memory.write32(screen + spec_.hold, 0, 0);  // the game waits for player 3
             if (claim != 0 || state != spec_.active) {
                 claim_dev_ = 0;
@@ -472,6 +480,19 @@ public:
                 step_ = Step::press;
                 return f;
             }
+            // panelfix: the game gave both KPAD controllers to its own panels (mode 0, USER save): the GamePad is the
+            // free one and the game's press poll does not cover it, so its confirm edge (the host's GamePad read)
+            // claims the third panel for controller id 0
+            const auto gamepad_held = [](uint32_t d) { return d == 0 || d == 5; };
+            if (!gamepad_held(d0) && !gamepad_held(d1) && gamepad_edge_) {
+                gamepad_edge_ = false;
+                f.fn = spec_.claim_fn;
+                f.a0 = third;
+                f.a1 = 0;
+                f.what = "claim";
+                step_ = Step::claim;
+                return f;
+            }
         } catch (const GuestFault&) {
             step_ = Step::none;
             Frame g;
@@ -480,6 +501,12 @@ public:
             return g;
         }
         return f;
+    }
+
+    // The host GamePad's buttons this frame (before on_frame); `confirm` = the button that confirms on a panel.
+    void gamepad_buttons(uint32_t held, uint32_t confirm) {
+        gamepad_edge_ = (held & confirm) != 0 && (gamepad_held_ & confirm) == 0;  // this frame only
+        gamepad_held_ = held;
     }
 
     // The guest call of the last on_frame returned `result` (r3).
@@ -896,6 +923,8 @@ private:
     Spec spec_;
     Step step_ = Step::none;
     uint32_t third_ = 0, ctx_ = 0, ctx_mode_ = 0, dressed_ = 0, screen_ = 0;
+    uint32_t gamepad_held_ = 0;
+    bool gamepad_edge_ = false;  // the GamePad's confirm went down this frame
     uint32_t press_dev_ = 0, claim_dev_ = 0, turn_ = 0, tries_ = 0, joined_dev_ = 0;
     uint32_t tinted_[2] = {0, 0};  // the game's panels whose textures are tinted (tint1, tint2)
     bool fresh_ = true;  // new or just reset: a third panel found by the task walk is taken over
