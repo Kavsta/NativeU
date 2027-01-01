@@ -134,5 +134,53 @@ int main(void) {
   CHECK_EQ(ring_step(edge + 5, edge + 10), 5);
   CHECK_EQ(token_parsed, 0x8001);
   free(plain);
+  CHECK_EQ(abort_drop_all, 0);  // Unset: read as off at the first reset, the checks above are the default.
+
+  // WII_RECOMP_ABORT_DROP_ALL=1 (boomblox-opt-0101): everything not parsed by the cut goes,
+  // whole commands too (Dolphin's ResetVideoBuffer), and the fresh FIFO after it runs.
+  ring = bytes;
+  ring_copies = 0;
+  abort_drop_all = -1;
+  setenv("WII_RECOMP_ABORT_DROP_ALL", "1", 1);
+  memcpy(bytes, token_8001, 5);
+  memcpy(bytes + 5, xf_start, 5);
+  ring_written = 10;
+  ring_parsed = 30;  // Past any earlier cut: the reset doesn't wait.
+  ring_cut = 0;
+  CHECK(graphics_write(PI_FIFO_RESET, 1, 4));
+  CHECK_EQ(abort_drop_all, 1);
+  CHECK_EQ(ring_cut, 10);
+  token_parsed = 0;
+  CHECK_EQ(ring_step(0, ring_written), 10);  // The whole token and the cut-short XF load: all dropped.
+  CHECK_EQ(token_parsed, 0);
+  CHECK_EQ(ring_step(3, ring_written), 7);   // From inside a command too: up to the cut, no further.
+  memcpy(bytes + 10, token_8003, 5);
+  ring_written = 15;
+  CHECK_EQ(ring_step(10, ring_written), 5);  // After the cut: the fresh commands run.
+  CHECK_EQ(token_parsed, 0x8003);
+  CHECK_EQ(ring_step(15, ring_written), 0);
+  // The same over a plain ring's end.
+  plain = calloc(RING_BYTES, 1);
+  ring = plain;
+  ring_copies = 1;
+  memcpy(plain + edge, token_8001, 2);
+  memcpy(plain, token_8001 + 2, 3);
+  memcpy(plain + 3, token_8003, 5);
+  ring_cut = edge + 5;
+  token_parsed = 0;
+  CHECK_EQ(ring_step(edge, edge + 10), 5);   // Whole, but before the cut: dropped.
+  CHECK_EQ(token_parsed, 0);
+  CHECK_EQ(ring_step(edge + 5, edge + 10), 5);
+  CHECK_EQ(token_parsed, 0x8003);
+  free(plain);
+  // Any other value is off.
+  abort_drop_all = -1;
+  setenv("WII_RECOMP_ABORT_DROP_ALL", "0", 1);
+  ring = bytes;
+  ring_copies = 0;
+  ring_written = 15;
+  ring_parsed = 30;
+  CHECK(graphics_write(PI_FIFO_RESET, 1, 4));
+  CHECK_EQ(abort_drop_all, 0);
   return finish();
 }

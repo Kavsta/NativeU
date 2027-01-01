@@ -542,6 +542,14 @@ static _Atomic uint64_t ring_written, ring_parsed;
 // buffer: what came after it is the game's fresh FIFO, not the rest of that command, and a
 // draw waiting for vertices that will never come stopped the picture for good.
 static _Atomic uint64_t ring_cut;
+// WII_RECOMP_ABORT_DROP_ALL=1 (default off; boomblox-opt-0101): a reset drops every byte the commands
+// thread hasn't parsed by the cut, whole commands too, as Dolphin's Fifo::ResetVideoBuffer empties the
+// video buffer (read, write and the preprocessor's pointers back to its start). Without it, whole
+// commands before the cut still run and only the one cut short is dropped. Boom Blox on the Switch rig:
+// a GPU stall on a level card made the game abort the frame five times with the same commands still
+// unparsed behind the stalled thread, and their late run ended in "unknown command" and no picture.
+// Read at the first reset: -1 unread, 0 off, 1 on.
+static int abort_drop_all = -1;
 #ifdef __SWITCH__
 int nx_gx_thread_wanted(void);   // NX_WII_GX_THREAD=1; asked on the game's thread.
 void nx_gx_thread_placed(void);  // On the commands thread: its core (NX_WII_GX_CORE) and a log line.
@@ -701,7 +709,9 @@ static uint32_t ring_parse(uint64_t parsed, uint32_t left) {
 static uint32_t ring_step(uint64_t parsed, uint64_t written) {
   uint64_t cut = atomic_load_explicit(&ring_cut, memory_order_acquire);
   if (cut > parsed) {
-    uint32_t left = (uint32_t)(cut - parsed), used = ring_parse(parsed, left);
+    uint32_t left = (uint32_t)(cut - parsed);
+    if (abort_drop_all > 0) return left;  // Everything before the cut goes, whole commands too.
+    uint32_t used = ring_parse(parsed, left);
     return used ? used : left;
   }
   return written == parsed ? 0 : ring_parse(parsed, (uint32_t)(written - parsed));
@@ -1599,6 +1609,11 @@ static void fifo_reset(void) {
   }
   burst_used = 0;
   stream_used = 0;
+  if (abort_drop_all < 0) {
+    const char *word = getenv("WII_RECOMP_ABORT_DROP_ALL");
+    abort_drop_all = word && word[0] == '1';
+    if (abort_drop_all) fprintf(stderr, "gx: a frame the game aborts drops every command not yet parsed (WII_RECOMP_ABORT_DROP_ALL=1)\n");
+  }
   if (threaded > 0) {
     // A cut the commands thread hasn't reached yet must not move: the command cut short
     // there would run on into the fresh commands. It is microseconds behind at most; a
