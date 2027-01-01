@@ -4,3 +4,8 @@ nWiiURuntime/src/dsu_controller.cpp DSU (UDP motion pad) client; platform/switch
 nWiiURuntime/src/mac_menu_controls.cpp macOS menu bar (AppKit), APPLE builds only
 nWiiURuntime/src/mac_play_activity.cpp macOS App Nap / play activity assertion, APPLE builds only
 nWiiURuntime/src/mac_audio_route.cpp macOS CoreAudio output-route probe (audio_route.h), APPLE builds only
+nWiiURuntime/src/swhd_cpu.cpp SWHD CPU tier for the Mac (dlopen of a game module, host fibers); the Switch runs SWHD code natively (best-0101: devkitA64 link of platform/switch to re-check)
+nWiiURuntime/src/companion_blocks.cpp ASA Mac companion blocks (NWIIU_COMPANION_NATIVE); the Switch ASA build is swhd-base (best-0101: re-check)
+nWiiURuntime/src/cafe_tls.cpp ASA Mac Cafe TLS relocations; the Switch ASA build is swhd-base (best-0101: re-check)
+nWiiURuntime/src/cafe_vmem.cpp ASA Mac coreinit virtual memory mapping; the Switch ASA build is swhd-base (best-0101: re-check)
+nWiiURuntime/src/gs_rows.cpp Mac GS row tool support (gs_rows, prewarm of GS kernels, Metal compute); no deko3d GS path (best-0101: re-check)

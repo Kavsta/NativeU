@@ -990,7 +990,7 @@ void test_yoshi_fast_profile() {
         for (const auto& [kk, vv] : *vars) test::require(kk != "NWIIU_UPSCALE" && kk != "NWIIU_UPSCALE_DEFER", "only yoshi-4k sets NWIIU_UPSCALE / _DEFER");
     // macyoshi-prewarm-start: full start prewarm on a changed build, Mac profiles only (the card), not the correctness set.
     for (const auto* vars : {&fast.vars, &direct.vars, &k4.vars})
-        test::require(has(*vars, "NWIIU_PREWARM_FULL", "stale"), "yoshi Mac profiles: NWIIU_PREWARM_FULL=stale");
+        test::require(has(*vars, "NWIIU_PREWARM_FULL", "1"), "yoshi Mac profiles: NWIIU_PREWARM_FULL=1 (USER 12-31 option B: full compile at every start)");
     for (const auto& [kk, vv] : plain.vars) test::require(kk != "NWIIU_PREWARM_FULL", "plain yoshi does not set NWIIU_PREWARM_FULL");
     {
         const auto nx = title_profile_vars("yoshi-nx", path.c_str());

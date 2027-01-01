@@ -8642,7 +8642,7 @@ runtime.register_handler(
           "GX2SetPointSize",
           // pushmo 12-31: the register-struct forms of the three above (same no-op).
           "GX2SetLineWidthReg", "GX2SetPointLimitsReg", "GX2SetPointSizeReg",
-          "GX2SetVertexSampler",
+          // (GX2SetVertexSampler has its own handler above: NWIIU_VS_SAMPLER, a no-op with the word off.)
           "GX2SetVertexSamplerBorderColor"}) {
         // wwhd5: real handler registered above when NWIIU_BLEND_CONSTANT is on
         if (blend_constant_enabled() &&

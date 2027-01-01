@@ -77,9 +77,9 @@ int main() {
                           [bar indexOfItem:top(@"Audio")] == window_at + 3 &&
                           [bar indexOfItem:top(@"Help")] == window_at + 4,
                       "GamePad, Upscaler and Audio sit right after the Window menu");
-        test::require(top(@"GamePad").submenu.numberOfItems == 3 && top(@"Upscaler").submenu.numberOfItems == 3 &&
+        test::require(top(@"GamePad").submenu.numberOfItems == 5 && top(@"Upscaler").submenu.numberOfItems == 3 &&
                           top(@"Audio").submenu.numberOfItems == 1,
-                      "three layouts, three scales, one Mute item");
+                      "five layouts (corner, window, hidden, TV above, side by side), three scales, one Mute item");
         test::require(on(@"GamePad", 2) && on_count(@"GamePad") == 1 && on(@"Upscaler", 1) &&
                           on_count(@"Upscaler") == 1 && on_count(@"Audio") == 0,
                       "the initial layout (hidden) and scale (1x) are checked, Mute is not");
