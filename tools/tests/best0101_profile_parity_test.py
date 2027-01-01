@@ -65,10 +65,26 @@ class Parity(unittest.TestCase):
                     "g3d_resdic_find_data", "crc16_ccitt", "BpeLoop", "ResDicFind", "ExpHeapFitLoop"):
             self.assertIn(row, text)
 
+    # Profiles a player picks on purpose (never a title's default): the only ones allowed to turn the tier on.
+    SWHD_OPT_IN = {("asa-eu-v18.toml", "asa-swhd")}
+
     def test_swhd_tier_stays_opt_in(self):
+        seen = set()
         for toml in CONFIGS.glob("*.toml"):
-            for name, words in tomllib.loads(toml.read_text()).get("env_profile", {}).items():
-                self.assertNotIn(str(words.get("NWIIU_SWHD_CPU", "0")).lower(), ("1", "on", "yes"), f"{toml.name} [{name}]")
+            profiles = tomllib.loads(toml.read_text()).get("env_profile", {})
+            for name, words in profiles.items():
+                on = str(words.get("NWIIU_SWHD_CPU", "0")).lower() in ("1", "on", "yes")
+                opt_in = (toml.name, name) in self.SWHD_OPT_IN
+                if on:
+                    self.assertTrue(opt_in, f"{toml.name} [{name}] turns the SWHD tier on")
+                    seen.add((toml.name, name))
+                # nothing may inherit the tier from an opt-in profile
+                base = words.get("base")
+                if base and (toml.name, base) in self.SWHD_OPT_IN:
+                    self.assertTrue(opt_in, f"{toml.name} [{name}] inherits the tier from [{base}]")
+        self.assertEqual(seen, self.SWHD_OPT_IN, "each opt-in SWHD profile exists and turns the tier on")
+        asa = tomllib.loads((CONFIGS / "asa-eu-v18.toml").read_text())["env_profile"]["asa"]
+        self.assertNotIn("NWIIU_SWHD_CPU", asa, "the default asa profile stays without the tier")
 
 
 if __name__ == "__main__":
