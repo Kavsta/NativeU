@@ -248,6 +248,7 @@ std::string Machine::guest_layout() const {
     uint64_t pages = 0;
     for (const auto& m : list) {
         if (!m.permissions.executable) continue;
+        if (swhd::stop_mapping(m.address, m.size)) continue;  // the SWHD tier's sentinel pages, not guest code
         mix(m.address);
         mix(m.size);
         // 4 KiB from every page-step address of the mapping (layout format of

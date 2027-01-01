@@ -158,9 +158,9 @@ double word_num(const char* name, double fallback) {
 
 // Sentinel pcs (never guest code: guest code is word aligned below 0x10000000 here; HLE stubs are not up there).
 constexpr uint32_t kNever = 0x00000001u;               // the fiber's top level: no return point
-constexpr uint32_t kPreemptBase = 0xFFFF0000u;         // + 8 * depth (+4: a loop yield)
-constexpr uint32_t kDynamicBase = 0xFFFE0000u;         // + 4 * depth: return point of a dynamic HLE call
-constexpr uint32_t kMaxDepth = 512;                    // sentinels up to this depth are stop addresses (add_stops)
+constexpr uint32_t kPreemptBase = kStopPagePreempt;     // + 8 * depth (+4: a loop yield)
+constexpr uint32_t kDynamicBase = kStopPageDynamic;     // + 4 * depth: return point of a dynamic HLE call
+constexpr uint32_t kMaxDepth = kStopMaxDepth;           // sentinels up to this depth are stop addresses (add_stops)
 
 // Counters of one fiber: written only by the worker running it (relaxed load + store, no read-modify-write
 // contention), read by anyone for the line. Fiber code never touches thread_locals: a fiber resumes on whichever
