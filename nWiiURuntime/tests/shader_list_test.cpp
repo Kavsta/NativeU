@@ -816,8 +816,8 @@ void S7_yoshi_shipped_list_consistent() {
     std::vector<shcache::PipelineRecord> list;
     plist::ListInfo info;
     check(plist::read_list(dir / "yoshi-eu-v16.nwpl", list, &info).empty() && !list.empty() &&
-              info.count == list.size() && list.size() == 14264,
-          "S7 yoshi list reads with this build's key/list version (14264 records: the installed 01-01 list, a superset of the final0101 union)");
+              info.count == list.size() && list.size() == 14275,
+          "S7 yoshi list reads with this build's key/list version (14275 records: the installed 01-01 list + 11 state-load pairs)");
     bool ids = true;
     size_t no_raster = 0;  // raster_key 0 = "no raster word" (shader_cache.h): 12 state-load records (macbest2 + later harvests)
     std::set<uint64_t> identities;
@@ -829,6 +829,29 @@ void S7_yoshi_shipped_list_consistent() {
     }
     check(ids && no_raster == 12, "S7 every yoshi record carries vs/ps ids and ps_full; 12 without a raster word");
     check(identities.size() == list.size(), "S7 no two yoshi records share a merge identity");
+    // yoshi-prewarm-pairs 01-01: pipelines the state-load spots (W5-6, motorbike s27800, 1-4 boss s6852) built in game
+    // under the full start prewarm because no harvest had seen them (the census's 18-119 async came from the
+    // NWIIU_PREWARM_FULL=0 dev word: its background tail was still running while the loaded scene drew). Carried from
+    // the runs' cache (tools/yoshi_carry.sh); each must stay listed (pipeline hash, blend word, raster word).
+    struct Want { uint64_t hash; uint32_t blend; uint64_t raster; };
+    constexpr Want kStateLoad[] = {
+        {0x512660e26f1a2208ull, 0x00000000u, 0x8000ff010038039bull}, {0x8d00b10fa9a0c421ull, 0x81040104u, 0x8000ff3c0038039bull},
+        {0x27efd5f708894a2dull, 0x00000000u, 0x8000ff3d0038039full}, {0xe5ecbd1b4ac16f57ull, 0x00000000u, 0x8000ff000038039full},
+        {0x676e26df84c00d5cull, 0xa0010504u, 0x8000ff3d0038039bull}, {0x8851a07a3d8da893ull, 0x00000000u, 0x8000ff3d0038039full},
+        {0xa52df8f560431d95ull, 0xa0010504u, 0x8000ff3d0038039bull}, {0x37ec1b96fbc23ac1ull, 0x00000000u, 0x8000ff010038039full},
+        {0x61f426115d0631c7ull, 0x00000000u, 0x8000ff000038039full}, {0x66ab5a20ee601fe3ull, 0x00000000u, 0x8000ff010038039full},
+        {0x336bb00890b6e3ffull, 0xa0010504u, 0x8000ff3d0038039bull},
+    };
+    size_t state_load_found = 0;
+    for (const auto& w : kStateLoad) {
+        for (const auto& r : list) {
+            if (r.pipeline_hash == w.hash && r.blend_word == w.blend && r.raster_key == w.raster) {
+                ++state_load_found;
+                break;
+            }
+        }
+    }
+    check(state_load_found == std::size(kStateLoad), "S7 the 11 state-load pipelines (W5-6 / motorbike / 1-4 boss) are listed");
     check(plist::merge_canonical({}, {list}) == list, "S7 the yoshi list is in the merge tool's canonical form");
     std::vector<plist::SigRecord> sigs;
     check(plist::read_signatures(dir / "yoshi-eu-v16.nwsg", sigs).empty() && sigs.size() == 731,
