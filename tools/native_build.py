@@ -982,13 +982,55 @@ def wii_window_title(source, fallback):
     return window_title.resolve(name or fallback)
 
 
+WII_SCALE = re.compile(r"[1-4]|[1-9]/[1-9]")
+
+
+def wii_title_profile(code, configs=None):
+    """The configs/wii-*/title.toml whose disc_ids lists this disc ID, else None (the plain Wii app)."""
+    found = []
+    for path in sorted((configs or ROOT / "configs").glob("wii-*/title.toml")):
+        try:
+            cfg = tomllib.loads(path.read_text())
+        except (OSError, tomllib.TOMLDecodeError) as error:
+            raise ValueError(f"Invalid Wii title profile {path}: {error}") from error
+        ids = cfg.get("disc_ids", [])
+        if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
+            raise ValueError(f"disc_ids must be a list of disc IDs in {path}")
+        if code in ids:
+            found.append(path)
+    if len(found) > 1:
+        raise ValueError(f"Disc {code} is listed by more than one Wii title profile: {', '.join(map(str, found))}")
+    return found[0] if found else None
+
+
+def wii_packaging(profile):
+    """A Wii title profile's Mac app packaging: (display name or None, mac-controls.ini or None, launcher defaults).
+
+    The defaults are exported only when the player has not set them, so a player's own WII_RECOMP_SCALE still wins."""
+    if profile is None:
+        return None, None, {}
+    text = Path(profile).read_text()
+    cfg = tomllib.loads(text)
+    defaults = {}
+    scale = cfg.get("mac_scale")
+    if scale is not None:
+        scale = str(scale) if isinstance(scale, int) and not isinstance(scale, bool) else scale
+        if not isinstance(scale, str) or not WII_SCALE.fullmatch(scale):
+            raise ValueError(f"mac_scale must be 1 to 4 or a fraction such as 5/2 in {profile}")
+        defaults["WII_RECOMP_SCALE"] = scale
+    controls = Path(profile).parent / "mac-controls.ini"
+    return window_title.profile_name(text), controls if controls.is_file() else None, defaults
+
+
 def package(app, platform, code, runner, source, brew, sideways=False, *,
             identity=None, identity_path=None, fast_digest=None, compatibility=False,
             title_config=None, fast_profile=None, disc=None, release=None, wua_layers=None,
-            splash_extended=False, icon_source=None, title=None):
+            splash_extended=False, icon_source=None, title=None, controls=None, launch_defaults=None):
     title = title or window_title.format_title(None)
     title_line = window_title.shell_default_export(
         "WII_RECOMP_WINDOW_TITLE" if platform == "wii" else "NWIIU_WINDOW_TITLE", title)
+    for var, value in sorted((launch_defaults or {}).items()):
+        title_line += "\n" + window_title.shell_default_export(var, value)
     if app.suffix != ".app" or app.exists() or app.is_symlink():
         raise ValueError("Choose a new local .app path")
     if not re.fullmatch(r"/[a-zA-Z0-9_./-]+", str(brew)):
@@ -1118,6 +1160,10 @@ export NWIIU_SHADER_CACHE_DIR="${{NWIIU_SHADER_CACHE_DIR-$data/shaders/{profile_
                 "".join(f"[player{p}]\nattachment = none\nsideways = yes\n\n" for p in range(1, 5)) + "[keys]\n"
                 "up = left\ndown = right\nleft = down\nright = up\n"
                 "one = 1\ntwo = 2\nshake = q\n")
+        elif controls is not None:
+            # The title profile's Mac controls (configs/wii-*/mac-controls.ini); the launcher copies it to the
+            # player's controllers.ini on first start and adds missing [playerN] sections later.
+            shutil.copy2(controls, res / "controls.ini")
         (contents / "Info.plist").write_bytes(plistlib.dumps(dict(
             CFBundleExecutable="Launch", CFBundleIdentifier=f"local.nwiiurecomp.{platform}.{code}",
             CFBundleName=title, CFBundleDisplayName=title, CFBundlePackageType="APPL", CFBundleVersion="1",
@@ -1174,9 +1220,11 @@ def wii(source, args, brew):
         if not image.is_file() or not runner.is_file():
             raise ValueError("Wii backend did not produce both the runner and packed disc")
         if args.app:
+            name, controls, defaults = wii_packaging(wii_title_profile(code))
             return package(args.app, "wii", code, runner, image, brew, args.sideways, disc=release,
                            icon_source=disc / "files/opening.bnr",
-                           title=wii_window_title(source, code))
+                           title=window_title.format_title(name) if name else wii_window_title(source, code),
+                           controls=controls, launch_defaults=defaults)
         print(f"Wii runner: {runner}")
         return image
 

@@ -971,6 +971,65 @@ class NativeBuildTest(unittest.TestCase):
                 self.assertNotIn(str(source), launcher)
                 self.assertIn("NWIIU_USER_DIR", launcher)
 
+    def test_wii_title_profile_packaging(self):
+        configs = self.root / "configs"
+        self.file("configs/wii-demo/title.toml", b'display_name = "Demo Blocks"\ndisc_ids = ["TEST01"]\nmac_scale = 3\n')
+        self.file("configs/wii-demo/mac-controls.ini", b"[pads]\njoin = press\n")
+        self.file("configs/wii-other/title.toml", b'display_name = "Other"\n')
+        self.file("configs/smne01/title.toml", b'disc_ids = ["TEST01"]\n')  # not a wii-* folder: ignored
+        profile = build.wii_title_profile("TEST01", configs)
+        self.assertEqual(profile, configs / "wii-demo/title.toml")
+        self.assertIsNone(build.wii_title_profile("NONE01", configs))
+        name, controls, defaults = build.wii_packaging(profile)
+        self.assertEqual(name, "Demo Blocks")
+        self.assertEqual(controls, configs / "wii-demo/mac-controls.ini")
+        self.assertEqual(defaults, {"WII_RECOMP_SCALE": "3"})
+        self.assertEqual(build.wii_packaging(None), (None, None, {}))
+        self.assertEqual(build.wii_packaging(configs / "wii-other/title.toml"), ("Other", None, {}))
+
+        runner = self.file("runner", b"fake")
+        source = self.file("TEST01.wrd")
+        app = self.root / "demo.app"
+        with patch.object(build, "run"):
+            build.package(app, "wii", "TEST01", runner, source, Path("/opt/homebrew"),
+                          title=build.window_title.format_title(name), controls=controls, launch_defaults=defaults)
+        resources = app / "Contents/Resources"
+        self.assertEqual((resources / "controls.ini").read_text(), "[pads]\njoin = press\n")
+        launcher = (app / "Contents/MacOS/Launch").read_text()
+        self.assertIn('if [[ -z "${WII_RECOMP_SCALE+x}" ]]; then export WII_RECOMP_SCALE=3; fi\n', launcher)
+        self.assertIn("export WII_RECOMP_WINDOW_TITLE='NativeU - Demo Blocks'", launcher)
+        self.assertLess(launcher.index("WII_RECOMP_SCALE=3"), launcher.index('exec "$bin/wii-recomp"'))
+        with patch.object(build, "run"):  # --sideways still wins over the profile's controls
+            build.package(self.root / "side.app", "wii", "TEST01", runner, source, Path("/opt/homebrew"), True,
+                          controls=controls)
+        self.assertIn("sideways = yes", (self.root / "side.app/Contents/Resources/controls.ini").read_text())
+
+    def test_wii_title_profile_errors(self):
+        configs = self.root / "configs"
+        self.file("configs/wii-a/title.toml", b'disc_ids = ["TEST01"]\n')
+        self.file("configs/wii-b/title.toml", b'disc_ids = ["TEST01"]\n')
+        with self.assertRaisesRegex(ValueError, "more than one"):
+            build.wii_title_profile("TEST01", configs)
+        self.file("configs/wii-b/title.toml", b'disc_ids = "TEST01"\n')
+        with self.assertRaisesRegex(ValueError, "list of disc IDs"):
+            build.wii_title_profile("TEST01", configs)
+        for bad in (b"mac_scale = 9\n", b'mac_scale = "3; rm"\n', b"mac_scale = true\n"):
+            self.file("configs/wii-c/title.toml", bad)
+            with self.assertRaisesRegex(ValueError, "mac_scale"):
+                build.wii_packaging(configs / "wii-c/title.toml")
+        self.file("configs/wii-c/title.toml", b'mac_scale = "5/2"\n')
+        self.assertEqual(build.wii_packaging(configs / "wii-c/title.toml")[2], {"WII_RECOMP_SCALE": "5/2"})
+
+    def test_repo_wii_profiles(self):
+        # Boom Blox: the Mac app's controls (join = press, throw meter), scale 3 and its name, not the disc header's
+        profile = build.wii_title_profile("RBKE69")
+        self.assertEqual(profile, build.ROOT / "configs/wii-boom-blox/title.toml")
+        name, controls, defaults = build.wii_packaging(profile)
+        self.assertEqual(name, "Boom Blox")
+        self.assertIn("join = press", controls.read_text())
+        self.assertIn("throw = meter", controls.read_text())
+        self.assertEqual(defaults, {"WII_RECOMP_SCALE": "3"})
+
     def test_inspect_only(self):
         source = self.file("disc.iso", bytes(24) + build.WII_MAGIC)
         with ExitStack() as stack:
