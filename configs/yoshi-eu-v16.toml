@@ -344,6 +344,13 @@ NWIIU_EXTRA_PANEL_SPEC = "root=102A55B4,screen=EnvPlayStyle,panel=EnvPlayStyleIn
 # panel's cursor tag (their material 1 = the "2P" one), then has the game re-record those models' display lists
 # (02BF6F9C(model, pass key) = 02BF6EF4 with the model's own flags). Player 2 keeps its "P2". NWIIU_PLAYER_LABEL=0 = off.
 NWIIU_PLAYER_LABEL_SPEC = "rebuild=02BF6F9C,expect=80A300D8,expect_at=0,source=1,cut=-60,region=62000000,region_size=20000"
+# yoshi3p-laneA 2027-01-01 (USER: no hearts when Yoshis bump into each other, only for enemies): runtime/bump_hearts.h.
+# The game shows a player's heart ring + tag once the player has given no input for 300 frames ([102ED6A4]); the idle
+# counter is PlLifeCtrl (body+4D8) + 5D0, read only by 02929ECC. A pushed Yoshi is idle, so the ring popped up "on bumps".
+# off = the runtime zeroes the counter every frame; damage/heal rings (029296FC arms +5CC directly) are unchanged.
+# b1 s11600: stock = rings ~300 frames after a push / for idle players; off = no rings, counters 0. on = stock.
+NWIIU_BUMP_HEARTS = "off"
+NWIIU_BUMP_HEARTS_SPEC = "ctrl=4D8,counter=5D0,max=4B0,thr=102ED6A4+102ED6A8"
 # macyoshi-speedimpl (12-31) NWIIU_SO_GATHER + NWIIU_SO_LAND (so_cpu.h Op::Gather, so_land.h; active with the launcher's
 # SO_CPU/SO_FAST words): the bone-palette stream-out kernels run on the CPU instead of a GPU job + batch flush per frame,
 # landed with one write + indexed stream-cache invalidate per buffer. b1 A-B-B-A at 1-5 (yoshi-4k): SO GPU jobs 900 -> 0
