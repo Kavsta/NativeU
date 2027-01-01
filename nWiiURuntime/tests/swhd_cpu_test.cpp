@@ -655,6 +655,24 @@ void test_task_site() {
     test::require(c.gpr[9] == 105, "task site: the generated code went on after each site (r9)");
     test::require(c.gpr[11] == 10, "task site: the trampoline's registers reach the generated code (r11)");
     test::require(turns >= 6, "task site: each park was a reschedule (a turn of its own)");
+    // A wait row that is busy: the generated code goes on without the trampoline (no turn given up).
+    const uint32_t before = tramp_calls;
+    c = CPUContext{};
+    c.pc = kTaskMain;
+    c.gpr[1] = 0x0200D000;
+    int enters = 0;
+    sw::register_task_site(kTaskHook, kTaskTramp, [&](const CPUContext&) { ++enters; return false; });
+    done = false;
+    for (int t = 0; t < 1000 && !done; ++t)
+        done = w.executor->run_slice(c, c.instruction_count + 200000, 0x3101).category == SliceCategory::terminal;
+    test::require(done && enters == 5 && tramp_calls == before && c.gpr[9] == 5, "task site: busy row skips the trampoline");
+    // unsited rows: the module has no sites -> the registered row is reported; with the site listed -> nothing
+    test::require(sw::unsited_rows(&kModule).size() == 1, "unsited: a task row without a module site is reported");
+    static const uint32_t kSites[] = {kTaskHook};
+    NwiiSwhdModule m2 = kModule;
+    m2.sites = kSites;
+    m2.site_count = 1;
+    test::require(sw::unsited_rows(&m2).empty(), "unsited: a listed site is not reported");
     sw::register_task_site(kTaskHook, 0);  // later tests: no row (a zero trampoline is never a site)
 }
 
@@ -674,6 +692,9 @@ void test_code_patch_sites() {
     test::require(!sw::forced_cr(0x1000, 0x41800020, 0x48000024), "another target refused");
     test::require(!sw::forced_cr(0x1000, 0x42000020, 0x48000020), "bdnz refused (CTR)");
     test::require(!sw::forced_cr(0x1000, 0x41000020, 0x48000020), "bdnzt refused (CTR and a CR bit)");
+    test::require(!sw::forced_cr(0x1000, 0x41880020, 0x48000020) && !sw::forced_cr(0x1000, 0x41930020, 0x48000020),
+                  "cr2 / cr4 bits refused (nonvolatile)");
+    test::require(sw::forced_cr(0x1000, 0x41940020, 0x48000020)->bit == 20, "cr5 bit accepted");
     test::require(!sw::forced_cr(0x1000, 0x41800021, 0x48000021), "bcl refused (link)");
     test::require(!sw::forced_cr(0x1000, 0x41800020, 0x38600000), "new word neither b nor nop refused");
     test::require(!sw::forced_cr(0x1000, 0x48000020, 0x60000000), "old word not a bc refused");

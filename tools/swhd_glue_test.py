@@ -44,7 +44,7 @@ def main():
     # the module struct matches runtime/swhd_cpu.h's NwiiSwhdModule field for field
     hdr = open(os.path.join(HERE, "..", "nWiiURuntime", "include", "runtime", "swhd_cpu.h")).read()
     fields = lambda t: re.findall(r"^\s+(?:const )?[\w*]+\s*\**\s*(\w+);", t[t.index("struct NwiiSwhdModule {"):].split("};")[0], re.M)
-    check(fields(text) == fields(hdr) and len(fields(hdr)) == 9, "module struct fields %s vs %s" % (fields(text), fields(hdr)))
+    check(fields(text) == fields(hdr) and len(fields(hdr)) == 11, "module struct fields %s vs %s" % (fields(text), fields(hdr)))
     check("import_count = 2u;" in text and "0xC0000020u," in text, "slot list")
     check("nwii_swhd_register(&g_nwii_swhd_module);" in text, "registration")
     check("g_nwii_swhd_module.mem_base = &ppc_mem_base_var;" in text, "memory base slot")
@@ -88,7 +88,11 @@ def main():
           == [0x0200ABC0, 0x02B38D7C], "sites parsed from funcs.h")
     st = swhd_glue.glue(rows, [0x02B38D7C])
     check("void site_02B38D7C(Cpu* c) { nwii_swhd_site(c, 0x02B38D7Cu); }" in st, "site glue")
-    check("nwii_swhd_site" not in text, "no sites: no site glue")
+    check("site_count = 1u;" in st and "    0x02B38D7Cu," in st and "sites = g_nwii_swhd_sites;" in st, "site list in the module")
+    check("site_count = 0u;" in text, "no sites: empty site list")
+    check(swhd_glue.config_sites("NWIIU_CODE_PATCH_Q = '02000010:41820010>60000000'\n") == [(0x02000010, "q")],
+          "single-quoted row")
+    check("nwii_swhd_site(" not in text, "no sites: no site glue")
     # forced_cr (mirror of the runtime's): blt -> b same target = cr0.lt 1; bge (bc 4,0) -> b = lt 0; -> nop
     fc = swhd_glue.forced_cr
     check(fc(0x02B38D7C, 0x41800020, 0x48000020) == (0, 1), "blt -> b: lt=1")
@@ -98,6 +102,9 @@ def main():
     check(fc(0x1000, 0x41800020, 0x48000024) is None, "other target refused")
     check(fc(0x1000, 0x42000020, 0x48000020) is None, "bdnz refused (CTR)")
     check(fc(0x1000, 0x41000020, 0x48000020) is None, "bdnzt refused (CTR and a CR bit)")
+    check(fc(0x1000, 0x41880020, 0x48000020) is None and fc(0x1000, 0x41930020, 0x48000020) is None,
+          "cr2 / cr4 bits refused (nonvolatile)")
+    check(fc(0x1000, 0x41940020, 0x48000020) == (20, 1), "cr5 bit accepted")
     check(fc(0x1000, 0x41800021, 0x48000021) is None, "bcl refused (link)")
     check(fc(0x1000, 0x41800020, 0x38600000) is None, "new word not b / nop refused")
     check(fc(0x1000, 0x48000020, 0x60000000) is None, "old word not bc refused")

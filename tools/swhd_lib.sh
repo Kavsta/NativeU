@@ -39,6 +39,7 @@ objs=(); for s in "${srcs[@]}"; do objs+=("$OBJ/$(basename "$s" .c).o"); done
 "$CC" -dynamiclib -undefined dynamic_lookup -o "$OUT.tmp" "${objs[@]}" && mv "$OUT.tmp" "$OUT"
 echo "swhd_lib: $OUT ($(du -h "$OUT" | cut -f1)) from ${#srcs[@]} sources in $(( $(date +%s) - t0 )) s"
 if [ -n "${SWHD_EXE:-}" ]; then
+  [ -f "$SWHD_EXE" ] || { echo "swhd_lib: SWHD_EXE $SWHD_EXE is not a file" >&2; exit 3; }
   missing=$(comm -23 <(nm -u "$OUT" | sed 's/^ *//' | grep '^_nwii_swhd_' | sort -u) <(nm -gU "$SWHD_EXE" | awk '{print $3}' | sort -u))
   [ -z "$missing" ] || { echo "swhd_lib: $SWHD_EXE does not export: $missing" >&2; exit 3; }
   echo "swhd_lib: $SWHD_EXE exports every nwii_swhd_* symbol the module needs"

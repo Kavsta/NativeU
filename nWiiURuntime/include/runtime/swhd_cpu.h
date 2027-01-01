@@ -21,7 +21,10 @@
 #include <atomic>
 
 #include <cstdint>
+#include <functional>
 #include <optional>
+#include <string>
+#include <vector>
 
 extern "C" {
 struct Cpu;  // swhd/ppc.h
@@ -43,6 +46,10 @@ struct NwiiSwhdModule {
     // the page constants in the generated code to the slots (swhd_glue.py --rewrite); kept for diagnostics.
     const uint32_t* data_imports;
     unsigned data_count;
+    // Instruction-level sites (recomp.py "@ADDR", swhd_glue.py): on() warns for an installed code patch or task row
+    // the module has no site for (not honoured). Both the exe and the glue must carry these fields.
+    const uint32_t* sites;
+    unsigned site_count;
 };
 void nwii_swhd_register(const NwiiSwhdModule* module);
 // The generated imp_<lib>_<name>(Cpu*) of a direct import call: `slot` is the import's guest address.
@@ -89,6 +96,7 @@ inline std::optional<ForcedCr> forced_cr(uint32_t address, uint32_t old_word, ui
     if ((old_word >> 26) != 16 || (old_word & 3u) != 0) return std::nullopt;  // bc, relative, no link
     const uint32_t bo = (old_word >> 21) & 31u, bi = (old_word >> 16) & 31u;
     if ((bo & 0x04u) == 0 || (bo & 0x10u) != 0) return std::nullopt;         // CTR tested, or no condition
+    if (bi >= 8 && bi < 20) return std::nullopt;  // cr2-cr4 are nonvolatile: a forced bit could be read later
     const bool if_true = (bo & 0x08u) != 0;
     bool take;
     if (new_word == 0x60000000u) {
@@ -115,7 +123,7 @@ inline ExecutionSlice run_slice(Executor&, CPUContext&, uint64_t, uint32_t) { re
 inline void thread_finished(uint32_t) {}
 inline void reset_all() {}
 inline void prepare_executor(Executor&) {}
-inline void register_task_site(uint32_t, uint32_t) {}
+inline void register_task_site(uint32_t, uint32_t, std::function<bool(const CPUContext&)> = {}) {}
 }  // namespace nwii::runtime::swhd
 #else
 namespace nwii::runtime::swhd {
@@ -144,7 +152,7 @@ void reset_all();
 struct Stats {
     uint64_t slices{}, yields_wait{}, yields_quantum{}, yields_loop{}, imports{}, import_slow{}, calls{},
         interp_steps{}, injected{}, nested_max{}, fibers{}, fibers_freed{};
-    uint64_t step_ns{};  // host ns in the normal path (swhd_step): ~0 after a cold boot, the rest of loaded states' functions
+    uint64_t step_ns{};  // host ns in the normal path (swhd_step, incl. HLE calls made from it): ~0 after a cold boot
 
 };
 Stats stats();
@@ -163,9 +171,13 @@ void test_force_on(bool on);
 void prepare_executor(Executor& executor);
 // TaskWait / TaskSignal rows (runtime/task_wait.h) under the tier: the row's block start is a module site
 // (swhd_glue.py --sites lists it); there the thread runs the row's HLE trampoline (park while idle, signal) until
-// the trampoline hands back to the hook address, then the generated code goes on. Machine construction registers
-// the installed rows (before any guest thread runs).
-void register_task_site(uint32_t hook, uint32_t trampoline);
+// the trampoline hands back to the hook address, then the generated code goes on. `enter` (optional) says whether
+// to go to the trampoline at all (a TaskWait row: only while its idle words read 0, as the block path's hook does;
+// otherwise the generated code goes on at once). Machine construction registers the installed rows (before any
+// guest thread runs).
+void register_task_site(uint32_t hook, uint32_t trampoline, std::function<bool(const CPUContext&)> enter = {});
+// The installed code-patch words and task rows the module has no site for (on() prints them; tests).
+std::vector<std::string> unsited_rows(const NwiiSwhdModule* module);
 
 // A host fiber (exposed for its unit test).
 class Fiber {
