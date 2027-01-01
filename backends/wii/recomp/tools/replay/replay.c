@@ -157,10 +157,12 @@ static void clear_whole_picture(const Dff *dff) {
 }
 
 static double now_ms(void);
-static double memory_ms;  // Time spent putting recorded memory in, which isn't the chip's work.
+static double clock_ms(clockid_t clock);
+static double memory_ms, memory_cpu_ms;  // Wall and thread-CPU time spent restoring recorded memory.
 
 static void write_memory(const DffUpdate *update) {
   double began = now_ms();
+  double began_cpu = clock_ms(CLOCK_THREAD_CPUTIME_ID);
   stage_samples_paused = 1;
   uint32_t physical = update->address & PHYSICAL_MASK;
   uint8_t *base = mem1;
@@ -177,6 +179,7 @@ static void write_memory(const DffUpdate *update) {
   memcpy(base + physical, update->data, update->bytes);
   stage_samples_paused = 0;
   memory_ms += now_ms() - began;
+  memory_cpu_ms += clock_ms(CLOCK_THREAD_CPUTIME_ID) - began_cpu;
 }
 
 // Memory goes in just as the commands reach the place it was recorded at. Those places
@@ -331,10 +334,10 @@ int main(int argc, char **argv) {
   for (uint32_t turn = 1; turn < repeats; turn++) {
     load_registers(dff);
     for (uint32_t i = 0; i < frames; i++) {
-      double began = now_ms(), began_working = clock_ms(CLOCK_THREAD_CPUTIME_ID), memory_before = memory_ms;
+      double began = now_ms(), began_working = clock_ms(CLOCK_THREAD_CPUTIME_ID), memory_before = memory_ms, memory_cpu_before = memory_cpu_ms;
       play_frame(&dff->frames[i]);
       double took = now_ms() - began - (memory_ms - memory_before);
-      double worked = clock_ms(CLOCK_THREAD_CPUTIME_ID) - began_working - (memory_ms - memory_before);
+      double worked = clock_ms(CLOCK_THREAD_CPUTIME_ID) - began_working - (memory_cpu_ms - memory_cpu_before);
       stage_frame(0);  // After the frame is timed, so its own bookkeeping isn't counted.
       if (i == 0) continue;
       total += took, timed++;

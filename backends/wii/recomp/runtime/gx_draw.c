@@ -25,7 +25,7 @@ enum {
   BP_TEXTURE_CACHE_LOW = 0x8c, BP_TEXTURE_CACHE_HIGH = 0xac, CACHE_MANAGED_BIT = 21,
   MODE_MAGNIFY_BIT = 4, MODE_MIP_SHIFT = 5, MODE_MINIFY_BIT = 7, MODE_EDGE_LEVEL_BIT = 8, MODE_ANISOTROPY_SHIFT = 19, MODE_LEVEL_CLAMP_BIT = 21,
   MIP_FILTER_NONE = 0, MIP_FILTER_LINEAR = 2, WRAP_MODES = 3,
-  XF_VIEWPORT = 0x101a, VIEWPORT_ORIGIN = 342, VIEWPORT_Z_RANGE = 2, VIEWPORT_FAR = 5, DEPTH_STEPS = 16777216, VERTICES_PER_QUAD = 4,
+  XF_VIEWPORT = 0x101a, VIEWPORT_Z_RANGE = 2, VIEWPORT_FAR = 5, DEPTH_STEPS = 16777216, VERTICES_PER_QUAD = 4,
   CACHE_SLOTS = 4096, CACHE_SLOT_SHIFT = 20, CACHE_PROBES = 16, BLEND_SUBTRACT_BIT = 11, LOGIC_ENABLE_BIT = 1, LOGIC_MODE_SHIFT = 12,
   LOGIC_NOOP = 5, BP_PIXEL_FORMAT = 0x43, PIXEL_FORMAT_MASK = 7, PIXEL_FORMAT_RGBA6 = 1, PIXEL_FORMAT_DEPTH = 3, PIXEL_FORMAT_UNSEEN = 8, BP_LINE_POINT_SIZE = 0x22, POINT_SIZE_SHIFT = 8, LINE_OFFSET_SHIFT = 16, POINT_OFFSET_SHIFT = 19, ASPECT_ADJUST_BIT = 22,
   BP_COORDINATE_SCALE = 0x30, LINE_OFFSET_BIT = 18, POINT_OFFSET_BIT = 19, SIXTHS = 6, EXPAND_LINES = 1, EXPAND_POINTS = 2,
@@ -275,6 +275,15 @@ static float xf_float(int address) {
 
 static void viewport_depth(float *depth_near, float *depth_far);
 
+// The XF viewport and BP scissor use the same screen coordinates. GX's usual offset
+// is 342, but games move it when drawing a texture in another part of the EFB. Moving
+// only the scissor clipped those draws against an unmoved viewport, leaving most of
+// the copied texture blank (and large offsets when it was used for water distortion).
+static float viewport_center(int axis) {
+  uint32_t offset = gx.bp[BP_SCISSOR_OFFSET];
+  return xf_float(XF_VIEWPORT + 3 + axis) - (float)(((offset >> (axis * 10)) & 0x3ff) * 2);
+}
+
 // Fog that a draw's depths prove adds nothing needn't be worked out for every pixel. Pixels
 // lie between their triangle's vertices in depth, and the viewport maps that range.
 static int fog_adds_nothing(int count) {
@@ -297,7 +306,7 @@ int gx_frozen_plane_known, gx_frozen_plane_wanted;
 static void note_depth_plane(int primitive, int count) {
   if (primitive > PRIM_FAN || count < 3) return;
   float half_width = xf_float(XF_VIEWPORT), half_height = -xf_float(XF_VIEWPORT + 1);
-  float center_x = xf_float(XF_VIEWPORT + 3) - VIEWPORT_ORIGIN, center_y = xf_float(XF_VIEWPORT + 4) - VIEWPORT_ORIGIN;
+  float center_x = viewport_center(0), center_y = viewport_center(1);
   float depth_near, depth_far, scale = (float)gx_scale_numerator / (float)gx_scale_denominator, at[3][3];
   viewport_depth(&depth_near, &depth_far);
   for (int i = 0; i < 3; i++) {
@@ -320,7 +329,7 @@ static void note_depth_plane(int primitive, int count) {
 // The game's viewport is in pixels of its own frame.
 static void apply_viewport(void) {
   float half_width = xf_float(XF_VIEWPORT), half_height = -xf_float(XF_VIEWPORT + 1);
-  float center_x = xf_float(XF_VIEWPORT + 3) - VIEWPORT_ORIGIN, center_y = xf_float(XF_VIEWPORT + 4) - VIEWPORT_ORIGIN;
+  float center_x = viewport_center(0), center_y = viewport_center(1);
   GxViewport viewport = {center_x - half_width, center_y - half_height, half_width * 2, half_height * 2, 0, 1};
   viewport_depth(&viewport.depth_near, &viewport.depth_far);
   gx_backend->viewport(&viewport);

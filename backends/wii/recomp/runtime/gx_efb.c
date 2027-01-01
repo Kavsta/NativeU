@@ -6,6 +6,8 @@
 // block of 32 by 32 pixels around it: Super Mario Galaxy 2 peeks once or twice a frame,
 // and reading the whole picture cost the Pi's card 1.9 ms of each. A second that falls
 // outside reads the whole picture, as games that peek many pixels at a time do.
+// Repeated groups learn their queried blocks, so the next group can read them in
+// one go. Only coverage is learned: every changed picture still supplies new pixels.
 //
 // Galaxy 2 peeks as each frame begins, before drawing anything, at the depth of the frame
 // just shown. Such a read is told to the backend, which may make the next one early, as
@@ -30,6 +32,25 @@ enum {
 static unsigned changes = 1;  // Anything drawn, cleared or poked since the last read back.
 enum { PEEK_BLOCK = 32 };
 static struct { unsigned seen; GxRectangle area; uint32_t pixels[EFB_WIDTH * EFB_HEIGHT]; } held[2];
+static struct { unsigned seen; GxRectangle observed, previous; } queries[2];
+
+static int contains_pixel(const GxRectangle *r, int x, int y) {
+  return r->width > 0 && r->height > 0 && x >= r->x && y >= r->y && x < r->x + r->width && y < r->y + r->height;
+}
+
+static GxRectangle peek_block(int x, int y) {
+  GxRectangle r = {x & ~(PEEK_BLOCK - 1), y & ~(PEEK_BLOCK - 1), PEEK_BLOCK, PEEK_BLOCK};
+  if (r.x + r.width > EFB_WIDTH) r.width = EFB_WIDTH - r.x;
+  if (r.y + r.height > EFB_HEIGHT) r.height = EFB_HEIGHT - r.y;
+  return r;
+}
+
+static GxRectangle include_area(GxRectangle a, GxRectangle b) {
+  int left = a.x < b.x ? a.x : b.x, top = a.y < b.y ? a.y : b.y;
+  int right = a.x + a.width > b.x + b.width ? a.x + a.width : b.x + b.width;
+  int bottom = a.y + a.height > b.y + b.height ? a.y + a.height : b.y + b.height;
+  return (GxRectangle){left, top, right - left, bottom - top};
+}
 
 static int drawn;  // Anything since the last picture was shown.
 void gx_efb_changed(void) { changes++, drawn = 1; }
@@ -42,14 +63,25 @@ static void peek_work(void *argument) {
   gx_settings_written++;  // The backend may leave its draw state to read: the next draw sets it all again.
   int kind = access->depth;
   GxRectangle *area = &held[kind].area;
+  static int learn_coverage = -1;
+  if (learn_coverage < 0) learn_coverage = gx_backend->read_picture_exact && getenv("WII_RECOMP_NO_PEEK_REGION") == 0;
+  if (learn_coverage) {
+    GxRectangle block = peek_block(access->x, access->y);
+    if (queries[kind].seen != changes) {
+      queries[kind].previous = queries[kind].observed;
+      queries[kind].observed = block;
+      queries[kind].seen = changes;
+    } else {
+      queries[kind].observed = include_area(queries[kind].observed, block);
+    }
+  }
   int inside = held[kind].seen == changes && access->x >= area->x && access->y >= area->y && access->x < area->x + area->width
                && access->y < area->y + area->height;
   if (!inside) {
     GxRectangle want = {0, 0, EFB_WIDTH, EFB_HEIGHT};
-    if (held[kind].seen != changes) {  // The first peek since a change: just its block.
-      want.x = access->x & ~(PEEK_BLOCK - 1), want.y = access->y & ~(PEEK_BLOCK - 1);
-      want.width = want.x + PEEK_BLOCK <= EFB_WIDTH ? PEEK_BLOCK : EFB_WIDTH - want.x;
-      want.height = want.y + PEEK_BLOCK <= EFB_HEIGHT ? PEEK_BLOCK : EFB_HEIGHT - want.y;
+    if (held[kind].seen != changes) {  // Fresh pixels, using learned coverage or the current block.
+      want = peek_block(access->x, access->y);
+      if (learn_coverage && contains_pixel(&queries[kind].previous, access->x, access->y)) want = queries[kind].previous;
     }
     unsigned ticket = gx_backend->read_picture ? gx_backend->read_picture(kind, &want) : 0;
     int width = 0, height = 0;

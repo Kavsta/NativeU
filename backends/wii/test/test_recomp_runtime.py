@@ -140,6 +140,25 @@ class Runtime(unittest.TestCase):
     def test_copy_encoding_and_efb_values(self):
         self.build_and_run([HERE / "c/test_encode.c", RUNTIME / "gx_encode.c"])
 
+    def test_viewport_and_scissor_share_the_programmed_origin(self):
+        strip = "-Wl,-dead_strip" if sys.platform == "darwin" else "-Wl,--gc-sections"
+        self.build_and_run([HERE / "c/test_viewport_origin.c"],
+                           flags=["-ffunction-sections", "-fdata-sections", strip])
+
+    def test_efb_coverage_learning_keeps_current_pixel_values(self):
+        strip = "-Wl,-dead_strip" if sys.platform == "darwin" else "-Wl,--gc-sections"
+        program = self.compile([HERE / "c/test_efb_regions.c", RUNTIME / "gx_encode.c"],
+                               flags=["-ffunction-sections", "-fdata-sections", strip])
+        results = []
+        for mode in ("on", "off", "unsupported"):
+            result = subprocess.run([str(program), mode], capture_output=True, text=True, timeout=20)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertTrue(result.stdout.endswith("ok\n"), result.stdout)
+            results.append(re.search(r"values ([0-9a-f]+) reads (\d+)", result.stdout).groups())
+        self.assertEqual(results[0][0], results[1][0])
+        self.assertLess(int(results[0][1]), int(results[1][1]))
+        self.assertEqual(results[1], results[2])
+
     def test_interpreter_logs_each_address_once(self):
         program = self.compile(INTERPRETER)
         result = subprocess.run([str(program), "logs"], capture_output=True, text=True, timeout=20)
@@ -185,6 +204,35 @@ class Runtime(unittest.TestCase):
         libraries = ["-I/opt/homebrew/include", "-L/opt/homebrew/lib", "-lshaderc_shared"]
         libraries += [f"-lspirv-cross-{name}" for name in ["c", "msl", "glsl", "hlsl", "cpp", "reflect", "util", "core"]] + ["-lc++"]
         self.build_and_run([HERE / "c/test_metal_shader.c", RUNTIME / "gx_metal_shader.c"], flags=libraries)
+
+    @unittest.skipUnless(sys.platform == "darwin" and Path("/opt/homebrew/include/GLFW/glfw3.h").exists(),
+                         "needs macOS and Homebrew GLFW")
+    def test_metal_efb_sampling_is_independent_of_region_size(self):
+        flags = ["-fobjc-arc", "-ffunction-sections", "-fdata-sections", "-Wl,-dead_strip",
+                 "-I/opt/homebrew/include", "-L/opt/homebrew/lib", "-lglfw",
+                 "-framework", "Metal", "-framework", "QuartzCore", "-framework", "Cocoa"]
+        program = self.compile([HERE / "c/test_metal_efb_sampling.m"], flags=flags)
+        for numerator, denominator in ((1, 1), (2, 1), (3, 2), (3, 1)):
+            result = subprocess.run([str(program), str(numerator), str(denominator)], capture_output=True,
+                                    text=True, timeout=20)
+            if result.returncode == 77:
+                self.skipTest("no Metal device available")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertTrue(result.stdout.endswith("ok\n"), result.stdout)
+
+    @unittest.skipUnless(sys.platform == "darwin" and Path("/opt/homebrew/include/GLFW/glfw3.h").exists(),
+                         "needs macOS and Homebrew GLFW")
+    def test_metal_draw_reuse_preserves_order_and_invalidates_state(self):
+        flags = ["-fobjc-arc", "-ffunction-sections", "-fdata-sections", "-Wl,-dead_strip",
+                 "-I/opt/homebrew/include", "-L/opt/homebrew/lib", "-lglfw",
+                 "-framework", "Metal", "-framework", "QuartzCore", "-framework", "Cocoa"]
+        program = self.compile([HERE / "c/test_metal_draw_reuse.m"], flags=flags)
+        for mode in ("on", "off"):
+            result = subprocess.run([str(program), mode], capture_output=True, text=True, timeout=20)
+            if result.returncode == 77:
+                self.skipTest("no Metal device available")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertTrue(result.stdout.endswith("ok\n"), result.stdout)
 
     def test_video_interface_timing(self):
         self.build_and_run([HERE / "c/test_vi.c", RUNTIME / "vi.c"])

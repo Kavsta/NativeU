@@ -66,6 +66,7 @@ static MTLVertexDescriptor *vertex_descriptor;
 static size_t vertex_bytes;
 static size_t vertices_at;  // Where the vertices of the draw at hand are, in this frame's ring.
 static id<MTLBuffer> vertices_buffer;
+static int draw_reuse, draw_ready;
 static id<MTLBuffer> bounding_box;  // Four ints that shaders with the bounding box on widen.
 
 // Stages and shaders, numbered from 1.
@@ -87,6 +88,7 @@ static int sampler_count;
 
 // Our own pipelines: clears by color and alpha writes, copies by target format.
 static id<MTLRenderPipelineState> clear_pipelines[4], copy_color_pipelines[3], copy_depth_pipelines[3], copy_filtered_pipeline;
+static id<MTLRenderPipelineState> peek_pipelines[2];
 static int filter_top, filter_bottom;
 static uint8_t copy_weights[3] = {0, 64, 0};  // The vertical filter for color copies (copy_filter).
 static id<MTLSamplerState> nearest_clamp, linear_clamp;
@@ -190,6 +192,7 @@ static void forget_set(void) {
 }
 
 static void end_pass(void) {
+  draw_ready = 0;
   if (!encoder) return;
   [encoder endEncoding];
   encoder = nil;
@@ -274,7 +277,14 @@ static const char own_source[] =
   "fragment float4 copy_depth(Corner in [[stage_in]], depth2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {\n"
   "  float d = t.sample(s, in.uv);\n"
   "  return float4(d, d, d, 1.0);\n"
-  "}\n";
+  "}\n"
+  // A global integer location keeps a peek identical whether read alone, in a
+  // block or in the whole EFB. Interpolated UVs can choose different neighbours
+  // at a nearest-sampling tie when the read rectangle changes size.
+  "struct Peek { uint2 origin; uint numerator; uint denominator; };\n"
+  "uint2 peek_pixel(float2 position, constant Peek& p) { return ((p.origin + uint2(position)) * 2u + 1u) * p.numerator / (p.denominator * 2u); }\n"
+  "fragment float4 peek_color(Corner in [[stage_in]], texture2d<float, access::read> t [[texture(0)]], constant Peek& p [[buffer(0)]]) { return t.read(peek_pixel(in.position.xy, p)); }\n"
+  "fragment float4 peek_depth(Corner in [[stage_in]], depth2d<float, access::read> t [[texture(0)]], constant Peek& p [[buffer(0)]]) { float z = t.read(peek_pixel(in.position.xy, p)); return float4(z,z,z,1.0); }\n";
 
 static id<MTLRenderPipelineState> own_pipeline(id<MTLLibrary> library, NSString *vertex, NSString *fragment, MTLPixelFormat color, MTLPixelFormat depth,
                                                MTLColorWriteMask mask) {
@@ -304,6 +314,8 @@ static void make_own_pipelines(void) {
     copy_depth_pipelines[i] = own_pipeline(library, @"copy_vertex", @"copy_depth", formats[i], MTLPixelFormatInvalid, MTLColorWriteMaskAll);
   }
   copy_filtered_pipeline = own_pipeline(library, @"copy_vertex", @"copy_filtered", MTLPixelFormatRGBA8Unorm, MTLPixelFormatInvalid, MTLColorWriteMaskAll);
+  peek_pipelines[0] = own_pipeline(library, @"copy_vertex", @"peek_color", MTLPixelFormatRGBA8Unorm, MTLPixelFormatInvalid, MTLColorWriteMaskAll);
+  peek_pipelines[1] = own_pipeline(library, @"copy_vertex", @"peek_depth", MTLPixelFormatR32Float, MTLPixelFormatInvalid, MTLColorWriteMaskAll);
   MTLSamplerDescriptor *s = [MTLSamplerDescriptor new];
   s.sAddressMode = s.tAddressMode = MTLSamplerAddressModeClampToEdge;
   nearest_clamp = [device newSamplerStateWithDescriptor:s];
@@ -319,6 +331,7 @@ static void msl_cache_open(void);
 
 static void start(const GxAttribute *attributes, int attribute_count, size_t bytes) {
   make_device();
+  draw_reuse = getenv("WII_RECOMP_METAL_DRAW_REUSE") != 0 && getenv("WII_RECOMP_NO_METAL_DRAW_REUSE") == 0;
   vertex_bytes = bytes;
   MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:EFB_PIXEL_WIDTH height:EFB_PIXEL_HEIGHT mipmapped:NO];
   d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
@@ -519,7 +532,7 @@ static GxShader shader_link(GxStage vertex, GxStage fragment) {
   return (GxShader)shader_count;
 }
 
-static void shader_use(GxShader shader) { shader_in_use = shader; }
+static void shader_use(GxShader shader) { if (shader != shader_in_use) draw_ready = 0; shader_in_use = shader; }
 
 // ---- Pipelines ----
 
@@ -637,14 +650,16 @@ static void pipelines_prepare(int count, const GxShader *list, const GxRenderSta
 static void constants_send(int block, const void *data, size_t bytes) {
   if (bytes > GX_CONSTANT_BYTES) stop("constant block too large", nil);
   if (block_bytes[block] == bytes && !memcmp(blocks[block], data, bytes)) return;
+  draw_ready = 0;
   memcpy(blocks[block], data, bytes);
   block_bytes[block] = (uint32_t)bytes;
   blocks_waiting |= 1u << block;
 }
 
-static void render_state(const GxRenderState *state) { state_in_use = *state; }
+static void render_state(const GxRenderState *state) { draw_ready = 0; state_in_use = *state; }
 
 static void viewport(const GxViewport *v) {
+  draw_ready = 0;
   double width = v->width * EFB_SCALE, height = v->height * EFB_SCALE;
   if (width <= 0 || height <= 0) return;
   viewport_wanted = (MTLViewport){v->x * EFB_SCALE, v->y * EFB_SCALE, width, height, v->depth_near, v->depth_far};
@@ -663,7 +678,7 @@ static MTLScissorRect clip_to_efb(const GxRectangle *area) {
   return (MTLScissorRect){(NSUInteger)left, (NSUInteger)top, (NSUInteger)(right - left), (NSUInteger)(bottom - top)};
 }
 
-static void scissor(const GxRectangle *area) { scissor_wanted = clip_to_efb(area); }
+static void scissor(const GxRectangle *area) { draw_ready = 0; scissor_wanted = clip_to_efb(area); }
 
 // ---- Textures ----
 
@@ -671,6 +686,7 @@ static uint32_t level_side(uint32_t size, uint32_t level) { return size >> level
 
 // Always a new texture: draws already sent must still see the old picture.
 static void upload_pixels(GxTexture *texture, uint32_t width, uint32_t height, uint32_t levels, const uint8_t *rgba) {
+  draw_ready = 0;
   MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:width height:height mipmapped:levels > 1];
   d.mipmapLevelCount = levels;
   d.usage = MTLTextureUsageShaderRead;
@@ -694,6 +710,7 @@ static void texture_upload(GxTexture *texture, uint32_t width, uint32_t height, 
 }
 
 static void texture_bind(int map, GxTexture *texture, const GxSampling *sampling) {
+  draw_ready = 0;
   bindings[map].texture = texture;
   bindings[map].sampling = *sampling;
 }
@@ -785,6 +802,20 @@ static void set_viewport_and_scissor(const MTLViewport *v, const MTLScissorRect 
 
 static void draw(int primitive, int count) {
   if (count <= 0 || !scissor_wanted.width || !scissor_wanted.height) return;
+  // The shared GX layer certifies that only the vertices changed. Keep the draw
+  // itself identical, but avoid walking all maps/samplers and pipeline state again.
+  if (draw_reuse && draw_ready && gx_draw_unchanged && primitive == PRIM_STRIP && !blocks_waiting && encoder) {
+    if (set.vertices != vertices_buffer || !set.vertices_bound) {
+      [encoder setVertexBuffer:vertices_buffer offset:vertices_at atIndex:GX_METAL_VERTICES];
+      set.vertices = vertices_buffer;
+      set.vertices_bound = 1;
+    } else {
+      [encoder setVertexBufferOffset:vertices_at atIndex:GX_METAL_VERTICES];
+    }
+    [encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:(NSUInteger)count];
+    return;
+  }
+  draw_ready = 0;
   id<MTLRenderPipelineState> pipeline = pipeline_find(shader_in_use, &state_in_use);
   if (!pipeline) return;
   begin_pass();
@@ -829,12 +860,14 @@ static void draw(int primitive, int count) {
   } else {
     [encoder drawPrimitives:primitive == PRIM_STRIP ? MTLPrimitiveTypeTriangleStrip : MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:(NSUInteger)count];
   }
+  draw_ready = 1;
 }
 
 // Draws over the rectangle, as clears in a pass must, honouring the write flags.
 static void clear_area(MTLScissorRect area, const float color[4], float depth_value, int color_write, int alpha_write, int depth_write) {
   if (!color_write && !alpha_write && !depth_write) return;
   if (!area.width || !area.height) return;
+  draw_ready = 0;
   begin_pass();
   id<MTLRenderPipelineState> pipeline = clear_pipelines[(color_write ? 1 : 0) | (alpha_write ? 2 : 0)];
   [encoder setRenderPipelineState:pipeline];
@@ -1023,13 +1056,35 @@ static unsigned read_texture(GxTexture *t, int width, int height, int smooth) {
 }
 
 // The picture at the Wii's own size, each pixel the one nearest its middle.
+static void read_efb_area(int depth, const GxRectangle *area, id<MTLTexture> to) {
+  end_pass();
+  MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+  pass.colorAttachments[0].texture = to;
+  pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+  pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+  id<MTLRenderCommandEncoder> e = [commands renderCommandEncoderWithDescriptor:pass];
+  [e setRenderPipelineState:peek_pipelines[depth]];
+  [e setViewport:(MTLViewport){0, 0, (NSUInteger)area->width, (NSUInteger)area->height, 0, 1}];
+  const float unused_uv[4] = {0, 0, 1, 1};
+  const uint32_t location[4] = {(uint32_t)area->x, (uint32_t)area->y, (uint32_t)gx_scale_numerator, (uint32_t)gx_scale_denominator};
+  [e setVertexBytes:unused_uv length:sizeof unused_uv atIndex:0];
+  [e setFragmentBytes:location length:sizeof location atIndex:0];
+  [e setFragmentTexture:depth ? efb_depth : efb_color atIndex:0];
+  [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+  [e endEncoding];
+}
+
 static unsigned read_picture(int depth, const GxRectangle *area) {
   if (area->width <= 0 || area->height <= 0 || area->width > EFB_WIDTH || area->height > EFB_HEIGHT) return 0;
   MTLScissorRect source, target;
   if (!copy_areas(area, area->width, area->height, &source, &target)) return 0;
   int slot = read_slot(area->width, area->height);
   id<MTLTexture> small = small_texture(depth);
-  copy_pass(depth ? efb_depth : efb_color, source, small, target, depth, 0, depth ? TARGET_R32F : TARGET_RGBA8);
+  if (area->x >= 0 && area->y >= 0 && area->x + area->width <= EFB_WIDTH && area->y + area->height <= EFB_HEIGHT) {
+    read_efb_area(depth, area, small);
+  } else {
+    copy_pass(depth ? efb_depth : efb_color, source, small, target, depth, 0, depth ? TARGET_R32F : TARGET_RGBA8);
+  }
   to_buffer(small, area->width, area->height, reads[slot].buffer);
   return reads[slot].ticket;
 }
@@ -1161,6 +1216,7 @@ const GxBackend gx_backend_metal = {
   .present = present,
   .read_texture = read_texture,
   .read_picture = read_picture,
+  .read_picture_exact = 1,
   .read_ready = read_ready,
   .read_finish = read_finish,
   .poke = poke,

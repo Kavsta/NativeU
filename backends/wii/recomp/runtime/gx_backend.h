@@ -140,6 +140,9 @@ typedef struct {
   //   read_picture: the picture itself at the Wii's own size, `area` in its pixels.
   unsigned (*read_texture)(GxTexture *texture, int width, int height, int smooth);
   unsigned (*read_picture)(int depth, const GxRectangle *area);
+  // True only when each pixel samples the same physical texel regardless of the
+  // requested rectangle. Allows the shared peek cache to learn a larger region.
+  int read_picture_exact;
   // The same read_picture is expected as the next frame begins, before anything is drawn.
   // A backend may make it early, once that much of the picture can't change, and give its
   // ticket then if nothing changed it since. Null where it can't.
