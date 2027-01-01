@@ -7,6 +7,7 @@
 #include "runtime/machine.h"
 #include "runtime/savestate.h"
 #include "runtime/state_archive.h"
+#include "runtime/swhd_cpu.h"
 #include "test_support.h"
 #if __has_include("runtime/write_gen.h")
 #include "runtime/write_gen.h"
@@ -859,6 +860,28 @@ void test_layout_unaligned_exec_mapping() {
                   "the 4 KiB window of an unaligned mapping reads the next guest page (arena format)");
 }
 
+// macyoshi-swhdcpu r3-w51-C: with NWIIU_SWHD_CPU=1 the executor maps the tier's sentinel pages (executable, stop
+// addresses) at construction. They must not enter the guest layout, or every state saved without the tier is refused.
+void test_layout_ignores_swhd_stops() {
+    namespace sw = nwii::runtime::swhd;
+    auto image_a = make_image();
+    auto image_b = make_image();
+    auto image_c = make_image();
+    Machine a(image_a), b(image_b), c(image_c);
+    const std::string plain = a.guest_layout();
+    b.executor().swhd_add_stops(sw::kStopPagePreempt, 2 * sw::kStopMaxDepth, 4);
+    b.executor().swhd_add_stops(sw::kStopPageDynamic, sw::kStopMaxDepth, 4);
+    test::require(b.executor().swhd_is_stop(sw::kStopPageDynamic) && b.executor().swhd_is_stop(sw::kStopPagePreempt + 4),
+                  "stops registered");
+    test::require(b.guest_layout() == plain, "SWHD stop pages leave the guest layout unchanged (old states load)");
+    // Any other executable page still counts (the skip is exact, not "everything high").
+    image_c.memory.map(0xFFFD0000u, 0x1000, {true, false, true});
+    test::require(c.guest_layout() != plain, "another executable mapping still changes the layout");
+    test::require(!sw::stop_mapping(sw::kStopPageDynamic, 0x2000) && !sw::stop_mapping(0xFFFD0000u, 0x1000) &&
+                      sw::stop_mapping(sw::kStopPagePreempt, 0x1000),
+                  "stop_mapping: the two sentinel pages only");
+}
+
 // A paced run keeps guest time in the clock tie (wall-derived), ahead of coreinit's counter.
 // The state stores that time; the loaded machine's counter starts there, and a tie attached
 // or running at load is re-tied to it, so no alarm / wake sits minutes in the future.
@@ -1015,6 +1038,7 @@ int main() {
     test_round_trip_equivalence_and_derived_caches();
     test_stream_load_equals_buffered_load();
     test_layout_unaligned_exec_mapping();
+    test_layout_ignores_swhd_stops();
     test_paced_guest_time_restored();
     test_render_ticket_not_restored();
     test_special_flags_round_trip_and_old_state();

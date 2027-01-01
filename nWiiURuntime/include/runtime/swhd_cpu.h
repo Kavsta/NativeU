@@ -58,6 +58,19 @@ double nwii_swhd_rt_fres(double x);
 double nwii_swhd_rt_frsqrte(double x);
 }
 
+// The tier's return-sentinel pages (Executor::swhd_add_stops maps them at executor construction with the word on).
+// They are host bookkeeping, not guest code: Machine::guest_layout leaves them out, so a state saved by a build or
+// run without the tier (block path, another exe) still loads with NWIIU_SWHD_CPU=1 (r3-w51-C: LOAD-REFUSED).
+namespace nwii::runtime::swhd {
+constexpr uint32_t kStopPageDynamic = 0xFFFE0000u;  // + 4 * depth: return point of a dynamic HLE call
+constexpr uint32_t kStopPagePreempt = 0xFFFF0000u;  // + 8 * depth (+4: a loop yield)
+constexpr uint32_t kStopMaxDepth = 512;             // sentinels up to this depth are stop addresses
+static_assert(kStopMaxDepth * 4 <= 0x1000 && 2 * kStopMaxDepth * 4 <= 0x1000, "each stop range is one page");
+inline bool stop_mapping(uint32_t address, uint32_t size) {
+    return size == 0x1000u && (address == kStopPageDynamic || address == kStopPagePreempt);
+}
+}  // namespace nwii::runtime::swhd
+
 #if !(defined(__APPLE__) && defined(__aarch64__))
 // Other hosts (the Switch build, x86): no tier; the hooks compile to nothing.
 namespace nwii::runtime::swhd {
