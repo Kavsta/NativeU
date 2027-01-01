@@ -593,7 +593,7 @@ static void drop_body(SpState *state, const SpSpec *spec) {
   state->body = 0;
   state->known[spec->body] = 0;
   state->apart = state->since_leash = 0;
-  state->place_wait = state->stacked = state->push_dir = state->stuck = state->flips = state->warp_wait = state->warped = state->carried = 0;
+  state->place_wait = state->stacked = state->push_dir = state->stuck = state->flips = state->warped = state->carried = 0;  // warp_wait is a rate: kept
   memset(state->owned, 0, sizeof state->owned);
   state->owned_count = state->owned_graves = 0;
 }
@@ -646,7 +646,8 @@ void sp_after_update(SpState *state, const SpSpec *spec, const SpMachine *machin
     state->stacked = 0, state->stuck = 0, state->push_dir = 0, state->flips = 0, state->carried = 0;
     return;
   }
-  if (state->carried) return;
+  if (state->carried && state->warp_wait > 0) return;  // at most until the next warp is allowed
+  state->carried = 0;
   if (++state->stacked < spec->apart_frames) return;
   // Away from the player it is on (the nearer in x when on both); the other way after a few frames that didn't move it.
   const float *from = on_a && on_b ? (fabsf(self[0] - a[0]) <= fabsf(self[0] - b[0]) ? a : b) : on_a ? a : b;
@@ -660,9 +661,9 @@ void sp_after_update(SpState *state, const SpSpec *spec, const SpMachine *machin
       uint32_t function, object;
       if (state->flips >= 2 && state->warp_wait == 0 && step && evaluate(state, spec, machine, step->target.text, 0, &function) &&
           evaluate(state, spec, machine, step->value.text, 0, &object)) {
-        state->flips = 0, state->stuck = 0, state->push_dir = 0, state->place_try = 0, state->warps++, state->warp_wait = SP_WARP_WAIT;
+        state->flips = 0, state->stuck = 0, state->push_dir = 0, state->place_try = 0, state->warp_wait = SP_WARP_WAIT;  // a failed one waits too
         say(machine, "pushes don't hold: put beside the players", 0, 0);
-        if (place(state, spec, machine, 0, function, object)) state->warped = 1;
+        if (place(state, spec, machine, 0, function, object)) state->warped = 1, state->warps++;
         return;
       }
     } else {

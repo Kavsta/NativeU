@@ -131,6 +131,8 @@ void gx_tint_learn_place(uint64_t where) {
   else places[(where >> 5) % PLACES] = where;  // full: one replaced
 }
 
+int gx_tint_places_any(void) { return place_count > 0; }
+
 int gx_tint_known_place(uint64_t where) {
   for (int i = 0; i < place_count; i++)
     if (places[i] == where) return 1;

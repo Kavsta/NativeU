@@ -1046,6 +1046,9 @@ static void test_side_rule(void) {
   sp_side_spot(&spec, a, b, 1, 1, out); CHECK(near_value(out[0], 8.2f));
   sp_side_spot(&spec, a, b, 1, 2, out); CHECK(near_value(out[0], 28.2f) && out[1] == 22);
   sp_side_spot(&spec, a, b, 1, 3, out); CHECK(near_value(out[0], 31.8f));
+  // Exactly MOST apart: still the old rule.
+  b[0] = 13;
+  sp_side_spot(&spec, a, b, 1, 0, out); CHECK(near_value(out[0], 16));
   // Just within MOST: the old rule (past the second).
   b[0] = 13;
   sp_side_spot(&spec, a, b, 1, 0, out); CHECK(near_value(out[0], 16));
@@ -1272,6 +1275,13 @@ static void test_hide(void) {
   uint64_t k_two = gx_tint_texture_key(image, crown2, sizeof crown2);
   GxTint dim = {170, 280, 135, 0.55f, 1};
   CHECK(gx_tint_define(1, &dim) && gx_tint_hide_rule(1, k_two, 2, 0));
+  // The same rule twice is one rule; another nth or near of the key is another; tint numbers out of range refused.
+  CHECK(gx_tint_hide_rule(1, k_two, 2, 0) && gx_tint_hide_rule(1, k_two, 3, 0) && gx_tint_hide_rule(1, k_two, 3, 0.5f));
+  CHECK(!gx_tint_hide_rule(0, k_two, 2, 0) && !gx_tint_hide_rule(GX_TINTS, k_two, 2, 0));
+  gx_tint_hides_clear(0), gx_tint_hides_clear(GX_TINTS);  // out of range: nothing cleared
+  CHECK(gx_tint_is_hidden_key(k_two));
+  gx_tint_hides_clear(1);
+  CHECK(!gx_tint_is_hidden_key(k_two) && gx_tint_hide_rule(1, k_two, 2, 0) && gx_tint_is_hidden_key(k_two));
   CHECK(!gx_tint_hide_rule(1, k_two, -1, 0) && !gx_tint_hide_rule(1, k_two, 0, -1));
   for (int frame = 0; frame < 3; frame++) {
     gx_tint_hide_marked(gx_tint_hide_mark_word(1) & 0xffffff);
@@ -1315,7 +1325,11 @@ static void test_hide(void) {
   CHECK(sp_spec_parse(text, &spec, why, sizeof why) && spec.hide_count == 1 && spec.hide_nth[0] == 2 && spec.hide_near[0] > 0.59f && spec.hide_near[0] < 0.61f);
   snprintf(text, sizeof text, "%ssp hide_texture 19dbf34c92e07fd5 near 0.6\n", PROFILE);
   CHECK(sp_spec_parse(text, &spec, why, sizeof why) && spec.hide_nth[0] == 0);
-  const char *bad[] = {"nth 0", "nth 9", "nth", "near 0", "near 101", "near x", "nth 2 nth 3", "far 2", "nth 2 near"};
+  // The bounds themselves: nth 1 and 8, near 100; four rules fit; a key of 16 digits with its 0x.
+  snprintf(text, sizeof text, "%ssp hide_texture 19dbf34c92e07fd5 nth 8\nsp hide_texture 2 nth 1\nsp hide_texture 3 near 100\nsp hide_texture 0x19dbf34c92e07fd5\n", PROFILE);
+  CHECK(sp_spec_parse(text, &spec, why, sizeof why) && spec.hide_count == 4 && spec.hide_nth[0] == 8 && spec.hide_nth[1] == 1 &&
+        spec.hide_near[2] == 100 && spec.hides[3] == 0x19dbf34c92e07fd5ull);
+  const char *bad[] = {"nth 0", "nth 9", "nth", "near 0", "near 101", "near 100.5", "near x", "nth 2 nth 3", "far 2", "nth 2 near", "nth 2 7"};
   for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
     snprintf(text, sizeof text, "%ssp hide_texture 19dbf34c92e07fd5 %s\n", PROFILE, bad[i]);
     CHECK(parses(text, "hide_texture") == 0);
@@ -1397,6 +1411,10 @@ static void test_side_more(void) {
     uint64_t p0 = c.pushes, pl0 = c.places;
     for (int i = 0; i < 50; i++) { put_float(NEW_BODY + 0xc, flt(P1 + 0xc)); after(&c, &spec, 1); }
     CHECK(c.pushes == p0 && c.places == pl0);  // not fought
+    SpState d = c;  // held longer than the warp wait: the rule is back
+    d.warp_wait = 0;
+    put_float(NEW_BODY + 0xc, flt(P1 + 0xc)); after(&d, &spec, 1);
+    CHECK(d.carried == 0);
     put_float(NEW_BODY + 0xc, flt(P1 + 0xc) + 5);  // thrown off: the rule is back
     after(&c, &spec, 1);
     CHECK(c.carried == 0);
@@ -1504,7 +1522,7 @@ static void test_hide_edges(void) {
   for (uint64_t w = 1; w <= 40; w++) gx_tint_learn_place(w << 5);  // more than it holds: still bounded, the last kept
   CHECK(gx_tint_known_place(40ull << 5));
   gx_tint_hides_clear(3);
-  CHECK(!gx_tint_known_place(40ull << 5) && !gx_tint_is_hidden_key(kb));
+  CHECK(!gx_tint_known_place(40ull << 5) && !gx_tint_is_hidden_key(kb) && !gx_tint_places_any());
 }
 
 int main(void) {

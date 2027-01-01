@@ -419,6 +419,7 @@ static void view_place(const Vertex *v, float out[2]) {
 
 // A draw whose texture comes from where an `nth`-hidden texture was seen (a compare per map, no key).
 static int from_hidden_place(unsigned maps) {
+  if (!gx_tint_places_any()) return 0;
   for (int map = 0; map < MAX_TEXTURE_MAPS; map++)
     if ((maps & (1u << map)) && gx_tint_known_place(gx_texture_where(map))) return 1;
   return 0;
@@ -492,7 +493,7 @@ static int tint_draw_hidden(unsigned maps, int primitive, int count) {
         if (keys[map] && keys[map] == watch[w] && !which) which = w + 1;
     float d = body_n ? at[0] - body_sum[0] / body_n : 99;
     if (sig_at < (int)sizeof sig - 5) {
-      sig[sig_at++] = (char)('A' + which - 1);
+      sig[sig_at++] = which ? (char)('A' + which - 1) : '.';
       sig[sig_at++] = !body_n ? '-' : (d > -0.9f && d < 0.1f) ? 'n' : 'f';
       if (hidden) sig[sig_at++] = 'H';
       sig[sig_at++] = ' ';
