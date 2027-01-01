@@ -816,10 +816,10 @@ void S7_yoshi_shipped_list_consistent() {
     std::vector<shcache::PipelineRecord> list;
     plist::ListInfo info;
     check(plist::read_list(dir / "yoshi-eu-v16.nwpl", list, &info).empty() && !list.empty() &&
-              info.count == list.size() && list.size() == 2995,
-          "S7 yoshi list reads with this build's key/list version (2995 records)");
+              info.count == list.size() && list.size() == 14264,
+          "S7 yoshi list reads with this build's key/list version (14264 records: the installed 01-01 list, a superset of the final0101 union)");
     bool ids = true;
-    size_t no_raster = 0;  // raster_key 0 = "no raster word" (shader_cache.h): 8 state-load records (macbest2)
+    size_t no_raster = 0;  // raster_key 0 = "no raster word" (shader_cache.h): 12 state-load records (macbest2 + later harvests)
     std::set<uint64_t> identities;
     for (const auto& r : list) {
         ids &= (r.vs_id.lo | r.vs_id.hi) != 0 && (r.ps_id.lo | r.ps_id.hi) != 0 &&
@@ -827,12 +827,12 @@ void S7_yoshi_shipped_list_consistent() {
         no_raster += r.raster_key == 0;
         identities.insert(plist::record_identity(r));
     }
-    check(ids && no_raster == 8, "S7 every yoshi record carries vs/ps ids and ps_full; 8 without a raster word");
+    check(ids && no_raster == 12, "S7 every yoshi record carries vs/ps ids and ps_full; 12 without a raster word");
     check(identities.size() == list.size(), "S7 no two yoshi records share a merge identity");
     check(plist::merge_canonical({}, {list}) == list, "S7 the yoshi list is in the merge tool's canonical form");
     std::vector<plist::SigRecord> sigs;
-    check(plist::read_signatures(dir / "yoshi-eu-v16.nwsg", sigs).empty() && sigs.size() == 366,
-          "S7 yoshi signature file parses (366)");
+    check(plist::read_signatures(dir / "yoshi-eu-v16.nwsg", sigs).empty() && sigs.size() == 731,
+          "S7 yoshi signature file parses (731)");
     check(plist::serialize_signatures(plist::canonical_signatures(sigs)) == plist::serialize_signatures(sigs),
           "S7 yoshi signature file is canonical");
     plist::PriorityTags tags;
