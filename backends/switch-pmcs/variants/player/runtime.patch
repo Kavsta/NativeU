@@ -22,7 +22,7 @@ index 90853acf93497476c998ce70dcb4e6449e22f03d..d49aa8fe44bea86d417dbe6f2173755d
    else()
    nx_generate_nacp(${CMAKE_CURRENT_BINARY_DIR}/scbl.nacp NAME "Splinter Cell Blacklist" AUTHOR "scbl-nx"
 diff --git a/runtime/src/gfx/deko/backend.cpp b/runtime/src/gfx/deko/backend.cpp
-index 40a4cf2c65b26ea9bbb0c359e59b28c03c61daf0..b3145e45c647d5bb4e909e71794d258370d5c7e6 100644
+index 9b6d0505a601df8da2ece38cd24e1b79b40ebe85..66ee4f34c872176cf4e58ce3a1a0400443fb64bb 100644
 --- a/runtime/src/gfx/deko/backend.cpp
 +++ b/runtime/src/gfx/deko/backend.cpp
 @@ -3,6 +3,9 @@
@@ -35,7 +35,7 @@ index 40a4cf2c65b26ea9bbb0c359e59b28c03c61daf0..b3145e45c647d5bb4e909e71794d2583
  #include "yexp/yexp_stats.h"
  #include "yexp/yexp_loadscreen.h"  // (swhd-base) YEXP_LOADSCREEN
  #include "yexp/yexp_hudload.h"  // (swhd-base) YEXP_HUD_LOAD
-@@ -1982,6 +1985,19 @@ void present() {
+@@ -2073,6 +2076,19 @@ void present() {
      }
      static int shown = -1;  // the last frame's: 1 the game's picture, 0 black (logged when it changes)
      // the GamePad picture instead of the TV's while switched to it (ZL + ZR + Minus); the TV's while there is none
@@ -56,7 +56,7 @@ index 40a4cf2c65b26ea9bbb0c359e59b28c03c61daf0..b3145e45c647d5bb4e909e71794d2583
      if (!trim && g_gamepadView.load(std::memory_order_relaxed)) pad = gamepad_source();
      g_padShown.store(pad.surface != nullptr, std::memory_order_relaxed);
 diff --git a/runtime/src/hle/system_stubs.cpp b/runtime/src/hle/system_stubs.cpp
-index f61133ea5d1e52b6090ef52faba01fecc80fd01d..4f4a2b403abb75d5a8d42b8711c6f63d78d105d6 100644
+index cf51228eb6df987c91ca070462cc663cbad1f7ee..59bf35752bf7d5b7f698c2a71576fa330de6a116 100644
 --- a/runtime/src/hle/system_stubs.cpp
 +++ b/runtime/src/hle/system_stubs.cpp
 @@ -6,6 +6,9 @@
@@ -66,14 +66,13 @@ index f61133ea5d1e52b6090ef52faba01fecc80fd01d..4f4a2b403abb75d5a8d42b8711c6f63d
 +#ifdef PMCS_PLAYER
 +#include "../yexp/title_pmcs/player_controls.h"
 +#endif
+ #include "../yexp/route_merge.h"
  #include "../yexp/yexp_route.h"
- 
- namespace pad {
-@@ -87,7 +90,17 @@ HLE(vpad, VPADRead) {
-     last_hold = hold;
-     stf32(st + 0x0C, p.lx); stf32(st + 0x10, p.ly);
+ #include "vpad_touch.h"
+@@ -99,10 +102,20 @@ HLE(vpad, VPADRead) {
      stf32(st + 0x14, p.rx); stf32(st + 0x18, p.ry);
--    for (uint32_t tp = 0x52; tp <= 0x62; tp += 8) st16(st + tp + 6, 3);  // touch panel: no touch (invalid XY)
+     // touch panel (tpData, tpProcessed1, tpProcessed2): no touch (invalid XY), unless (game-pushmo) YEXP_VPAD_TOUCH=1
+     // hands the platform's touch over (vpad_touch.h)
 +#ifdef PMCS_PLAYER
 +    const auto point = pmcsplayer::contact(p.touch, p.tx, p.ty);
 +    for (uint32_t tp = 0x52; tp <= 0x62; tp += 8) {
@@ -83,13 +82,16 @@ index f61133ea5d1e52b6090ef52faba01fecc80fd01d..4f4a2b403abb75d5a8d42b8711c6f63d
 +        st16(st + tp + 6, point.invalid);
 +    }
 +#else
-+    for (uint32_t tp = 0x52; tp <= 0x62; tp += 8) st16(st + tp + 6, 3);  // no touch
+     static const bool touch_word = vpadtouch::word_on(getenv("YEXP_VPAD_TOUCH"));
+     static vpadtouch::Raw last_tp;
+     if (touch_word) last_tp = vpadtouch::sample(p.touch, p.tx, p.ty, last_tp);
+     vpadtouch::write_panel(static_cast<uint8_t*>(mem::ptr(st)), touch_word, last_tp);  // (the status was zeroed above)
 +#endif
      st8(st + 0xA0, 0xFF); st8(st + 0xA3, 0xFF);  // slide volume
      st8(st + 0xA1, 0xC0);                        // battery full
      if (err) st32(err, 0);
 diff --git a/runtime/src/platform/input_switch.cpp b/runtime/src/platform/input_switch.cpp
-index f985f91639669c569dfae3ab7349bc37311ad1f0..38b7cf60572f9b7d74149dea5b4c5db343eeb8be 100644
+index 1614aa97ab1ed39b4d88c31ee2af56e7e8acca2e..68e0803cbc88f9e99ec9a714fb3991121fd0cb97 100644
 --- a/runtime/src/platform/input_switch.cpp
 +++ b/runtime/src/platform/input_switch.cpp
 @@ -25,6 +25,9 @@
@@ -100,9 +102,9 @@ index f985f91639669c569dfae3ab7349bc37311ad1f0..38b7cf60572f9b7d74149dea5b4c5db3
 +#include "../yexp/title_pmcs/player_controls.h"
 +#endif
  #include "settings_switch.h"
- 
- namespace mods {
-@@ -331,6 +334,11 @@ void update() {
+ #include "touch_on_tv.h"
+ #include "pad_popup.h"
+@@ -395,6 +398,11 @@ void update() {
      PadState s;
      for (auto& m : kMap)
          if (held & m.hid) s.buttons |= m.vpad;
@@ -114,21 +116,6 @@ index f985f91639669c569dfae3ab7349bc37311ad1f0..38b7cf60572f9b7d74149dea5b4c5db3
      // Minus is shared with the settings menu (held half a second opens it, overlay.cpp) and ZL + ZR + Minus
      // (TV / GamePad picture): the game gets a Minus only as a short press that did neither, after its release
      // (a pulse of 100 ms, read by a few game frames). In the single-screen GamePad experience it is the game's Plus
-diff --git a/runtime/src/scbl/pad.h b/runtime/src/scbl/pad.h
-index ee778144f5136aa9af822fc2339e184bc79d343a..071312142cbf008bb189a303ef9d015ba9e85111 100644
---- a/runtime/src/scbl/pad.h
-+++ b/runtime/src/scbl/pad.h
-@@ -15,6 +15,10 @@ enum : uint32_t {
- struct State {
-     uint32_t buttons = 0;
-     float lx = 0, ly = 0, rx = 0, ry = 0;  // -1..1, up positive
-+#ifdef PMCS_PLAYER
-+    bool touch = false;
-+    float tx = 0, ty = 0;
-+#endif
- };
- 
- // the controller the game sees: a Wii U Pro Controller on channel 0 (default; the GamePad reads as disconnected, so
 diff --git a/runtime/src/yexp/yexp_home.cpp b/runtime/src/yexp/yexp_home.cpp
 index 8671febbf1e089a7a8c907ec82fa2696b14a0220..2d16305d01d51308633d1b369e6368e7d9d7dc70 100644
 --- a/runtime/src/yexp/yexp_home.cpp
@@ -143,10 +130,10 @@ index 8671febbf1e089a7a8c907ec82fa2696b14a0220..2d16305d01d51308633d1b369e6368e7
      if (YEXP_DEV_TOOLS && (p == "sdmc:/nxport/latest.txt" || p == "sdmc:/switch/nxremote/last.txt")) return true;
  #endif
 diff --git a/runtime/src/yexp/yexp_main.cpp b/runtime/src/yexp/yexp_main.cpp
-index e02c6d9d402e17fec1d70ff3261045f6b8560de3..e4c07bc33c6886da757a3e3c5028910dfac98f0a 100644
+index a3bce02ed983a4004e26538951a052763b473eb3..2677669e35101a6bdc13de9a2f43c53d32fc7f6a 100644
 --- a/runtime/src/yexp/yexp_main.cpp
 +++ b/runtime/src/yexp/yexp_main.cpp
-@@ -28,6 +28,9 @@
+@@ -29,6 +29,9 @@
  #include <switch.h>
  #include "../platform/cores_switch.h"  // (base/steady) the [cores] line
  #include <unistd.h>
@@ -156,7 +143,7 @@ index e02c6d9d402e17fec1d70ff3261045f6b8560de3..e4c07bc33c6886da757a3e3c5028910d
  namespace render { void register_deko3d(); }  // gfx/deko/backend.cpp
  extern "C" { extern int __system_argc; extern char** __system_argv; }  // libnx: set before the constructors run
  void scbl_install_crash_handler();  // scbl/crash_switch.cpp
-@@ -91,6 +94,10 @@ static const std::vector<std::string>& launch_args() {
+@@ -92,6 +95,10 @@ static const std::vector<std::string>& launch_args() {
      static const std::vector<std::string> args = [] {
          std::vector<std::string> v;
          for (int i = 0; i < __system_argc; i++) v.push_back(__system_argv[i]);
@@ -167,7 +154,7 @@ index e02c6d9d402e17fec1d70ff3261045f6b8560de3..e4c07bc33c6886da757a3e3c5028910d
          if (v.size() > 1 || !YEXP_DEV_TOOLS) return v;  // argv.txt: the rig's, development builds only
          if (FILE* f = fopen((yexp::home_dir() + "/argv.txt").c_str(), "r")) {
              if (v.empty()) v.push_back("(argv.txt)");
-@@ -119,6 +126,12 @@ static std::string overlay_file(std::string path) {
+@@ -120,6 +127,12 @@ static std::string overlay_file(std::string path) {
  }
  // What a word is when nothing sets it: this build starts as the player's review without any env file.
  static constexpr yexpwords::Default kDefaults[] = {
@@ -180,7 +167,7 @@ index e02c6d9d402e17fec1d70ff3261045f6b8560de3..e4c07bc33c6886da757a3e3c5028910d
      {"YEXP_GAME_DIR", YEXP_DEFAULT_GAME_DIR}, {"YEXP_SAVE_DIR", YEXP_HOME "/save"},
      {"SCBL_GAMEPAD", "1"},   {"YEXP_UNIMPL_CONTINUE", "1"}, {"WWHD_DYNAMIC_RES", "0"},
      {"SCBL_FSR", "0"},       {"WWHD_RES_SCALE", "0.875"}, {"WWHD_SALTYNX", "0"},        {"WWHD_CORE3", "0"},
-@@ -191,6 +204,19 @@ static void switch_start() {
+@@ -192,6 +205,19 @@ static void switch_start() {
      const std::string& home = yexp::home_dir();
      mkdir(home.c_str(), 0777);
      chdir(home.c_str());
@@ -200,7 +187,7 @@ index e02c6d9d402e17fec1d70ff3261045f6b8560de3..e4c07bc33c6886da757a3e3c5028910d
      const char* agent = arg_value("--remote-home");
      if (!agent || !*agent) agent = getenv("YEXP_NEXT_LOAD");
      if (agent && *agent) yexp::set_next_load(agent);
-@@ -218,6 +244,7 @@ static void switch_start() {
+@@ -219,6 +245,7 @@ static void switch_start() {
          fprintf(f, "%s\n", d.compare(0, 18, "sdmc:/nxport/runs/") == 0 && cut != std::string::npos ? d.c_str() + cut + 1 : d.c_str());
          fclose(f);
      }
@@ -208,7 +195,7 @@ index e02c6d9d402e17fec1d70ff3261045f6b8560de3..e4c07bc33c6886da757a3e3c5028910d
      // (fully buffered: core_switch.cpp's writer thread flushes it four times a second, the crash handler at once)
      if (freopen(yexp::run_file(name).c_str(), "w", stderr)) setvbuf(stderr, nullptr, _IOFBF, 64 * 1024);
      scbl_install_crash_handler();
-@@ -291,6 +318,9 @@ int main(int argc, char** argv) {
+@@ -292,6 +319,9 @@ int main(int argc, char** argv) {
  #endif
      config::game_dir.clear();  // (core.cpp starts them as "game" and "save": YEXP_GAME_DIR would never be read)
      config::save_dir.clear();
@@ -218,7 +205,7 @@ index e02c6d9d402e17fec1d70ff3261045f6b8560de3..e4c07bc33c6886da757a3e3c5028910d
      for (int i = 1; i < argc; i++) {
          if (!strcmp(argv[i], "--game") && i + 1 < argc) config::game_dir = argv[++i];
          else if (!strcmp(argv[i], "--save") && i + 1 < argc) config::save_dir = argv[++i];
-@@ -339,6 +369,16 @@ int main(int argc, char** argv) {
+@@ -340,6 +370,16 @@ int main(int argc, char** argv) {
  #endif
  
      check_game();
@@ -235,21 +222,6 @@ index e02c6d9d402e17fec1d70ff3261045f6b8560de3..e4c07bc33c6886da757a3e3c5028910d
      mem::init();
      LoadedModule m{};
      std::string rpx = config::game_dir + "/code/" + kRpx;
-@@ -363,7 +403,13 @@ int main(int argc, char** argv) {
-     // the host's controllers and keyboard (SDL, input_map) are the game's controller
-     pad::set_source([] {
-         input::PadState p = input::read();
--        return pad::State{p.buttons, p.lx, p.ly, p.rx, p.ry};
-+        pad::State out{p.buttons, p.lx, p.ly, p.rx, p.ry};
-+#ifdef PMCS_PLAYER
-+        out.touch = p.touch;
-+        out.tx = p.tx;
-+        out.ty = p.ty;
-+#endif
-+        return out;
-     });
-     input::set_pro_controller(pad::pro_controller());  // the host's GamePad window stays hidden then
- #ifdef __SWITCH__
 diff --git a/titles/pmcs/src/lab_frames.cpp b/titles/pmcs/src/lab_frames.cpp
 index f52a599c011148b90e4cb903d919084d7a036f60..aac412be82ddc79707ddb09fa4420ea4df144911 100644
 --- a/titles/pmcs/src/lab_frames.cpp

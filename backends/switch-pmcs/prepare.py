@@ -16,21 +16,21 @@ BASE_TREE = "55fe88ca86b0dd900926b335ddc30df0a209e28a"
 # One shared tree for both titles: the switch-swhd overlay now carries the Color Splash movie, audio and renderer
 # units (formerly runtime.patch + overlay.txt here) behind title hooks. Choose the title at configure time
 # (-DYEXP_TITLE=yoshi|pmcs); tools/switch_swhd_sync.py pins prints this id.
-SHARED_TREE = "d6deba214b18594dc883374c8fd9e5f2d7db5df5"
+SHARED_TREE = "6e2220db0a542c79c8249060a78d7e049eea38e6"
 TITLE_NAMES = {"yoshi": "Woolly World", "pmcs": "Color Splash EU"}
 # Optional Color Splash EU layers (variants/<name>/: runtime.patch + overlay.txt), applied on the verified shared tree.
 # "lab" is the shared tree itself. The timing experiment (clock-test) never enters a player build.
 VARIANT_TREES = {
     "lab": SHARED_TREE,
-    "player": "e0269a7695dd1384e8a88e146bd826b7b15b7934",
-    "clock-test": "4821bc2904009a579d55c804e012adf03384de10",
+    "player": "1b0b1789e7fb4a069d4b5cfc96e92827cc85401a",
+    "clock-test": "a05301660e48e3e2a32506f73e0b6175f64b1038",
 }
 
 
 # Opt-in Color Splash source snapshots. The default shared and player pins stay reproducible.
 FOUNTAIN_TREES = {
-    "lab": "048219ddc9244757bc3c99dd7f43fe8e69e65fb2",
-    "player": "df25b08c01ec2d498a161ce1bad8f96cde386e6d",
+    "lab": "6c4198a2e6320ae7b8fe6b1be347f85d82b0c13b",
+    "player": "2731aa1e2d4654ea7b485149fd1c293ee2973c7a",
 }
 
 
