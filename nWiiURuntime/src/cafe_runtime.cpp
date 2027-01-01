@@ -43,6 +43,9 @@
 #include "runtime/extra_panel.h"
 #include "runtime/shadow_player.h"
 #include "runtime/player_trace.h"
+#include "runtime/bump_hearts.h"
+
+#include <optional>
 #include "runtime/player_label.h"
 
 namespace nwii::runtime {
@@ -255,6 +258,7 @@ struct ShadowRun {
     uint64_t frames = 0;
     uint64_t load_generation = 0;
     uint32_t body = 0;  // the shadow body of the last frame (0 = none)
+    uint64_t bump_cleared = 0, bump_odd = 0;  // NWIIU_BUMP_HEARTS=off counters
 };
 ShadowRun& shadow_run(const void* owner) {
     static ShadowRun run;
@@ -423,6 +427,30 @@ bool shadow_frame(CPUContext& cpu, GuestMemory& memory, Machine& machine, CafePa
                      f.bodies.source_device, f.bodies.shadow, f.device, connected,
                      static_cast<unsigned long long>(sh.spawns()), static_cast<unsigned long long>(sh.device_fixes()),
                      static_cast<unsigned long long>(sh.partner_sets()));
+    }
+    // yoshi3p-laneA NWIIU_BUMP_HEARTS=off (runtime/bump_hearts.h): no idle/bump heart ring; damage rings unchanged
+    if (static const bool bump_off = bhearts::suppress_in(NWII_CACHED_GETENV("NWIIU_BUMP_HEARTS")); bump_off) {
+        static const std::optional<bhearts::Spec> bspec = []() -> std::optional<bhearts::Spec> {
+            try {
+                const char* t = NWII_CACHED_GETENV("NWIIU_BUMP_HEARTS_SPEC");
+                const bhearts::Spec sp = bhearts::parse_spec(t != nullptr ? t : "");
+                std::fprintf(stderr, "BUMP-HEARTS off: idle counter display+%X (display = body+%X) cleared every frame\n",
+                             sp.counter, sp.ctrl);
+                return sp;
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "BUMP-HEARTS stock: %s\n", e.what());
+                return std::nullopt;
+            }
+        }();
+        if (bspec) {
+            const uint32_t bodies[3] = {f.bodies.first, f.bodies.source, f.bodies.shadow};
+            const bhearts::Result r = bhearts::clear_idle(memory, bodies, *bspec);
+            run.bump_cleared += r.cleared;
+            run.bump_odd += r.odd;
+            if (log && run.frames % 300 == 0)
+                std::fprintf(stderr, "BUMP-HEARTS frame=%llu cleared=%llu odd=%llu\n", static_cast<unsigned long long>(run.frames),
+                             static_cast<unsigned long long>(run.bump_cleared), static_cast<unsigned long long>(run.bump_odd));
+        }
     }
     // yoshi3p-laneA NWIIU_SHADOW_PLAYER_TRACE (runtime/player_trace.h): each player's fields every N frames
     if (static const uint32_t every = ptrace::interval_in(NWII_CACHED_GETENV("NWIIU_SHADOW_PLAYER_TRACE"));
