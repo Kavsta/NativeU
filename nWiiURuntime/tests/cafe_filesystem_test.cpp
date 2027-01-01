@@ -66,7 +66,7 @@ constexpr int32_t kErrorInvalidPath = -0x30022;
 constexpr int32_t kErrorInvalidFile = -0x30026;
 constexpr int32_t kErrorInvalidDir = -0x30027;
 
-constexpr std::array<std::pair<std::string_view, std::string_view>, 34>
+constexpr std::array<std::pair<std::string_view, std::string_view>, 35>
     kImports{{
         {"coreinit", "FSAddClient"},
         {"coreinit", "FSGetMountSource"},
@@ -90,6 +90,7 @@ constexpr std::array<std::pair<std::string_view, std::string_view>, 34>
         {"coreinit", "FSReadFile"},
         {"coreinit", "FSSetCmdPriority"},
         {"coreinit", "FSSetPosFile"},
+        {"coreinit", "FSIsEof"},
         {"coreinit", "FSSetStateChangeNotification"},
         {"coreinit", "FSShutdown"},
         {"coreinit", "FSWriteFile"},
@@ -306,6 +307,8 @@ void test_exact_imports_and_end_to_end_io() {
                       fixture.call("FSGetLastError", {kClientA}) ==
                           kErrorEndFile,
                   "EOF returns zero and records detail");
+    test::require(fixture.call("FSIsEof", {kClientA, kCmdA, content_handle, kAllErrors}) == -2,
+                  "FSIsEof reports FS_STATUS_END after the last byte");
     fixture.image.memory.write8(kBuffer, 'X', 0);
     test::require(fixture.call("FSWriteFile", {kClientA, kCmdA, kBuffer, 1,
                                                1, content_handle, 0,
@@ -728,6 +731,51 @@ void test_save_write_preflights_entire_guest_buffer() {
                   "guest fault cannot partially write a save file");
 }
 
+// Unity opens "/playerPrefs.dat": a save path with a leading '/' is inside the slot, not a host path.
+void test_save_paths_with_a_leading_slash() {
+    TempTree tree;
+    Fixture fixture(tree.title, tree.save);
+    fixture.initialize();
+    test::require(fixture.call("SAVEInit") == kOk &&
+                      fixture.call("SAVEInitSaveDir", {1}) == kOk,
+                  "save fixture initialized");
+    const auto slot = tree.save / "slot-1";
+    const auto open = [&](std::string_view path, std::string_view mode) {
+        fixture.string(kPath, path);
+        fixture.string(kMode, mode);
+        return fixture.call("SAVEOpenFile", {kClientA, kCmdA, 1, kPath, kMode,
+                                             kHandle, kAllErrors});
+    };
+    const auto close = [&] {
+        return fixture.call("FSCloseFile", {kClientA, kCmdA, fixture.handle(),
+                                            kAllErrors});
+    };
+    test::require(open("/x.dat", "w") == kOk && close() == kOk &&
+                      std::filesystem::is_regular_file(slot / "x.dat"),
+                  "'/x.dat' is written to slot-1/x.dat");
+    TempTree::write(slot / "x.dat", "saved");
+    test::require(open("//x.dat", "r") == kOk && close() == kOk,
+                  "every leading '/' is dropped");
+    fixture.string(kPath, "/x.dat");
+    test::require(fixture.call("SAVEGetStat", {kClientA, kCmdA, 1, kPath, kStat,
+                                               kAllErrors}) == kOk &&
+                      fixture.image.memory.read32(kStat + 0x10, 0) == 5,
+                  "SAVEGetStat takes the same path");
+    fixture.string(kPath, "/");
+    test::require(fixture.call("SAVEOpenDir", {kClientA, kCmdA, 1, kPath, kHandle,
+                                               kAllErrors}) == kOk,
+                  "'/' is the slot directory");
+    TempTree::write(tree.save / "outside.dat", "outside");
+    for (const auto path : {"..", "/..", "/../outside.dat", "//../outside.dat",
+                            "../outside.dat", "\\outside.dat", "/\\outside.dat",
+                            "/x/../../outside.dat"}) {
+        test::require(open(path, "r") != kOk && open(path, "w") != kOk,
+                      std::string{"refused: "} + path);
+    }
+    test::require(TempTree::read(tree.save / "outside.dat") == "outside",
+                  "nothing outside the slot was touched");
+}
+
 void test_save_init_dir_uses_declared_save_status() {
     TempTree tree;
     Fixture fixture(tree.title, tree.save);
@@ -808,8 +856,11 @@ void test_modes_save_absence_state_and_exception_translation() {
     modes.string(kMode, "w");
     test::require(modes.call("SAVEOpenFile", {kClientA, kCmdA, 7, kPath,
                                               kMode, kHandle,
-                                              kAllErrors}) == kFatal,
-                  "absolute save guest path rejected");
+                                              kAllErrors}) == kOk &&
+                      std::filesystem::is_regular_file(tree.save / "slot-7" /
+                                                       "absolute.bin"),
+                  "a leading '/' save path stays inside the slot");
+    modes.call("FSCloseFile", {kClientA, kCmdA, modes.handle(), kAllErrors});
 
     modes.string(kPath, "/vol/content/Common/test.bin");
     for (const auto mode : {"r+", "w", "w+", "a", "a+"}) {
@@ -1186,6 +1237,11 @@ std::string fs_transcript(const std::filesystem::path& title, const TempTree& tr
             continue;
         }
         const auto handle = fixture.handle();
+        // asa: FSIsEof must agree across folder / .wua / pack backends (pack streams probe the stream end).
+        const auto eof = [&] { return fixture.call("FSIsEof", {kClientA, kCmdA, handle, kAllErrors}); };
+        const auto eof0 = eof();
+        test::require(eof0 == 0, "FSIsEof is 0 at position 0 of a non-empty file");
+        note("  eof at 0", eof0);
         // read across the 64 KiB block boundary in odd sizes, then seek back
         uint64_t total = 0;
         uint32_t sum = 0;
@@ -1200,6 +1256,9 @@ std::string fs_transcript(const std::filesystem::path& title, const TempTree& tr
             total += static_cast<uint64_t>(got);
         }
         note("  read total", static_cast<int64_t>(total));
+        const auto eof_end = eof();
+        test::require(eof_end == -2, "FSIsEof is FS_STATUS_END after reading a file to its end");
+        note("  eof after reads", eof_end);
         note("  read sum", sum);
         fixture.call("FSSetPosFile", {kClientA, kCmdA, handle, 65530, kAllErrors});
         const auto got = fixture.call("FSReadFile", {kClientA, kCmdA, kBuffer, 1, 12, handle, 0, kAllErrors});
@@ -1209,6 +1268,7 @@ std::string fs_transcript(const std::filesystem::path& title, const TempTree& tr
             seek_sum = seek_sum * 31 + fixture.image.memory.read8(kBuffer + i, 0);
         }
         note("  seek65530 sum", seek_sum);
+        note("  eof after seek65530", eof());
         fixture.image.memory.write8(kBuffer, 'X', 0);
         note("  write", fixture.call("FSWriteFile", {kClientA, kCmdA, kBuffer, 1, 1, handle, 0, kAllErrors}));
         note("  close", fixture.call("FSCloseFile", {kClientA, kCmdA, handle, kAllErrors}));
@@ -1377,6 +1437,7 @@ int main() {
     test_save_open_preflights_output_handle_before_host_io();
     test_save_write_preflights_entire_guest_buffer();
     test_save_init_dir_uses_declared_save_status();
+    test_save_paths_with_a_leading_slash();
     test_modes_save_absence_state_and_exception_translation();
     test_early_init_gate();
     // hitches NWIIU_FS_READ_BULK: the end-to-end reads give the same results

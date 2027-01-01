@@ -775,6 +775,10 @@ int main() {
     // Loop yields after 50 us past the deadline (the default 2 ms would make the spin run long).
     setenv("NWIIU_SWHD_LOOP_US", "50", 1);
     setenv("NWIIU_SWHD_TICK_US", "20", 1);
+    // asa-mac-swhdcpu: callee-saved write-backs before direct calls stay in NativeU's form (GC roots in Cpu / stack)
+    int wb_probe = 0;
+    PPC_WB_SAVED(wb_probe = 1);
+    test::require(wb_probe == 1, "PPC_WB_SAVED keeps the store under NWIIU_SWHD");
     test_fiber();
     test_convert();
     test_threads();

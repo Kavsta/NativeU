@@ -41,6 +41,9 @@ struct Profile {
                                            // | "gfac" (Good-Feel GFAC *.gfa archives, GFCP byte-pair compressed:
                                            //   FSHA archives embedded in members (BFRES) as nw4f_bfsha, "Gfx2"
                                            //   streams in members (gsh, effect ptcl) as gfd; runtime/gfac.h)
+                                           // | "unity_assets" (Unity 4.x serialized files under the roots, found by
+                                           //   their header: the Shader objects' "!!CAFE" pipeline blobs, keyed from
+                                           //   the GX2 struct words like gfd; runtime/unity_assets.h)
     // gfd: file extensions (without dot, optionally wrapped in .lz) whose bytes
     // are searched for embedded "Gfx2" shader containers (default gsh, ptcl).
     // gfd shaders always key from the GX2 struct words (the runtime's
@@ -126,6 +129,10 @@ struct Report {
     // gfac container: archives read, members, bytes decompressed, embedded FSHA archives / Gfx2 shaders found
     size_t gfac_files = 0, gfac_failed = 0, gfac_members = 0, gfac_fsha = 0, gfac_gfd_members = 0, gfac_gfd_shaders = 0;
     uint64_t gfac_bytes = 0;
+    // unity_assets container: serialized files read, refused (unsupported format / Unity version, damaged
+    // metadata), Shader objects, "!!CAFE" strings, pipeline blobs decoded, damaged programs + objects
+    size_t unity_files = 0, unity_refused = 0, unity_shaders = 0, unity_programs = 0, unity_blobs = 0,
+           unity_damaged = 0;
     size_t vs_stages = 0, ps_stages = 0, other_stages = 0;
     size_t unique_vs = 0, unique_ps = 0, programs = 0;
     // Distinct scanned programs (stamp-free ids, sorted): program_id of each VS program, ps_stage_id of each PS

@@ -349,4 +349,16 @@ constexpr uint8_t unorm16_to_8(uint8_t hi, uint8_t lo) {
     const uint32_t v = (static_cast<uint32_t>(hi) << 8) | lo;
     return static_cast<uint8_t>((v * 255u + 32767u) / 65535u);
 }
+// asa-light NWIIU_TEX_R16=2: the texel's two bytes in the GPU's order, low byte
+// first (Latte reads texture memory little-endian; Cemu and the Switch backend
+// upload CPU-written R16 data as it is). "1" keeps the big-endian reading above.
+// Affordable Space Adventures' light attenuation ramp (Unity, 1024x1 R16, CPU
+// data): read big-endian, its low byte made a sawtooth = concentric rings and
+// light far past each lamp's range. Bytes (b0, b1) at the texel's offset.
+inline bool tex_r16_little(const char* value) {
+    return value != nullptr && value[0] == '2' && value[1] == '\0';
+}
+constexpr uint8_t r16_texel_to_8(uint8_t b0, uint8_t b1, bool little) {
+    return little ? unorm16_to_8(b1, b0) : unorm16_to_8(b0, b1);
+}
 }  // namespace nwii::runtime

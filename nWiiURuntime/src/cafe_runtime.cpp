@@ -10,6 +10,7 @@
 #include "runtime/ax_ungated.h"
 #include "runtime/import_slots.h"
 #include "runtime/audio_cost.h"
+#include "runtime/audio_mixdiag.h"
 #include "runtime/bench_counters.h"
 #include "runtime/cafe_input.h"
 #include "runtime/cafe_camera.h"
@@ -30,6 +31,7 @@
 #include <iostream>
 #include <fstream>
 #include <chrono>
+#include <mutex>
 #include <span>
 #include <stdexcept>
 #include <exception>
@@ -220,6 +222,24 @@ constexpr bool ax_valid_device(uint32_t device, uint32_t id) {
 }
 
 using AxPlane = std::array<int32_t, kAxSamples>;
+// asa-audio-1231 NWIIU_AUDIO_MIX_TRACE=1 (runtime/audio_mixdiag.h): window energy + per-voice routes, logging only.
+bool ax_mix_trace_on() {
+    static const bool on = NWII_CACHED_GETENV("NWIIU_AUDIO_MIX_TRACE") != nullptr;
+    return on;
+}
+audiodiag::MixEnergy& ax_mix_energy() {
+    static audiodiag::MixEnergy energy;
+    return energy;
+}
+audiodiag::VoiceLog<96>& ax_voice_log() {
+    static audiodiag::VoiceLog<96> log;
+    return log;
+}
+// Mix (begin stage) and capture (final stage) may run on different guest workers: the trace state has its own lock.
+std::mutex& ax_mix_trace_mutex() {
+    static std::mutex m;
+    return m;
+}
 uint32_t ax_relative_offset(uint32_t address, uint32_t offset,
                             uint32_t reference, uint16_t format) {
     const int64_t bytes = static_cast<int64_t>(address) - reference;
@@ -990,6 +1010,139 @@ VpadInput CafeRuntime::host_pad_sample() const {
 // nu-pad: the console fills the stick-emulation hold bits from the stick; the
 // title may read them instead of the analog value. Also the opt-in GamePad
 // d-pad mirror (NWIIU_STICK_DPAD=gamepad). Called once per VPADRead (guest thread).
+namespace {
+// asa-look NWIIU_PAD_POPUP + input-lib2 NWIIU_PAD_POINTER / NWIIU_PAD_HOTSPOTS / NWIIU_PAD_TOUCH_MARK, read once
+// (padkit::parse_words: each word is off when not understood; the pointer needs the pop-up word).
+struct PadPopupWord {
+    padkit::Words words;
+    char name[16]{};
+};
+const PadPopupWord& pad_popup_word() {
+    static const PadPopupWord word = [] {
+        PadPopupWord w;
+        const char* v = NWII_CACHED_GETENV("NWIIU_PAD_POPUP");
+        const char* p = NWII_CACHED_GETENV("NWIIU_PAD_POINTER");
+        const unsigned bad = padkit::parse_words(v, p, w.words, NWII_CACHED_GETENV("NWIIU_PAD_HOTSPOTS"),
+                                                 NWII_CACHED_GETENV("NWIIU_PAD_TOUCH_MARK"));
+        if (w.words.popup.mask) {
+            for (size_t n = 0; v[n] && v[n] != ':' && n + 1 < sizeof w.name; ++n) w.name[n] = v[n];
+            std::fprintf(stderr, "PAD-POPUP hold %s %llu ms toggles the GamePad panel\n", w.name,
+                         static_cast<unsigned long long>(w.words.popup.hold_ns / 1000000ull));
+        } else if (bad & 1) {
+            std::fprintf(stderr, "PAD-POPUP word \"%s\" not understood (<button>[:<300..10000 ms>]): off\n", v);
+        }
+        if (bad & ~1u) {
+            std::fprintf(stderr, "PAD-POINTER words: bad value(s), mask %u (2 pointer, 4 hotspots, 8 the pop-up's own "
+                                 "button): the pointer is off where it says so\n", bad & ~1u);
+        }
+        if (w.words.pointer.enabled) {
+            std::fprintf(stderr, "PAD-POINTER on: stick / D-pad / mouse%s, A = touch, B = back, %d hotspot(s)\n",
+                         w.words.pointer.policy == padkit::screen::Policy::off ? "" : " / gyro on a big screen",
+                         w.words.hotspot_count);
+        }
+        return w;
+    }();
+    return word;
+}
+uint64_t steady_now_ns() {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+} // namespace
+
+uint64_t CafeRuntime::pad_popup_hold_ms() const { return pad_popup_word().words.popup.hold_ns / 1000000ull; }
+
+const char* CafeRuntime::pad_popup_button() const {
+    const auto& w = pad_popup_word();
+    return w.words.popup.mask ? w.name : nullptr;
+}
+
+bool CafeRuntime::pad_pointer_enabled() const { return pad_popup_word().words.pointer.enabled; }
+
+uint32_t CafeRuntime::apply_pad_popup(uint32_t held, uint64_t now_ns) {
+    const auto& w = pad_popup_word();
+    if (!w.words.popup.mask) return held;
+    std::lock_guard lock(pad_popup_mutex_);
+    // 0 = now, read under the lock (several guest cores call VPADRead: a clock read before the lock could be older
+    // than the hold's start; pad_popup.h also refuses that); tests pass their own times
+    if (now_ns == 0) now_ns = steady_now_ns();
+    if (pad_session_.words.popup.mask != w.words.popup.mask) pad_session_.words = w.words;
+    bool toggled = false;
+    float progress = 0;
+    // (input-lib2) padkit's hold: with a panel and no menu it is padpopup::Hold exactly (padkit_test session 2)
+    const uint32_t out = pad_session_.hold_button(now_ns, held, true, false, toggled, progress);
+    if (toggled) {
+        pad_popup_toggles_.fetch_add(1, std::memory_order_release);
+        std::fprintf(stderr, "PAD-POPUP toggle swap=%llu\n",
+                     static_cast<unsigned long long>(gx2_.state().swap_count));
+    }
+    pad_popup_progress_.store(progress, std::memory_order_relaxed);
+    return out;
+}
+
+void CafeRuntime::apply_pad_pointer(PadPointerIo& io, uint64_t now_ns) {
+    const auto& w = pad_popup_word();
+    if (!w.words.pointer.enabled) {
+        io.buttons = apply_pad_popup(io.buttons, now_ns);
+        return;
+    }
+    std::lock_guard lock(pad_popup_mutex_);
+    if (now_ns == 0) now_ns = steady_now_ns();
+    if (pad_session_.words.popup.mask != w.words.popup.mask) pad_session_.words = w.words;
+    padkit::In in;
+    in.now = now_ns;
+    in.buttons = io.buttons;
+    in.sx = io.rx, in.sy = io.ry;
+    in.host.mouse = true;  // the Mac: a window, a mouse / trackpad, no touch screen
+    in.host.fullscreen = pad_fullscreen_.load(std::memory_order_relaxed);
+    in.popped = pad_popped_.load(std::memory_order_acquire);
+    in.panel = io.panel;
+    in.gyro = pointer_gyro_live_.load(std::memory_order_acquire);
+    in.yaw = pointer_gyro_yaw_.load(std::memory_order_relaxed);
+    in.pitch = pointer_gyro_pitch_.load(std::memory_order_relaxed);
+    padkit::pointer::from_vpad_raw(io.touch_x, io.touch_y, in.direct.u, in.direct.v);
+    in.direct.down = io.touch_down;
+    const padkit::Out o = pad_session_.poll(in);
+    io.buttons = o.buttons;
+    if (o.stick_taken) io.rx = io.ry = 0.0f;
+    // the touch the guest gets: the mouse's own raw values while the touch is the mouse's (no rounding); the cursor's
+    // click at the cursor; when the click lets go, up at the place the guest last saw it; a mouse press the arbiter
+    // drops (the cursor holds the panel) is no touch
+    if (o.touch.down && o.from_cursor) {
+        padkit::pointer::to_vpad_raw(o.touch.u, o.touch.v, io.touch_x, io.touch_y);
+        pad_cursor_x_ = io.touch_x, pad_cursor_y_ = io.touch_y;
+    } else if (!o.touch.down && pad_cursor_was_down_) {
+        io.touch_x = pad_cursor_x_, io.touch_y = pad_cursor_y_;
+    }
+    io.touch_down = o.touch.down;
+    pad_cursor_was_down_ = o.touch.down && o.from_cursor;
+    if (o.toggled) {
+        pad_popup_toggles_.fetch_add(1, std::memory_order_release);
+        std::fprintf(stderr, "PAD-POPUP toggle swap=%llu%s\n",
+                     static_cast<unsigned long long>(gx2_.state().swap_count), o.progress > 0 ? "" : " (pointer)");
+    }
+    pad_popup_progress_.store(o.progress, std::memory_order_relaxed);
+    pad_view_cursor_.store(o.cursor, std::memory_order_relaxed);
+    pad_view_[0].store(o.cu, std::memory_order_relaxed), pad_view_[1].store(o.cv, std::memory_order_relaxed);
+    pad_view_[2].store(o.mark_alpha, std::memory_order_relaxed);
+    pad_view_[3].store(o.mark_u, std::memory_order_relaxed), pad_view_[4].store(o.mark_v, std::memory_order_relaxed);
+    if (o.touch_edge && w.words.touch_mark) {
+        char line[160];
+        padkit::marker::touch_log(line, sizeof line, pad_session_.mark.downs, o.from_cursor ? "pointer" : "mouse", -1.0f,
+                                  -1.0f, 0, 0, o.touch.u, o.touch.v);
+        std::fprintf(stderr, "%s swap=%llu\n", line, static_cast<unsigned long long>(gx2_.state().swap_count));
+    }
+}
+
+CafeRuntime::PadPointerView CafeRuntime::pad_pointer_view() const {
+    PadPointerView v;
+    v.cursor = pad_view_cursor_.load(std::memory_order_relaxed);
+    v.u = pad_view_[0].load(std::memory_order_relaxed), v.v = pad_view_[1].load(std::memory_order_relaxed);
+    v.mark_alpha = pad_view_[2].load(std::memory_order_relaxed);
+    v.mark_u = pad_view_[3].load(std::memory_order_relaxed), v.mark_v = pad_view_[4].load(std::memory_order_relaxed);
+    return v;
+}
+
 uint32_t CafeRuntime::stick_hold_bits(float lx, float ly, float rx, float ry) {
     uint32_t bits = 0;
     if (stick_emulation_) {
@@ -1518,6 +1671,38 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
             const auto current = region(12);
             cpu.gpr[3] = current < 8 && current == region(8) &&
                 (!memory.read16(offsets + 2, cpu.pc) || current == region(4));
+            return HleAction::return_to_lr;
+        });
+    // asa (Unity's FMOD-less AX path): running query, seek, voice cap (Cemu ax_voice).
+    register_handler(
+        "snd_core", "AXIsVoiceRunning",
+        [this](CPUContext& cpu, GuestMemory&) {
+            // A freed (unacquired) voice in the pool is simply not running (Cemu reads its state).
+            const uint32_t address = cpu.gpr[3];
+            const bool in_pool = address >= kAxVoiceBase &&
+                                 address < kAxVoiceBase + ax_voices_.size() * kAxVoiceSize &&
+                                 (address - kAxVoiceBase) % kAxVoiceSize == 0;
+            if (in_pool && !ax_voices_[(address - kAxVoiceBase) / kAxVoiceSize].acquired) {
+                cpu.gpr[3] = 0;
+                return HleAction::return_to_lr;
+            }
+            cpu.gpr[3] = ax_voice(address).playing ? 1 : 0;
+            return HleAction::return_to_lr;
+        });
+    register_handler(
+        "snd_core", "AXSetVoiceCurrentOffset",
+        [this](CPUContext& cpu, GuestMemory& memory) {
+            auto& voice = ax_voice(cpu.gpr[3]);
+            trace_audio_voice("current", cpu, voice);
+            voice.current_offset = cpu.gpr[4];
+            voice.sample_data = voice.data;
+            memory.write32(cpu.gpr[3] + 0x40, cpu.gpr[4], cpu.pc);
+            return HleAction::return_to_lr;
+        });
+    register_handler(
+        "snd_core", "AXSetMaxVoices",
+        [](CPUContext& cpu, GuestMemory&) {
+            cpu.gpr[3] = 0;  // the voice pool is fixed; any cap the title asks for fits it
             return HleAction::return_to_lr;
         });
     register_handler(
@@ -2149,6 +2334,54 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                                 pro_only ? 0u : press_stretch_.apply(host.buttons, downs, min_reads);
                         }
                         uint32_t held = host_buttons | scripted;
+                        // asa-look: the GamePad panel pop-up's held button (NWIIU_PAD_POPUP; off: unchanged). With the
+                        // pointer word (input-lib2) the hold and the pointer run together below, once the sticks
+                        // and the touch are known.
+                        const bool pointer_word = pad_pointer_enabled();
+                        if (!pointer_word) held = apply_pad_popup(held, 0);  // 0: the clock read under the lock
+                        // (input-lib2: the touch is chosen before the sticks, so the pointer sees it; unchanged)
+                        const bool pointer_sample = !script_only && next_vpad_touch();
+                        if (pointer_sample) {
+                            if (vpad_touch_.arrival_us != 0) {
+                                const auto read_us = std::chrono::duration_cast<
+                                    std::chrono::microseconds>(
+                                    std::chrono::steady_clock::now().time_since_epoch()).count();
+                                std::fprintf(stderr, "DRC-TOUCH-READ swap=%u down=%u motion=%u "
+                                                     "raw=%u,%u arrival_us=%llu read_us=%lld\n",
+                                             input_swap, unsigned(vpad_touch_.down),
+                                             unsigned(vpad_touch_.motion), unsigned(vpad_touch_.x),
+                                             unsigned(vpad_touch_.y),
+                                             static_cast<unsigned long long>(vpad_touch_.arrival_us),
+                                             static_cast<long long>(read_us));
+                            }
+                        }
+                        // Preserve every captured mouse press, motion and release.
+                        // Use hardware touch when the pointer is idle.
+                        VpadTouch touch;
+                        if (!script_only) {
+                            if (pointer_sample || vpad_touch_.down) {
+                                touch = vpad_touch_;
+                                vpad_dsu_touch_ = {};
+                            } else if (host.touch.down) {
+                                vpad_dsu_touch_ = host.touch;
+                                touch = {host.touch.x, host.touch.y, true};
+                            } else if (vpad_dsu_touch_.down) {
+                                // Release at the last hardware position, including on disconnect.
+                                touch = {vpad_dsu_touch_.x, vpad_dsu_touch_.y, false};
+                                vpad_dsu_touch_ = {};
+                            } else {
+                                touch = vpad_touch_;
+                            }
+                        }
+                        // wwhd3: scripted GamePad touch (pad script TOUCH:x:y) wins
+                        // while held (also under NWIIU_PAD_SCRIPT_ONLY); released
+                        // (down=0) once its frames end.
+                        if (float tx = 0.f, ty = 0.f;
+                            scripted_pad().touch_point(input_swap, tx, ty)) {
+                            uint16_t rx = 0, ry = 0;
+                            PadScript::touch_raw(tx, ty, rx, ry);
+                            touch = VpadTouch{rx, ry, true, false, 0};
+                        }
                         {
                             // VPADStatus lStick +0x0C/+0x10, rStick +0x14/+0x18 (floats)
                             float lx = host.sticks[0];
@@ -2169,6 +2402,16 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                             scripted_pad().left_stick(gx2_.state().swap_count, lx, ly);
                             if (pro_only) {
                                 lx = ly = rx = ry = 0.0f;
+                            }
+                            if (pointer_word) {
+                                // input-lib2: the pop-up's hold + the pointer (cursor, A = touch, B = back) in one
+                                // poll; the touch the guest gets comes back in `touch`
+                                PadPointerIo io;
+                                io.buttons = held, io.rx = rx, io.ry = ry, io.panel = !pro_only;
+                                io.touch_x = touch.x, io.touch_y = touch.y, io.touch_down = touch.down;
+                                apply_pad_pointer(io, 0);
+                                held = io.buttons, rx = io.rx, ry = io.ry;
+                                touch.x = io.touch_x, touch.y = io.touch_y, touch.down = io.touch_down;
                             }
                             // nu-pad: stick-emulation hold bits (+ opt-in d-pad) from the
                             // final stick values (host pad, fast pad, script, keyboard).
@@ -2219,21 +2462,6 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                                        held & ~vpad_last_buttons_, cpu.pc);
                         memory.write32(cpu.gpr[4] + 8,
                                        vpad_last_buttons_ & ~held, cpu.pc);
-                        const bool pointer_sample = !script_only && next_vpad_touch();
-                        if (pointer_sample) {
-                            if (vpad_touch_.arrival_us != 0) {
-                                const auto read_us = std::chrono::duration_cast<
-                                    std::chrono::microseconds>(
-                                    std::chrono::steady_clock::now().time_since_epoch()).count();
-                                std::fprintf(stderr, "DRC-TOUCH-READ swap=%u down=%u motion=%u "
-                                                     "raw=%u,%u arrival_us=%llu read_us=%lld\n",
-                                             input_swap, unsigned(vpad_touch_.down),
-                                             unsigned(vpad_touch_.motion), unsigned(vpad_touch_.x),
-                                             unsigned(vpad_touch_.y),
-                                             static_cast<unsigned long long>(vpad_touch_.arrival_us),
-                                             static_cast<long long>(read_us));
-                            }
-                        }
                         auto direction = padscore_.vpad_direction_for_read(channel);
                         PadScript::Motion motion;
                         if (script_only && !pro_only && scripted_pad().motion(input_swap, motion)) {
@@ -2253,33 +2481,6 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                             std::memcpy(&gyro, &host.gyro[i], sizeof(gyro));
                             memory.write32(cpu.gpr[4] + 0x1C + 4 * i, acceleration, cpu.pc);
                             memory.write32(cpu.gpr[4] + 0x38 + 4 * i, gyro, cpu.pc);
-                        }
-                        // Preserve every captured mouse press, motion and release.
-                        // Use hardware touch when the pointer is idle.
-                        VpadTouch touch;
-                        if (!script_only) {
-                            if (pointer_sample || vpad_touch_.down) {
-                                touch = vpad_touch_;
-                                vpad_dsu_touch_ = {};
-                            } else if (host.touch.down) {
-                                vpad_dsu_touch_ = host.touch;
-                                touch = {host.touch.x, host.touch.y, true};
-                            } else if (vpad_dsu_touch_.down) {
-                                // Release at the last hardware position, including on disconnect.
-                                touch = {vpad_dsu_touch_.x, vpad_dsu_touch_.y, false};
-                                vpad_dsu_touch_ = {};
-                            } else {
-                                touch = vpad_touch_;
-                            }
-                        }
-                        // wwhd3: scripted GamePad touch (pad script TOUCH:x:y) wins
-                        // while held (also under NWIIU_PAD_SCRIPT_ONLY); released
-                        // (down=0) once its frames end.
-                        if (float tx = 0.f, ty = 0.f;
-                            scripted_pad().touch_point(input_swap, tx, ty)) {
-                            uint16_t rx = 0, ry = 0;
-                            PadScript::touch_raw(tx, ty, rx, ry);
-                            touch = VpadTouch{rx, ry, true, false, 0};
                         }
                         // The normal and two filtered slots share one sample.
                         for (const uint32_t offset : {0x52u, 0x5Au, 0x62u}) {
@@ -2483,6 +2684,32 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                 return HleAction::return_to_lr;
             });
     }
+    // asa: VPADGetTPCalibratedPointEx(chan, resolution, out, in): as VPADGetTPCalibratedPoint, scaled to
+    // the requested resolution (0 = 1920x1080, 1 = 1280x720, 2 = 854x480; others 1280x720) with the
+    // same raw-space convention as the GamePad display (raw 0..4095, y up).
+    register_handler(
+        "vpad", "VPADGetTPCalibratedPointEx",
+        [](CPUContext& cpu, GuestMemory& memory) {
+            const uint32_t output = cpu.gpr[5];
+            const uint32_t input = cpu.gpr[6];
+            const auto [width, height] = cpu.gpr[4] == 0 ? std::pair{1920.0f, 1080.0f}
+                                       : cpu.gpr[4] == 2 ? std::pair{854.0f, 480.0f}
+                                                         : std::pair{1280.0f, 720.0f};
+            memory.validate_range(output, 8, cpu.pc, MemoryAccess::write);
+            memory.validate_range(input, 8, cpu.pc, MemoryAccess::read);
+            const uint16_t x = memory.read16(input, cpu.pc);
+            const uint16_t y = memory.read16(input + 2, cpu.pc);
+            const uint16_t touched = memory.read16(input + 4, cpu.pc);
+            const uint16_t validity = memory.read16(input + 6, cpu.pc);
+            const auto clamp = [](float v, float dim) {
+                return static_cast<uint16_t>(std::clamp(v, 0.0f, dim - 1.0f));
+            };
+            memory.write16(output, clamp(static_cast<float>(x) * (width / 4096.0f), width), cpu.pc);
+            memory.write16(output + 2, clamp((4096.0f - y) * (height / 4096.0f), height), cpu.pc);
+            memory.write16(output + 4, touched, cpu.pc);
+            memory.write16(output + 6, validity, cpu.pc);
+            return HleAction::return_to_lr;
+        });
     register_handler(
         "vpad", "VPADGetTPCalibratedPoint",
         [](CPUContext& cpu, GuestMemory& memory) {
@@ -3076,6 +3303,10 @@ void CafeRuntime::mix_audio_frame() {
     for (uint32_t index = 0; index < ax_voices_.size(); ++index) {
         auto& voice = ax_voices_[index];
         if (!voice.acquired || !voice.playing) {
+            if (ax_mix_trace_on()) {
+                const std::lock_guard lock(ax_mix_trace_mutex());
+                ax_voice_log().forget(index);  // a new sound in this slot prints its route again
+            }
             continue;
         }
         if (audio_capture_ && audio_capture_->active) {
@@ -3085,6 +3316,21 @@ void CafeRuntime::mix_audio_frame() {
         }
         ++active_voices;
         ++playing_voices;
+        if (ax_mix_trace_on()) {
+            const std::lock_guard lock(ax_mix_trace_mutex());
+            audiodiag::VoiceRoute route;
+            route.volume = voice.volume;
+            for (uint32_t ch = 0; ch < 6; ++ch) {
+                route.tv[ch] = voice.mix[0][0][ch].volume[0];
+                for (uint32_t bus = 1; bus < 4; ++bus) route.aux[bus - 1] += voice.mix[0][0][ch].volume[bus];
+            }
+            for (uint32_t ch = 0; ch < 4; ++ch) route.drc[ch] = voice.mix[1][0][ch].volume[0];
+            if (ax_voice_log().changed(index, route)) {
+                const uint32_t rate = static_cast<uint32_t>(static_cast<uint64_t>(audio_renderer_samples_) * 1000 / 3 *
+                                                            voice.ratio / 0x10000);
+                std::fprintf(stderr, "%s\n", audiodiag::voice_line(index, voice.format, rate, route).c_str());
+            }
+        }
         voices_with_data += voice.sample_data != 0;
         voices_with_volume += voice.volume != 0;
         voices_with_route += voice.mix[0][0][0].volume[0] != 0 || voice.mix[0][0][1].volume[0] != 0;
@@ -3153,6 +3399,23 @@ void CafeRuntime::mix_audio_frame() {
         const uint32_t address = kAxVoiceBase + index * kAxVoiceSize;
         image_.memory.write32(address + 4, voice.playing, 0);
         image_.memory.write32(address + 0x40, ax_relative_offset(voice.sample_data, voice.current_offset, voice.data, voice.format), 0);
+    }
+    if (ax_mix_trace_on()) {
+        const std::lock_guard lock(ax_mix_trace_mutex());
+        auto& energy = ax_mix_energy();
+        for (uint32_t i = 0; i < audio_renderer_samples_; ++i) {
+            for (uint32_t ch = 0; ch < 6; ++ch) energy.add(audiodiag::MixEnergy::kTv + ch, double(buses[0][0][ch][i]));
+            for (uint32_t ch = 0; ch < 4; ++ch) {
+                energy.add(audiodiag::MixEnergy::kDrc0 + ch, double(buses[1][0][ch][i]));
+                energy.add(audiodiag::MixEnergy::kDrc1 + ch, double(buses[2][0][ch][i]));
+            }
+            for (uint32_t bus = 1; bus < 4; ++bus) {
+                double sum = 0;
+                for (uint32_t ch = 0; ch < 6; ++ch) sum += double(buses[0][bus][ch][i]);
+                energy.add(audiodiag::MixEnergy::kAux + bus - 1, sum);
+            }
+        }
+        energy.samples += audio_renderer_samples_;
     }
     uint32_t nonzero = 0;
     int64_t peak = 0;
@@ -3976,8 +4239,44 @@ void CafeRuntime::capture_audio_frame(uint32_t data) {
         } else {
             ++audio_count_;
         }
+        // asa-audio-1231: AX production gaps for the AUDIO-OUT line; host output energy for AX-MIX.
+        static const bool stats_on = NWII_CACHED_GETENV("NWIIU_AUDIO_STATS") != nullptr;
+        if (stats_on) {
+            audiodiag::ax_gap().record(static_cast<int64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count()));
+        }
+        if (ax_mix_trace_on()) {
+            const std::lock_guard lock(ax_mix_trace_mutex());
+            static const bool offload_note = [this] {  // the offload mixer has no trace hooks: say so once
+                if (ax_off_) std::fprintf(stderr, "AX-MIX note: NWIIU_AUDIO_OFFLOAD is on, mix columns stay -99 "
+                                                  "(only out_db is measured)\n");
+                return true;
+            }();
+            (void)offload_note;
+            auto& energy = ax_mix_energy();
+            const auto& out = audio_frames_[(audio_write_ + audio_frames_.size() - 1) % audio_frames_.size()];
+            for (uint32_t index = 0; index < kAxSamples; ++index) {
+                energy.add(audiodiag::MixEnergy::kOut, out[index * 2]);
+                energy.add(audiodiag::MixEnergy::kOut + 1, out[index * 2 + 1]);
+            }
+            energy.out_samples += kAxSamples;
+            if (++energy.frames >= 333) {
+                std::fprintf(stderr, "%s\n", energy.line().c_str());
+                energy = {};
+            }
+        }
     }
 
+    if (device == 1 && ax_mix_trace_on()) {  // DRC0 final mix as the game left it (GamePad speaker; not played)
+        const std::lock_guard lock(ax_mix_trace_mutex());
+        auto& energy = ax_mix_energy();
+        const uint32_t count = std::min<uint32_t>(image_.memory.read16(data + 6, 0), kAxSamples);
+        for (uint32_t ch = 0; ch < 2; ++ch) {
+            const auto plane = read_ax_plane(image_.memory, data + kAxSamplesOffset + ch * kAxSampleStride, audio_bulk_);
+            for (uint32_t i = 0; i < count; ++i) energy.add(audiodiag::MixEnergy::kDrcFinal + ch, plane[i]);
+        }
+        energy.drcf_samples += count;
+    }
     if (ax_off_) {
         ax_offload_clear(device);
         return;

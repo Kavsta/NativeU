@@ -273,6 +273,8 @@ private:
         }
     };
     void finish_thread(Thread& target);
+    // asa-gcctx (os_context_publish.h): the thread that just ran -> its guest OSContext (NWIIU_OSCONTEXT, default on).
+    void publish_os_context(const Thread& t);
     void queue_deallocator(Thread& target);
     struct PendingCallback {
         uint32_t function;
@@ -498,6 +500,7 @@ private:
     uint32_t movie_thread_trace_count_{};
     uint32_t host_thread_count_{};
     bool ax_worker_{};
+    bool os_context_publish_{true};  // asa-gcctx NWIIU_OSCONTEXT, read per Machine
     // NWIIU_STARVE_GUARD_MS (0 = off): see select_ready.
     uint64_t starve_guard_ticks_{};
     uint64_t starve_guard_grants_{};

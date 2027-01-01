@@ -30,6 +30,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <string_view>
 #include <limits>
 #include <fstream>
 #include <stdexcept>
@@ -2821,6 +2822,7 @@ void CafeCoreinit::initialize_thread(uint32_t address, uint16_t id,
                                      int32_t priority, uint32_t stack_start,
                                      uint32_t stack_end) {
     validate_range(address, abi::kOsThreadSize, 0, MemoryAccess::write);
+    tls_blocks_.forget(address);  // a re-created thread starts from the TLS template
     abi::write_u64(memory_, address, abi::kOsContextTagOffset,
                    abi::kOsContextTag, 0);
     abi::write_u32(memory_, address, abi::kOsThreadCancelStateOffset, 1, 0);
@@ -4816,6 +4818,16 @@ runtime.register_handler(
             cpu.gpr[3] = 0;
             return HleAction::return_to_lr;
         });
+    // OSDynLoad_GetAllocator(alloc*, free*): the pair set by OSDynLoad_SetAllocator (0 until set;
+    // the runtime links RPLs itself, so the guest allocator is only reported back).
+    runtime.register_handler(
+        "coreinit", "OSDynLoad_GetAllocator",
+        [this](CPUContext& cpu, GuestMemory& memory) {
+            if (cpu.gpr[3] != 0) memory.write32(cpu.gpr[3], dynload_alloc_, cpu.pc);
+            if (cpu.gpr[4] != 0) memory.write32(cpu.gpr[4], dynload_free_, cpu.pc);
+            cpu.gpr[3] = 0;
+            return HleAction::return_to_lr;
+        });
     runtime.register_handler(
         "coreinit", "OSDynLoad_SetAllocator",
         [this](CPUContext& cpu, GuestMemory&) {
@@ -5293,8 +5305,12 @@ runtime.register_handler(
             memory.validate_range(cpu.gpr[4], 4, cpu.pc, MemoryAccess::write);
             memory.validate_range(cpu.gpr[5], 4, cpu.pc, MemoryAccess::write);
             if (!overlay_arena_enabled_) {
+                // asa: OSMapMemory pages may already sit in the arena range (cafe_vmem.h).
+                if (virt_memory_.has_backed())
+                    fault("OSEnableOverlayArena after OSMapMemory", base, size, cpu.pc);
                 memory.map(base, size, {true, true, false});
                 overlay_arena_enabled_ = true;
+                virt_memory_.set_floor(base + size);
             }
             memory.write32(cpu.gpr[4], base, cpu.pc);
             memory.write32(cpu.gpr[5], size, cpu.pc);
@@ -6076,6 +6092,12 @@ runtime.register_handler(
         return action;
     });
     runtime.register_handler(
+        "coreinit", "__gh_get_errno",
+        [](CPUContext& cpu, GuestMemory& memory) {
+            cpu.gpr[3] = memory.read32(abi::kGhsErrno, cpu.pc);
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
         "coreinit", "__gh_set_errno",
         [](CPUContext& cpu, GuestMemory& memory) {
             memory.write32(abi::kGhsErrno, cpu.gpr[3], cpu.pc);
@@ -6470,5 +6492,96 @@ runtime.register_handler(
         });
     register_extra_handlers(runtime);
     register_mp_handlers(runtime);
+    // __tls_get_addr (cafe_tls.h): only an RPX with TLS sections calls it.
+    if (image_.tls_size != 0) {
+        memory_.map(kTlsArea, kTlsAreaSize, {true, true, false});
+    }
+    // asa: virtual memory mapping (cafe_vmem.h, Cemu coreinit_MemoryMapping). Gated
+    // (NWIIU_COREINIT_VMEM=1, title profile): titles without it keep the missing-import path.
+    if (const char* vmem = std::getenv("NWIIU_COREINIT_VMEM"); vmem != nullptr && std::string_view(vmem) == "1") {
+    runtime.register_handler(
+        "coreinit", "OSGetAvailPhysAddrRange",
+        [](CPUContext& cpu, GuestMemory& memory) {
+            memory.write32(cpu.gpr[3], kPhysRangeBase, cpu.pc);
+            memory.write32(cpu.gpr[4], kPhysRangeSize, cpu.pc);
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "coreinit", "OSAllocVirtAddr",
+        [this](CPUContext& cpu, GuestMemory&) {
+            // r3 = wanted address (0 = any; a fixed address is not supported), r4 size, r5 alignment.
+            cpu.gpr[3] = cpu.gpr[3] != 0 ? 0 : virt_memory_.alloc(cpu.gpr[4], cpu.gpr[5]);
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "coreinit", "OSFreeVirtAddr",
+        [this](CPUContext& cpu, GuestMemory&) {
+            cpu.gpr[3] = virt_memory_.free(cpu.gpr[3]) ? 1 : 0;
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "coreinit", "OSMapMemory",
+        [this](CPUContext& cpu, GuestMemory& memory) {
+            // r3 virtual, r4 physical (not aliased: fresh zeroed backing), r5 size, r6 mode (1 RO, 2 RW).
+            const uint32_t address = cpu.gpr[3], size = cpu.gpr[5];
+            if (!virt_memory_.in_window(address, size)) {
+                cpu.gpr[3] = 0;
+                return HleAction::return_to_lr;
+            }
+            virt_memory_.back(address, size, [&memory](uint32_t run, uint32_t bytes) {
+                memory.map(run, bytes, {true, true, false});
+            });
+            cpu.gpr[3] = 1;
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "coreinit", "OSUnmapMemory",
+        [this](CPUContext& cpu, GuestMemory& memory) {
+            const uint32_t address = cpu.gpr[3], size = cpu.gpr[4];
+            if (!virt_memory_.in_window(address, size)) {
+                cpu.gpr[3] = 0;
+                return HleAction::return_to_lr;
+            }
+            // Pages stay backed (no guest unmap); the next map must see zeroes.
+            virt_memory_.back(address, size, [&memory](uint32_t run, uint32_t bytes) {
+                memory.map(run, bytes, {true, true, false});
+            });
+            static constexpr uint8_t kZero[1] = {0};
+            memory.fill(address, size, kZero, cpu.pc);
+            cpu.gpr[3] = 1;
+            return HleAction::return_to_lr;
+        });
+    }
+    // OSGetSystemMessageQueue (Cemu: a coreinit-owned queue the system posts
+    // to; nothing posts here, so receivers see it empty). Initialised on first use.
+    // Gated (NWIIU_SYSTEM_QUEUE=1, title profile): a title that waits (BLOCK) on it would
+    // otherwise sleep forever where it used to stop on the missing import.
+    if (const char* sq = std::getenv("NWIIU_SYSTEM_QUEUE"); sq != nullptr && std::string_view(sq) == "1") {
+    memory_.map(kSystemQueuePage, 0x1000, {true, true, false});
+    runtime.register_handler(
+        "coreinit", "OSGetSystemMessageQueue",
+        [this](CPUContext& cpu, GuestMemory&) {
+            if (!message_queues_.contains(kSystemQueue)) {
+                init_message_queue(kSystemQueue, kSystemQueueBuffer, kSystemQueueCount, 0, cpu.pc);
+            }
+            cpu.gpr[3] = kSystemQueue;
+            return HleAction::return_to_lr;
+        });
+    }
+    runtime.register_handler(
+        "coreinit", "__tls_get_addr",
+        [this](CPUContext& cpu, GuestMemory& memory) {
+            if (machine_ == nullptr) {
+                fault("__tls_get_addr requires Cafe scheduler", cpu.pc, 4, cpu.pc);
+            }
+            try {
+                cpu.gpr[3] = tls_get_addr(tls_blocks_, memory, cpu.gpr[3],
+                                          machine_->current_thread_address(),
+                                          image_.tls_start, image_.tls_size, cpu.pc);
+            } catch (const std::runtime_error& e) {
+                fault(e.what(), cpu.gpr[3], 8, cpu.pc);
+            }
+            return HleAction::return_to_lr;
+        });
 }
 } // namespace nwii::runtime

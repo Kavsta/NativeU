@@ -65,7 +65,7 @@ def main():
     # data page constants are rewritten to the slot, function imports and other constants are left alone
     src = "x = ld32(0xC1001000u); y = 0xC1001000uL; z = ld32(0xC1001004u); w = 0xC0000010u;"
     out, n = swhd_glue.rewrite_data_addresses(src, rows)
-    check(n == 1 and out.startswith("x = ld32(0xC0000018u);") and "0xC1001004u" in out and "0xC0000010u" in out,
+    check(n == 2 and out.startswith("x = ld32(0xC0000018u);") and "ld32(0xC000001Cu)" in out and "0xC0000010u" in out,
           "data page rewrite: %r" % out)
     # split form: lis + displacement, until the register is assigned again
     src = ("r12 = 0u + 0xC1000000u; r12 = ld32(r12 + 0x00001000u); r12 = c->r[12]; x = r12 + 0x00001000u;")
@@ -77,16 +77,43 @@ def main():
     src = "r9 = 0u + 0xC1000000u; r7 = 0u + 0xC1000000u; st32(r9 + 0x00001000u, r0); st32(r7 + 0x00001000u, r6);"
     out, n = swhd_glue.rewrite_data_addresses(src, rows)
     check(n == 2 and out.count("+ 0x%08Xu" % want) == 2, "overlapping sites: %r" % out)
+    # runtime hooks declared in funcs.h run the game's code (f_X_orig); none declared = no hook lines
+    funcs = "void f_02000000(Cpu* __restrict c);\nvoid f_02403E0C_orig(Cpu* __restrict c);\nvoid hook_02403E0C(Cpu* c);\n" \
+            "void hook_02D48264(Cpu* c);\nvoid hook_02403E0C(Cpu* c);\n"
+    hooks = swhd_glue.parse_hooks(funcs)
+    check(hooks == [0x02403E0C, 0x02D48264], "hooks parsed: %r" % hooks)
+    ht = swhd_glue.glue(rows, hooks)
+    check("void hook_02403E0C(Cpu* c) { f_02403E0C_orig(c); }" in ht and
+          "void hook_02D48264(Cpu* c) { f_02D48264_orig(c); }" in ht and ht.count("void hook_") == 2, "hook glue")
+    check("hook_" not in text, "no hooks, no hook lines")
+    with tempfile.TemporaryDirectory() as d:
+        with open(os.path.join(d, "table.c"), "w") as f:
+            f.write(TABLE)
+        with open(os.path.join(d, "funcs.h"), "w") as f:
+            f.write(funcs)
+        out = os.path.join(d, "glue.c")
+        subprocess.run([sys.executable, os.path.join(HERE, "swhd_glue.py"), d, out], check=True)
+        with open(out) as f:
+            check(f.read() == ht, "CLI reads funcs.h hooks")
     # negative displacement: high half rounded up (0xC1010000 - 0x8000 = page 8)
     rows8 = rows + [(0xC0000040, 0xC1008000, "coreinit", "_iob", 0, None)]
     out, n = swhd_glue.rewrite_data_addresses("r3 = 0u + 0xC1010000u; r3 = r3 + 0xFFFF8000u;", rows8)
     check(n == 1 and out.endswith("r3 = r3 + 0x%08Xu;" % ((0xC0000040 - 0xC1010000) & 0xFFFFFFFF)), "negative displacement: %r" % out)
     out, n = swhd_glue.rewrite_data_addresses("r3 = r11 + 0xC1010000u; r3 = r3 + 0xFFFF8000u;", rows8)
     check(n == 1 and out.startswith("r3 = r11 + 0xC1010000u;"), "addis form: %r" % out)
+    # asa-mac-swhdcpu: an address inside a data page (&_iob[1], &_iob[2]) maps to the slot + the same offset, in the
+    # split form (incl. the carrying addic form) and as a full constant; an address outside every page is left alone
+    out, n = swhd_glue.rewrite_data_addresses(
+        "r3 = 0u + 0xC1010000u; r3 = r3 + 0xFFFF8020u; r0 = 0u + 0xC1010000u; "
+        "{ uint64_t t = (uint64_t)r0 + 0xFFFF8010u; r0 = (uint32_t)t; } x = 0xC1008030u; y = 0xC1009000u;", rows8)
+    hi8 = 0xC1010000
+    check(n == 3 and ("r3 = r3 + 0x%08Xu;" % ((0xC0000040 + 0x20 - hi8) & 0xFFFFFFFF)) in out
+          and ("(uint64_t)r0 + 0x%08Xu;" % ((0xC0000040 + 0x10 - hi8) & 0xFFFFFFFF)) in out
+          and "x = 0xC0000070u;" in out and "y = 0xC1009000u;" in out, "in-page offsets: %r" % out)
     # sites: funcs.h declarations -> glue calling nwii_swhd_site; none -> no site code
     check(swhd_glue.parse_sites("void f_02000000(Cpu* __restrict c);\nvoid site_02B38D7C(Cpu* c);\nvoid site_0200ABC0(Cpu* c);\n")
           == [0x0200ABC0, 0x02B38D7C], "sites parsed from funcs.h")
-    st = swhd_glue.glue(rows, [0x02B38D7C])
+    st = swhd_glue.glue(rows, sites=[0x02B38D7C])
     check("void site_02B38D7C(Cpu* c) { nwii_swhd_site(c, 0x02B38D7Cu); }" in st, "site glue")
     check("site_count = 1u;" in st and "    0x02B38D7Cu," in st and "sites = g_nwii_swhd_sites;" in st, "site list in the module")
     check("site_count = 0u;" in text, "no sites: empty site list")

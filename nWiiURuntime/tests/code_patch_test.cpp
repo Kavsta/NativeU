@@ -9,6 +9,8 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <fstream>
+#include <string>
 #include <vector>
 
 namespace {
@@ -186,6 +188,61 @@ void test_install_from_env() {
     cp::reset_for_tests();
 }
 
+// asa-trap-1231: the former ASA row (a blr over GameManager.CollectResourceUsageData). asa-gcctx-1231 fixed the cause
+// (the guest OSContext is now published, so Mono's GC scans other threads' stacks) and the title config no longer
+// carries the row. The row shape is still checked: it parses, installs over the game's two words (mflr r0 and the stwu
+// guard), leaves a blr that returns to the caller without running the body, and installs nothing when the guard differs.
+void test_asa_resource_log_row() {
+    constexpr uint32_t kEntry = 0x040DEBF0;
+    std::ifstream file(NWIIU_REPO_CONFIGS "/asa-eu-v18.toml");
+    std::string line;
+    bool row = false;
+    while (std::getline(file, line))
+        if (line.starts_with("NWIIU_CODE_PATCH_ASARESLOG") || line.starts_with("NWIIU_ASARESLOG")) row = true;
+    test::require(file.eof() && !row, "the title config no longer carries the workaround row");
+    const std::string spec = "\"040DEBF0:7C0802A6>4E800020;040DEBF8:9421FF40>9421FF40\"";
+    const auto patch = cp::parse("asareslog", spec);
+    test::require(patch.words.size() == 2 && patch.words[0].address == kEntry, "two words from the entry");
+
+    // entry: mflr r0; stw r0,4(r1); stwu r1,-192(r1); li r5,7 (the body); ... blr
+    const std::vector<uint32_t> words = {0x7C0802A6, 0x90010004, 0x9421FF40, 0x38A00007, 0x4E800020};
+    auto build = [&](uint32_t guard) {
+        ExecutionImage image;
+        std::vector<uint8_t> bytes;
+        for (size_t i = 0; i < words.size(); ++i) {
+            const uint32_t w = i == 2 ? guard : words[i];
+            for (int shift = 24; shift >= 0; shift -= 8) bytes.push_back(static_cast<uint8_t>(w >> shift));
+        }
+        bytes.resize(0x1000, 0);
+        image.memory.map(kEntry & ~0xFFFu, 0x1000, {true, false, true}, [&] {
+            std::vector<uint8_t> page(0x1000, 0);
+            std::copy(bytes.begin(), bytes.begin() + 20, page.begin() + (kEntry & 0xFFF));
+            return page;
+        }());
+        return image;
+    };
+
+    cp::reset_for_tests();
+    auto other = build(0x9421FFC0);
+    test::require(!cp::install(other.memory, patch), "another build: not installed");
+    test::require(other.memory.read32(kEntry, 0) == 0x7C0802A6, "another build: entry untouched");
+
+    cp::reset_for_tests();
+    auto image = build(0x9421FF40);
+    test::require(cp::install(image.memory, patch), "installs on the game's words");
+    test::require(image.memory.read32(kEntry, 0) == 0x4E800020, "entry is blr");
+    Executor executor(image);
+    CPUContext cpu;
+    cpu.pc = kEntry;
+    cpu.lr = kEntry + 0x10;  // a caller: lands on the trailing blr
+    cpu.gpr[1] = 0x1000;
+    cpu.gpr[5] = 0;
+    executor.run(cpu, 1);
+    test::require(cpu.pc == kEntry + 0x10 && cpu.gpr[5] == 0 && cpu.gpr[1] == 0x1000,
+                  "returns to the caller: no body, no stack frame");
+    cp::reset_for_tests();
+}
+
 }  // namespace
 
 int main() {
@@ -193,5 +250,6 @@ int main() {
     test_gate();
     test_install_and_interpreter();
     test_install_from_env();
+    test_asa_resource_log_row();
     return 0;
 }

@@ -2187,6 +2187,94 @@ void test_wait_timeout_and_swap64_use_the_r5_r6_pair() {
     unsetenv("NWIIU_WAIT_TIMEOUT_ABI");
 }
 
+// asa: Unity polls coreinit's system message queue; it is a real, empty queue at a fixed address.
+void test_system_message_queue() {
+    ::setenv("NWIIU_SYSTEM_QUEUE", "1", 1);
+    constexpr uint32_t get = kImportBase;
+    constexpr uint32_t receive = kImportBase + 4;
+    auto image = make_image();
+    image.imports.emplace(get, nwii::runtime::ImportTarget{"coreinit", "OSGetSystemMessageQueue"});
+    image.imports.emplace(receive, nwii::runtime::ImportTarget{"coreinit", "OSReceiveMessage"});
+    image.memory.map(kData, 0x100, {true, true, false});
+    Machine machine(image);
+    test::require(invoke(machine, get, {}).category == StopCategory::instruction_budget &&
+                      machine.main_context().gpr[3] == nwii::runtime::kSystemQueue &&
+                      image.memory.read32(nwii::runtime::kSystemQueue, 0) == abi::kOsMessageQueueTag &&
+                      image.memory.read32(nwii::runtime::kSystemQueue + 0x2C, 0) ==
+                          nwii::runtime::kSystemQueueBuffer &&
+                      image.memory.read32(nwii::runtime::kSystemQueue + 0x30, 0) ==
+                          nwii::runtime::kSystemQueueCount,
+                  "OSGetSystemMessageQueue returns an initialised queue");
+    test::require(invoke(machine, get, {}).category == StopCategory::instruction_budget &&
+                      machine.main_context().gpr[3] == nwii::runtime::kSystemQueue,
+                  "the same queue on every call");
+    test::require(invoke(machine, receive, {nwii::runtime::kSystemQueue, kData, 0}).category ==
+                          StopCategory::instruction_budget &&
+                      machine.main_context().gpr[3] == 0,
+                  "a non-blocking receive on the empty system queue returns FALSE");
+}
+
+// asa: Unity maps its Mono heap with OSAllocVirtAddr + OSMapMemory.
+void test_virtual_memory_mapping() {
+    ::setenv("NWIIU_COREINIT_VMEM", "1", 1);
+    constexpr uint32_t phys = kImportBase, alloc = kImportBase + 4, map = kImportBase + 8,
+                       unmap = kImportBase + 12, free_va = kImportBase + 16;
+    auto image = make_image();
+    image.imports.emplace(phys, nwii::runtime::ImportTarget{"coreinit", "OSGetAvailPhysAddrRange"});
+    image.imports.emplace(alloc, nwii::runtime::ImportTarget{"coreinit", "OSAllocVirtAddr"});
+    image.imports.emplace(map, nwii::runtime::ImportTarget{"coreinit", "OSMapMemory"});
+    image.imports.emplace(unmap, nwii::runtime::ImportTarget{"coreinit", "OSUnmapMemory"});
+    image.imports.emplace(free_va, nwii::runtime::ImportTarget{"coreinit", "OSFreeVirtAddr"});
+    image.memory.map(kData, 0x100, {true, true, false});
+    Machine machine(image);
+    invoke(machine, phys, {kData, kData + 4});
+    test::require(image.memory.read32(kData, 0) == nwii::runtime::kPhysRangeBase &&
+                      image.memory.read32(kData + 4, 0) == nwii::runtime::kPhysRangeSize,
+                  "OSGetAvailPhysAddrRange reports the physical window");
+    invoke(machine, alloc, {0, 0x300000, 0});
+    const uint32_t va = machine.main_context().gpr[3];
+    test::require(va == nwii::runtime::kVirtRangeBase, "OSAllocVirtAddr returns the window start");
+    invoke(machine, alloc, {0, 0x1000, 0x100000});
+    test::require(machine.main_context().gpr[3] == nwii::runtime::kVirtRangeBase + 0x300000,
+                  "size in r4, alignment in r5");
+    invoke(machine, alloc, {0x12340000, 0x1000, 0});
+    test::require(machine.main_context().gpr[3] == 0, "a fixed address is refused");
+    invoke(machine, map, {va, nwii::runtime::kPhysRangeBase, 0x300000, 2});
+    test::require(machine.main_context().gpr[3] == 1, "OSMapMemory backs the range");
+    image.memory.write32(va + 0x2FFFFC, 0xDEADBEEF, 0);
+    invoke(machine, unmap, {va, 0x300000});
+    test::require(machine.main_context().gpr[3] == 1 && image.memory.read32(va + 0x2FFFFC, 0) == 0,
+                  "OSUnmapMemory leaves zeroed backing");
+    invoke(machine, map, {va, nwii::runtime::kPhysRangeBase, 0x300000, 2});
+    test::require(machine.main_context().gpr[3] == 1, "re-mapping the same pages succeeds");
+    invoke(machine, map, {0x20000000, nwii::runtime::kPhysRangeBase, 0x1000, 2});
+    test::require(machine.main_context().gpr[3] == 0, "a range outside the window is refused");
+    invoke(machine, free_va, {va});
+    test::require(machine.main_context().gpr[3] == 1, "OSFreeVirtAddr releases the range");
+}
+
+void test_errno_and_dynload_allocator_getters() {
+    constexpr uint32_t set_errno = kImportBase, get_errno = kImportBase + 4,
+                       set_alloc = kImportBase + 8, get_alloc = kImportBase + 12;
+    auto image = make_image();
+    image.imports.emplace(set_errno, nwii::runtime::ImportTarget{"coreinit", "__gh_set_errno"});
+    image.imports.emplace(get_errno, nwii::runtime::ImportTarget{"coreinit", "__gh_get_errno"});
+    image.imports.emplace(set_alloc, nwii::runtime::ImportTarget{"coreinit", "OSDynLoad_SetAllocator"});
+    image.imports.emplace(get_alloc, nwii::runtime::ImportTarget{"coreinit", "OSDynLoad_GetAllocator"});
+    image.memory.map(kData, 0x100, {true, true, false});
+    Machine machine(image);
+    invoke(machine, set_errno, {34});
+    invoke(machine, get_errno, {});
+    test::require(machine.main_context().gpr[3] == 34, "__gh_get_errno reads what __gh_set_errno wrote");
+    invoke(machine, get_alloc, {kData, kData + 4});
+    test::require(machine.main_context().gpr[3] == 0 && image.memory.read32(kData, 0) == 0,
+                  "no allocator before OSDynLoad_SetAllocator");
+    invoke(machine, set_alloc, {0x02001000, 0x02002000});
+    invoke(machine, get_alloc, {kData, kData + 4});
+    test::require(image.memory.read32(kData, 0) == 0x02001000 && image.memory.read32(kData + 4, 0) == 0x02002000,
+                  "OSDynLoad_GetAllocator reports the set pair");
+}
+
 void test_os_init_message_queue() {
     constexpr uint32_t init = kImportBase;
     constexpr uint32_t queue = kData;
@@ -3295,6 +3383,9 @@ void test_os_test_thread_cancel_honors_pending_request() {
 
 int main() {
     test_os_test_thread_cancel_honors_pending_request();
+    test_system_message_queue();
+    test_virtual_memory_mapping();
+    test_errno_and_dynload_allocator_getters();
     // Gate read once per process: on for every memcpy test below (legacy
     // memories keep the bounce path, so the older tests are unaffected).
     setenv("NWIIU_MEMCPY_FAST", "1", 1);

@@ -1480,6 +1480,7 @@ HleAction Machine::rendezvous_direct_impl(HleAction fallback) {
     // Hand-off: the picked thread becomes this worker's current thread now; the worker runs its slice when this
     // one unwinds, without the gate and without a round (host_worker). host.busy is unchanged (one thread per
     // worker before and after).
+    publish_os_context(self);  // asa-gcctx: self stops at its import here (its return values follow off the gate)
     current_ = picked;
     current_core_ = picked_core;
     picked->state = ThreadState::running;
@@ -2569,6 +2570,7 @@ void Machine::host_worker(uint32_t worker) {
             schedphase::mark(schedphase::kRequeue);
             continue;
         }
+        publish_os_context(*selected);  // asa-gcctx: the slice is over, the thread stops running on this worker
         if (selected->state == ThreadState::running) {
             requeue_self_ = true;
             enqueue(*selected);

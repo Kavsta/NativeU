@@ -25,7 +25,7 @@ add_library(nwiiu_runtime STATIC ${lzma920_sources} src/cafe_lzma.cpp src/memory
                                   src/gx2_runtime.cpp src/gx2r_resources.cpp src/h264_runtime.cpp
                                   src/latte_surface.cpp src/latte_shader.cpp
                                   src/cafe_coreinit.cpp src/cafe_coreinit_extra.cpp src/cafe_coreinit_mp.cpp
-                                  src/cafe_libs.cpp src/dynamic_rpl.cpp
+                                  src/cafe_libs.cpp src/companion_blocks.cpp src/cafe_tls.cpp src/cafe_vmem.cpp src/dynamic_rpl.cpp
                                   src/cafe_nfp.cpp src/cafe_zlib.cpp src/cafe_misc.cpp
                                   src/cafe_filesystem.cpp src/save_journal.cpp src/cafe_olv.cpp
                                   src/cafe_padscore.cpp src/cafe_swkbd.cpp src/cafe_act.cpp
@@ -34,7 +34,7 @@ add_library(nwiiu_runtime STATIC ${lzma920_sources} src/cafe_lzma.cpp src/memory
                                   src/patch_guard.cpp src/block_chain.cpp src/pinned_args.cpp src/fault_access.cpp src/flightrec.cpp
                                   src/shader_cache.cpp src/zcache.cpp src/nxpak.cpp src/content_pack.cpp src/pipeline_list.cpp src/lz.cpp
                                   src/shader_optimizer.cpp
-                                  src/pm4_shader.cpp src/nw4f_bfsha.cpp src/gfac.cpp src/gfd.cpp src/sharc.cpp
+                                  src/pm4_shader.cpp src/nw4f_bfsha.cpp src/gfac.cpp src/gfd.cpp src/sharc.cpp src/unity_assets.cpp
                                   src/shader_scan.cpp src/msl_convert.cpp src/msl_shgen.cpp src/title_config.cpp src/first_launch.cpp src/gs_prep.cpp src/gs_rows.cpp src/pretranslate.cpp
                                   src/cemu_entries.cpp
                                   src/metalfx_upscale.cpp src/card_text.cpp
@@ -426,6 +426,7 @@ add_test(NAME bump_hearts_test COMMAND bump_hearts_test)
 add_executable(code_patch_test tests/code_patch_test.cpp)
 target_link_libraries(code_patch_test PRIVATE nwiiu_runtime)
 target_include_directories(code_patch_test PRIVATE ../nWiiUAnalyzer/tests)
+target_compile_definitions(code_patch_test PRIVATE NWIIU_REPO_CONFIGS="${CMAKE_CURRENT_SOURCE_DIR}/../configs")
 add_test(NAME code_patch_test COMMAND code_patch_test)
 
 add_executable(patch_guard_test tests/patch_guard_test.cpp)
@@ -500,6 +501,14 @@ target_link_libraries(reservation_test PRIVATE nwiiu_runtime)
 target_include_directories(reservation_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME reservation_test COMMAND reservation_test)
 
+add_executable(cafe_vmem_test tests/cafe_vmem_test.cpp)
+target_link_libraries(cafe_vmem_test PRIVATE nwiiu_runtime)
+target_include_directories(cafe_vmem_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME cafe_vmem_test COMMAND cafe_vmem_test)
+add_executable(cafe_tls_test tests/cafe_tls_test.cpp)
+target_link_libraries(cafe_tls_test PRIVATE nwiiu_runtime)
+target_include_directories(cafe_tls_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME cafe_tls_test COMMAND cafe_tls_test)
 add_executable(execution_image_test tests/execution_image_test.cpp)
 target_link_libraries(execution_image_test PRIVATE nwiiu_runtime)
 target_include_directories(execution_image_test PRIVATE ../nWiiUAnalyzer/tests)
@@ -509,6 +518,12 @@ add_executable(executor_test tests/executor_test.cpp)
 target_link_libraries(executor_test PRIVATE nwiiu_runtime)
 target_include_directories(executor_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME executor_test COMMAND executor_test)
+
+# asa-unityperf: NWIIU_INTERP_CHAIN rules (runtime/interp_chain.h)
+add_executable(interp_chain_test tests/interp_chain_test.cpp)
+target_link_libraries(interp_chain_test PRIVATE nwiiu_runtime)
+target_include_directories(interp_chain_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME interp_chain_test COMMAND interp_chain_test)
 
 # buildsplit: runtime/shard_abi.h (what generated shards register through) behaves like the Executor members
 add_executable(shard_abi_test tests/shard_abi_test.cpp)
@@ -669,6 +684,9 @@ add_executable(audio_route_test tests/audio_route_test.cpp)
 target_link_libraries(audio_route_test PRIVATE nwiiu_runtime)
 target_include_directories(audio_route_test PRIVATE include ../nWiiUAnalyzer/tests)
 add_test(NAME audio_route_test COMMAND audio_route_test)
+add_executable(audio_mixdiag_test tests/audio_mixdiag_test.cpp)
+target_include_directories(audio_mixdiag_test PRIVATE include ../nWiiUAnalyzer/tests)
+add_test(NAME audio_mixdiag_test COMMAND audio_mixdiag_test)
 add_executable(ax_trial_test tests/ax_trial_test.cpp)
 target_include_directories(ax_trial_test PRIVATE include ../nWiiUAnalyzer/tests)
 add_test(NAME ax_trial_test COMMAND ax_trial_test)
@@ -1049,6 +1067,14 @@ add_executable(gx2_format_test tests/gx2_format_test.cpp)
 target_link_libraries(gx2_format_test PRIVATE nwiiu_runtime)
 target_include_directories(gx2_format_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME gx2_format_test COMMAND gx2_format_test)
+add_executable(render_guard_test tests/render_guard_test.cpp)  # asa-popup-1231
+target_link_libraries(render_guard_test PRIVATE nwiiu_runtime)
+target_include_directories(render_guard_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME render_guard_test COMMAND render_guard_test)
+add_executable(gx2_null_color_test tests/gx2_null_color_test.cpp)  # asa-mac-popup2-1231
+target_link_libraries(gx2_null_color_test PRIVATE nwiiu_runtime)
+target_include_directories(gx2_null_color_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME gx2_null_color_test COMMAND gx2_null_color_test)
 add_executable(gx2_mrt_test tests/gx2_mrt_test.cpp)
 target_link_libraries(gx2_mrt_test PRIVATE nwiiu_runtime)
 target_include_directories(gx2_mrt_test PRIVATE ../nWiiUAnalyzer/tests)
@@ -1290,6 +1316,10 @@ add_executable(gfac_test tests/gfac_test.cpp)
 target_link_libraries(gfac_test PRIVATE nwiiu_runtime)
 add_test(NAME gfac_test COMMAND gfac_test)
 
+add_executable(unity_assets_test tests/unity_assets_test.cpp)
+target_link_libraries(unity_assets_test PRIVATE nwiiu_runtime)
+add_test(NAME unity_assets_test COMMAND unity_assets_test)
+
 add_executable(lz_test tests/lz_test.cpp)
 target_link_libraries(lz_test PRIVATE nwiiu_runtime)
 target_include_directories(lz_test PRIVATE ../nWiiUAnalyzer/tests)
@@ -1415,6 +1445,9 @@ if(TARGET SDL3::SDL3)
     target_include_directories(sdl_input_e2e_test PRIVATE ../nWiiUAnalyzer/tests)
     add_test(NAME sdl_input_e2e_test COMMAND sdl_input_e2e_test)
     set_tests_properties(sdl_input_e2e_test PROPERTIES SKIP_RETURN_CODE 77)
+    # input-lib2: the same cases with NWIIU_PAD_POINTER=on (the pointer's VPADRead path) + the pointer case
+    add_test(NAME sdl_input_e2e_pointer COMMAND sdl_input_e2e_test)
+    set_tests_properties(sdl_input_e2e_pointer PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "NWIIU_E2E_POINTER=1")
 
     # nu-pad: stick emulation bits through VPADRead, SDL virtual pad -> pad thread -> guest
     add_executable(pad_stick_e2e_test tests/pad_stick_e2e_test.cpp)
@@ -1588,6 +1621,17 @@ target_include_directories(mem_budget_test PRIVATE include)
 add_test(NAME mem_budget_test COMMAND mem_budget_test)
 
 # nu-pad: stick -> four directions, and the lock-free pad thread / latch
+# asa-look: NWIIU_PAD_POPUP hold toggle + pop-up rectangle (pad_popup.h; same file as the SWHD fork's test)
+add_executable(pad_popup_test tests/pad_popup_test.cpp)
+target_include_directories(pad_popup_test PRIVATE include)
+add_test(NAME pad_popup_test COMMAND pad_popup_test)
+# input-lib: padkit, the shared input library (include/runtime/padkit; the same files as the SWHD fork's
+# runtime/src/platform/padkit): unit + property / fuzz tests and the golden input replays both platforms share.
+# include/runtime/padkit/tests/run.sh --mutate is the mutation check (not a ctest: minutes).
+add_executable(padkit_test include/runtime/padkit/tests/padkit_test.cpp)
+add_test(NAME padkit_test COMMAND padkit_test)
+add_executable(padkit_replay_test include/runtime/padkit/tests/padkit_replay_test.cpp)
+add_test(NAME padkit_replay_test COMMAND padkit_replay_test ${CMAKE_CURRENT_SOURCE_DIR}/include/runtime/padkit/tests/replays)
 add_executable(stick_dpad_test tests/stick_dpad_test.cpp)
 target_include_directories(stick_dpad_test PRIVATE include ../nWiiUAnalyzer/tests)
 target_link_libraries(stick_dpad_test PRIVATE ZLIB::ZLIB)
@@ -1951,6 +1995,7 @@ add_test(NAME rdv_direct_rdv3_test COMMAND rdv_direct_test rdv3)
 add_test(NAME rdv_direct_save_test COMMAND rdv_direct_test save)
 add_test(NAME rdv_direct_stress_test COMMAND rdv_direct_test stress)
 add_test(NAME rdv_direct_native_test COMMAND rdv_direct_test native)  # yoshirdv: the rig freeze shape
+add_test(NAME rdv_direct_ctx_test COMMAND rdv_direct_test ctx)  # asa-gcctx: OSContext after a hand-off
 if(NWIIU_TSAN)
     set_tests_properties(rdv_direct_order_test rdv_direct_rdv3_test rdv_direct_save_test rdv_direct_stress_test
                          rdv_direct_native_test
@@ -2135,6 +2180,7 @@ if(TARGET SDL3::SDL3)
     target_include_directories(renderer_fake_gpu_test PRIVATE ../nWiiUAnalyzer/tests)
     add_test(NAME renderer_fake_gpu_test COMMAND renderer_fake_gpu_test)
     add_test(NAME renderer_fake_gpu_s2_test COMMAND renderer_fake_gpu_test s2)  # nxresolves2 NWIIU_NX_RESOLVE_S2
+    add_test(NAME renderer_fake_gpu_badcb_test COMMAND renderer_fake_gpu_test badcb)  # asa-popup-1231
     set_tests_properties(renderer_fake_gpu_s2_test PROPERTIES TIMEOUT 900)
     if(NWIIU_TSAN)  # nxresolve1: the resolve helper under TSan, and its negative control
         add_test(NAME renderer_fake_gpu_resolve_tsan_test COMMAND renderer_fake_gpu_test tsan_resolve)
@@ -2159,7 +2205,7 @@ if(TARGET SDL3::SDL3)
     # A developer shell may set up real-title captures or automatic input. The
     # renderer fixtures schedule their own inputs, writes and draw counts.
     if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.22")
-        set_tests_properties(renderer_fake_gpu_test renderer_fake_gpu_s2_test renderer_fake_gpu_acensus_test
+        set_tests_properties(renderer_fake_gpu_test renderer_fake_gpu_s2_test renderer_fake_gpu_badcb_test renderer_fake_gpu_acensus_test
             PROPERTIES ENVIRONMENT_MODIFICATION
             "NWIIU_AUTO_A=unset:;NWIIU_AUTO_START=unset:;NWIIU_FRAME_DUMP_INTERVAL=unset:;NWIIU_GPU_DRAW_TRACE=unset:;NWIIU_SHADER_DUMP=unset:;NWIIU_SHADER_TRACE=unset:")
     endif()
@@ -2170,6 +2216,17 @@ add_executable(exit_fast_test tests/exit_fast_test.cpp)
 target_link_libraries(exit_fast_test PRIVATE nwiiu_runtime)
 target_include_directories(exit_fast_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME exit_fast_unit_test COMMAND exit_fast_test unit)
+# asa-gcctx: a thread that stops running has its registers in its guest OSContext (Mono's GC reads them)
+add_executable(os_context_publish_test tests/os_context_publish_test.cpp)
+target_link_libraries(os_context_publish_test PRIVATE nwiiu_runtime)
+target_include_directories(os_context_publish_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME os_context_publish_unit_test COMMAND os_context_publish_test unit)
+add_test(NAME os_context_publish_suspend_coop_test COMMAND os_context_publish_test suspend 1)
+add_test(NAME os_context_publish_suspend_cores3_test COMMAND os_context_publish_test suspend 3)
+add_test(NAME os_context_publish_quantum_coop_test COMMAND os_context_publish_test quantum 1)
+add_test(NAME os_context_publish_quantum_cores3_test COMMAND os_context_publish_test quantum 3)
+add_test(NAME os_context_publish_callback_coop_test COMMAND os_context_publish_test callback 1)
+add_test(NAME os_context_publish_callback_cores3_test COMMAND os_context_publish_test callback 3)
 # nxreview24: guest-context restores keep the live dispatch's import_tls / import_direct
 add_executable(restore_host_fields_test tests/restore_host_fields_test.cpp)
 target_link_libraries(restore_host_fields_test PRIVATE nwiiu_runtime)

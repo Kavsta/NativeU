@@ -1,0 +1,35 @@
+# Switch docked: no touch screen. The gyro moves the cursor (40 degrees of turn cross the panel), A clicks, a held
+# A drags, B puts the panel back. A and B never reach the game while the panel is up.
+words popup=X:2000 pointer=auto,smooth=0,dead=0
+screen touch=1 docked=1
+at 0 buttons=X hasgyro=1
+at 2100 buttons=none
+expect popped=1 cursor=1 gyro_used=1 pointer=1 u=0.5 v=0.5
+# turn right 20 deg/s for 0.5 s: a quarter of the panel
+at 2200 gyro=0.05556,0
+at 2700 gyro=0,0
+expect u=0.75 v=0.5 touch=0 tol=0.012
+# click: touch down there; Y passes, A does not
+at 2800 buttons=A+Y
+expect touch=1 u=0.75 v=0.5 buttons=Y from_cursor=1 touches=1 mark=1 tol=0.012
+# the hand shakes on the press: nothing moves for 80 ms
+at 2810 gyro=1,1
+at 2860 gyro=0,0
+expect touch=1 u=0.75 v=0.5 tol=0.012
+# drag left 10 deg/s for 1 s: a quarter of the panel back; the touch follows
+at 3000 gyro=-0.02778,0
+at 4000 gyro=0,0
+expect touch=1 u=0.5 v=0.5 buttons=Y tol=0.015
+at 4100 buttons=Y
+expect touch=0 buttons=Y
+# a finger on the console's own screen while docked is nothing
+at 4200 screen_touch=640,360
+expect touch=0 touches=1
+at 4300 screen_touch=up
+# B: the panel goes back; B is withheld until it is let go; then B is the game's again
+at 4400 buttons=B+Y
+run 4450
+expect popped=0 toggles=2 buttons=Y cursor=0
+at 4600 buttons=Y
+at 4700 buttons=B+A
+expect buttons=A+B popped=0 touch=0

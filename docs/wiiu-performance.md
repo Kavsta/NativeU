@@ -254,6 +254,26 @@ The file records interpreter attempts, including short slice tails. Native dispa
 
 The recompiler preserves the base selection. It ranks remaining functions by the sum of interpreted hits divided by basic block count raised to 0.65, a heuristic balancing frequency and compilation cost. Whole functions are added while they fit. Addresses outside the analysed image are ignored. Use the same executable revision for every input. This produces a combined source selection. Object reuse is a separate build step. Measure a fresh run with profiling disabled and compare matching scenes, focus, controls and shader cache state.
 
+## Companion module blocks
+
+Some titles run most of their game code from modules beside the RPX rather than from the RPX itself. A Unity title is the usual case: the engine is the RPX and the game's scripts are Mono AOT assemblies (`*_dll.rpl`), mounted with `NWIIU_CAFE_LIBS`. The recompiler translates the RPX only, so that code runs on the interpreter (about 30 ns per instruction against about 1 ns for recompiled code). `nwiiu-companion` recompiles the hot part of those modules from a profile. The same idea as the Mario Party 10 board blocks, for the generic line.
+
+The modules are linked before the guest starts, sorted by name into a fixed layout, so the tool can link the same files the same way at build time (`link_cafe_libs`) and emit blocks at their final addresses.
+
+```sh
+# 1. profile: cooperative scheduler, a route through the scene to speed up
+NWIIU_GUEST_CORES=1 NWIIU_FALLBACK_PROFILE="$PWD/fallback.pcs" NWIIU_FALLBACK_WINDOW=6300-7100 <launch the title>
+# 2. block list: module digests + text offsets + instruction counts, no code
+./build/nWiiUCompanion/nwiiu-companion plan "/path/to/code/game.rpx" fallback.pcs game.blocks --min-hits 8
+# 3. blocks: a local translation unit, picked up by the native build
+./build/nWiiUCompanion/nwiiu-companion generate "/path/to/code/game.rpx" game.blocks "$EXPORT.companion.cpp"
+cmake -S . -B build/game -DNWIIU_GENERATED_PROGRAM="$EXPORT" ...   # or -DNWIIU_COMPANION_SOURCE=<file>
+# 4. run with the word
+NWIIU_COMPANION_NATIVE=1 <launch the title>      # boot line: COMPANION-NATIVE offered= installed= changed= blocked=
+```
+
+A block is a straight-line range of at most 64 instructions. Planning starts one wherever the profile shows execution entering a run and ends it at a branch, before the next start or before code the profile did not see. Code outside the list keeps running on the interpreter, so a list from one scene is safe everywhere and only faster where it was profiled; profile more scenes and merge to widen it. The list is tied to each module file by SHA-256: a different module version generates nothing. At start the runtime installs a block only when guest memory at its address holds exactly the bytes it was generated from, in executable, non-writable memory, with no import address, loader-routed branch site (other than the block's own last instruction) or host patch inside. `NWIIU_COMPANION_VERIFY=1` re-checks the bytes on every entry; `NWIIU_COMPANION_VERIFY=2` with `NWIIU_GUEST_CORES=1` is the lockstep check: each block entry is also interpreted and compared register by register and stored byte by stored byte (exit line `COMPANION-LOCKSTEP blocks= mismatches=`). Run the lockstep once over the profiled route for every new block list before turning the word on. Keep the generated unit and the profile private; the block list holds no code.
+
 ## Dr. Luigi US findings, 14 December 2026
 
 The test reached Operation L, one player, Classic with a private save, muted audio and Metal at 1280×720. The ARM64 build selected 1,841 of 19,224 functions. Results apply to this route and warm local cache. They do not establish cold-start performance on another Mac, sound, save reload or complete game compatibility.

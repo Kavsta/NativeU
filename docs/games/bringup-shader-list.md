@@ -230,6 +230,7 @@ generic and default off; a title opts in through its profile.
 | diag | `NWIIU_METAL_COLD_SALT=<text>` (Metal compiler cache miss without deleting the shared per-user cache), `NWIIU_SHADER_LIVE_ALL=1` (log every live compile) | default off |
 | scan | (zlists 12-08) container `sarc_gfd`: GX2 GFD streams (`Gfx2`) inside the Yaz0 / SARC archives of `sharc_extensions` (a BFRES's embedded `.gsh` files), keyed from the GX2 struct words like `gfd`; report line `sarc_gfd files= payloads= shaders=`. Wind Waker HD: `content/Common/Misc/Misc.szs` = Yaz0(SARC(Misc.bfres)) with two GFD streams = the 9 VS / 17 PS programs the list check called "not in the dump" (a raw-bytes search never sees through Yaz0) | profile `containers` |
 | scan | (wwscan 12-21) container `gfac`: Good-Feel GFAC archives (`*.gfa`, `gfac_extensions`, default `gfa`), data block GFCP method 1 = byte pair encoding (layout in `runtime/gfac.h`); every member is searched for FSHA shader archives (major 3 + BE BOM; BFRES v3 shape animations reuse the `FSHA` magic and are skipped) and `Gfx2` streams; dedupe by content as usual; report line `gfac files= failed= members= bytes= fsha= gfd_members= gfd_shaders=`. Needs `key_path = "pm4_dl"`. Woolly World: all 2,214 archives (11.3 GB decoded) in ~5 s on 8 threads; the shaders are only in `shader/keito/KeitoShader.gfa` (stored GFD) and `effect/particle/YsEffect.gfa` (ptcl); models reference the loose bfsha. `--check-list` prints `check: coverage` (static vs list program ids); `--verify-journal` prints distinct journal programs held by the scan | profile `containers` |
+| scan | (asa-unityscan 12-31) container `unity_assets`: Unity 4.x serialized files (format 9) under the roots, found by their header (any name: `*.assets`, `level<N>`, `mainData`, `Resources/unity default resources`; `.resS`, dlls and other files are skipped); only the object table and the Shader objects are read, never a whole 700 MB `resources.assets`. Each Shader's compiled ShaderLab text carries its Wii U passes as `"!!CAFE"` nibble strings; one string = one pipeline blob (`0xCAFEEFAC`, the GX2VertexShader and GX2PixelShader structs, then both programs), keyed from the GX2 struct words like `gfd` (layout in `runtime/unity_assets.h`). Other formats / Unity majors are refused by name in the archive errors; damaged strings or objects are counted and named, the rest of the file still scans. Report line `unity_assets files= refused= shaders= programs= pipelines= damaged=`. Affordable Space Adventures: 2,444 pipelines in 0.2 s (1,040 VS / 1,969 PS unique) | profile `containers` |
 | safety | (zlists 12-08) `src/*.nwsrc` blobs are never deleted: a blob this build cannot parse (damage, another format version, another key) is skipped with `SHADER-SRC-UNREADABLE <key> reason=` (first 8 per cache, then counted) and kept byte-identical; the next translate of the same key replaces it. Merge / verify / sigs / scan harvests may read other runs' caches (tr/ and st/ entries are still dropped when damaged: they are rebuilt from the sources) | always |
 
 Color Splash list: `configs/color-splash/color-splash.nwpl` = 636 records
@@ -317,6 +318,15 @@ dir empty for cold runs, Metal compiler cache missed via `NWIIU_METAL_COLD_SALT`
   (wwhd-fast) merges this machine's journals first, so after one launch they prewarm from the local translation. A record kind that
   rebuilds such programs from the player's bytes (base program id + truncation / byte edits, like `.nwvr`) is the open step for a
   zero-compile first launch.
+
+### Programs the engine builds at run time (local source seed)
+
+A record whose program is in no file of the dump cannot be rebuilt by the scan, so a cold cache compiles it
+live. `tools/shader_seed.sh` keeps the translator input of exactly those records as a local seed: `extract`
+takes the keys of a `NWIIU_PREWARM_SKIP_LOG=1` run and their `src/` blobs, `install` (run by the app before
+each start) adds the missing blobs to the cache, so the start-up prewarm builds them behind the card. The
+seed is game-derived: it stays on your own machines and is never committed or shipped. A list change that
+adds such a record needs a new extract.
 
 ## Optional: pre-translate every scanned program (`NWIIU_SHADER_PRETRANSLATE=1`, default off)
 

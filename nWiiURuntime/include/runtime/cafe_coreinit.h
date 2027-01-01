@@ -1,5 +1,8 @@
 #pragma once
 
+#include "runtime/cafe_tls.h"
+#include "runtime/cafe_vmem.h"
+
 #include "runtime/state_archive.h"
 
 #include "runtime/cafe_abi.h"
@@ -30,6 +33,19 @@ class CafeRuntime;
 struct CafeLocale;
 class Machine;
 struct TaskRow;
+
+// asa: the providers for dynamic RPL data imports of system modules: the RPX's data-import slots
+// (ExecutionImage::data_imports). Function imports of system modules stay HLE imports.
+RplProviderMap system_data_providers(const ExecutionImage& image);
+// NWIIU_CAFE_LIBS: an absolute directory as given; a relative one (a title profile row, e.g. "code")
+// is taken from the title folder (the parent of content/).
+std::filesystem::path resolve_cafe_libs(const std::filesystem::path& value,
+                                        const std::filesystem::path& content_root);
+// Links every *.rpl of `directory` (sorted by name, fixed layout from 0x04000000) against the
+// program image, without touching guest memory: what mount_cafe_libs maps, and what the companion
+// generator (nWiiUCompanion) predicts at build time. Deterministic for the same files and RPX.
+std::vector<RplLinkedModule> link_cafe_libs(const std::filesystem::path& directory,
+                                            const ExecutionImage& image);
 
 class CafeCoreinit {
 public:
@@ -78,6 +94,10 @@ public:
     HleAction allocate_default_heap(
         CPUContext& cpu, uint32_t size, int32_t alignment,
         std::function<void(CPUContext&, uint32_t)> done);
+    // asa: a retired thread's TLS block is reused by the next new thread.
+    void release_thread_tls(uint32_t thread) { tls_blocks_.release(thread); }
+    // Save states do not carry the TLS blocks / virtual memory window yet.
+    bool state_unsupported() const { return tls_blocks_.slots() != 0 || virt_memory_.in_use(); }
     // Returns guest function bindings by import slot for dispatch setup.
     std::map<uint32_t, uint32_t> mount_cafe_libs(const std::filesystem::path& directory);
     HleAction release_cafe_library(CPUContext& cpu);
@@ -480,6 +500,10 @@ HleAction unlock_fast_mutex(uint32_t address, CPUContext& cpu);
     ExecutionImage& image_;
     GuestMemory& memory_;
     Machine* machine_{};
+    // __tls_get_addr blocks of the RPX's TLS template (cafe_tls.h).
+    TlsBlocks tls_blocks_{kTlsArea, kTlsAreaSize};
+    // OSAllocVirtAddr / OSMapMemory window (cafe_vmem.h).
+    VirtMemory virt_memory_;
     taskwait::Registry task_wait_;
     // pmstall NWIIU_HOT_IMPORT (hot_imports.h): fast_mutexes_ and task_wait_'s registry are guarded by this spin
     // (as well as the HLE gate), so OSFastMutex_Lock / _Unlock may run gate-free when uncontended.

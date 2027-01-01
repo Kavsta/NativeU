@@ -34,6 +34,7 @@
 #include "runtime/direct_import.h"
 
 #include "nwiiu/analyzer/ppc_instruction.h"
+#include "runtime/interp_chain.h"
 #include "runtime/ppc_semantics.h"
 #include "runtime/pinned_args.h"
 
@@ -68,6 +69,39 @@ namespace {
 inline bool cover_chain_bound_ok() {
     return g_patch_any && g_chain_gate.enabled && cpcover::declared() && !cpcover::uncovered();
 }
+// asa (Mono checked arithmetic): XO-form OE variants run as their base form after XER[OV]
+// (and sticky SO) is set from the operands, so a record form copies the new SO into CR0.
+// Returns the base extended opcode, or `xo` unchanged for forms handled elsewhere
+// (addze/addme/subfze/subfme/divw carry their own OE argument).
+uint32_t apply_overflow_enable(CPUContext& cpu, const nwiiu::analyzer::PpcInstruction& instruction, uint32_t xo) {
+    if ((xo & 0x200) == 0) return xo;
+    const uint32_t base = xo & 0x1FF;
+    const uint32_t a = cpu.gpr[instruction.ra()];
+    const uint32_t b = cpu.gpr[instruction.rb()];
+    const uint32_t ca = (cpu.xer & ppc::kXerCa) != 0 ? 1u : 0u;
+    const auto sum_ov = [](uint32_t x, uint32_t y, uint32_t carry) {
+        const int64_t r = int64_t{static_cast<int32_t>(x)} + static_cast<int32_t>(y) + carry;
+        return r < INT32_MIN || r > INT32_MAX;
+    };
+    bool ov = false;
+    switch (base) {
+    case 266: case 10: ov = sum_ov(a, b, 0); break;             // addo, addco
+    case 138: ov = sum_ov(a, b, ca); break;                     // addeo
+    case 40: case 8: ov = sum_ov(~a, b, 1); break;              // subfo, subfco: b + ~a + 1
+    case 136: ov = sum_ov(~a, b, ca); break;                    // subfeo
+    case 104: ov = a == 0x80000000u; break;                     // nego
+    case 235: {                                                 // mullwo
+        const int64_t p = int64_t{static_cast<int32_t>(a)} * static_cast<int32_t>(b);
+        ov = p < INT32_MIN || p > INT32_MAX;
+        break;
+    }
+    case 459: ov = b == 0; break;                               // divwuo
+    default: return xo;
+    }
+    ppc::set_ov(cpu, ov);
+    return base;
+}
+
 inline bool native_patch_overlap(uint32_t pc, uint32_t count) {
     return g_patch_any && range_has_patch(pc, count);
 }
@@ -362,6 +396,10 @@ void Executor::register_native_pinned(uint32_t address,
                     reinterpret_cast<NativeThunk>(pinned));
     plain_blocks_ = false;
     pinned_blocks_ = true;
+}
+
+bool Executor::has_native(uint32_t address) const {
+    return (address & 3u) == 0 && aligned_native(native_pages_, address) != nullptr;
 }
 
 void Executor::register_native(uint32_t address, uint64_t instruction_count,
@@ -735,6 +773,7 @@ void Executor::step(CPUContext& cpu) {
         case 20:
         case 54:
         case 86:
+        case 982:  // icbi
         case 119:
         case 247:
         case 375:
@@ -784,6 +823,17 @@ void Executor::step(CPUContext& cpu) {
         case 1003:
         case 922:
         case 954:
+        // asa: OE forms (apply_overflow_enable): addo, addco, addeo, subfo, subfco, subfeo,
+        // nego, mullwo, divwuo.
+        case 778:
+        case 522:
+        case 650:
+        case 552:
+        case 520:
+        case 648:
+        case 616:
+        case 747:
+        case 971:
             break;
         case 598:  // sync, lwsync
         case 854:  // eieio
@@ -841,7 +891,7 @@ void Executor::step(CPUContext& cpu) {
             unsupported(pc, "reserved dcbz field");
         }
         if ((xo == 339 || xo == 467) && instruction.spr() != 8 &&
-            instruction.spr() != 9 &&
+            instruction.spr() != 9 && instruction.spr() != 1 &&  // asa: XER (Mono OE checks)
             !ppc::spr_is_gqr(instruction.spr())) {
             unsupported(pc, "unsupported SPR");
         }
@@ -900,7 +950,7 @@ void Executor::step(CPUContext& cpu) {
         if (instruction.xo5() == 23) {
             break;
         }
-        if (xo == 0) {
+        if (xo == 0 || xo == 32) {  // fcmpu, fcmpo (asa: Mono)
             if ((instruction.rt() & 0x3) != 0) {
                 unsupported(pc, "reserved floating-point compare bits");
             }
@@ -1111,7 +1161,7 @@ void Executor::step(CPUContext& cpu) {
                       instruction.uimm() << 16);
         return;
     case 31:
-        switch (xo) {
+        switch (apply_overflow_enable(cpu, instruction, xo)) {
         case 0:
             ppc::cmp(cpu, instruction.bf(), instruction.ra(),
                      instruction.rb());
@@ -1224,6 +1274,9 @@ void Executor::step(CPUContext& cpu) {
         case 86:
             ppc::dcbf(cpu);
             return;
+        case 982:  // icbi: no instruction cache to invalidate; advances pc like dcbst
+            ppc::dcbst(cpu);
+            return;
         case 32:
             ppc::cmpl(cpu, instruction.bf(), instruction.ra(),
                       instruction.rb());
@@ -1334,6 +1387,11 @@ void Executor::step(CPUContext& cpu) {
                      instruction.rb(), instruction.rc());
             return;
         case 339:
+            if (instruction.spr() == 1) {  // mfxer (interpreter only; recompiled code has none)
+                cpu.gpr[instruction.rt()] = cpu.xer;
+                cpu.pc += 4;
+                return;
+            }
             ppc::mfspr(cpu, instruction.rt(), instruction.spr());
             return;
         case 316:
@@ -1354,6 +1412,13 @@ void Executor::step(CPUContext& cpu) {
                       instruction.rb(), xo == 1003, instruction.rc());
             return;
         case 467:
+            if (instruction.spr() == 1) {  // mtxer: SO, OV, CA and the string byte count
+                const uint32_t value = cpu.gpr[instruction.rs()] & 0xE000007Fu;
+                if ((value & ppc::kXerSo) != 0) ppc::set_ov(cpu, true);  // keeps the SO-static guard honest
+                cpu.xer = value;
+                cpu.pc += 4;
+                return;
+            }
             ppc::mtspr(cpu, instruction.rs(), instruction.spr());
             return;
         case 536:
@@ -1561,7 +1626,8 @@ void Executor::step(CPUContext& cpu) {
         } else if (instruction.xo5() == 23) {
             ppc::fsel(cpu, instruction.rt(), instruction.ra(),
                       instruction.frc(), instruction.rb());
-        } else if (xo == 0) {
+        } else if (xo == 0 || xo == 32) {
+            // fcmpo = fcmpu for the CR field; VXVC (FPSCR) is not modelled, as for fcmpu.
             ppc::fcmpu(cpu, instruction.bf(), instruction.ra(),
                        instruction.rb());
         } else if (xo == 12) {
@@ -2186,11 +2252,9 @@ ExecutionSlice Executor::run_slice(
                       !profile_opening && exec_profile == nullptr;
     // Keep the existing interpreter and guest accounting. Skip the outer
     // diagnostics/import dispatch only while each next PC is provably ordinary.
-    static const bool chain_fallback = [] {
-        const char* value = std::getenv("NWIIU_INTERP_CHAIN");
-        return value && std::string_view(value) == "1";
-    }();
-    const bool chain_steps = chain_fallback && lean && !trace_enabled_ &&
+    // asa-unityperf: 1 = below the first import, 2 = every import-free span (interp_chain.h).
+    const int chain_mode = interpchain::mode();
+    const bool chain_steps = chain_mode != 0 && lean && !trace_enabled_ &&
                              lean_import_diag_clear() && !pclog::config().enabled();
     while (true) {
         // Enablement is process-cached; avoid the helper call and argument
@@ -2757,17 +2821,29 @@ ExecutionSlice Executor::run_slice(
                 // An import may change the table, so recompute its lower bound
                 // after each trip through the full dispatcher. Never fold a
                 // native boundary, even when its instruction budget is short.
-                const uint32_t first_import = image_.imports.empty()
-                    ? UINT32_MAX : image_.imports.begin()->first;
+                interpchain::Span span = chain_mode >= 2
+                    ? interpchain::import_free_span(image_.imports, cpu.pc)
+                    : interpchain::below_first_import(image_.imports);
+                uint64_t chained = 0;
                 while (cpu.running && cpu.instruction_count < absolute_instruction_endpoint &&
-                       cpu.pc < first_import && !(cpu.pc & 3u) &&
-                       t_import_tls.bypass.cpu == nullptr && !aligned_native(native_pages_, cpu.pc)) {
+                       !(cpu.pc & 3u) && t_import_tls.bypass.cpu == nullptr) {
+                    if (!span.contains(cpu.pc)) {
+                        // Rule 2 follows a branch into another import-free span (a call into
+                        // another module); an import address itself has an empty span.
+                        if (chain_mode < 2) break;
+                        span = interpchain::import_free_span(image_.imports, cpu.pc);
+                        if (!span.contains(cpu.pc)) break;
+                    }
+                    if (aligned_native(native_pages_, cpu.pc)) break;
                     ++counts.interp_steps;
                     ++execcount::local().exits[execcount::kOther];
                     if (fallback_log::on()) fallback_log::step(cpu.pc, false);
                     if (interpreted) [[unlikely]] interpreted->hit(cpu.pc);
+                    ++chained;
                     step(cpu);
                 }
+                if (chained != 0)
+                    interpchain::chained_steps().fetch_add(chained, std::memory_order_relaxed);
             }
         } catch (const GuestFault& fault) {
             return terminal(with_faulting_word(

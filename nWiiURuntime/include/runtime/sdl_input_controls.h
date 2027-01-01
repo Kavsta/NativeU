@@ -6,6 +6,7 @@
 #include "runtime/mac_menu_controls.h"
 #include "runtime/mac_players.h"
 #include "runtime/pad_poller.h"
+#include "runtime/padkit/pointer.h"
 #include "runtime/sdl_controller.h"
 
 #include <array>
@@ -215,6 +216,38 @@ public:
         }
     }
 
+    // asa-look: the GamePad panel pop-up key (input row gamepad_panel, default Tab); the name for the hint ("" unbound).
+    bool is_gamepad_panel_key(SDL_Scancode key) const {
+        std::lock_guard lock(mu_);
+        return bindings_.source != InputSource::gamepad && bindings_.source != InputSource::dsu &&
+               bindings_.key_bound(InputBindings::gamepad_panel, key);
+    }
+    std::string gamepad_panel_key_name() const {
+        std::lock_guard lock(mu_);
+        if (bindings_.source == InputSource::gamepad || bindings_.source == InputSource::dsu) return {};
+        return bindings_.name(InputBindings::gamepad_panel, true);
+    }
+
+    // input-lib2: the controller's gyro for the pop-up's pointer (padkit::pointer::sdl_turn: turns/s, right / down).
+    // The sensor is switched on the first time it is wanted (the panel popped up with the pointer word) and only on
+    // a pad that has one. false = no live gyro (none, not wanted, or no sample).
+    bool pointer_gyro(bool want, float& yaw, float& pitch) {
+#ifdef NWIIU_PLATFORM_SWITCH
+        (void)want, (void)yaw, (void)pitch;
+        return false;  // (the NX SDL layer has no gamepad sensors; the Switch glue reads libnx itself)
+#else
+        std::lock_guard lock(mu_);
+        SDL_Gamepad* pad = controller_.gamepad();
+        if (!want || pad == nullptr || !SDL_GamepadHasSensor(pad, SDL_SENSOR_GYRO)) return false;
+        if (!SDL_GamepadSensorEnabled(pad, SDL_SENSOR_GYRO) && !SDL_SetGamepadSensorEnabled(pad, SDL_SENSOR_GYRO, true))
+            return false;
+        float rate[3] = {};
+        if (!SDL_GetGamepadSensorData(pad, SDL_SENSOR_GYRO, rate, 3)) return false;
+        padkit::pointer::sdl_turn(rate[0], rate[1], rate[2], yaw, pitch);
+        return true;
+#endif
+    }
+
     VpadInput read(const MacMenuControls& menu) {
         std::lock_guard lock(mu_);
         const bool editing = menu.editing_input();
@@ -342,7 +375,8 @@ public:
         }
         view.rows.clear();
         for (size_t i = 0; i < InputBindings::count; ++i) {
-            view.rows.push_back({input_actions[i].label, bindings_.name(i, true), bindings_.name(i, false)});
+            view.rows.push_back({input_actions[i].label, bindings_.name(i, true), bindings_.name(i, false),
+                                 i != InputBindings::gamepad_panel});
         }
     }
 
@@ -363,7 +397,7 @@ public:
     }
     const mac_players::Players<SdlPlayersBackend>* players() const { return players_.get(); }
 
-    // NWIIU_PLAYERS (1..4); the scripted player 2 (NWIIU_P2_SYNTH=1) plugs in
+    // NWIIU_PLAYERS (1..4); the scripted players 2.. (NWIIU_P2_SYNTH=1..3) plug in
     // NWIIU_P2_SYNTH_START_S (default 20) seconds after the start.
     void start_players(uint64_t now_ms) {
         const int count = mac_players::players_from(NWII_CACHED_GETENV("NWIIU_PLAYERS"));
@@ -376,17 +410,21 @@ public:
         for (uint32_t id : players_backend_->list()) players_backend_->log_event(true, id);
         if (pin && *pin) std::fprintf(stderr, "[players] NWIIU_P1_PAD=%s: only a pad whose name contains it is player 1\n", pin);
         int64_t synth_at = -1;
-        if (const char* synth = NWII_CACHED_GETENV("NWIIU_P2_SYNTH"); synth && synth[0] == '1') {
+        int synth_count = 0;  // input-lib2: NWIIU_P2_SYNTH=1..3 scripted players (P2..)
+        if (const char* synth = NWII_CACHED_GETENV("NWIIU_P2_SYNTH");
+            synth && synth[0] >= '1' && synth[0] <= '3' && synth[1] == '\0') {
+            synth_count = synth[0] - '0';
             const char* start_s = NWII_CACHED_GETENV("NWIIU_P2_SYNTH_START_S");
             const long seconds = start_s && *start_s ? std::strtol(start_s, nullptr, 10) : 20;
             synth_at = static_cast<int64_t>(now_ms) + (seconds < 0 ? 0 : seconds) * 1000;
         }
         std::fprintf(stderr, "[players] NWIIU_PLAYERS=%d: controllers join in connection order (P1 = GamePad + keyboard, P2-4 = Pro Controllers)%s\n",
-                     count, synth_at >= 0 ? ", scripted P2 (NWIIU_P2_SYNTH)" : "");
-        // yoshi3p NWIIU_P3_SYNTH=1 (with NWIIU_P2_SYNTH=1): a scripted player 3 too
-        const char* synth3 = NWII_CACHED_GETENV("NWIIU_P3_SYNTH");
-        const int synth_count = synth_at >= 0 && synth3 && synth3[0] == '1' ? 2 : 1;
-        if (synth_count == 2) std::fprintf(stderr, "[players] scripted P3 (NWIIU_P3_SYNTH)\n");
+                     count, synth_at >= 0 ? ", scripted players from P2 (NWIIU_P2_SYNTH)" : "");
+        // best-0101: yoshi3p's NWIIU_P3_SYNTH=1 (with NWIIU_P2_SYNTH=1) still asks for a scripted P3 (= NWIIU_P2_SYNTH=2)
+        if (const char* synth3 = NWII_CACHED_GETENV("NWIIU_P3_SYNTH"); synth_count == 1 && synth3 && synth3[0] == '1') {
+            synth_count = 2;
+            std::fprintf(stderr, "[players] scripted P3 (NWIIU_P3_SYNTH)\n");
+        }
         players_->start(now_ms, synth_at, synth_count);
         controller_.follow(players_->p1_device());
         if (!bindings_.device.empty()) {

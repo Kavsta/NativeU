@@ -62,7 +62,7 @@ add_library(nwiiu_runtime STATIC ${lzma}
     ${R}/cafe_act.cpp ${R}/machine.cpp ${R}/machine_host_threads.cpp ${R}/machine_exit_fast.cpp ${R}/native_hooks.cpp
     ${R}/patch_guard.cpp ${R}/block_chain.cpp ${R}/pinned_args.cpp ${R}/fault_access.cpp ${R}/flightrec.cpp
     ${R}/shader_cache.cpp ${R}/zcache.cpp ${R}/nxpak.cpp ${R}/content_pack.cpp ${R}/pipeline_list.cpp ${R}/lz.cpp ${R}/shader_optimizer.cpp
-    ${R}/pm4_shader.cpp ${R}/nw4f_bfsha.cpp ${R}/gfac.cpp ${R}/gfd.cpp ${R}/sharc.cpp
+    ${R}/pm4_shader.cpp ${R}/nw4f_bfsha.cpp ${R}/gfac.cpp ${R}/gfd.cpp ${R}/sharc.cpp ${R}/unity_assets.cpp
     ${R}/title_config.cpp ${R}/first_launch.cpp ${R}/gs_prep.cpp ${R}/cemu_entries.cpp
     ${R}/metalfx_upscale.cpp ${R}/card_text.cpp ${R}/gpu_time_metal.cpp ${R}/mtl_draw_direct_metal.cpp
     ${R}/msl_convert.cpp ${R}/msl_shgen.cpp ${R}/pretranslate.cpp ${R}/shader_scan.cpp

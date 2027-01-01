@@ -111,6 +111,8 @@ public:
     bool pinned_entry() const { return pinned_entry_; }
     void set_pinned_entry(bool enabled) { pinned_entry_ = enabled; }  // tests, before registration
     void register_patch(uint32_t address, NativeThunk thunk);
+    // A native block starts at this (aligned) address.
+    bool has_native(uint32_t address) const;
     bool is_patched(uint32_t address) const {
         return patched_addresses_.contains(address);
     }

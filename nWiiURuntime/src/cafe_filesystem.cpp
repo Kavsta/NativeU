@@ -869,6 +869,11 @@ std::optional<CafeFilesystem::ResolvedPath> CafeFilesystem::resolve_save(
             detail = error ? error_from_code(error) : kErrorNotFound;
             return std::nullopt;
         }
+        // A save path is relative to the slot: the console (and Cemu) append it to
+        // /vol/save/<id>, so leading '/' stay inside the slot (Unity opens
+        // "/playerPrefs.dat"). Only here: ".." and '\\' are still refused.
+        guest_path.remove_prefix(
+            std::min(guest_path.find_first_not_of('/'), guest_path.size()));
         const auto path = resolve_under(*root, guest_path, allow_missing,
                                         detail);
         if (!path) {
@@ -1562,6 +1567,21 @@ CafeFilesystem::Completion CafeFilesystem::prepare_async(
     const uint32_t queue = memory_.read32(async_data + 8, cpu.pc);
     if (queue == 0) {
         if (!callback || !async_callback_ || (callback & 3u)) {
+            // say what the guest passed (asa-mac-swhdcpu: the first async open of the SWHD tier stopped here)
+            std::fprintf(stderr, "FS async refused: data %08X callback %08X param %08X queue %08X block %08X lr %08X r1 %08X"
+                                 " r3-r9 %08X %08X %08X %08X %08X %08X %08X hook %d\n",
+                         async_data, callback, param, queue, block, cpu.lr, cpu.gpr[1], cpu.gpr[3], cpu.gpr[4],
+                         cpu.gpr[5], cpu.gpr[6], cpu.gpr[7], cpu.gpr[8], cpu.gpr[9], async_callback_ ? 1 : 0);
+            {
+                // the arena as linear from 0x02000000 (what the SWHD tier's generated code uses) vs this address
+                uint8_t* lin = memory_.checked_span(0x02000000u, 4, cpu.pc, MemoryAccess::read);
+                uint8_t* at = memory_.checked_span(async_data, 12, cpu.pc, MemoryAccess::read);
+                const uint8_t* via = lin != nullptr ? lin - 0x02000000u + async_data : nullptr;
+                std::fprintf(stderr, "FS async refused: span %p linear %p raw", static_cast<void*>(at),
+                             static_cast<const void*>(via));
+                for (int i = 0; via != nullptr && i < 12; ++i) std::fprintf(stderr, " %02X", via[i]);
+                std::fprintf(stderr, "\n");
+            }
             throw GuestFault("invalid FS async callback", callback, 4,
                              cpu.pc, MemoryAccess::execute);
         }
@@ -2295,6 +2315,67 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
         file->second.stream.clear();
         return success(client);
     });
+    // asa: FSFlushFile(client, block, file, mask). Writes reach the host stream
+    // directly; flushing it is the whole command.
+    bind("coreinit", "FSFlushFile", [this](CPUContext& cpu) {
+        const auto client = cpu.gpr[3];
+        const auto mask = cpu.gpr[6];
+        if (const auto failure = command_failure(client, cpu.gpr[4], mask)) {
+            return *failure;
+        }
+        const auto file = files_.find(cpu.gpr[5]);
+        if (file == files_.end() || file->second.client != client) {
+            return finish(client, kErrorInvalidFile, mask);
+        }
+        if (file->second.write) file->second.stream.flush();
+        return success(client);
+    });
+    // asa: FSIsEof(client, block, file, mask): FS_STATUS_END (-2) at or past the end,
+    // 0 before it (Cemu FSIsEof). The size is the guest-visible one: decoded
+    // contents, the system language list, else the host stream's end.
+    bind("coreinit", "FSIsEof", [this](CPUContext& cpu) {
+        const auto client = cpu.gpr[3];
+        const auto mask = cpu.gpr[6];
+        if (const auto failure = command_failure(client, cpu.gpr[4], mask)) {
+            return *failure;
+        }
+        const auto found = files_.find(cpu.gpr[5]);
+        if (found == files_.end() || found->second.client != client) {
+            return finish(client, kErrorInvalidFile, mask);
+        }
+        auto& file = found->second;
+        uint64_t size = 0;
+        if (file.system_language) {
+            size = kLanguageCodes.size();
+        } else if (!file.decoded_contents.empty()) {
+            size = file.decoded_contents.size();
+        } else if (!file.write && !file.wua_buf) {
+            // Read-only host file: its size, without moving the stream (a seek drops the
+            // read buffer; a while(!FSIsEof) read loop would refill it on every call).
+            std::error_code error;
+            size = std::filesystem::file_size(file.path, error);
+            if (error) size = 0;
+        } else {
+            file.stream.clear();
+            const auto saved = file.stream.tellg();
+            file.stream.seekg(0, std::ios::end);
+            const auto end = file.stream.tellg();
+            file.stream.clear();
+            if (saved >= 0) file.stream.seekg(saved);
+            if (end >= 0) {
+                size = static_cast<uint64_t>(end);
+            } else {
+                std::error_code error;
+                size = std::filesystem::file_size(file.path, error);
+                if (error) size = 0;
+            }
+        }
+        if (file.position >= size) {
+            finish(client, kErrorEndFile, mask);  // last error; reads map END_OF_FILE to OK
+            return kStatusEnd;
+        }
+        return success(client);
+    });
     bind("coreinit", "FSGetPosFile", [this](CPUContext& cpu) {
         const auto client = cpu.gpr[3];
         const auto mask = cpu.gpr[7];
@@ -2682,6 +2763,17 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
     bind_async("FSReadFileAsync", "FSReadFile", -2);
     bind_async("FSWriteFileAsync", "FSWriteFile", -2);
     bind_async("FSWriteFileWithPosAsync", "FSWriteFileWithPos", -1);
+    // asa (Unity): path / directory / position twins (Cemu argument order: the
+    // FSAsyncData* follows the error mask).
+    bind_async("FSGetStatAsync", "FSGetStat", 8);
+    bind_async("FSChangeDirAsync", "FSChangeDir", 7);
+    bind_async("FSGetPosFileAsync", "FSGetPosFile", 8);
+    bind_async("FSMakeDirAsync", "FSMakeDir", 7);
+    bind_async("FSOpenDirAsync", "FSOpenDir", 8);
+    bind_async("FSReadDirAsync", "FSReadDir", 8);
+    bind_async("FSRewindDirAsync", "FSRewindDir", 7);
+    bind_async("FSFlushFileAsync", "FSFlushFile", 7);
+    bind_async("FSIsEofAsync", "FSIsEof", 7);
     // nn_save async twins: same FSAsyncData completion as the FS commands.
     bind_async("SAVEFlushQuotaAsync", "SAVEFlushQuota", 7, "nn_save");
     bind_async("SAVERollbackQuotaAsync", "SAVERollbackQuota", 7, "nn_save");

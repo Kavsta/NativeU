@@ -20,6 +20,7 @@
 #include "runtime/window_placement.h"
 #include "runtime/audio_out.h"
 #include "runtime/audio_route.h"
+#include "runtime/audio_mixdiag.h"
 #include "runtime/audio_pace.h"
 #include "runtime/frame_timeline.h"
 #include "runtime/dock_icon.h"
@@ -42,6 +43,7 @@
 #include "runtime/gx2_prep_draw.h"
 #include "runtime/gx2_prep_index_hash.h"
 #include "runtime/gx2_depth_array.h"
+#include "runtime/gx2_null_color.h"
 #include "runtime/gx2_poly_offset.h"
 #include "runtime/gx2_format.h"
 #include "runtime/gx2_rgba32f.h"
@@ -78,6 +80,7 @@
 #include "runtime/gx2_mrt.h"
 #include "runtime/gx2_rt_sample.h"
 #include "runtime/gx2_rt_mip.h"
+#include "runtime/render_guard.h"
 #include "runtime/gx2_blend_constant.h"
 #include "runtime/target_dump.h"
 #include "runtime/gx2_scan_convert.h"
@@ -355,8 +358,8 @@ public:
             }
         }
         if (!gpu_) gpu_ = std::make_unique<WiiUGpu>();
-        const auto initial_layout = NWII_CACHED_GETENV("NWIIU_DRC_PRESENT")
-            ? GamePadLayout::corner : GamePadLayout::hidden;
+        const auto initial_layout = gamepad_layout_from_env(
+            NWII_CACHED_GETENV("NWIIU_DRC_PRESENT"), NWII_CACHED_GETENV("NWIIU_DRC_LAYOUT"));
 #if defined(__APPLE__)
         if (!desktop) {
             menu_controls_.attach(this, request_menu_control, static_cast<int>(initial_layout),
@@ -827,6 +830,13 @@ public:
                 gamepad_display_.focused()) {
                 gamepad_display_.cycle_layout();
             }
+            // asa-look: the GamePad panel pop-up key (controls row gamepad_panel, default Tab): a tap toggles. Not
+            // while the controls editor captures keys.
+            if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat && !menu_controls_.editing_input() &&
+                gamepad_display_.focused() && input_controls_.is_gamepad_panel_key(event.key.scancode)) {
+                gamepad_display_.toggle_popped();
+                ++pad_popup_key_taps_;
+            }
             // nustate (savestate.h, NWIIU_STATE=1): Shift+= (or F10) saves a state,
             // Shift+- (or F11 / Shift+F10) relaunches into the latest one. Mac F-keys
             // are often media keys, hence the Shift+= / Shift+- pair. Not passed to the pad.
@@ -854,6 +864,19 @@ public:
             }
         }
         apply_menu_controls();
+        // asa-look: the GamePad panel pop-up (NWIIU_PAD_POPUP's hold, counted by VPADRead on the guest thread)
+        if (const uint64_t toggles = cafe_.pad_popup_toggles(); toggles != pad_popup_seen_) {
+            if ((toggles - pad_popup_seen_) & 1) gamepad_display_.toggle_popped();
+            pad_popup_seen_ = toggles;
+        }
+        // input-lib2 NWIIU_PAD_POINTER: the guest's pointer needs the panel's state, the window's, and the gyro
+        if (cafe_.pad_pointer_enabled()) {
+            cafe_.set_pad_panel_state(gamepad_display_.popped(),
+                                      (SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN) != 0);
+            float yaw = 0.0f, pitch = 0.0f;
+            const bool live = input_controls_.pointer_gyro(gamepad_display_.popped(), yaw, pitch);
+            cafe_.set_pointer_gyro(yaw, pitch, live);
+        }
         if (NWII_CACHED_GETENV("NWIIU_FRAME_TIMES") != nullptr ||
             NWII_CACHED_GETENV("NWIIU_CAPTURE_EXPERIMENT_FILE") != nullptr ||
             NWII_CACHED_GETENV("NWIIU_AUDIO_EXPERIMENT_FILE") != nullptr) {
@@ -905,6 +928,60 @@ private:
                          SDL_PointInRectFloat(&point, &rect));
         }
         if (SDL_PointInRectFloat(&point, &rect) && !toggle_audio_mute()) fail("SDL audio mute");
+    }
+
+    // asa-look: the pop-up's hint, bottom left of the window: what the held button does, for the first 12 s of game
+    // pictures until the first toggle; while the button is held, how far the hold is.
+    bool draw_pad_popup_hint() {
+        const char* button = cafe_.pad_popup_button();
+        if (button == nullptr) return true;
+        const uint64_t now = SDL_GetTicksNS();
+        if (pad_popup_hint_since_ == 0) pad_popup_hint_since_ = now;
+        const float progress = cafe_.pad_popup_progress();
+        const bool intro = pad_popup_seen_ == 0 && pad_popup_key_taps_ == 0 &&
+                           now - pad_popup_hint_since_ < 12'000'000'000ull;
+        if (!intro && progress <= 0.0f) return true;
+        char text[128];
+        if (progress > 0.0f) {
+            std::snprintf(text, sizeof text, "%s GamePad panel %3.0f%%",
+                          gamepad_display_.popped() ? "Smaller" : "Bigger", double(progress) * 100.0);
+        } else {
+            const std::string key = input_controls_.gamepad_panel_key_name();
+            const uint64_t ms = cafe_.pad_popup_hold_ms();
+            char hold[24];
+            if (ms % 1000) std::snprintf(hold, sizeof hold, "%.1f s", double(ms) / 1000.0);
+            else std::snprintf(hold, sizeof hold, "%llu s", static_cast<unsigned long long>(ms / 1000));
+            if (key.empty()) {
+                std::snprintf(text, sizeof text, "Hold %s %s: big GamePad panel (again: back)", button, hold);
+            } else {
+                std::snprintf(text, sizeof text, "Hold %s %s or tap %s: big GamePad panel (again: back)", button,
+                              hold, key.c_str());
+            }
+        }
+        int width = 0, height = 0, output_width = 0, output_height = 0;
+        if (!SDL_GetWindowSize(window_, &width, &height) || width <= 0 || height <= 0 ||
+            !SDL_GetCurrentRenderOutputSize(renderer_, &output_width, &output_height)) return false;
+        float old_x = 1, old_y = 1;
+        SDL_GetRenderScale(renderer_, &old_x, &old_y);
+        Uint8 r = 0, g = 0, b = 0, a = 0;
+        SDL_GetRenderDrawColor(renderer_, &r, &g, &b, &a);
+        // 8x8 debug font at 2x window points: the text box in points, the render scale maps points to pixels
+        const float scale = 2.0f;
+        const float tw = float(std::strlen(text)) * 8.0f, th = 8.0f;
+        const float x = 8.0f, y = float(height) / scale - th - 10.0f;
+        const SDL_FRect box{x - 4.0f, y - 4.0f, tw + 8.0f, th + 8.0f};
+        const SDL_BlendMode old_blend = [&] { SDL_BlendMode m{}; SDL_GetRenderDrawBlendMode(renderer_, &m); return m; }();
+        const bool ok = SDL_SetRenderScale(renderer_, scale * float(output_width) / width,
+                                           scale * float(output_height) / height) &&
+            SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_BLEND) &&
+            SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 160) &&
+            SDL_RenderFillRect(renderer_, &box) &&
+            SDL_SetRenderDrawColor(renderer_, 255, 255, 255, 255) &&
+            SDL_RenderDebugText(renderer_, x, y, text);
+        SDL_SetRenderDrawBlendMode(renderer_, old_blend);
+        SDL_SetRenderScale(renderer_, old_x, old_y);
+        SDL_SetRenderDrawColor(renderer_, r, g, b, a);
+        return ok;
     }
 
     bool draw_audio_button() {
@@ -1105,7 +1182,12 @@ private:
         rd32census::Scope rd32_scope(rd32census::kTarget);  // nxsnapspan census tag
         if (!descriptor) return {};
         const auto dw = desc_words(descriptor, 0x80);  // nxsnapspan: view words in one lookup
-        auto value = surface_level(descriptor, rt_mip_on_ ? dw(0x74) : 0);
+        const uint32_t level = rt_mip_on_ ? dw(0x74) : 0;
+        auto value = surface(descriptor);
+        // asa-mac-popup2 (gx2_null_color.h): judged on the base surface, so a garbage viewMip cannot make one up
+        if (nullcb::is_null(value.image, value.width, value.height, value.format)) [[unlikely]]
+            return null_color_surface(descriptor, value);
+        if (level != 0) value = surface_level(descriptor, level);
         const auto dim = dw(0);
         if (color_array_on_ && dim == kGx2SurfaceDim2DArray) {
             const auto slice = dw(0x78);
@@ -1116,8 +1198,30 @@ private:
             const auto slice = dw(0x78);
             if (slice < layers && (dim == 2u || gx2_cube_faces(layers))) value.color_slice = slice + 1;
         }
+        // asa-mac-popup2 (gx2_null_color.h): a colour buffer with no memory is no target; one fixed key for all
+        if (nullcb::is_null(value.image, value.width, value.height, value.format)) [[unlikely]]
+            return null_color_surface(descriptor, value);
         return value;
     }
+    // The surface of a null colour buffer (gx2_null_color.h) + the NULL-CB line (new words: up to 32 lines; and
+    // every 4096th read). Any thread; the counters only steer the log.
+    Surface null_color_surface(uint32_t descriptor, const Surface& seen) const {
+        const uint64_t nth = null_color_reads_.fetch_add(1, std::memory_order_relaxed) + 1;
+        const uint64_t sig = nullcb::signature(descriptor, seen.image, seen.width, seen.height, seen.format);
+        const bool fresh = null_color_last_.exchange(sig, std::memory_order_relaxed) != sig;
+        if (nullcb::log_this(nth, fresh,
+                             fresh ? null_color_lines_.fetch_add(1, std::memory_order_relaxed) : 0)) {
+            std::fprintf(stderr,
+                         "NULL-CB n=%llu desc=%08X image=%08X %ux%u fmt=%X swap=%llu: no colour target (depth only)\n",
+                         static_cast<unsigned long long>(nth), descriptor, seen.image, seen.width, seen.height,
+                         seen.format, static_cast<unsigned long long>(swap_count_));
+        }
+        Surface value;
+        value.width = nullcb::kWidth, value.height = nullcb::kHeight, value.format = nullcb::kFormat;
+        return value;
+    }
+    static bool is_null_surface(const Surface& value) { return value.image == 0; }
+    mutable std::atomic<uint64_t> null_color_reads_{0}, null_color_last_{0}, null_color_lines_{0};
     using TargetKey = Gx2RtKey;
     using TextureKey = std::pair<TargetKey, uint32_t>;
 
@@ -1586,9 +1690,9 @@ private:
                 }
                 const size_t destination =
                     (static_cast<size_t>(y) * surface.width + x) * 4;
-                pixels[destination + 0] = unorm16_to_8(
+                pixels[destination + 0] = r16_texel_to_8(
                     mem_.read8(surface.image + source, 0),
-                    mem_.read8(surface.image + source + 1, 0));
+                    mem_.read8(surface.image + source + 1, 0), tex_r16_little_);
                 pixels[destination + 1] = 0;
                 pixels[destination + 2] = 0;
                 pixels[destination + 3] = 255;
@@ -2029,14 +2133,28 @@ private:
             found != targets_.end()) {
             return found->second;
         }
+        // asa-popup-1231 (render_guard.h): refuse a size no SDL texture can have, and keep SDL's own reason (the
+        // old cleanup's SDL_DestroyTexture(nullptr) replaced it with "Parameter 'texture' is invalid").
+        if (sdl_target_max_side_ == 0) {
+            sdl_target_max_side_ = renderguard::max_side(SDL_GetNumberProperty(
+                SDL_GetRendererProperties(renderer_), SDL_PROP_RENDERER_MAX_TEXTURE_SIZE_NUMBER, 0));
+        }
+        const auto refuse = [&](const char* why) {
+            throw std::runtime_error(renderguard::target_failure(value.width, value.height, value.format,
+                                                                 value.image, descriptor, why));
+        };
+        if (!renderguard::target_size_ok(value.width, value.height, sdl_target_max_side_)) {
+            refuse(value.width == 0 || value.height == 0 ? "empty surface" : "larger than the renderer's textures");
+        }
         SDL_Texture* texture = SDL_CreateTexture(
             renderer_, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_TARGET,
             static_cast<int>(value.width), static_cast<int>(value.height));
-        if (texture == nullptr ||
-            !SDL_SetTextureScaleMode(texture, SDL_SCALEMODE_LINEAR) ||
+        if (texture == nullptr) refuse(SDL_GetError());
+        if (!SDL_SetTextureScaleMode(texture, SDL_SCALEMODE_LINEAR) ||
             !SDL_SetTextureBlendMode(texture, SDL_BLENDMODE_BLEND)) {
+            const std::string why = SDL_GetError();
             SDL_DestroyTexture(texture);
-            fail("SDL GX2 color target");
+            refuse(why.c_str());
         }
         return targets_
             .emplace(target_key(value),
@@ -8404,6 +8522,8 @@ private:
         };
         const TargetKey output_key =
             target_key(color_surface(state.color_buffers[0].args[0]));
+        // asa-mac-popup2 (gx2_null_color.h): colour buffer 0 has no memory -> no colour slot 0 (depth only)
+        const bool cb0_null = std::get<0>(output_key) == 0;
         // pmfix: this draw's depth attachment and active colour set, decided
         // BEFORE the samplers resolve (F1 sample_outputs_, F2 cur_depth_image_).
         cur_depth_image_ = 0;
@@ -8429,7 +8549,8 @@ private:
             for (size_t i = 0; i < state.color_buffers.size() && i < kMrtMaxTargets;
                  ++i) {
                 if (state.color_buffers[i].valid &&
-                    state.color_buffers[i].args[0] != 0) {
+                    state.color_buffers[i].args[0] != 0 &&
+                    !(i == 0 ? cb0_null : is_null_surface(color_surface(state.color_buffers[i].args[0])))) {
                     bound |= static_cast<uint8_t>(1u << i);
                 }
             }
@@ -8868,7 +8989,7 @@ private:
         if (!pending_clears_.contains(software_target)) resolve_rgba8_view(output_key);
         auto& output =
             gpu_target(state.color_buffers[0].args[0], software_target);
-        if (color_writes && (!mrt_active_on_ || (mrt_plan.active & 1u) != 0)) {
+        if (color_writes && !cb0_null && (!mrt_active_on_ || (mrt_plan.active & 1u) != 0)) {
             mark_color_write(output_key, state.color_buffers[0].args[0]);
             note_gpu_write(color_surface(state.color_buffers[0].args[0]).image, state);
         }
@@ -8887,12 +9008,27 @@ private:
         std::vector<WiiUGpu::Texture>& mrt_targets =
             draw_scratch_on_ ? draw_scratch_.mrt_targets : mrt_targets_local;
         mrt_targets.clear();
+        // asa-mac-popup2 (review): a null colour buffer 0 beside a real slot 1..7: slot 0 gets a never-read stand-in
+        // of that slot's size (the 1x1 null target would clip the pass), and the holes take that size too
+        uint32_t hole_w = output.width, hole_h = output.height;
+        std::optional<WiiUGpu::Texture> null0_stand_in;
+        if (cb0_null && rt_formats_on_ && (mrt_active_on_ || color_writes)) {
+            for (size_t i = 1; i < state.color_buffers.size() && !null0_stand_in; ++i) {
+                const auto& buffer = state.color_buffers[i];
+                if (!buffer.valid || buffer.args[0] == 0) continue;
+                if (mrt_active_on_ && ((mrt_plan.active >> i) & 1u) == 0) continue;
+                const auto real = color_surface(buffer.args[0]);
+                if (is_null_surface(real)) continue;
+                hole_w = real.width, hole_h = real.height;
+                null0_stand_in = mrt_placeholder(hole_w, hole_h, 0);
+            }
+        }
         if (rt_formats_on_ && mrt_active_on_) {
             // SDL limits the pass to its smallest attachment. Preserve slot
             // indices with distinct, output-sized targets for masked holes.
             for (unsigned i = 1; i < mrt_plan.count; ++i) {
                 if (((mrt_plan.active >> i) & 1u) == 0) {
-                    mrt_targets.push_back(mrt_placeholder(output.width, output.height, i));
+                    mrt_targets.push_back(mrt_placeholder(hole_w, hole_h, i));
                     continue;
                 }
                 const auto descriptor = state.color_buffers[i].args[0];
@@ -8905,7 +9041,7 @@ private:
         } else if (rt_formats_on_ && color_writes) {
             for (size_t i = 1; i < state.color_buffers.size(); ++i) {
                 const auto& buffer = state.color_buffers[i];
-                if (!buffer.valid || buffer.args[0] == 0) {
+                if (!buffer.valid || buffer.args[0] == 0 || is_null_surface(color_surface(buffer.args[0]))) {
                     continue;
                 }
                 mrt_targets.push_back(gpu_target_unseeded(buffer.args[0]));
@@ -8915,11 +9051,13 @@ private:
         // wwhd4 NWIIU_DEPTH_ONLY_PASS: a draw that writes no colour renders at
         // the depth buffer's size (colour placeholder, MRT slots dropped);
         // `pass_output` replaces `output` as the pass target from here on.
-        WiiUGpu::Texture pass_output = output;
-        if (mrt_active_on_ && raster_on_ && gpu_->depth_supported() &&
-            state.depth_buffer_address != 0 && depth_only_pass_enabled()) {
+        WiiUGpu::Texture pass_output = null0_stand_in ? *null0_stand_in : output;
+        // asa-mac-popup2: a null colour buffer 0 (gx2_null_color.h) with no real slot beside it takes this path with
+        // or without the word
+        if (raster_on_ && gpu_->depth_supported() && state.depth_buffer_address != 0 &&
+            ((cb0_null && !null0_stand_in) || (mrt_active_on_ && depth_only_pass_enabled()))) {
             const auto ds = depth_view_surface(state.depth_buffer_address);
-            if (depth_only_pass_resize(true, mrt_plan.active, ds.image != 0, output.width,
+            if (depth_only_pass_resize(true, mrt_active_on_ ? mrt_plan.active : uint8_t{0}, ds.image != 0, output.width,
                                        output.height, ds.width, ds.height)) {
                 pass_output = depth_only_placeholder(ds.width, ds.height, output.format);
                 mrt_targets.clear();
@@ -13659,7 +13797,7 @@ private:
                                      &output_height)) {
             fail("SDL_GetRenderOutputSize");
         }
-        const SDL_FRect destination = present_geometry::tv(output_width, output_height);
+        const SDL_FRect destination = gamepad_display_.tv_rect(output_width, output_height);
         if (!begin_window_frame(output_width, output_height) ||
             !SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 255) ||
             !SDL_RenderClear(renderer_) ||
@@ -13983,7 +14121,7 @@ private:
         // drawable. Keep guest rendering, audio, and a visible GamePad running.
         if (dump_dir == nullptr &&
             !present_geometry::window_presentable(SDL_GetWindowFlags(window_))) {
-            if (gamepad_display_.layout() == GamePadLayout::corner) {
+            if (gamepad_display_.in_window()) {
                 gamepad_display_.clear_touch_area();
             }
             gamepad_display_.present_popup(drc.texture, drc.width, drc.height,
@@ -13996,7 +14134,7 @@ private:
                                      &output_height)) {
             fail("SDL_GetRenderOutputSize");
         }
-        const SDL_FRect destination = present_geometry::tv(output_width, output_height);
+        const SDL_FRect destination = gamepad_display_.tv_rect(output_width, output_height);
         // pmload: while the frame is not a valid game picture the loading card
         // replaces it (cross-fades back over load_view.alpha).
         if (!begin_window_frame(output_width, output_height) ||
@@ -14020,6 +14158,7 @@ private:
             fail("SDL GX2 present");
         }
         if (!draw_audio_button()) fail("SDL audio button");
+        if (!load_view.show && !draw_pad_popup_hint()) fail("SDL pad pop-up hint");
         if (dump_dir != nullptr) present_dump(dump_dir);
         {
             CostScope cost(scan_timing_ ? &scan_cost_.present_ns : nullptr);
@@ -14776,8 +14915,13 @@ private:
         if (ok && !plan.drop) ok = SDL_PutAudioStreamData(audio_, data, static_cast<int>(bytes));
         if (audio_stats_) {
             const std::string line = audio_meter_.stats_line(now);
-            if (!line.empty()) std::fprintf(stderr, "%s swap=%llu\n", line.c_str(),
-                                            static_cast<unsigned long long>(swap_count_));
+            if (!line.empty()) {  // asa-audio-1231: + AX production gaps (runtime/audio_mixdiag.h)
+                auto& gap = audiodiag::ax_gap();
+                std::fprintf(stderr, "%s ax_gap_max_ms=%.1f ax_gaps_50ms=%llu swap=%llu\n", line.c_str(),
+                             static_cast<double>(gap.take_max()) / 1e6,
+                             static_cast<unsigned long long>(gap.long_gaps()),
+                             static_cast<unsigned long long>(swap_count_));
+            }
         }
         {   // macyoshi-tvaudio: device starvation is always worth one line (at most every 10 s)
             const std::string line = audio_meter_.underrun_line(now);
@@ -15001,13 +15145,21 @@ private:
                 break;
             }
         } catch (const std::exception& error) {
-            if (!dumping) {
-                throw;
+            if (dumping) {
+                std::fprintf(stderr, "DUMP-SKIP: event=%u draw=%llu swap=%u %s\n",
+                             static_cast<unsigned>(event),
+                             static_cast<unsigned long long>(state.draw_count),
+                             state.swap_count, error.what());
+                return;
             }
-            std::fprintf(stderr, "DUMP-SKIP: event=%u draw=%llu swap=%u %s\n",
-                         static_cast<unsigned>(event),
-                         static_cast<unsigned long long>(state.draw_count),
-                         state.swap_count, error.what());
+            // asa-popup-1231 (render_guard.h): one GX2 event failed; skip it and keep running (an exception out of
+            // here reaches the guest's import call and std::terminate). First 16, then every 1024th, are logged.
+            if (render_skips_.note()) {
+                std::fprintf(stderr, "RENDER-SKIP event=%u draw=%llu swap=%u skipped=%llu %s\n",
+                             static_cast<unsigned>(event),
+                             static_cast<unsigned long long>(state.draw_count), state.swap_count,
+                             static_cast<unsigned long long>(render_skips_.skipped), error.what());
+            }
         }
     }
 
@@ -15176,6 +15328,11 @@ private:
     enum class CaptureExperiment { baseline, measure, shader_reuse, vertex_reuse, profile, uniform_reserve, stage_reuse, stage_profile, resident_geometry };
     CaptureExperiment capture_experiment_{CaptureExperiment::baseline};
     int capture_focus_last_{-1};
+    renderguard::SkipCounter render_skips_;  // asa-popup-1231: GX2 events skipped after an exception
+    uint32_t sdl_target_max_side_{};        // asa-popup-1231: the renderer's texture side limit (0 = not read yet)
+    uint64_t pad_popup_seen_{};        // asa-look: pop-up toggles applied (cafe_.pad_popup_toggles)
+    uint64_t pad_popup_hint_since_{};  // the first frame the hint could show (SDL ticks ns)
+    uint64_t pad_popup_key_taps_{};    // pop-up key taps (the hint goes once the player used either way)
     uint64_t capture_experiment_swap_{~uint64_t{0}}, traffic_draws_{}, capture_mode_start_{};
     uint32_t traffic_samples_{};
     SnapshotTraffic::Totals traffic_totals_;
@@ -19152,6 +19309,7 @@ private:
                          mrt_active_enabled(NWII_CACHED_GETENV("NWIIU_RT_COLOR_ARRAY"))};
     bool rt_mip_on_{rt_mip_enabled(NWII_CACHED_GETENV("NWIIU_RT_MIP"))};
     bool tex_r16_on_{tex_r16_enabled(NWII_CACHED_GETENV("NWIIU_TEX_R16"))};
+    bool tex_r16_little_{tex_r16_little(NWII_CACHED_GETENV("NWIIU_TEX_R16"))};  // asa-light: =2
     // zgfx2: R4_G4 in the sampled (red = low nibble) order, gx2_format.h;
     // default on, NWIIU_TEX_R4G4_SWAP=0 restores the upload order.
     bool tex_r4g4_swap_{tex_r4g4_swap_enabled(NWII_CACHED_GETENV("NWIIU_TEX_R4G4_SWAP"))};
