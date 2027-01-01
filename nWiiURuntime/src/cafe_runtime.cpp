@@ -302,7 +302,7 @@ uint32_t panel_joined_device(const void* owner) {
 }
 // Once per GamePad read (channel 0). true = a guest call was set up.
 bool panel_frame(CPUContext& cpu, GuestMemory& memory, Machine& machine, CafePadscore& padscore,
-                 const void* owner) {
+                 const void* owner, uint32_t gamepad_held) {
     PanelRun& run = panel_run(owner);
     if (run.off) return false;
     if (shadow_run(owner).off) return false;  // no third body (spec, game version): no third panel on offer
@@ -339,6 +339,7 @@ bool panel_frame(CPUContext& cpu, GuestMemory& memory, Machine& machine, CafePad
         if (padscore.player_connected(c)) connected |= 1u << c;
     }
     const xpanel::Decision before = panel.decision();
+    panel.gamepad_buttons(gamepad_held, vpad_button::a);
     const xpanel::Panel::Frame f = panel.on_frame(memory, connected);
     {   // yoshi3p-panelfix: the screen is up and no third panel is on offer: why, once per change (no LOG needed)
         const bool refused = *f.why != '\0';  // a guest fault is reported without a screen too
@@ -2081,7 +2082,7 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                              unsigned(channel == 0), samples, error);
             }
             if (channel == 0 && machine_ != nullptr && shadow::enabled_in(NWII_CACHED_GETENV("NWIIU_SHADOW_PLAYERS"))) {
-                if (panel_frame(cpu, memory, *machine_, padscore_, this)) return HleAction::reschedule;
+                if (panel_frame(cpu, memory, *machine_, padscore_, this, vpad_last_buttons_)) return HleAction::reschedule;
                 if (shadow_frame(cpu, memory, *machine_, padscore_, this)) return HleAction::reschedule;
                 if (label_frame(cpu, memory, *machine_, padscore_, this)) return HleAction::reschedule;
             }
