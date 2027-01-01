@@ -416,6 +416,10 @@ void run_until(ThreadFiber* tf, uint32_t sentinel) {
             CPUContext& after = *tf->ctx;
             from_cpu(&tf->cpu, after);
             after.pc = ret;
+            // LR after the callee's blr is its return address. The generated code elides LR (lr elision: c->lr
+            // is not kept), so without this the normal path that called it (a loaded state's unfinished function
+            // on shards) goes on with a stale LR and a later blr / mflr uses it (c2-w56-C: blr to 3F800000).
+            after.lr = ret;
             continue;
         }
         if (hle_at(tf) != 0) continue;

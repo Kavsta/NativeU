@@ -70,7 +70,9 @@ constexpr uint32_t kImpMain = 0x02000800;
 constexpr uint32_t kImpCode = 0x02000900;
 constexpr uint32_t kTaskMain = 0x02000A00;  // 5 rounds: the task site at kTaskHook, then r9 += 1
 constexpr uint32_t kTaskHook = 0x02000A10;
-constexpr uint32_t kTaskTramp = 0xC0000080;  // an import slot whose target is interpreter-only code: addi ; blr
+constexpr uint32_t kTaskTramp = 0xC0000080;
+constexpr uint32_t kLrFn = 0x02000B00;    // module function that leaves a stale c->lr (as lr elision does)
+constexpr uint32_t kLrCode = 0x02000C00;  // interpreter-only: bl kLrFn ; mflr r9 ; mtlr r10 ; blr  // an import slot whose target is interpreter-only code: addi ; blr
 
 // ---- guest functions in the generator's form ----
 void imp_leaf(Cpu* c) { nwii_swhd_import(c, kLeaf); }
@@ -202,9 +204,15 @@ void f_task_main(Cpu* c) {
     imp_exit(c);
 }
 
+void f_lr_fn(Cpu* c) {
+    PPC_ENTER(kLrFn);
+    c->r[7] += 1;
+    c->lr = 0x3F800000u;  // stale (the generated code does not keep c->lr)
+}
+
 const NwiiSwhdEntry kFuncs[] = {
     {kMain, &f_main}, {kAdd, &f_add}, {kCb, &f_cb}, {kSpinMain, &f_spin_main}, {kSpin, &f_spin}, {kPar, &f_par},
-    {kImpMain, &f_imp_main}, {kTaskMain, &f_task_main},
+    {kImpMain, &f_imp_main}, {kTaskMain, &f_task_main}, {kLrFn, &f_lr_fn},
 };
 // As the glue's constructor registers a module (tools/swhd_glue.py); swhd_rt.c holds ppc_mem_base_var.
 const NwiiSwhdModule kModule = {kFuncs, sizeof kFuncs / sizeof kFuncs[0], "test", "-", 0, nullptr, &ppc_mem_base_var};
@@ -297,6 +305,11 @@ struct World {
         image.memory.write32(kLoop + 4, 0x39080001u, 0);
         image.memory.write32(kLoop + 8, 0x4200FFFCu, 0);
         image.memory.write32(kLoop + 12, 0x4E800020u, 0);
+        image.memory.write32(kLrCode, 0x4BFFFF01u, 0);      // bl kLrFn
+        image.memory.write32(kLrCode + 4, 0x7D2802A6u, 0);  // mflr r9
+        image.memory.write32(kLrCode + 8, 0x7D4803A6u, 0);  // mtlr r10
+        image.memory.write32(kLrCode + 12, 0x4E800020u, 0); // blr
+        image.memory.write32(kLrFn, 0x4E800020u, 0);        // (guest copy of the function: blr)
         image.memory.write32(kImpCode, 0x39080001u, 0);
         image.memory.write32(kImpCode + 4, 0x4E800020u, 0);
         for (uint32_t a : {kLeaf, kLeaf2, kExit, kCbRet, kInjRet, kParImp, kParRet, kTaskTramp})
@@ -676,6 +689,29 @@ void test_task_site() {
     sw::register_task_site(kTaskHook, 0);  // later tests: no row (a zero trampoline is never a site)
 }
 
+// Normal-path code (a loaded state's unfinished function) calls a module function: after it returns, LR is the
+// return address, whatever the generated code left in c->lr.
+void test_lr_after_module_call() {
+    setenv("NWIIU_SWHD_STEP", "1", 1);  // one block per step: the step ends at the callee's entry
+    sw::test_reset();
+    nwii_swhd_register(&kModule);
+    sw::test_force_on(true);
+    {
+        World w;
+        CPUContext c;
+        c.pc = kLrCode;
+        c.gpr[1] = 0x0200D000;
+        c.gpr[10] = kExit;
+        bool done = false;
+        for (int t = 0; t < 1000 && !done; ++t)
+            done = w.executor->run_slice(c, c.instruction_count + 200000, 0x3200).category == SliceCategory::terminal;
+        test::require(done && w.exits_atomic.load() == 1, "lr: the code returned into its exit");
+        test::require(c.gpr[7] == 1, "lr: the module function ran (r7)");
+        test::require(c.gpr[9] == kLrCode + 4, "lr: mflr after the module call reads the return address");
+    }
+    unsetenv("NWIIU_SWHD_STEP");
+}
+
 // Code patches under the tier: a bc on one CR bit made unconditional (or a nop) is honoured at a site hook.
 void test_code_patch_sites() {
     test::require(sw::forced_cr(0x02B38D7C, 0x41800020, 0x48000020).value().bit == 0 &&
@@ -733,6 +769,7 @@ int main() {
     test_word_off();
     test_code_patch_sites();
     test_task_site();
+    test_lr_after_module_call();
     std::printf("swhd_cpu_test: ok\n");
     return 0;
 }
