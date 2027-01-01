@@ -489,6 +489,11 @@ int sp_side_overlaps(const SpSpec *spec, float x, float y, const float p[3]) {
   return fabsf(x - p[0]) < spec->side_rx && fabsf(y - p[1]) < spec->side_ry;
 }
 
+// One stands on the other's head (the game's ride): one above the other and centred on it (rides are exact in x).
+static int riding(const float self[3], const float other[3]) {
+  return fabsf(other[1] - self[1]) > SP_RIDER_RISE && fabsf(other[0] - self[0]) < SP_RIDER_ACROSS;
+}
+
 void sp_side_spot(const SpSpec *spec, const float a[3], const float b[3], int b_known, int which, float out[3]) {
   // The game's own offset from the first player to the second, in x, at least GAP and at most MOST (rightwards when
   // the two are level); with one player, GAP to its right.
@@ -621,11 +626,11 @@ void sp_after_update(SpState *state, const SpSpec *spec, const SpMachine *machin
   // A spot to check: kept, or the next one.
   if (state->place_wait > 0 && --state->place_wait == 0) {
     int kept = fabsf(self[0] - state->place_x) <= spec->side_tol && !(self[1] < state->place_y - spec->side_drop) && !on_a && !on_b;
-    if (!kept && state->warped && ((on_a && self[1] > a[1]) || (on_b && self[1] > b[1]))) {
-      // Warped off a player and back on top of it a moment later: the game holds it there (carried, say). Left alone
-      // until it is off the players again (or the next warp is allowed). Under a player it is never left: below.
-      state->warped = 0, state->carried = 1, state->place_misses++;
-      say(machine, "the game keeps it on a player: left there", 0, 0);
+    if (!kept && ((on_a && riding(self, a)) || (on_b && riding(self, b)))) {
+      // Placed, and on a player again a moment later: the game's head ride (one stands on the other's head; a
+      // placement, a push or a warp takes the rider along). Left alone until they are apart, at most SP_WARP_WAIT.
+      state->warped = 0, state->carried = 1, state->place_misses++, state->warp_wait = SP_WARP_WAIT;
+      say(machine, "a head ride: left as the game has it", 0, 0);
       return;
     }
     state->warped = 0;
@@ -651,17 +656,11 @@ void sp_after_update(SpState *state, const SpSpec *spec, const SpMachine *machin
   if (++state->stacked < spec->apart_frames) return;
   // Away from the player it is on (the nearer in x when on both); the other way after a few frames that didn't move it.
   const float *from = on_a && on_b ? (fabsf(self[0] - a[0]) <= fabsf(self[0] - b[0]) ? a : b) : on_a ? a : b;
-  if (from[1] > self[1] + SP_RIDER_RISE) {
-    // A player stands on its head: a push carries the rider along, so it is put beside them at once (the rider
-    // drops), at most once in SP_WARP_UNDER frames.
-    const SpStep *step = place_step(spec);
-    uint32_t function, object;
-    if (state->warp_wait == 0 && step && evaluate(state, spec, machine, step->target.text, 0, &function) &&
-        evaluate(state, spec, machine, step->value.text, 0, &object)) {
-      state->flips = 0, state->stuck = 0, state->push_dir = 0, state->place_try = 0, state->warp_wait = SP_WARP_UNDER;
-      say(machine, "a player on its head: put beside the players", 0, 0);
-      if (place(state, spec, machine, 0, function, object)) state->warped = 1, state->warps++;
-    }
+  if (from[1] > self[1] && riding(self, from)) {
+    // A player stands on its head: the game's ride takes the rider along with any push or placement (a run on 01-01 showed it),
+    // so the pair is left as it is (the players part it by jumping). On another's head, it is pushed off.
+    if (!state->carried) say(machine, "a head ride: left as the game has it", 0, 0);
+    state->carried = 1, state->warp_wait = SP_WARP_WAIT;
     return;
   }
   int dir = self[0] > from[0] ? 1 : self[0] < from[0] ? -1 : (state->push_dir ? state->push_dir : 1);

@@ -150,13 +150,14 @@ typedef struct {
   int flips;      // turns of the push that held neither way
   int warp_wait;  // frames to the next warp allowed
   int warped;     // the last placement was a warp
-  int carried;    // the game put it back on a player right after a warp: left there until it is off
+  int carried;    // a head ride (the game takes the rider along): left until they are apart or warp_wait ends
   float place_x, place_y, push_from;
   uint64_t places, place_misses, pushes, warps;  // warps: put beside the players when no push held
 } SpState;
 
-enum { SP_SPOTS = 4, SP_WARP_WAIT = 600, SP_WARP_UNDER = 90 };  // warps: 10 s apart when no push holds; 1.5 s under a rider
-#define SP_RIDER_RISE 0.5f  // a player this much higher (and overlapping) stands on its head
+enum { SP_SPOTS = 4, SP_WARP_WAIT = 600 };  // warps 10 s apart when no push holds; a head ride is left that long
+#define SP_RIDER_RISE 0.5f    // a player this much higher and
+#define SP_RIDER_ACROSS 0.4f  // this close across stands on its head
 // The side rule alone (for tests): spot `which` (0..3) beside players at a and b (b_known 0: a alone).
 void sp_side_spot(const SpSpec *spec, const float a[3], const float b[3], int b_known, int which, float out[3]);
 // Whether x,y overlaps a player at p (closer than RX in x and RY in y; anything not a number counts as apart).
