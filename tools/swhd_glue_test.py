@@ -141,6 +141,23 @@ def main():
             'NWIIU_CODE_PATCH_X = "02000000:38600000>38600001; 02000010:41820010>60000000"\n')
     check(swhd_glue.config_sites(toml) == [(0x02000010, "x"), (0x02B38D7C, "map60"), (0x02C30E94, "taskwait"),
                                            (0x02C30F00, "tasksignal")], "config sites: %r" % swhd_glue.config_sites(toml))
+    # review MUST 2: a back-edge of a function with register locals writes them back before its yield; a function
+    # without locals keeps PPC_LOOP(); the locals of one function do not leak into the next
+    code = ("void f_02000000(Cpu* __restrict c) {\n    PPC_ENTER(0x02000000u);\n"
+            "    uint32_t r1 = c->r[1], r31 = c->r[31];\n"
+            "L_02000004: ;\n    r31 = r31 + 1u;\n    if (r31) { PPC_LOOP(); goto L_02000004; }\n"
+            "    { if (c->cr[0]) { PPC_LOOP(); goto L_02000004; } }\n}\n"
+            "void f_02000100(Cpu* __restrict c) {\n    PPC_ENTER(0x02000100u);\n"
+            "L_02000104: ;\n    c->r[3] = c->r[3] + 1u;\n    if (c->r[3]) { PPC_LOOP(); goto L_02000104; }\n}\n")
+    out, n = swhd_glue.rewrite_loop_writebacks(code)
+    wb = "PPC_LOOP_WB(c->r[1] = r1; c->r[31] = r31;); goto L_02000004;"
+    check(n == 2 and out.count(wb) == 2, "loop write-backs: %d %r" % (n, out))
+    check(out.split("void f_02000100")[1].count("PPC_LOOP();") == 1 and "r31" not in out.split("void f_02000100")[1],
+          "no locals: PPC_LOOP() kept")
+    check(swhd_glue.rewrite_loop_writebacks("    uint32_t r3 = c->r[3];\n    PPC_LOOP();\n")[1] == 1,
+          "declaration before any header still counts")
+    check(swhd_glue.rewrite_loop_writebacks("        uint32_t r3 = c->r[3];\n    PPC_LOOP();\n")[1] == 0,
+          "nested declarations (inlined leaves) are not the function's locals")
     # the CLI writes the file and leaves an identical one untouched
     with tempfile.TemporaryDirectory() as d:
         with open(os.path.join(d, "table.c"), "w") as f:
