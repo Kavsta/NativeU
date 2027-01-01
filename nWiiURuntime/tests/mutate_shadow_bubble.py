@@ -91,6 +91,13 @@ MUTANTS = [
     ("int: settle ignored", "        if (settle) {  // the START", "        if (false) {  // the START"),
     ("int: settle keeps the count", "        if (settle) {  // the START camera frames P1 + P2 only: not off screen yet\n            count_ = 0;\n", "        if (settle) {  // the START camera frames P1 + P2 only: not off screen yet\n"),
     ("int: settle frees the leash", "            f.screen = Screen::on;\n            f.hold_leash = true;\n", "            f.screen = Screen::on;\n"),
+    # reviewfix 01-01: calm_body (the source's egg / revive acts)
+    ("calm_body: never", "return calm_act(memory.read32(ctrl + spec_.act, 0));", "return false;"),
+    ("calm_body: skip acts too", "return calm_act(memory.read32(ctrl + spec_.act, 0));",
+     "return memory.read32(ctrl + spec_.act, 0) < 256 && (spec_.calm.test(memory.read32(ctrl + spec_.act, 0)) || spec_.skip.test(memory.read32(ctrl + spec_.act, 0)));"),
+    ("calm_body: any act", "return calm_act(memory.read32(ctrl + spec_.act, 0));", "return memory.read32(ctrl + spec_.act, 0) != 0;"),
+    ("calm_body: fault is calm", "            return calm_act(memory.read32(ctrl + spec_.act, 0));\n        } catch (const GuestFault&) {\n            return false;",
+     "            return calm_act(memory.read32(ctrl + spec_.act, 0));\n        } catch (const GuestFault&) {\n            return true;"),
 ]
 
 def main():

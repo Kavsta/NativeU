@@ -1152,6 +1152,74 @@ void test_stale_screen_first() {
     }
 }
 
+// reviewfix 01-01: a screen the game keeps from an earlier open holds its own two panels, and they are tasks
+// too. They are never taken as the third panel: not adopted (moved, scaled, destroyed) on a fresh start, and
+// not mistaken for a foreign panel that blocks the live screen's third panel later.
+void test_kept_screen_panels_are_not_the_third() {
+    const auto kept = [](Rig& r) {
+        const uint32_t old = 0x10018000;  // done (4), menu mode 0; both panels are live tasks
+        r.add_task("Screen", old);
+        r.mem.write32(old + 0x24, 4, 0);
+        r.mem.write32(old + 0x38, 0, 0);
+        r.mem.write32(old + 0x70, r.make_panel(), 0);
+        r.mem.write32(old + 0x74, r.make_panel(), 0);
+        return old;
+    };
+    {   // kept screen first, then the live one: fresh start
+        Rig r;
+        const uint32_t old = kept(r);
+        r.open_screen();
+        xp::Panel s(xp::parse_spec(kSpec));
+        const auto f = s.on_frame(r.mem, kThree);
+        test::require(f.screen == Rig::kScreen && f.third == 0 && std::strcmp(f.what, "ctx") == 0,
+                      "the kept screen's panels are not adopted: a third panel is made");
+        const uint32_t a = r.mem.read32(old + 0x70, 0), b = r.mem.read32(old + 0x74, 0);
+        test::require(r.x(a) == 123.0f && r.x(b) == 123.0f && r.scale_bits(a) == bits(1.0f) && r.scale_bits(b) == bits(1.0f),
+                      "the kept screen's panels are left alone");
+        s.after_call(r.mem, 0x10007000);
+        test::require(std::strcmp(s.on_frame(r.mem, kThree).what, "create") == 0, "then created");
+        const uint32_t third = r.make_panel();
+        s.after_call(r.mem, third);
+        const auto g = s.on_frame(r.mem, kThree);
+        test::require(g.third == third && g.fn == 0 && r.x(third) == 416.0f, "the made panel is the third");
+    }
+    {   // the live screen first, the kept one (a later task) shows up after this code started: not "foreign"
+        Rig r;
+        r.open_screen();
+        xp::Panel s(xp::parse_spec(kSpec));
+        test::require(std::strcmp(s.on_frame(r.mem, kThree).what, "ctx") == 0, "ctx");
+        kept(r);
+        s.after_call(r.mem, 0x10007000);
+        const auto f = s.on_frame(r.mem, kThree);
+        test::require(f.third == 0 && *f.why == '\0' && std::strcmp(f.what, "create") == 0,
+                      "a kept screen listed after the live one does not block the third panel");
+    }
+    {   // more kept screens than the held list takes: the live screen's own panels are still never the third
+        Rig r;
+        for (uint32_t i = 0; i < 9; ++i) {
+            const uint32_t old = 0x10018000 + i * 0x100;
+            r.add_task("Screen", old);
+            r.mem.write32(old + 0x24, 4, 0);
+            r.mem.write32(old + 0x70, r.make_panel(false), 0);
+            r.mem.write32(old + 0x74, r.make_panel(false), 0);
+        }
+        r.open_screen();
+        xp::Panel s(xp::parse_spec(kSpec));
+        const auto f = s.on_frame(r.mem, kThree);
+        test::require(f.screen == Rig::kScreen && f.third == 0 && std::strcmp(f.what, "ctx") == 0,
+                      "nine kept screens: the live screen's panels are skipped by name");
+    }
+    {   // a task of another name with a panel pointer at the same offset does not hide the third panel
+        Rig r;
+        r.open_screen();
+        xp::Panel s(xp::parse_spec(kSpec));
+        r.add_task("Other", 0x10040000);
+        r.mem.write32(0x10040000 + 0x70, r.next_panel(), 0);
+        const uint32_t third = create_third(r, s);
+        test::require(s.on_frame(r.mem, kThree).third == third, "found: only screen tasks hold panels");
+    }
+}
+
 // yoshi3p-panelfix: the reasons a screen gets no third panel are reported.
 void test_refusal_reasons() {
     Rig r;
@@ -1307,6 +1375,7 @@ int main() {
     test_tint_game_panels();
     test_menu_modes();
     test_stale_screen_first();
+    test_kept_screen_panels_are_not_the_third();
     test_refusal_reasons();
     test_unclaimable_not_declined();
     test_reclaim_taken_controller();

@@ -161,6 +161,19 @@ public:
     // yoshi3p int: the act is one of the game's own egg / revive / dead acts (calm=).
     bool calm_act(uint32_t act) const { return act < 256 && spec_.calm.test(act); }
 
+    // reviewfix 01-01: the body (any player, e.g. the shadow's source) is in one of those acts now; no body,
+    // no act ctrl or unreadable memory = no. Throws nothing.
+    bool calm_body(const GuestMemory& memory, uint32_t body) const {
+        if (body == 0) return false;
+        const uint32_t ctrl = act_ctrl(memory, body);
+        if (ctrl == 0) return false;
+        try {
+            return calm_act(memory.read32(ctrl + spec_.act, 0));
+        } catch (const GuestFault&) {
+            return false;
+        }
+    }
+
     // The body's act ctrl (0 = none / unreadable). Throws nothing.
     uint32_t act_ctrl(const GuestMemory& memory, uint32_t body) const {
         try {

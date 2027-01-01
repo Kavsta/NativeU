@@ -187,13 +187,24 @@ MUTANTS = [
     ("review: new shadow not re-copied", "            held_shadow_ = f.bodies.shadow;\n            last_held_ = 0xFF;", "            held_shadow_ = f.bodies.shadow;"),
     ("review: stage keeps side", "            have_side_ = false;  // review", "            (void)0;  // review"),
     # yoshi3p-panelfix: GamePad fallback (gamepad=1)
-    ("gamepad: word ignored", "if (spec_.gamepad != 0 && first_device", "if (first_device"),
+    ("gamepad: word ignored", "if (spec_.gamepad != 0 && gamepad_pressed_ && first_device", "if (gamepad_pressed_ && first_device"),
     ("gamepad: P1 on main pad too", "first_device >= 1 && first_device <= 4 && source_device", "first_device <= 4 && source_device"),
     ("gamepad: P2 anywhere", "source_device >= 1 && source_device <= 4 &&", "source_device >= 1 &&"),
     ("gamepad: P1 pad unplugged ok", "            ((connected >> (first_device - 1)) & 1u) && ((connected >> (source_device - 1)) & 1u))", "            ((connected >> (source_device - 1)) & 1u))"),
     ("gamepad: P2 pad unplugged ok", "            ((connected >> (first_device - 1)) & 1u) && ((connected >> (source_device - 1)) & 1u))", "            ((connected >> (first_device - 1)) & 1u))"),
     ("gamepad: id = sentinel", "static uint32_t device_id(uint32_t device) { return device == kGamePad ? 0 : device; }", "static uint32_t device_id(uint32_t device) { return device; }"),
     ("gamepad: write unconverted", "        const uint32_t device = device_id(picked);", "        const uint32_t device = picked;"),
+    # reviewfix 01-01
+    ("pick: GamePad without a press", "if (spec_.gamepad != 0 && gamepad_pressed_ && first_device", "if (spec_.gamepad != 0 && first_device"),
+    ("GamePad press ignored", "if (held != 0) gamepad_pressed_ = true;", "(void)held;"),
+    ("GamePad: nothing held is a press", "if (held != 0) gamepad_pressed_ = true;", "gamepad_pressed_ = true;"),
+    ("GamePad: release forgets", "if (held != 0) gamepad_pressed_ = true;", "gamepad_pressed_ = held != 0;"),
+    ("reset forgets the GamePad press", "        gamepad_pressed_ = pad;\n", ""),
+    ("follow: source egg ignored", "        if (source_in_egg_) {  // its respawn spot", "        if (false) {  // its respawn spot"),
+    ("follow: egg keeps the track", "            track_body_ = 0;\n            return false;\n        }\n        const float x", "            return false;\n        }\n        const float x"),
+    ("same body: level ignored", "body == prev_body && stage == prev_stage;", "body == prev_body;"),
+    ("same body: body ignored", "return prev_body != 0 && body == prev_body && stage", "return prev_body != 0 && stage"),
+    ("same body: none ok", "return prev_body != 0 && body == prev_body", "return body == prev_body"),
 ]
 
 

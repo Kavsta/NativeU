@@ -604,21 +604,6 @@ private:
         }
         return memory.read8(at + static_cast<uint32_t>(name.size()), 0) == 0;
     }
-    // The first child task of the root named `name` whose object is neither
-    // `not_a` nor `not_b`; 0 = none.
-    uint32_t find_task(const GuestMemory& memory, const std::string& name, uint32_t not_a, uint32_t not_b) const {
-        const uint32_t root = memory.read32(spec_.root, 0);
-        if (root == 0) return 0;
-        const uint32_t record = memory.read32(root, 0);
-        if (record == 0) return 0;
-        uint32_t child = memory.read32(record + spec_.t_child, 0);
-        for (int guard = 0; child != 0 && guard < kMaxTasks; ++guard) {
-            const uint32_t owner = memory.read32(child + spec_.t_owner, 0);
-            if (owner != 0 && owner != not_a && owner != not_b && name_is(memory, child, name)) return owner;
-            child = memory.read32(child + spec_.t_next, 0);
-        }
-        return 0;
-    }
     // The screen: with several tasks of that name (one the game keeps from an earlier open, e.g. the screen of
     // the boot with controllers already connected, panelfix) the first one that is open in an offered mode with
     // both panels, else the one this code is working with (a third panel on it), else the first one.
@@ -645,8 +630,34 @@ private:
         }
         return mine != 0 ? mine : first;
     }
+    // The third panel: a panel task that no screen task holds (reviewfix 01-01: a screen the game keeps from an
+    // earlier open still holds its own two panels, and they are tasks too; taking one of them moved or destroyed
+    // the game's panel, or refused the live screen as "a panel this code did not make").
     uint32_t find_third(const GuestMemory& memory, uint32_t p0, uint32_t p1) const {
-        return find_task(memory, spec_.panel, p0, p1);
+        uint32_t held[16] = {};
+        size_t n = 0;
+        const uint32_t root = memory.read32(spec_.root, 0);
+        if (root == 0) return 0;
+        const uint32_t record = memory.read32(root, 0);
+        if (record == 0) return 0;
+        uint32_t child = memory.read32(record + spec_.t_child, 0);
+        for (int guard = 0; child != 0 && guard < kMaxTasks; ++guard) {
+            const uint32_t owner = memory.read32(child + spec_.t_owner, 0);
+            if (owner != 0 && n + 2 <= 16 && name_is(memory, child, spec_.screen)) {
+                held[n++] = memory.read32(owner + spec_.panels, 0);
+                held[n++] = memory.read32(owner + spec_.panels + 4, 0);
+            }
+            child = memory.read32(child + spec_.t_next, 0);
+        }
+        child = memory.read32(record + spec_.t_child, 0);
+        for (int guard = 0; child != 0 && guard < kMaxTasks; ++guard) {
+            const uint32_t owner = memory.read32(child + spec_.t_owner, 0);
+            bool skip = owner == 0 || owner == p0 || owner == p1;
+            for (size_t i = 0; i < n && !skip; ++i) skip = owner == held[i];
+            if (!skip && name_is(memory, child, spec_.panel)) return owner;
+            child = memory.read32(child + spec_.t_next, 0);
+        }
+        return 0;
     }
     uint32_t root_pane(const GuestMemory& memory, uint32_t layout) const {
         const uint32_t acc = memory.read32(layout + spec_.l_acc, 0);
