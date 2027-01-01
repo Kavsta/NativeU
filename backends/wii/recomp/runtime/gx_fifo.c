@@ -1097,17 +1097,30 @@ static uint32_t copy_fifo(uint32_t read, uint32_t write, uint32_t base, uint32_t
   return read;
 }
 
-// The chip reads its own FIFO up to the write position. While linked to the CPU's
-// FIFO, that position follows the CPU; a display list being recorded is not linked.
+// A burst the CPU sent: while the chip's FIFO is linked to the CPU's, the chip's write
+// position moves on by the burst, and the CPU's is set to it while the chip reads, as
+// Dolphin's GatherPipeBursted does (CommandProcessor.cpp). Only bursts sent while linked
+// move it: linking again, or the game setting the CPU's write position, moves nothing; a
+// display list being recorded is not linked. Before, each pump took the CPU's write
+// position as the chip's: what Boom Blox wrote while unlinked was read at the next link,
+// and the CPU's position put back behind it then read as a whole turn of the FIFO, some
+// 90 KB of old memory, which froze the picture on "unknown command" (boomblox-fifo-0101).
+static void burst_linked(void) {
+  if (!chip_follows_cpu()) return;
+  uint32_t base = read_pair(CP_FIFO_BASE), limit = ring_limit(read_pair(CP_FIFO_END));
+  uint32_t write = read_pair(CP_FIFO_WRITE) + BURST_BYTES;
+  if (write >= limit || write < base) write = base;
+  write_pair(CP_FIFO_WRITE, write);
+  if (hw_peek(CP_CONTROL, 2) & CONTROL_READ_ENABLE) hw_poke(PI_FIFO_WRITE, write, 4);
+}
+
+// The chip reads its own FIFO up to its write position (burst_linked, or as the game set it).
 static void pump(void) {
   fast.known = 0;
   graphics_show_commands();
   uint32_t control = hw_peek(CP_CONTROL, 2);
   uint32_t base = read_pair(CP_FIFO_BASE), end = read_pair(CP_FIFO_END);
   if (!(control & CONTROL_READ_ENABLE) || end <= base) return;
-  if (chip_follows_cpu()) {
-    write_pair(CP_FIFO_WRITE, hw_peek(PI_FIFO_WRITE, 4) & PI_ADDRESS_MASK);
-  }
   uint32_t read = read_pair(CP_FIFO_READ), write = read_pair(CP_FIFO_WRITE);
   uint32_t limit = ring_limit(end);
   if (title->fifo_breakpoints) check_fifo_marks(control, read_pair(CP_FIFO_READ), read_pair(CP_FIFO_WRITE), limit - base);
@@ -1236,6 +1249,7 @@ static void send_burst_whole(void) {
   // The game reads a display list's size from the write position, and the Mii face
   // mask's list fills its buffer exactly, so only the live FIFO turns over at once.
   hw_poke(PI_FIFO_WRITE, write >= limit && chip_follows_cpu() ? base : write, 4);
+  burst_linked();
   pump();
   // Checks for interrupts come too rarely to stop a fast writer before it laps the chip.
   if ((fifo_flags & CP_STATUS_OVERFLOW) && (cpu.msr & MSR_INTERRUPTS)) {
