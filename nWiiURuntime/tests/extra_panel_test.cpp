@@ -1259,7 +1259,7 @@ void test_gamepad_claims_third() {
     s.on_frame(r.mem, 0b11);
     s.gamepad_buttons(0x8000, 0x8000);
     s.on_frame(r.mem, 0b11);
-    test::require(r.mem.read32(third + 0x38, 0) == 2, "the next edge confirms it");
+    test::require(r.mem.read32(third + 0x38, 0) == 1, "the confirm is the game's own (OK on the panel), never written here");
     // player 1 on the main pad: the GamePad is player 1's, never the third panel's
     Rig q;
     q.open_screen();

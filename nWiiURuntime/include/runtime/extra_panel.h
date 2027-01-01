@@ -436,14 +436,8 @@ public:
                 const bool gamepad_ok = owner == 0 && f.devs[0] >= 1 && f.devs[0] <= 4 && f.devs[1] >= 1 && f.devs[1] <= 4;
                 if (!gamepad_ok && (owner < 1 || owner > 4 || ((connected >> (owner - 1)) & 1u) == 0)) return destroy(memory, f, third);
             }
-            // a third panel held by the GamePad: its next confirm edge confirms it (the game's panel code may only
-            // poll KPAD controllers on this screen)
-            if (claim == 1 && f.devs[2] == 0 && state == spec_.active && gamepad_edge_) {
-                gamepad_edge_ = false;
-                memory.write32(third + spec_.p_claim, 2, 0);
-                ++claims_;
-                return f;
-            }
+            // (a third panel held by the GamePad is confirmed by the game itself: its pad read 0209BE00 takes
+            // controller id 0 = the GamePad, so the cursor and OK work as on the other panels, with their visuals)
             if (claim == 1) memory.write32(screen + spec_.hold, 0, 0);  // the game waits for player 3
             if (claim != 0 || state != spec_.active) {
                 claim_dev_ = 0;
