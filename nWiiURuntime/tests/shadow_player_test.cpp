@@ -1696,6 +1696,26 @@ void test_gamepad_fallback() {
         t.gamepad_buttons(0x8000);
         t.on_frame(q.mem, kBoth);
         test::require(t.gamepad_pressed(), "pressed again");
+        {   // review 3: a missing or unreadable P1 / P2 is unknown, not "on the GamePad"
+            sh::Shadow v(sh::parse_spec(std::string(kSpec) + ",gamepad=1"));
+            v.gamepad_buttons(0x8000);
+            v.on_frame(q.mem, kBoth);
+            test::require(v.gamepad_pressed(), "armed");
+            q.mem.write32(b + 0xC, 0, 0);  // P2 away (respawn): no source body
+            v.on_frame(q.mem, kBoth);
+            test::require(v.gamepad_pressed(), "P2 away: the press is kept");
+            q.mem.write32(a + 0xC, 0, 0);  // nobody (level change)
+            v.on_frame(q.mem, kBoth);
+            test::require(v.gamepad_pressed(), "no bodies: the press is kept");
+            q.mem.write32(a + 0xC, 1, 0);
+            q.mem.write32(b + 0xC, 1, 0);
+        }
+        {   // with input= (the Yoshi spec) a body without its input object yet is unknown too
+            sh::Shadow w(sh::parse_spec(std::string(kSpec) + kInputSpec + ",gamepad=1"));
+            w.gamepad_joined();
+            w.on_frame(q.mem, kBoth);  // +4E0 is 0 on both bodies
+            test::require(w.gamepad_pressed(), "no input objects: the press is kept");
+        }
         q.mem.write32(a + 0x574, 0, 0);  // P1 back on the GamePad
         t.on_frame(q.mem, kBoth);
         test::require(!t.gamepad_pressed(), "P1 on the GamePad: forgotten");

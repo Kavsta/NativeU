@@ -430,6 +430,18 @@ public:
         return in != 0 ? memory.read8(in + spec_.input_dev, 0) : 0;
     }
 
+    // body_device for the press latch: false = no body, a guest fault, or (spec.input) no input object yet.
+    bool known_device(const GuestMemory& memory, uint32_t body, uint32_t* dev) const {
+        if (body == 0) return false;
+        try {
+            if (spec_.input != 0 && memory.read32(body + spec_.input, 0) == 0) return false;
+            *dev = body_device(memory, body);
+            return true;
+        } catch (const GuestFault&) {
+            return false;
+        }
+    }
+
     // The shadow's controller id for this frame: the spec channel unless the
     // source player reads it, else the lowest other connected channel; 0 =
     // none connected. `connected`: bit c = KPAD channel c has a controller.
@@ -557,12 +569,14 @@ public:
         }
         {   // the GamePad press latch (spec gamepad=1): P1 and P2 both on KPAD = a GamePad press is a third person's;
             // P1 or P2 on the GamePad (0) / main pad (5) = the GamePad is theirs, an earlier press is forgotten
-            const uint32_t src_dev = f.bodies.source != 0 ? f.bodies.source_device : 0;
+            // (review 3: a body that is missing, unreadable or has no input object yet is "unknown", never id 0)
+            uint32_t d1 = 0, d2 = 0;
+            const bool k1 = known_device(memory, f.bodies.first, &d1), k2 = known_device(memory, f.bodies.source, &d2);
             const auto kpad = [](uint32_t d) { return d >= 1 && d <= 4; };
             const auto main_pad = [](uint32_t d) { return d == 0 || d == 5; };
-            if ((f.bodies.first != 0 && main_pad(first_device)) || (f.bodies.source != 0 && main_pad(src_dev)))
+            if ((k1 && main_pad(d1)) || (k2 && main_pad(d2)))
                 gamepad_pressed_ = false;
-            else if (gamepad_held_ != 0 && kpad(first_device) && kpad(src_dev))  // (no body: device 0)
+            else if (gamepad_held_ != 0 && k1 && k2 && kpad(d1) && kpad(d2))
                 gamepad_pressed_ = true;
             gamepad_held_ = 0;
         }

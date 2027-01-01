@@ -581,7 +581,7 @@ bool shadow_frame(CPUContext& cpu, GuestMemory& memory, Machine& machine, CafePa
             br.last_screen = bf.screen;
         }
     }
-    sh.gamepad_buttons(gamepad_held);  // reviewfix 01-01: an idle GamePad is no player 3 (spec gamepad=1)
+    sh.gamepad_buttons(gamepad_held & 0xFFFFu);  // (buttons only: no stick-emulation bits) reviewfix 01-01: an idle GamePad is no player 3 (spec gamepad=1)
     if (panel_joined_gamepad(owner)) sh.gamepad_joined();
     const shadow::Shadow::Frame f = sh.on_frame(memory, connected);
     run.body = f.bodies.shadow;

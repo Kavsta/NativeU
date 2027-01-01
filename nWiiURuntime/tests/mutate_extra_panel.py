@@ -218,6 +218,8 @@ MUTANTS = [
     ("owner gone: free panel too", "if (claim != 0 && state == spec_.active) {  // its controller left", "if (state == spec_.active) {  // its controller left"),
     ("joined: controller not kept", "joined_dev_ = decision_ == Decision::joined ? memory.read8(third + spec_.p_dev, 0) : 0;", ""),
     ("declined: controller kept", "joined_dev_ = decision_ == Decision::joined ? memory.read8(third + spec_.p_dev, 0) : 0;", "joined_dev_ = memory.read8(third + spec_.p_dev, 0);"),
+    ("joined_gamepad: any decision", "return decision_ == Decision::joined && joined_dev_ == 0;", "return joined_dev_ == 0;"),
+    ("joined_gamepad: any controller", "return decision_ == Decision::joined && joined_dev_ == 0;", "return decision_ == Decision::joined;"),
 ]
 
 
