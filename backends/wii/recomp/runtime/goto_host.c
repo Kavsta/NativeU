@@ -6,7 +6,7 @@
 // or a boss without a save there. Same title profile (configs/<title>/goto.txt, built in by --entry-hooks), same logic
 // (nx_goto_logic.c, host-tested), default off.
 //
-// WII_RECOMP_GOTO_STAGE=<stage> (or NX_WII_GOTO_STAGE): the first LEVEL the game starts in this run becomes <stage>
+// WII_RECOMP_GOTO_STAGE=<stage>: the first LEVEL the game starts in this run becomes <stage>
 // (stageNNN, stageNNN/S or the game's 4-character code). Only the game's own start path is used: its stage code /
 // section (or the start config) are swapped at the entry of the function. No list, counter or timed exit here: the
 // caller's run script ends the run.
@@ -104,7 +104,6 @@ static void hook(Cpu *c, uint32_t address) {
 
 int goto_host_start(void) {
   const char *stage = getenv("WII_RECOMP_GOTO_STAGE");
-  if (!stage || !*stage) stage = getenv("NX_WII_GOTO_STAGE");
   if (!stage || !*stage) return 0;
   void (*volatile *hook_at)(Cpu *, uint32_t) = title_symbol("wii_entry_hook");
   const char *text = title_symbol("wii_entry_hook_profile");

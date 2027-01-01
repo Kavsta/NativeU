@@ -122,11 +122,8 @@ class GotoHost(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("start config now index 37 stage137 section 2", r.stderr)
 
-    def test_switch_name_is_read_too(self):
-        env = {k: v for k, v in os.environ.items() if k != "WII_RECOMP_GOTO_STAGE"}
-        env.update(NX_WII_GOTO_STAGE="stage137", ASAN_OPTIONS="detect_leaks=0")
-        r = subprocess.run([str(self.program), "code"], capture_output=True, text=True, env=env)
-        self.assertEqual(r.returncode, 0, r.stderr)
+    # best-0101: the Switch name NX_WII_GOTO_STAGE is no longer read on desktop hosts: it is a dev word
+    # (nx_dev.h) and DevOnlyWords forbids a plain getenv of it outside the gate; WII_RECOMP_GOTO_STAGE is the word here.
 
     def test_refusals_leave_the_hook_unset(self):
         for mode, stage, why in (("nohook", "stage137", "doesn't export wii_entry_hook"),
