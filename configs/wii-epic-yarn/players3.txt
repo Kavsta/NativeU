@@ -87,11 +87,13 @@ sp side_check 20 2.5 3.0
 sp apart 0.06 10
 
 # Never a floor, never a passenger. A player's body is a floor for the others (its yarn model's collision, at +0x788:
-# one part, whose +0x6A says it is on and whose +0xA8 keeps the riders, counted at +0x10), and what stands on it is
-# carried along with every move, exactly in x: players 1 and 2 ended up on the shadow's head and were dragged with it,
-# or it on theirs. The shadow's floor is kept off (after each of its updates and each tick; the game turns it back on
-# as its states change) and its riders let go, and the game's "moved by what it stands on" is left out between the
-# shadow and players 1 and 2 both ways (it stands on their heads no longer than the side rule takes to push it off).
+# one part, whose +0x6A says it is on and whose +0xA8 keeps a riders list, counted at +0x10): players 1 and 2 stood on
+# the shadow's head and went along with it, or it on theirs. The shadow's floor is kept off (after each of its updates
+# and each tick; the game turns it back on as its states change; the collision's own update then turns its solid
+# part off) and its riders list emptied. `unride` turns off the old head-ride exemption of the side rule: the shadow
+# on a player's head is pushed off like any overlap. The game's "moved by what it stands on" (8008BCF0) is also left
+# out between the shadow and players 1 and 2; 01-01 runs never saw it called for them (the carry between players goes
+# another way), so it is a backstop only.
 sp unride p1 p2
 sp update if [body+0x788] != 0 set b [[[body+0x788]+0xC]]+0x6A = 0
 sp update if [body+0x788] != 0 set w [[[[body+0x788]+0xC]]+0xA8]+0x10 = 0
