@@ -17,6 +17,7 @@ static void *catch_up(void *unused) {
   return unused;
 }
 int main(void) {
+  unsetenv("WII_RECOMP_ABORT_DROP_ALL");  // The default path first, whatever the shell has.
   memory_start();
   static const GxBackend none = {.name = "none"};
   gx_backend = &none;  // The commands thread asks it for held pictures (it was 0: a crash now and then at exit).
@@ -173,7 +174,26 @@ int main(void) {
   CHECK_EQ(ring_step(edge + 5, edge + 10), 5);
   CHECK_EQ(token_parsed, 0x8003);
   free(plain);
-  // Any other value is off.
+  // With it on, a second reset before the thread reaches the first cut moves the cut at once (no 20 ms wait).
+  ring = bytes;
+  ring_copies = 0;
+  ring_cut = 10;
+  ring_parsed = 0;
+  ring_written = 15;
+  struct timespec t0, t1;
+  clock_gettime(CLOCK_MONOTONIC, &t0);
+  CHECK(graphics_write(PI_FIFO_RESET, 1, 4));
+  clock_gettime(CLOCK_MONOTONIC, &t1);
+  CHECK_EQ(ring_cut, 15);
+  CHECK((t1.tv_sec - t0.tv_sec) * 1000000000L + (t1.tv_nsec - t0.tv_nsec) < 5000000L);
+  CHECK_EQ(ring_step(0, ring_written), 15);
+  // Any other value is off ("10" too).
+  abort_drop_all = -1;
+  setenv("WII_RECOMP_ABORT_DROP_ALL", "10", 1);
+  ring_written = 15;
+  ring_parsed = 30;
+  CHECK(graphics_write(PI_FIFO_RESET, 1, 4));
+  CHECK_EQ(abort_drop_all, 0);
   abort_drop_all = -1;
   setenv("WII_RECOMP_ABORT_DROP_ALL", "0", 1);
   ring = bytes;

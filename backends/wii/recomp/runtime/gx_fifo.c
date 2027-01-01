@@ -1598,7 +1598,8 @@ void gx_stream_report(void) {
 // not run are dropped, and the chip's FIFO control goes back to linked, with reads and
 // interrupts off and the marks at their limits. Whole commands already handed to the
 // commands thread count as drawn, as this chip is never behind by more; one it has only
-// part of is dropped there (ring_cut).
+// part of is dropped there (ring_cut). WII_RECOMP_ABORT_DROP_ALL=1: every command not yet
+// parsed by the cut is dropped, whole ones too (Dolphin's ResetVideoBuffer).
 static void fifo_reset(void) {
   static int told;
   if (told++ < 8) {
@@ -1611,7 +1612,7 @@ static void fifo_reset(void) {
   stream_used = 0;
   if (abort_drop_all < 0) {
     const char *word = getenv("WII_RECOMP_ABORT_DROP_ALL");
-    abort_drop_all = word && word[0] == '1';
+    abort_drop_all = word && !strcmp(word, "1");
     if (abort_drop_all) fprintf(stderr, "gx: a frame the game aborts drops every command not yet parsed (WII_RECOMP_ABORT_DROP_ALL=1)\n");
   }
   if (threaded > 0) {
@@ -1619,7 +1620,8 @@ static void fifo_reset(void) {
     // there would run on into the fresh commands. It is microseconds behind at most; a
     // thread held up longer (a picture held for its field) gets some 20 ms, then the new cut.
     uint64_t earlier = atomic_load_explicit(&ring_cut, memory_order_relaxed), waited = 0;
-    while (atomic_load_explicit(&ring_parsed, memory_order_acquire) < earlier && waited++ < 400) {
+    // Dropping everything, a later cut only drops more: no wait (a stalled thread cost each repeat abort 20 ms).
+    while (abort_drop_all <= 0 && atomic_load_explicit(&ring_parsed, memory_order_acquire) < earlier && waited++ < 400) {
       wake_idle();
       wait_briefly();
     }
