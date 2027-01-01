@@ -323,7 +323,21 @@ NWIIU_VSYNC_GRACE_RECOVER_US = "1000"
 # game gives P1 id 1 green and P2 id 2 red; 3 = light blue, 4 = yellow). USER 12-31: P1 green and P2 red as in the
 # 2-player game (colour1 / colour2 not given = left to the game), P3 light blue (colour3=3). Later, a decorative Yoshi
 # per player: the ids are the game's design ids, so a per-player choice only has to end up in colour1..colour3.
-NWIIU_SHADOW_PLAYER_SPEC = "stage=102A7714,count=F4,objmgr=102B473C,list=90,number=56C,device=574,input=4E0,input_dev=394,spawn=02119998,expect=915E00F4,expect_at=80,source=1,channel=1,delay=30,partner=9A0,place=13C,vtable=8,pos=A0,activate=0280E398,area=D8,leash=24,start_delay=360,colour_fn=028F2DDC,colour_at=570,colour3=3"
+NWIIU_SHADOW_PLAYER_SPEC = "stage=102A7714,count=F4,objmgr=102B473C,list=90,number=56C,device=574,input=4E0,input_dev=394,spawn=02119998,expect=915E00F4,expect_at=80,source=1,channel=1,delay=30,partner=9A0,place=13C,vtable=8,pos=A0,activate=0280E398,area=D8,leash=24,start_delay=360,colour_fn=028F2DDC,colour_at=570,colour3=3,fresh=30,side=1,fall=120,drop=3,follow=8,gap=40,lock=5F4,face_fn=0280E0A0,face_at=D0,intro=028F00A0.me.#0+028F00A8.me.#0+0280E398.me.sD8+0293ACA4.m4EC+v13C.me.aA0+0280E0A0.me.sD0+0293AC5C.m4EC"
+# yoshi3p-laneC 2026-12-31 (USER: "on every level start P3 does exactly what P2 does ... to the side"): the level setup
+# 0211AE24 spawns all players in one loop (02119AE4: SpawnPlayer per number, +0xF4 reset to 0 first) and then places
+# them (02119E24, a walk of the player list): per body activate(body, area) 0280E398, [body+4EC] 0293ACA4, then
+# 028F0D5C = setPosition (vtable +13C) + facing 0280E0A0(body, 1|2) + colour id, then [body+4EC] 0293AC5C. P2's spot =
+# P1's x - 4 (two times the 2.0 at 10114840). Before that the setup gives each list member 028F00A0(body, 0) and
+# 028F00A8(body, 0). fresh=30: the frame after a level setup (P1 + P2 bodies both new) the shadow is spawned at once and
+# these steps run on it in the same game frame, with P2's area word (+D8) and facing (+D0), at P2 + (P2 - P1) (side=1);
+# fall/drop: 120 frames later off by > 3 units (ledge, wall) -> P2's spot moved half way back to P1; follow=8: P2 moved
+# > 8 units in one frame (door, pipe) -> the shadow next to it again. gap=40: the leash puts the shadow 4 units beside
+# P1 (away from P2), not on P1 (on one spot one Yoshi rides on the other's head). lock=5F4: boss rooms open with a demo
+# script (data/demo_script/game/bossdemo_*: PlayerFreeReady .. PlayerActLock PLAYER_1/PLAYER_2 .. PlayerFreeEnd) that
+# holds the bodies it knows by the byte +5F4 (1 = held) and releases only PLAYER_1/PLAYER_2 (list positions 0, 1), so
+# the shadow stayed held after the intro (box8 boss_map061 dumps: +5F4 P1 1->0, P2 1->0, P3 1->1). The shadow now takes
+# P2's byte on each change and, while held, mirrors P2's position (+ side offset) and facing (0280E0A0 with P2's +D0).
 # yoshi3p-ui 2026-12-31 (USER: "update the add player screen to support a third player by shrinking the other two and
 # make the panel green ... only shown when we have 3 controllers connected"): runtime/extra_panel.h. The co-op
 # Controller Settings screen (task EnvPlayStyle, two EnvPlayStyleInfo panels, all children of the EnvManager task at
