@@ -591,6 +591,13 @@ bool linked() { return st().module != nullptr; }
 
 bool active() { return g_decided.load(std::memory_order_acquire) == 1; }
 
+// Task sites (register_task_site): hook -> trampoline, filled at machine construction, read-only afterwards.
+std::vector<std::pair<uint32_t, uint32_t>>& task_sites() {
+    static auto* v = new std::vector<std::pair<uint32_t, uint32_t>>;
+    return *v;
+}
+std::atomic<uint64_t> g_task_site_runs{0};
+
 void prepare_executor(Executor& executor) { add_stops(executor); }
 
 void register_task_site(uint32_t hook, uint32_t trampoline) {
@@ -913,13 +920,6 @@ NWII_SWHD_EXPORT void nwii_swhd_rt_dynamic(Cpu* c) {
 }
 
 NWII_SWHD_EXPORT void nwii_swhd_rt_yield(Cpu* c, int loop) { preempt_yield(c, loop != 0); }
-
-// Task sites (register_task_site): hook -> trampoline, filled at machine construction, read-only afterwards.
-std::vector<std::pair<uint32_t, uint32_t>>& task_sites() {
-    static auto* v = new std::vector<std::pair<uint32_t, uint32_t>>;
-    return *v;
-}
-std::atomic<uint64_t> g_task_site_runs{0};
 
 // Site hooks: the installed code-patch words the tier can honour (forced_cr), built at the first site call (patches
 // install at boot, before guest code; save states, which revert / reapply them, are refused while the tier runs).
