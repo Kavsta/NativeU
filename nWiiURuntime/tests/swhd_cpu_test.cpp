@@ -140,7 +140,7 @@ void f_spin(Cpu* c) {
     const uint32_t n = c->r[3];
     for (uint32_t k = 0; k < n; ++k) {
         acc += 1;
-        PPC_LOOP();
+        PPC_LOOP_WB(c->r[9] = acc;);  // swhd_glue.py --rewrite form: the live local reaches the parked context
     }
     c->r[9] = acc;
 }
@@ -420,7 +420,7 @@ void test_threads() {
     b.pc = kSpinMain;
     b.gpr[3] = kSpinN;
     b.gpr[1] = 0x0200E000;
-    bool a_done = false, b_done = false, b_restarted = false;
+    bool a_done = false, b_done = false, b_restarted = false, b_live = false;
     uint32_t a_quanta = 0, b_quanta = 0;
     const uint64_t quantum = swhd_on ? 20000 : 2000;  // instructions (SWHD: ns at IPNS 1)
     for (int turn = 0; turn < 2000000 && !(a_done && b_done); ++turn) {
@@ -447,6 +447,7 @@ void test_threads() {
                 b_done = true;
             } else if (s.category == SliceCategory::quantum) {
                 ++b_quanta;
+                if (b.gpr[9] != 0) b_live = true;  // a loop yield published the live count (review MUST 2)
                 if (b_quanta == 2 && !b_restarted) {  // OSExitThread from outside + recreate (fresh context)
                     b_restarted = true;
                     sw::thread_finished(0x2000);
@@ -475,6 +476,7 @@ void test_threads() {
     test::require(f14 == f14_0 + kRounds * 0.5, "A: FPR local kept across calls and yields");
     test::require(w.retries > 0 && w.sync_cbs > 0 && w.injected > 0, "A: retries, sync and injected callbacks");
     test::require(b.gpr[9] == kSpinN, "B: loop count after yields (r9)");
+    test::require(b_live, "B: a thread parked at a loop yield shows its live registers (PPC_LOOP_WB)");
     test::require(w.exits_atomic.load() == 2, "two exits");
     const auto st = sw::stats();
     std::printf("swhd_cpu_test threads: slices=%llu wait=%llu quantum=%llu loop=%llu imports=%llu calls=%llu "
@@ -794,7 +796,7 @@ void test_code_patch_sites() {
                       sw::plausible_return(0xFFFF0FF8u, 0) && sw::plausible_return(0xC0000000u, 0xC0000000u),
                   "plausible returns: code, stop pages, sentinel");
     test::require(!sw::plausible_return(0x3F800000u, 0) && !sw::plausible_return(0x02000002u, 0) &&
-                      !sw::plausible_return(0xFFFD0000u, 0) && !sw::plausible_return(0, 0xC0000000u),
+                      !sw::plausible_return(0xFFFD0000u, 0) && !sw::plausible_return(0, 1),
                   "odd returns: a float, unaligned, beside the stop pages, zero");
     test::require(!sw::forced_cr(0x1000, 0x41880020, 0x48000020) && !sw::forced_cr(0x1000, 0x41930020, 0x48000020),
                   "cr2 / cr4 bits refused (nonvolatile)");
@@ -825,6 +827,25 @@ void test_code_patch_sites() {
     nwii::runtime::code_patch::reset_for_tests();
 }
 
+// ASA (asa-mac-swhdcpu): the generated code stores straight into the arena; a checked read (an HLE handler: the
+// first FSOpenFileAsync's async data on a fresh stack page) saw zeros until prepare_memory touched every mapped page.
+// Last: fault-mode coherence is process-wide.
+void test_untouched_pages() {
+    GuestMemory mem(GmemMode::fast);
+    mem.map(0x4FF00000, 0x100000, {true, true, false});
+    uint8_t* p = mem.checked_span(0x4FF00000, 4, 0, nwii::runtime::MemoryAccess::read);
+    test::require(p != nullptr, "arena span");
+    uint8_t* const base = p - 0x4FF00000u;
+    const uint8_t bytes[4] = {0x02, 0x6C, 0x6B, 0x38};
+    std::memcpy(base + 0x4FFFE77Cu, bytes, 4);  // what generated code does (no touch)
+    test::require(mem.read32(0x4FFFE77C, 0) == 0, "before: an untouched page reads as zeros (the ASA stop)");
+    test::require(sw::prepare_memory(mem), "prepare_memory: arena takes unchecked accesses");
+    test::require(mem.read32(0x4FFFE77C, 0) == 0x026C6B38u, "after: the checked read sees the generated store");
+    mem.map(0x50000000, 0x2000, {true, true, false});
+    std::memcpy(base + 0x50001000u, bytes, 4);
+    test::require(mem.read32(0x50001000, 0) == 0x026C6B38u, "a later mapping is touched too");
+}
+
 }  // namespace
 
 int main() {
@@ -852,6 +873,7 @@ int main() {
     test_code_patch_sites();
     test_task_site();
     test_lr_after_module_call();
+    test_untouched_pages();
     std::printf("swhd_cpu_test: ok\n");
     return 0;
 }

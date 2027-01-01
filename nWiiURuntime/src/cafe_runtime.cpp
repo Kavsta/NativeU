@@ -4710,6 +4710,12 @@ void CafeRuntime::register_imports(
             }
         }
 
+        // An import the executor already serves (the SWHD tier's stop addresses, registered at executor construction
+        // with NWIIU_SWHD_CPU=1): not missing, and a bring-up stub there would collide (ASA: "HLE address already
+        // registered" at boot with NWIIU_STUB_MISSING_HLE=1 in its profile).
+        if (executor.has_hle(address)) {
+            continue;
+        }
         ++missing_count;
         std::cout << "MISSING HLE: " << target.module << "::"
                   << target.symbol << " at 0x" << std::hex << address

@@ -277,8 +277,17 @@ void ppc_mod_run(Cpu* c);
         __asm__ __volatile__("" ::: "memory");                                \
         if (__builtin_expect(c->preempt > 1, 0)) ppc_preempt_loop(c);         \
     } while (0)
+/* asa-mac-swhdcpu (review MUST 2): the same back-edge with the function's integer locals written back to Cpu before
+   the yield (tools/swhd_glue.py --rewrite turns PPC_LOOP() into this). Another guest thread can run while this one
+   is parked there (a garbage collector scanning its registers for roots): they must be the live values, not the
+   ones of function entry. Slow path only; the locals stay the truth afterwards (the yield restores Cpu). */
+#define PPC_LOOP_WB(wb) do {                                                  \
+        __asm__ __volatile__("" ::: "memory");                                \
+        if (__builtin_expect(c->preempt > 1, 0)) { wb; ppc_preempt_loop(c); } \
+    } while (0)
 #else
 #define PPC_LOOP() __asm__ __volatile__("" ::: "memory")
+#define PPC_LOOP_WB(wb) PPC_LOOP()
 #endif
 
 /* ---- memory ---- */

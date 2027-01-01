@@ -211,17 +211,48 @@ def rewrite_data_addresses(text, rows):
     return text, n
 
 
+FUNC_HEAD = re.compile(r"^\S[^\n]*\(Cpu\* __restrict c\) \{$")
+GPR_DECL = re.compile(r"^    uint32_t (r\d+ = c->r\[\d+\](?:, r\d+ = c->r\[\d+\])*);$")
+
+
+def rewrite_loop_writebacks(text):
+    """(asa-mac-swhdcpu, review MUST 2) Each `PPC_LOOP();` of a function whose integer registers live in C locals
+    (`    uint32_t r3 = c->r[3], r31 = c->r[31];` at its top level) becomes `PPC_LOOP_WB(c->r[3] = r3; ...);`: the
+    back-edge yield writes the live values back first (swhd/ppc.h), so a thread parked there shows them (GC roots).
+    Returns (text, number of back-edges rewritten)."""
+    out, n, regs = [], 0, []
+    for line in text.split("\n"):
+        if FUNC_HEAD.match(line) or line.startswith("}"):
+            regs = []
+        else:
+            m = GPR_DECL.match(line)
+            if m:
+                regs += [p.split(" = ")[0] for p in m.group(1).split(", ")]
+            elif line.startswith("    uint32_t r") and " = c->r[" in line:
+                # a declaration form this rewrite does not know: loud, not a silent return of the GC-root hole
+                raise SystemExit("swhd_glue: unknown register local declaration: %r" % line[:120])
+        if regs and "PPC_LOOP();" in line:
+            wb = "PPC_LOOP_WB(%s);" % " ".join("c->r[%s] = %s;" % (r[1:], r) for r in regs)
+            n += line.count("PPC_LOOP();")
+            line = line.replace("PPC_LOOP();", wb)
+        out.append(line)
+    return "\n".join(out), n
+
+
 def rewrite_dir(gen, rows, out_dir):
-    """Rewritten copies of the code files that use a data page constant; prints `original<TAB>copy` per file."""
+    """Rewritten copies of the code files that use a data page constant or a loop back-edge with register locals;
+    prints `original<TAB>copy` per file."""
     os.makedirs(out_dir, exist_ok=True)
-    total = 0
+    total = loops = 0
     for name in sorted(os.listdir(gen)):
         if not (name.startswith("code_") and name.endswith(".c")):
             continue
         with open(os.path.join(gen, name)) as f:
             text = f.read()
         new, n = rewrite_data_addresses(text, rows)
-        if n == 0:
+        new, nl = rewrite_loop_writebacks(new)
+        loops += nl
+        if n == 0 and nl == 0:
             continue
         total += n
         dst = os.path.join(out_dir, name)
@@ -233,7 +264,8 @@ def rewrite_dir(gen, rows, out_dir):
             with open(dst, "w") as f:
                 f.write(new)
         print("%s\t%s" % (os.path.join(gen, name), dst))
-    sys.stderr.write("swhd_glue: %d data page constants rewritten to slots\n" % total)
+    sys.stderr.write("swhd_glue: %d data page constants rewritten to slots, %d loop back-edges write locals back\n"
+                     % (total, loops))
 
 
 def main(argv):

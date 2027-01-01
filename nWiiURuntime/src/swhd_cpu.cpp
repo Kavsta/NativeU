@@ -357,9 +357,10 @@ void preempt_yield(Cpu* c, bool loop) {
     c->preempt = 0;
     CPUContext& ctx = *tf->ctx;
     from_cpu(c, ctx);
-    // At a loop back-edge r1 in Cpu is the value at function entry (the function's frame lies below it; the
-    // generated code writes r1 back only before calls and returns): keep a callback's frames 8 KiB clear of it.
-    // At a function entry it is exact.
+    // At a loop back-edge of a module built before swhd_glue's PPC_LOOP_WB rewrite, r1 in Cpu is the value at function
+    // entry (the frame lies below it); with the rewrite it is exact. A callback's frames stay 8 KiB below either way
+    // (one rule for both module forms; the margin costs 8 KiB of the parked thread's stack). At a function entry it is
+    // exact.
     if (loop) ctx.gpr[1] = (ctx.gpr[1] - 0x2000u) & ~0xFu;
     if (tf->depth >= kMaxDepth) std::abort();  // deeper than the stop addresses (add_stops)
     const uint32_t sentinel = kPreemptBase + 8u * tf->depth + (loop ? 4u : 0u);
@@ -626,7 +627,8 @@ std::mutex& g_on_mutex = *new std::mutex;
 bool linked() { return st().module != nullptr; }
 
 bool prepare_memory(GuestMemory& memory) {
-    return fault::fault_mode() || memory.visit_bytes(0, 0, 0, fault::FaultActivate{});
+    // idempotent per memory; not skipped on the process-wide flag (another memory may have set it) (review)
+    return memory.visit_bytes(0, 0, 0, fault::FaultActivate{});
 }
 
 bool active() { return g_decided.load(std::memory_order_acquire) == 1; }
