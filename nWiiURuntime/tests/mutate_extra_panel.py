@@ -115,8 +115,15 @@ MUTANTS = [
     ("reset drops creates", "        creates_ = creates;\n", ""),
     ("reset drops tints", "        tints_ = tints;\n", ""),
     ("name: prefix match", "return memory.read8(at + static_cast<uint32_t>(name.size()), 0) == 0;", "return true;"),
-    ("task: owner filter a", "owner != 0 && owner != not_a && owner != not_b && name_is", "owner != 0 && owner != not_b && name_is"),
-    ("task: owner filter b", "owner != 0 && owner != not_a && owner != not_b && name_is", "owner != 0 && owner != not_a && name_is"),
+    ("task: owner filter a", "bool skip = owner == 0 || owner == p0 || owner == p1;", "bool skip = owner == 0 || owner == p1;"),
+    ("task: owner filter b", "bool skip = owner == 0 || owner == p0 || owner == p1;", "bool skip = owner == 0 || owner == p0;"),
+    # reviewfix 01-01: panels any screen task holds are never the third
+    ("third: held panels ignored", "            for (size_t i = 0; i < n && !skip && owner != third_; ++i) skip = owner == held[i];  // ours stays ours\n", ""),
+    ("third: ours skipped when held", "i < n && !skip && owner != third_; ++i)", "i < n && !skip; ++i)"),
+    ("third: only the first held", "held[n++] = memory.read32(owner + spec_.panels, 0);\n                held[n++] = memory.read32(owner + spec_.panels + 4, 0);",
+     "held[n++] = memory.read32(owner + spec_.panels, 0);\n                held[n++] = 0;"),
+    ("third: held from any task", "if (owner != 0 && n + 2 <= 16 && name_is(memory, child, spec_.screen)) {", "if (owner != 0 && n + 2 <= 16) {"),
+    ("third: held list overrun", "n + 2 <= 16 &&", "n + 2 <= 2 &&"),
     ("task: first child only", "            child = memory.read32(child + spec_.t_next, 0);\n", "            child = 0;\n"),
     ("place: x only", "if (memory.read32(root + spec_.n_sc + 4, 0) != scale) memory.write32(root + spec_.n_sc + 4, scale, 0);", ""),
     ("place: y scale only", "if (memory.read32(root + spec_.n_sc, 0) != scale) memory.write32(root + spec_.n_sc, scale, 0);", ""),
@@ -211,6 +218,8 @@ MUTANTS = [
     ("owner gone: free panel too", "if (claim != 0 && state == spec_.active) {  // its controller left", "if (state == spec_.active) {  // its controller left"),
     ("joined: controller not kept", "joined_dev_ = decision_ == Decision::joined ? memory.read8(third + spec_.p_dev, 0) : 0;", ""),
     ("declined: controller kept", "joined_dev_ = decision_ == Decision::joined ? memory.read8(third + spec_.p_dev, 0) : 0;", "joined_dev_ = memory.read8(third + spec_.p_dev, 0);"),
+    ("joined_gamepad: any decision", "return decision_ == Decision::joined && joined_dev_ == 0;", "return joined_dev_ == 0;"),
+    ("joined_gamepad: any controller", "return decision_ == Decision::joined && joined_dev_ == 0;", "return decision_ == Decision::joined;"),
 ]
 
 

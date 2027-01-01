@@ -1217,6 +1217,31 @@ void test_follow() {
     test::require(t.on_frame(s2.r.mem, kBoth).call_fn == 0, "follow off");
 }
 
+// reviewfix 01-01: player 2 dies and respawns far away (egg / revive acts): that is no door or pipe, so the
+// shadow is not pulled along; the first frame after the acts only takes the new spot, a real jump after it
+// is followed again.
+void test_follow_skips_source_respawn() {
+    sh::Shadow s(sh::parse_spec(fresh_spec(",follow=12")));
+    Start st(s);
+    const auto f = s.on_frame(st.r.mem, kBoth);
+    const uint32_t b = st.body();
+    test::require(f.spawn && s.after_spawn(st.r.mem, f.stage, b), "spawn");
+    while (s.intro_next(st.r.mem, 0).fn != 0) {
+    }
+    test::require(s.on_frame(st.r.mem, kBoth).call_fn == 0, "settled");
+    s.set_source_in_egg(true);
+    put_xyz(st.r, st.p2, 120.0f, 80.0f, 1.0f);  // the egg floats off
+    test::require(s.on_frame(st.r.mem, kBoth).call_fn == 0 && s.follows() == 0, "P2 in its egg: no follow");
+    put_xyz(st.r, st.p2, 300.0f, 63.0f, 1.0f);  // respawned, still in the revive act
+    test::require(s.on_frame(st.r.mem, kBoth).call_fn == 0 && s.follows() == 0, "respawn spot: no follow");
+    s.set_source_in_egg(false);
+    put_xyz(st.r, st.p2, 330.0f, 63.0f, 1.0f);  // out of the acts: the last egg-frame spot is not the base
+    test::require(s.on_frame(st.r.mem, kBoth).call_fn == 0 && s.follows() == 0, "first frame after: only primes");
+    put_xyz(st.r, st.p2, 600.0f, 63.0f, 1.0f);
+    const auto g = s.on_frame(st.r.mem, kBoth);
+    test::require(g.call_fn == 0x02000300 && s.follows() == 1, "a real jump after the respawn is followed");
+}
+
 void test_follow_without_start_offset() {
     // a shadow from the old path (no level start): the offset is P1 -> P2 at the jump
     sh::Shadow s(sh::parse_spec(std::string(kSpec) + ",place=13C,vtable=8,pos=A0,follow=12"));
@@ -1552,6 +1577,11 @@ void test_int_bubble_may_call() {
     f.spawn = false;
     f.intro = true;
     test::require(!sh::bubble_may_call(f, true, false), "intro steps: no");
+    // reviewfix 01-01: the request's body and level, against last frame's (the stage word kept by the caller)
+    test::require(sh::same_shadow_body(0x10001000, 0x20000000, 0x10001000, 0x20000000), "same body, same level: yes");
+    test::require(!sh::same_shadow_body(0x10001000, 0x20000000, 0x10001000, 0x20004000), "same address in a new level: no");
+    test::require(!sh::same_shadow_body(0x10001000, 0x20000000, 0x10002000, 0x20000000), "another body: no");
+    test::require(!sh::same_shadow_body(0, 0x20000000, 0, 0x20000000), "no body last frame: no");
     // held() follows the source's lock byte
     sh::Shadow s(sh::parse_spec(fresh_spec(",lock=5F4")));
     Start st(s);
@@ -1632,10 +1662,84 @@ void test_int_settle_after_level_start() {
 // shadow takes the GamePad (controller id 0), never without the word, never while player 1 is on the main pad.
 void test_gamepad_fallback() {
     sh::Shadow off(sh::parse_spec(kSpec));
+    off.gamepad_joined();
     test::require(off.pick_device(0b11, 2, 1) == 0, "no word: nothing free");
     sh::Shadow s(sh::parse_spec(std::string(kSpec) + ",gamepad=1"));
     test::require(s.spec().gamepad == 1, "parsed");
-    test::require(s.pick_device(0b11, 2, 1) == sh::Shadow::kGamePad, "both on KPAD: the GamePad");
+    // reviewfix 01-01: an idle GamePad is nobody's player 3
+    test::require(s.pick_device(0b11, 2, 1) == 0 && !s.gamepad_pressed(), "both on KPAD, GamePad never pressed: none");
+    s.gamepad_joined();  // the third panel confirmed on the GamePad
+    test::require(s.pick_device(0b11, 2, 1) == sh::Shadow::kGamePad, "both on KPAD, GamePad joined: the GamePad");
+    s.reset();
+    test::require(s.gamepad_pressed(), "kept over a load");
+    {   // review 2: the press latch only counts while P1 and P2 are on KPAD controllers
+        Rig q;
+        const uint32_t a = q.add(0, 0);  // player 1 on the GamePad (id 0)
+        const uint32_t b = q.add(1, 2);
+        sh::Shadow t(sh::parse_spec(std::string(kSpec) + ",gamepad=1"));
+        t.gamepad_buttons(0x8000);
+        t.on_frame(q.mem, kBoth);
+        test::require(!t.gamepad_pressed(), "a press while P1 reads the GamePad is P1's");
+        q.mem.write32(a + 0x574, 1, 0);  // P1 moves to KPAD 1 (no new GamePad read: last frame's buttons are used up)
+        t.on_frame(q.mem, kBoth);
+        test::require(!t.gamepad_pressed() && t.on_frame(q.mem, kBoth).device == 0, "P1 moved to a KPAD: no GamePad P3 from the old press");
+        t.gamepad_buttons(0x8000);
+        t.on_frame(q.mem, kBoth);
+        test::require(t.gamepad_pressed(), "a press with P1 and P2 on KPAD: a third person");
+        t.gamepad_buttons(0);
+        t.on_frame(q.mem, kBoth);
+        test::require(t.gamepad_pressed(), "remembered after the release");
+        q.mem.write32(b + 0x574, 5, 0);  // P2 takes the main pad
+        t.on_frame(q.mem, kBoth);
+        test::require(!t.gamepad_pressed(), "P2 on the main pad: forgotten");
+        q.mem.write32(b + 0x574, 2, 0);
+        t.gamepad_buttons(0x8000);
+        t.on_frame(q.mem, kBoth);
+        test::require(t.gamepad_pressed(), "pressed again");
+        {   // review 3: a missing or unreadable P1 / P2 is unknown, not "on the GamePad"
+            sh::Shadow v(sh::parse_spec(std::string(kSpec) + ",gamepad=1"));
+            v.gamepad_buttons(0x8000);
+            v.on_frame(q.mem, kBoth);
+            test::require(v.gamepad_pressed(), "armed");
+            q.mem.write32(b + 0xC, 0, 0);  // P2 away (respawn): no source body
+            v.on_frame(q.mem, kBoth);
+            test::require(v.gamepad_pressed(), "P2 away: the press is kept");
+            q.mem.write32(a + 0xC, 0, 0);  // nobody (level change)
+            v.on_frame(q.mem, kBoth);
+            test::require(v.gamepad_pressed(), "no bodies: the press is kept");
+            q.mem.write32(a + 0xC, 1, 0);
+            q.mem.write32(b + 0xC, 1, 0);
+        }
+        {   // with input= (the Yoshi spec) a body without its input object yet is unknown too
+            sh::Shadow w(sh::parse_spec(std::string(kSpec) + kInputSpec + ",gamepad=1"));
+            w.gamepad_joined();
+            w.on_frame(q.mem, kBoth);  // +4E0 is 0 on both bodies
+            test::require(w.gamepad_pressed(), "no input objects: the press is kept");
+            q.mem.write32(a + 0x4E0, 0x30000000, 0);  // P1's input object unreadable (a guest fault)
+            q.mem.write32(b + 0x4E0, 0x30000000, 0);
+            w.on_frame(q.mem, kBoth);
+            test::require(w.gamepad_pressed(), "unreadable controller ids: the press is kept");
+            q.mem.write32(a + 0x4E0, 0, 0);
+            q.mem.write32(b + 0x4E0, 0, 0);
+        }
+        q.mem.write32(a + 0x574, 0, 0);  // P1 back on the GamePad
+        t.on_frame(q.mem, kBoth);
+        test::require(!t.gamepad_pressed(), "P1 on the GamePad: forgotten");
+        q.mem.write32(a + 0x574, 7, 0);  // an id that is no KPAD controller
+        t.gamepad_buttons(0x8000);
+        t.on_frame(q.mem, kBoth);
+        test::require(!t.gamepad_pressed(), "P1 on no KPAD controller: no third person");
+        q.mem.write32(a + 0x574, 1, 0);
+        q.mem.write32(b + 0x574, 7, 0);
+        t.gamepad_buttons(0x8000);
+        t.on_frame(q.mem, kBoth);
+        test::require(!t.gamepad_pressed(), "P2 on no KPAD controller: no third person");
+        sh::Shadow u(sh::parse_spec(std::string(kSpec) + ",gamepad=1"));
+        u.gamepad_buttons(0x8000);
+        Rig empty;
+        u.on_frame(empty.mem, kBoth);
+        test::require(!u.gamepad_pressed(), "a press with no bodies (menus) does not count");
+    }
     test::require(sh::Shadow::device_id(sh::Shadow::kGamePad) == 0 && sh::Shadow::device_id(2) == 2, "GamePad = id 0");
     test::require(s.pick_device(0b111, 2, 1) == 3, "a free KPAD controller comes first");
     test::require(s.pick_device(0b11, 1, 5) == 2, "player 1 on the main pad (5): the KPAD controller");
@@ -1653,6 +1757,8 @@ void test_gamepad_fallback() {
     r.add(0, 1);
     const uint32_t p2 = r.add(1, 2);
     sh::Shadow c(sh::parse_spec(std::string(kSpec) + ",gamepad=1"));
+    for (int i = 0; i < 6; ++i) test::require(!c.on_frame(r.mem, kBoth).spawn, "idle GamePad: no spawn");
+    c.gamepad_buttons(0x8000);
     test::require(!c.on_frame(r.mem, kBoth).spawn && !c.on_frame(r.mem, kBoth).spawn, "delay");
     const auto f = c.on_frame(r.mem, kBoth);
     test::require(f.spawn && f.device == sh::Shadow::kGamePad && f.bodies.source == p2, "spawn for the GamePad");
@@ -1717,6 +1823,7 @@ int main() {
     test_fall_fallback();
     test_follow();
     test_follow_without_start_offset();
+    test_follow_skips_source_respawn();
     test_laneC_counters_survive_reset();
     test_leash_beside_player1();
     test_follow_gap();
