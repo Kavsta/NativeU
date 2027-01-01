@@ -11,6 +11,7 @@
 #include <objc/message.h>
 #include <objc/runtime.h>
 #endif
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,6 +29,7 @@
 #include "input.h"
 #include "ios.h"
 #include "window_place.h"
+#include "window_title.h"
 
 enum { WINDOW_HEIGHT = 720, POWER_OFF_SECONDS = 5 };
 
@@ -233,10 +235,10 @@ void window_create(void) {
   uint8_t widescreen = 0;
   files_system_setting("IPL.AR", &widescreen, 1);
   int aspect_width = widescreen ? 16 : 4, aspect_height = widescreen ? 9 : 3;
-  // The launcher sets "NativeU - <Game>"; without it the title is just "NativeU".
-  const char *window_title = getenv("WII_RECOMP_WINDOW_TITLE");
-  if (!window_title || !window_title[0]) window_title = "NativeU";
-  window = glfwCreateWindow(WINDOW_HEIGHT * aspect_width / aspect_height, WINDOW_HEIGHT, window_title, 0, 0);
+  char title[WII_TITLE_BYTES];
+  wii_title(title, sizeof title);
+  fprintf(stderr, "%s\n", title);
+  window = glfwCreateWindow(WINDOW_HEIGHT * aspect_width / aspect_height, WINDOW_HEIGHT, title, 0, 0);
   if (!window) { fprintf(stderr, "stop: no window\n"); exit(10); }
   glfwSetWindowAspectRatio(window, aspect_width, aspect_height);
   place_window(aspect_width, aspect_height);
@@ -277,12 +279,54 @@ static void on_stop_signal(int number) {
   signal(number, SIG_DFL);
 }
 
+// The frame rate in the title bar, as the Wii U runtime shows it (WII_RECOMP_TITLE_FPS=0 leaves the name alone).
+// Counted on the drawing side and set here, by the thread that owns the window.
+static pthread_mutex_t title_lock = PTHREAD_MUTEX_INITIALIZER;
+static char title_next[WII_TITLE_BYTES];
+
+void window_title_frames(unsigned frames, double seconds) {
+  static unsigned swap;
+  static int shown = -1, logged;
+  static double logged_at;
+  if (shown < 0) {
+    const char *word = getenv("WII_RECOMP_TITLE_FPS");
+    shown = !word || word[0] != '0';
+    logged = getenv("WII_RECOMP_FPS_LOG") != 0;
+  }
+  char base[WII_TITLE_BYTES], line[WII_TITLE_BYTES];
+  wii_title(base, sizeof base);
+  wii_title_line(base, frames, seconds, &swap, line, sizeof line);
+  double now = glfwGetTime();
+  if (logged && now - logged_at >= 5) {
+    logged_at = now;
+    fprintf(stderr, "FPS %s\n", line);
+  }
+  if (!shown) return;
+  pthread_mutex_lock(&title_lock);
+  memcpy(title_next, line, sizeof title_next);
+  pthread_mutex_unlock(&title_lock);
+}
+
+static void title_apply(void) {
+  char line[WII_TITLE_BYTES];
+  pthread_mutex_lock(&title_lock);
+  memcpy(line, title_next, sizeof line);
+  title_next[0] = 0;
+  pthread_mutex_unlock(&title_lock);
+#ifndef __SWITCH__  // No title bar there, and its GLFW stand-in has no such call.
+  if (line[0]) glfwSetWindowTitle(window, line);
+#else
+  (void)line;
+#endif
+}
+
 void window_run(void) {
   signal(SIGTERM, on_stop_signal);
   signal(SIGINT, on_stop_signal);
   while (!glfwWindowShouldClose(window) && !stop_signal) {
     glfwWaitEventsTimeout(pads_wait_seconds());
     pads_poll();
+    title_apply();
   }
   if (stop_signal) fprintf(stderr, "console: asked to stop (signal %d)\n", (int)stop_signal);
   else fprintf(stderr, "console: the window was asked to close\n");  // By the window system: its close button, or a program closing it.

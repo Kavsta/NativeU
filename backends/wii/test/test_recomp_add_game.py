@@ -157,6 +157,8 @@ class Recipes(Folder):
             torn.write(b"half a record")
         run("torn", 4, 4)  # Written again without it.
         run("other-title", 4, 4)  # Recipes for another title are left out.
+        run("seed", 5, 5)  # A packaged list adds what's new in it, and the file keeps it.
+        run("again", 5, 5)
 
     def test_recipes_written_later_by_the_platform_thread(self):
         """kirbyhitch-1231: WII_RECOMP_RECIPES_LATER=1 + a pump keeps new recipes off the drawing thread's file writes."""
@@ -168,6 +170,7 @@ class Recipes(Folder):
             result = subprocess.run([str(program), stage], capture_output=True, text=True, timeout=20,
                                     env={**os.environ, "WII_RECOMP_TITLE_DATA": str(data)})
             self.assertEqual(result.stdout, "ok\n", stage + ": " + result.stdout + result.stderr)
+
 
 
 class SwapNative(Folder):

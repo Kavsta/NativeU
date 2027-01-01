@@ -562,7 +562,9 @@ def main():
         hotfn.apply(generated)
     hooks_profile = entryhooks.profile_path(sys.argv)  # (kirbygoto) last: the bodies as every pass left them
     if hooks_profile:
-        entryhooks.apply(generated, hooks_profile)
+        entryhooks.apply(generated, hooks_profile, entryhooks.extra_paths(sys.argv))
+    elif entryhooks.extra_paths(sys.argv):  # (kirby3p) the extras ride on the first profile's pointers
+        raise SystemExit("entry hooks: --entry-hooks-extra needs --entry-hooks (the title's first profile)")
 
 
 def write_title(generated, swhd_out, r, bodies, kept):

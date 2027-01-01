@@ -10,6 +10,12 @@ void clear_irq(int b) { if (b == IRQ_CP) cp_irq = 0; }
 void gap_hit(const char *i, uint32_t d) {}
 uint32_t gx_vertices_size(int f, int c) { return 0; }
 int gx_read_vertices(const uint8_t *d, int f, int c, Vertex *o) { return c; }
+static void *catch_up(void *unused) {
+  struct timespec pause = {0, 3000000};
+  nanosleep(&pause, 0);
+  ring_parsed = 25;
+  return unused;
+}
 int main(void) {
   memory_start();
   static const GxBackend none = {.name = "none"};
@@ -42,5 +48,69 @@ int main(void) {
     CHECK_EQ(polls_run, deferring ? 0 : 1);
     CHECK_EQ(interrupt_budget, deferring ? 0 : 100);
   }
+
+  // With the commands thread: a whole command before the reset still runs, the one it has
+  // only the start of is dropped, and the game's fresh FIFO after it parses as commands.
+  static uint8_t bytes[64];
+  ring = bytes;
+  threaded = 1;
+  static const uint8_t token_8001[] = {0x61, 0x47, 0x00, 0x80, 0x01};
+  static const uint8_t xf_start[] = {0x10, 0x00, 0x03, 0x10, 0x00};  // Four values to come, none here.
+  static const uint8_t token_8003[] = {0x61, 0x47, 0x00, 0x80, 0x03};
+  memcpy(bytes, token_8001, 5);
+  memcpy(bytes + 5, xf_start, 5);
+  ring_written = 10;
+  CHECK_EQ(ring_step(0, ring_written), 5);
+  CHECK_EQ(token_parsed, 0x8001);
+  CHECK_EQ(ring_step(5, ring_written), 0);  // Waits for the rest, as it should before a reset.
+  memcpy(bytes, token_8001, 5);
+  ring_written = 10;
+  ring_cut = 0;
+  CHECK(graphics_write(PI_FIFO_RESET, 1, 4));
+  CHECK_EQ(ring_cut, 10);
+  token_parsed = 0;
+  CHECK_EQ(ring_step(0, ring_written), 5);  // Whole before the cut: runs.
+  CHECK_EQ(token_parsed, 0x8001);
+  // Fresh commands after the cut, enough to complete the cut-short one if it ran on.
+  for (int i = 0; i < 4; i++) memcpy(bytes + 10 + 5 * i, token_8003, 5);
+  ring_written = 30;
+  CHECK_EQ(ring_step(5, ring_written), 5);  // Cut short: dropped, not finished with fresh bytes.
+  token_parsed = 0;
+  CHECK_EQ(ring_step(10, ring_written), 5);
+  CHECK_EQ(token_parsed, 0x8003);
+  ring_parsed = 30;
+  CHECK_EQ(ring_step(15, ring_written), 5);
+  CHECK_EQ(ring_step(20, ring_written), 5);
+  CHECK_EQ(ring_step(25, ring_written), 5);
+  CHECK_EQ(ring_step(30, ring_written), 0);
+  bytes[30] = 0x00;  // A one-byte command (no-op) parses on its own.
+  ring_written = 31;
+  CHECK_EQ(ring_step(30, ring_written), 1);
+  ring_written = 15;  // Back to one fresh command for the checks below.
+  // A reset with nothing waiting changes nothing.
+  ring_parsed = 15;
+  CHECK(graphics_write(PI_FIFO_RESET, 1, 4));
+  CHECK_EQ(ring_step(15, ring_written), 0);
+  // Two resets before the thread reaches the first: the second waits for the first cut
+  // (here the thread never comes, so it gives up and moves it), never earlier.
+  memcpy(bytes + 15, xf_start, 5);
+  ring_written = 20;
+  CHECK(graphics_write(PI_FIFO_RESET, 1, 4));
+  CHECK_EQ(ring_cut, 20);
+  ring_parsed = 15;  // The thread is still before that cut.
+  memcpy(bytes + 20, token_8001, 5);
+  ring_written = 25;
+  CHECK(graphics_write(PI_FIFO_RESET, 1, 4));  // Waits out its 20 ms, then moves the cut.
+  CHECK_EQ(ring_cut, 25);
+  // The thread catching up a little later: the reset waits for it before moving the cut.
+  memcpy(bytes + 25, xf_start, 5);
+  ring_written = 30;
+  ring_parsed = 20;
+  pthread_t helper;
+  pthread_create(&helper, 0, catch_up, 0);
+  CHECK(graphics_write(PI_FIFO_RESET, 1, 4));
+  CHECK_EQ(ring_parsed, 25);  // Reached the earlier cut before the new one was set.
+  CHECK_EQ(ring_cut, 30);
+  pthread_join(helper, 0);
   return finish();
 }

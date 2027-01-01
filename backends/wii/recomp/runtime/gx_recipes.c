@@ -128,13 +128,21 @@ void gx_recipes_start(void) {
   uint8_t *carried = drive_shaders(&carried_bytes);
   int from_disc = carried ? keep_all(carried, carried_bytes) : -1;
   free(carried);
-  file = own >= 0 && from_disc <= 0 ? fopen(path, "ab") : write_fresh(path);
+  // WII_RECOMP_SHADER_SEED=<file>: recipes shipped beside the game (a packaged app's list from
+  // other machines' runs), merged like the disc's.
+  const char *seed_path = getenv("WII_RECOMP_SHADER_SEED");
+  size_t seed_bytes = 0;
+  uint8_t *seed = seed_path && *seed_path ? read_file(seed_path, &seed_bytes) : 0;
+  int from_seed = seed ? keep_all(seed, seed_bytes) : -1;
+  free(seed);
+  if (seed_path && *seed_path && from_seed < 0) fprintf(stderr, "shader recipes: %s is missing, torn or for another title\n", seed_path);
+  file = own >= 0 && from_disc <= 0 && from_seed <= 0 ? fopen(path, "ab") : write_fresh(path);
   if (file) atexit(gx_recipes_write_last);
   if (!recipe_count) return;
   double start = seconds_now();
   gx_shader_prepare(recipes, recipe_count);
-  fprintf(stderr, "shader recipes: %u ready in %.0f ms (%d from the disc)\n", recipe_count, (seconds_now() - start) * 1000,
-          from_disc > 0 ? from_disc : 0);
+  fprintf(stderr, "shader recipes: %u ready in %.0f ms (%d from the disc, %d from the seed)\n", recipe_count,
+          (seconds_now() - start) * 1000, from_disc > 0 ? from_disc : 0, from_seed > 0 ? from_seed : 0);
 }
 
 void (*gx_recipe_harvest_hook)(const void *header, size_t header_bytes, const void *record, size_t record_bytes);

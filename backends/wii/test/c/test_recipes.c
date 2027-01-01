@@ -124,6 +124,17 @@ int main(int count, char **arguments) {
   const char *stage = arguments[1];
   unsigned built_at_start = (unsigned)atoi(arguments[2]), held_after = (unsigned)atoi(arguments[3]);
   carry = !strcmp(stage, "disc") ? 1 : !strcmp(stage, "other-title") ? 2 : 0;
+  if (!strcmp(stage, "seed")) {  // A packaged list (WII_RECOMP_SHADER_SEED): one new recipe, one known.
+    char seed[4096];
+    snprintf(seed, sizeof seed, "%s.seed", getenv("WII_RECOMP_TITLE_DATA"));
+    struct { char magic[4]; uint32_t version, record_bytes, title_high, title_low, unused[3]; } header = {
+        {'W', 'R', 'S', 'R'}, 1, sizeof(GxRecipe), made_up.title_high, made_up.title_low, {0}};
+    GxRecipe listed[2] = {made(7, 0), made(1, 0)};
+    FILE *out = fopen(seed, "wb");
+    CHECK(out && fwrite(&header, sizeof header, 1, out) == 1 && fwrite(listed, sizeof listed, 1, out) == 1);
+    fclose(out);
+    setenv("WII_RECOMP_SHADER_SEED", seed, 1);
+  }
   gx_recipes_start();
   CHECK_EQ(prepared, built_at_start);
   if (!strcmp(stage, "first")) {

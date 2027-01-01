@@ -237,7 +237,7 @@ Dolphin lists 223 instruction handlers in `Interpreter_Tables.cpp`. Every one is
 | `gx.load_cp_0x08` | Load CP 0x08 | done | `runtime/gx_fifo.c:144` |  |
 | `gx.load_xf_0x10` | Load XF 0x10 | done | `runtime/gx_fifo.c:149` |  |
 | `gx.indexed_xf_a_d_0x20_0x38` | Indexed XF A-D 0x20-0x38 | done | `runtime/gx_fifo.c:128`, `:156` | Read from memory at parse time. On Linux that's on another thread, so it can run later than the CPU expects. |
-| `gx.call_display_list_0x40` | Call display list 0x40 | done | `runtime/gx_fifo.c:161` | No depth limit. |
+| `gx.call_display_list_0x40` | Call display list 0x40 | done | `runtime/gx_fifo.c:161` | No depth limit. A list that runs past the end of the memory it starts in is skipped, as Dolphin does. |
 | `gx.metrics_0x44` | Metrics 0x44 | done | `runtime/gx_fifo.c:176` | Read as a one-byte command, as Dolphin reads it. The profiler counters it starts are `gx.cp_performance_counters`. |
 | `gx.invalidate_vertex_cache_0x48` | Invalidate vertex cache 0x48 | not needed | `runtime/gx_fifo.c:138` | No cache. |
 | `gx.load_bp_0x61` | Load BP 0x61 | done | `runtime/gx_fifo.c:139` | Masks handled at `:82-88`. |

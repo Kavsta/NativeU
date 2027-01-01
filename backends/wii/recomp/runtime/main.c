@@ -27,11 +27,13 @@
 #include "debug.h"
 #include "dispatch.h"
 #include "drive.h"
+#include "goto_host.h"
 #include "gx.h"
 #include "hardware.h"
 #include "ios.h"
 #include "loader.h"
 #include "profile.h"
+#include "shadow_player.h"
 #include "smooth.h"
 #include "title.h"
 #include "net.h"
@@ -116,6 +118,10 @@ static void *run(void *unused) {
   stage_sample_thread(0);
   cpu_log_thread(CPU_LOG_GAME);
   smooth_start();  // WII_RECOMP_SMOOTH / _CPU_BOOST (smooth.h): off unless asked.
+#if defined(WII_RECOMP_DEV) && !defined(__SWITCH__)
+  goto_host_start();  // WII_RECOMP_GOTO_STAGE (goto_host.h): dev builds only, off unless asked.
+#endif
+  shadow_player_start();  // WII_RECOMP_SHADOW_PLAYERS (shadow_player.h): off unless asked; after smooth_start.
 #ifdef __SWITCH__
   nx_census_thread("game");
 #endif

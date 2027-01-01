@@ -17,12 +17,17 @@
 // coordinates from the ones met, under every channel setup met, lighting included. (For Kirby's Epic Yarn
 // that was so for six of the seven vertex shaders its first hour on a console turned out to lack.) It also
 // writes more fragment stand-ins: any one's color with any other's alpha, and with its texture in any other's place.
+//
+// Always, whatever the recipes: the ubershader's texts (gx_uber.h, one vertex and six fragment), which a console
+// with NX_WII_UBERSHADER=1 draws any key with whose own shader the pack lacks. Not counted with the others.
+//   cc ... <runtime>/gx_{tev,transform,light,uber}.c
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "gx_backend.h"
+#include "gx_uber.h"
 #include "../src/nx_wii.h"
 
 // ---- the running console, as one that hasn't drawn anything ----
@@ -239,7 +244,7 @@ static int write_likely_fragments(unsigned *written) {
 
 int main(int argc, char **argv) {
   if (argc < 3) {
-    fprintf(stderr, "usage: %s <shaders.bin> <out folder> [scale] [likely]\n", argv[0]);
+    fprintf(stderr, "usage: %s <shaders.bin | - for none> <out folder> [scale] [likely]\n", argv[0]);
     return 2;
   }
   if (argc > 3 && sscanf(argv[3], "%d/%d", &gx_scale_numerator, &gx_scale_denominator) < 1) {
@@ -249,16 +254,17 @@ int main(int argc, char **argv) {
   int likely = argc > 4 && !strcmp(argv[4], "likely");
   if (argc > 4 && !likely) { fprintf(stderr, "%s: not \"likely\"\n", argv[4]); return 2; }
   out_folder = argv[2];
-  FILE *in = fopen(argv[1], "rb");
-  if (!in) { fprintf(stderr, "can't read %s\n", argv[1]); return 1; }
+  int none = !strcmp(argv[1], "-");  // No recipes: the ubershader's texts (and likely ones) only.
+  FILE *in = none ? 0 : fopen(argv[1], "rb");
+  if (!in && !none) { fprintf(stderr, "can't read %s\n", argv[1]); return 1; }
   uint8_t header[HEADER_BYTES];
-  uint32_t version, record_bytes;
-  if (fread(header, 1, sizeof header, in) != sizeof header || memcmp(header, "WRSR", 4)) {
+  uint32_t version = 1, record_bytes = sizeof(GxRecipe);
+  if (none) memcpy(header, "WRSR", 4);
+  else if (fread(header, 1, sizeof header, in) != sizeof header || memcmp(header, "WRSR", 4)) {
     fprintf(stderr, "%s isn't a recipe file\n", argv[1]);
     return 1;
   }
-  memcpy(&version, header + 4, 4);
-  memcpy(&record_bytes, header + 8, 4);
+  if (!none) memcpy(&version, header + 4, 4), memcpy(&record_bytes, header + 8, 4);
   if (version != 1 || record_bytes != sizeof(GxRecipe)) {
     fprintf(stderr, "%s: recipes of version %u and %u bytes, this tool reads version 1 of %zu\n", argv[1], version,
             record_bytes, sizeof(GxRecipe));
@@ -267,7 +273,7 @@ int main(int argc, char **argv) {
   static char characters[TEXT_BYTES];
   GxRecipe recipe;
   unsigned recipes = 0, written = 0;
-  while (fread(&recipe, sizeof recipe, 1, in) == 1) {
+  while (in && fread(&recipe, sizeof recipe, 1, in) == 1) {
     recipes++;
     ShaderText text = {characters, 0, sizeof characters};
     gx_transform_write_shader(&recipe.vertex, &text);
@@ -284,7 +290,7 @@ int main(int argc, char **argv) {
     if (gx_transform_fallback_key(&recipe.vertex, &reduced_vertex)
         && keep(vertex_stand_ins, &vertex_stand_in_count, MOST_STAND_INS, &reduced_vertex, sizeof reduced_vertex)) return 1;
   }
-  fclose(in);
+  if (in) fclose(in);
   unsigned plain = written;
   // Every stand-in seen, and each one's stages under every other one's settings (alpha test, depth, fog,
   // blending help): a key not met yet most often pairs stages and settings that were each met apart.
@@ -313,7 +319,18 @@ int main(int argc, char **argv) {
   }
   unsigned vertices = written - plain - fragments;
   if (likely && (write_likely(&written) || write_likely_fragments(&written))) return 1;
-  printf("%u recipes, %u new texts in %s (%u of them fallback stand-ins: %u fragment, %u vertex; %u likely; scale %d/%d)\n", recipes, written,
-         argv[2], fragments + vertices, fragments, vertices, written - plain - fragments - vertices, gx_scale_numerator, gx_scale_denominator);
+  unsigned ubers = 0;
+  ShaderText text = {characters, 0, sizeof characters};
+  gx_uber_write_vertex(&text);
+  if (write_text(argv[2], GX_STAGE_VERTEX, characters, &ubers)) return 1;
+  for (int variant = 0; variant < GX_UBER_VARIANTS; variant++) {
+    if (!gx_uber_variant_valid(variant)) continue;
+    text.used = 0;
+    gx_uber_write_fragment(variant, &text);
+    if (write_text(argv[2], GX_STAGE_FRAGMENT, characters, &ubers)) return 1;
+  }
+  printf("%u recipes, %u new texts in %s (%u of them fallback stand-ins: %u fragment, %u vertex; %u likely; scale %d/%d); "
+         "%u new ubershader texts\n", recipes, written, argv[2], fragments + vertices, fragments, vertices, written - plain - fragments - vertices,
+         gx_scale_numerator, gx_scale_denominator, ubers);
   return 0;
 }

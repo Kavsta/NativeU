@@ -65,6 +65,20 @@ static uint64_t ahead_at, ahead_end;                // What to read on, or nothi
 static struct { uint64_t end, run; } recent[RECENT];  // Where the last reads ended, and how much was read in order up to there.
 static int next_recent;
 static _Atomic uint64_t stat_reads, stat_bytes, stat_ahead_bytes, stat_ahead_hits;
+// The game's side, written on its thread and read by the log line on another (relaxed: counters):
+// how long reads were out, and how long the game's thread itself waited for one (a settle: the
+// device closing, a synchronous DI read).
+static _Atomic uint64_t stat_out_ns, stat_out_max_ns, stat_blocked_ns, stat_blocked_max_ns, stat_finished;
+static void count(_Atomic uint64_t *total, _Atomic uint64_t *most, uint64_t amount) {
+  atomic_fetch_add_explicit(total, amount, memory_order_relaxed);
+  if (amount > atomic_load_explicit(most, memory_order_relaxed)) atomic_store_explicit(most, amount, memory_order_relaxed);
+}
+
+static uint64_t now_ns(void) {
+  struct timespec now;
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  return (uint64_t)now.tv_sec * 1000000000u + (uint64_t)now.tv_nsec;
+}
 
 static void forget_ahead(void) {
   for (int i = 0; i < block_count; i++) blocks[i].bytes = 0;
@@ -174,11 +188,13 @@ typedef struct {
 } Held;
 static Held *held;  // Requests waiting behind a read, oldest first.
 static size_t held_count, held_room;
-static int polled, chosen, on;
+static int polled, chosen;
+static _Atomic int on;  // Read by the log line too.
 static struct {
   int out, finished, ok, is_di;
   Job job;
   uint32_t request;
+  uint64_t began_ns;
 } reading;
 static uint32_t next_id;
 
@@ -225,7 +241,7 @@ static void hand_over(Job job) {
 
 static void read_later(uint64_t offset, uint32_t bytes, uint8_t *out, int is_di, uint32_t request) {
   drive_read_started(offset, bytes, out);
-  reading.out = 1, reading.finished = 0, reading.is_di = is_di, reading.request = request;
+  reading.out = 1, reading.finished = 0, reading.is_di = is_di, reading.request = request, reading.began_ns = now_ns();
   reading.job = (Job){offset, out, bytes, ++next_id, JOB_READ};
   hand_over(reading.job);
 }
@@ -283,6 +299,8 @@ static int dvd_request_later(uint32_t command, uint32_t request) {
 
 static void finish_read(void) {
   reading.out = 0;
+  count(&stat_out_ns, &stat_out_max_ns, now_ns() - reading.began_ns);
+  atomic_fetch_add_explicit(&stat_finished, 1, memory_order_relaxed);
   if (reading.is_di) di_read_done(reading.ok);
   else ios_complete(reading.request, dvd_read_result(reading.ok));
 }
@@ -306,7 +324,35 @@ void io_worker_poll(void) {
 int io_worker_busy(void) { return reading.out; }
 
 static void wait_for_read(void) {
+  if (read_is_over()) return;
+  uint64_t began = now_ns();
   while (!read_is_over()) worker_sleep(&game_awake, worker_has_news, 0);
+  count(&stat_blocked_ns, &stat_blocked_max_ns, now_ns() - began);
+}
+
+// With WII_RECOMP_FPS_LOG, from the once-a-second line (gx_present's thread: the commands thread
+// where there is one, so it only reads counters; its statics are its own): when the disc is a
+// pack and it read anything since the last line (at most one every 2 s), one line of its counters,
+// so a log shows what reading and decoding cost and whether the game's thread ever waited.
+void io_worker_log_second(void) {
+  static uint64_t last_out, last_ns;
+  DiscPackStats s;
+  if (!drive_pack_stats(&s) || s.out_bytes == last_out) return;
+  uint64_t now = now_ns();
+  if (last_ns && now - last_ns < 2000000000u) return;
+  last_out = s.out_bytes, last_ns = now;
+  double card_ms = s.card_ns / 1e6, decode_ms = s.decode_ns / 1e6, stored_mb = s.stored_bytes / 1e6, out_mb = s.out_bytes / 1e6;
+  fprintf(stderr,
+          "disc pack: out %.1f MB from %.1f MB read (card %.0f ms, %.1f MB/s); chunks %llu decoded in %.0f ms (%.0f MB/s out), "
+          "%llu direct, %llu raw, %llu cached; chunk decode us p50 %llu p99 %llu max %llu; reads %s %llu, out %.0f ms (max %.1f), "
+          "game waited %.1f ms (max %.1f)\n",
+          out_mb, stored_mb, card_ms, card_ms > 0 ? stored_mb / (card_ms / 1e3) : 0, (unsigned long long)s.chunks, decode_ms,
+          decode_ms > 0 ? s.decoded_bytes / 1e6 / (decode_ms / 1e3) : 0, (unsigned long long)s.direct,
+          (unsigned long long)s.raw_chunks, (unsigned long long)s.hits, (unsigned long long)disc_pack_stats_percentile_us(&s, 50),
+          (unsigned long long)disc_pack_stats_percentile_us(&s, 99), (unsigned long long)(s.decode_max_ns / 1000),
+          atomic_load_explicit(&on, memory_order_relaxed) ? "worker" : "inline", (unsigned long long)atomic_load(&stat_finished),
+          atomic_load(&stat_out_ns) / 1e6, atomic_load(&stat_out_max_ns) / 1e6, atomic_load(&stat_blocked_ns) / 1e6,
+          atomic_load(&stat_blocked_max_ns) / 1e6);
 }
 
 void io_worker_settle(void) {
@@ -358,6 +404,7 @@ void io_worker_stop(void) {
 extern void (*interrupts_io_poll)(void);  // interrupts.c
 extern int (*interrupts_io_busy)(void);
 extern void (*dvd_settle)(void);          // devices.c
+extern void (*gx_second_hook)(void);      // gx_draw.c
 
 // The hooks are in place from the start; the words are read at the first request after a poll,
 // when the platform has set them.
@@ -369,4 +416,5 @@ __attribute__((constructor)) static void place_hooks(void) {
   interrupts_io_poll = io_worker_poll;
   interrupts_io_busy = io_worker_busy;
   dvd_settle = io_worker_settle;
+  gx_second_hook = io_worker_log_second;
 }

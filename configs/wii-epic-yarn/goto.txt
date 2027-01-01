@@ -1,4 +1,4 @@
-# Kirby's Epic Yarn (RK5E01): direct level entry for shader harvests (kirbygoto, 2026-12-30; dev builds only).
+# Kirby's Epic Yarn (RK5E01): direct level entry for shader harvests (dev builds only).
 # Translation: swhd_wii.py --entry-hooks configs/wii-epic-yarn/goto.txt (translate/entryhooks.py). Run time:
 # NATIVEU_WII_GOTO_STAGE / _LIST / _SECONDS (platform/switch/src/nx_goto_logic.h). Addresses and offsets only: no game code.
 #

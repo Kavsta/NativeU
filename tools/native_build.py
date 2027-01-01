@@ -517,6 +517,20 @@ mkdir -p "$WII_RECOMP_CACHE" "$WII_RECOMP_SHADER_CACHE"
 export VK_ICD_FILENAMES="@BREW@/etc/vulkan/icd.d/MoltenVK_icd.json"
 if [[ -f "$bin/../Resources/controls.ini" && ! -e "$WII_RECOMP_CONTROLLERS" ]]; then
     cp -n "$bin/../Resources/controls.ini" "$WII_RECOMP_CONTROLLERS"
+elif [[ -f "$bin/../Resources/controls.ini" && -f "$WII_RECOMP_CONTROLLERS" ]]; then
+    # A [playerN] section of the app's file that the player's file sets nothing in (an older app copied player 1's
+    # only) is added at its end; every line the player's file has stays as it is.
+    add="$(awk '
+        FILENAME != last { last = FILENAME; file = FILENAME == ARGV[1] ? 1 : 2; s = "" }
+        /^[ \t]*\[/ { s = $0; sub(/^[ \t]*\[/, "", s); sub(/\].*$/, "", s); gsub(/[ \t\r]/, "", s); next }
+        file == 1 { if (s ~ /^player[0-9]+$/ && $0 !~ /^[ \t\r]*([#;]|$)/) set[s] = 1; next }
+        s ~ /^player[0-9]+$/ && !(s in set) { if (!(s in out)) { out[s] = 1; order[++n] = s } text[s] = text[s] $0 "\n" }
+        END { for (i = 1; i <= n; i++) printf "\n[%s]\n%s", order[i], text[order[i]] }
+    ' "$WII_RECOMP_CONTROLLERS" "$bin/../Resources/controls.ini")"
+    if [ -n "$add" ]; then
+        { cat "$WII_RECOMP_CONTROLLERS"; printf '%s\n' "$add"; } > "$WII_RECOMP_CONTROLLERS.new"
+        mv "$WII_RECOMP_CONTROLLERS.new" "$WII_RECOMP_CONTROLLERS"
+    fi
 fi
 # Dock icon from the game's own banner (extracted at build time from the user's disc).
 if [[ -f "$bin/../Resources/icon.png" ]]; then
@@ -1099,8 +1113,9 @@ export NWIIU_SHADER_CACHE_DIR="${{NWIIU_SHADER_CACHE_DIR-$data/shaders/{profile_
         icon_file = add_icon(res, platform, icon_source)
         if sideways:
             # SDL rotates the gamepad, while GLFW keyboard mappings are raw Wii buttons.
+            # Every player's controller held the same way: pads 2-4 get the stick's quarter turn as well.
             (res / "controls.ini").write_text(
-                "[player1]\nattachment = none\nsideways = yes\n\n[keys]\n"
+                "".join(f"[player{p}]\nattachment = none\nsideways = yes\n\n" for p in range(1, 5)) + "[keys]\n"
                 "up = left\ndown = right\nleft = down\nright = up\n"
                 "one = 1\ntwo = 2\nshake = q\n")
         (contents / "Info.plist").write_bytes(plistlib.dumps(dict(

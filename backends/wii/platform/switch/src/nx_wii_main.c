@@ -28,6 +28,7 @@
 
 #include "../../../recomp/runtime/disc_pack.h"
 #include "../../../recomp/runtime/drive.h"
+#include "../../../recomp/runtime/pack_bench.h"
 #include "nx_census.h"
 #include "nx_remote.h"
 #include "../../../recomp/runtime/gx_backend.h"
@@ -129,6 +130,8 @@ static void harvest_recipe(const void *header, size_t header_bytes, const void *
   if (nx_wii_recipe_harvest(nx_wii_out_dir, NX_WII_ROOT, header, header_bytes, record, record_bytes) && !failed++)
     nx_wii_log("shader recipes: can't write the harvest file in %s", nx_wii_out_dir);
 }
+
+static void bench_say(const char *line) { nx_wii_log("%s", line); }
 
 int main(int count, char **arguments) {
   mkdir(NX_WII_ROOT, 0777);
@@ -256,6 +259,14 @@ int main(int count, char **arguments) {
   if (!disc) disc = NX_WII_ROOT "/disc/sys";  // The drive takes the sys folder; files/ sits beside it.
   // NX_WII_DISC_PACK: the disc as a pack (recomp/tools/pack_disc.py: <name>.cpak + .000, .001),
   // a few big files instead of thousands. A missing or damaged pack falls back to the folder.
+  // NX_WII_DISC_PACK_BENCH (dev builds): each listed pack read whole on the disc worker's core first
+  // (NX_WII_IO_CORE, default 0): card and decode time per codec on this console, one line each.
+  const char *bench = nx_wii_dev_word("NX_WII_DISC_PACK_BENCH");
+  if (bench && *bench) {
+    const char *io_core = getenv("NX_WII_IO_CORE");
+    int failed = pack_bench_run(bench, io_core && *io_core ? atoi(io_core) : 0, bench_say);
+    nx_wii_log("cpakbench: done, %d failed", failed);
+  }
   const char *packed = getenv("NX_WII_DISC_PACK");
   if (packed && *packed) {
     char why[400];

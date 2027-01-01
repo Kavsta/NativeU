@@ -3,14 +3,14 @@
 # title's build is expected to have a row (the translation log reports MISSING when the code there differs).
 # `batch NAME on|off`: a batch of rows is placed only when it is on here (or in NATIVEU_WII_ENGINE_NATIVELIB_BATCH=gx1,... at
 # translation). At run time WII_NATIVE_OFF takes row and batch names (WII_NATIVE_OFF=gx3,gx_begin).
-# Addresses only: no game code here.
+# The batches on are those the Switch and the Mac play builds both use. Addresses only: no game code here.
 nativelib on
 80681680 axfx_reverb_kernel
 8066E910 ps_mtx_concat
 8066E8D0 ps_mtx_copy
 
 # gx1: GX library, per draw and per texture / matrix load
-batch gx1 off
+batch gx1 on
 80687F30 gx_set_dirty_state
 806881B0 gx_begin
 8068A030 gx_load_tex_obj
@@ -19,7 +19,7 @@ batch gx1 off
 8068BEB0 gx_load_tex_mtx_imm
 
 # gx2: GX library, objects, vertex descriptor, stage orders
-batch gx2 off
+batch gx2 on
 80689940 gx_init_tex_obj
 80689BA0 gx_init_tex_obj_lod
 806865A0 gx_set_vtx_desc
@@ -55,7 +55,7 @@ batch gx5 off
 80686BB0 gx_clear_vtx_desc
 
 # mem1: the compiler's C library (memory and strings) and the AX delay effect
-batch mem1 off
+batch mem1 on
 800043C4 c_memmove
 80004714 c_memset
 806948A8 c_strcmp
@@ -64,7 +64,7 @@ batch mem1 off
 80683A10 axfx_delay_kernel
 
 # sdk1: the RVL SDK MTX / VEC library (paired singles) beyond concat / copy, the ones with many callers
-batch sdk1 off
+batch sdk1 on
 8066E8A0 ps_mtx_identity
 8066F7D0 ps_vec_mag
 8066F780 ps_vec_normalize
@@ -73,17 +73,23 @@ batch sdk1 off
 8066EB70 ps_mtx_inverse
 
 # sdk2: PSMTX ...Apply (few callers)
-batch sdk2 off
+batch sdk2 on
 8066EF10 ps_mtx_trans_apply
 8066EF90 ps_mtx_scale_apply
 
 # nw4r1 (kirbynw4r): faster forms of rows above, bit-exact with them (on: they stand in for those rows; at run time
 # WII_NATIVE_OFF=nw4r1 gives the rows back). ps_mtx_concat_v: PSMTXConcat with fused multiply-adds (8066E910 above).
-batch nw4r1 off
+batch nw4r1 on
 
-# spline1 (kirbyyarnnative): the game's own planar cubic B-spline point (the yarn strands' subdivision evaluates it
+# spline1 (yarn): the game's own planar cubic B-spline point (the yarn strands' subdivision evaluates it
 # for every new point): one native body for the function and the four basis functions it calls.
-# ON by default (kirbyyarnfull 12-30): bit-exact vs the translation (random differential + 2.3 M real stage-307 calls
+# On by default: bit-exact vs the translation (random differential + 2.3 M real stage-307 calls
 # both ways) and faster on the Switch (HW A/B, boss 307: game CPU p50 -1.0 ms). WII_NATIVE_OFF=bspline2_eval turns it off.
 batch spline1 on
 80013E7C bspline2_eval
+
+# yarn2 (yarn): the yarn strands' adaptive subdivision (the recursion that calls the spline point above for
+# every new mid point): a native recursion that lays the game's frames itself and calls the spline row's body
+# directly. Off until its HW A/B (WII_NATIVE_OFF=yarn_subdiv is the A arm of a build with it on).
+batch yarn2 off
+80016898 yarn_subdiv

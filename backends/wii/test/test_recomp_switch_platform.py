@@ -45,7 +45,7 @@ class SwitchPlatform(unittest.TestCase):
         undefined = [f"-Wl,-U,_{name}" for name in ("wii_recomp_title_charges", "wii_recomp_title_defers_interrupts",
                                                     "wii_recomp_title_flat", "wii_recomp_title_yoshi_mem",
                                                     "wii_recomp_title_cpu_crb_at", "wii_entry_watch", "wii_entry_skip",
-                                                    "wii_entry_hook_profile")] if sys.platform == "darwin" else []
+                                                    "wii_entry_hook_profile", "wii_entry_extra_profile")] if sys.platform == "darwin" else []
         for defines in ([], ["-DDEFERS"], ["-DFLAT"], ["-DENTRY"]):
             with tempfile.TemporaryDirectory() as folder:
                 program = Path(folder) / "program"
@@ -466,6 +466,7 @@ class RemoteRuns(unittest.TestCase):
             self.assertIn("end != " + kind, guard)
         leave = remote[remote.index("void nx_remote_leave("):remote.index("void __wrap___libnx_exit(int rc) {")]
         self.assertLess(leave.index('record_folder("end", status, nx_remote_exit_code'), leave.index("before_end(end);"))
+
 
     def test_chord_and_route_in_the_pads(self):
         pads = (PLATFORM / "nx_pads.c").read_text()

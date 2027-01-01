@@ -31,7 +31,10 @@ foreach(_key IN LISTS _options)
     endif()
 endforeach()
 set(NX_WII_NAME "nativeu_wii" CACHE STRING "NRO filename stem")
-set(NX_WII_DISPLAY_NAME "NativeU - ${NX_WII_NAME}" CACHE STRING "Homebrew Menu display name")
+set(NX_WII_TITLE_PROFILE "" CACHE FILEPATH "configs/<title>/title.toml, for the game's name in the Homebrew Menu")
+set(NX_WII_DISPLAY_NAME "" CACHE STRING "Homebrew Menu display name (empty: NativeU - <the profile's name, or the NRO's>)")
+include(${CMAKE_CURRENT_LIST_DIR}/title_name.cmake)
+wii_display_name(_display_name "${NX_WII_DISPLAY_NAME}" "${NX_WII_TITLE_PROFILE}" "${NX_WII_NAME}")
 
 # The same interface stamp build_file.py gives the Mac build, so a title built against other headers is refused.
 set(_digest "")
@@ -143,18 +146,13 @@ if(NX_WII_DEKO_DEBUG)
 else()
     target_link_libraries(wii_runtime_nx PUBLIC deko3d)
 endif()
-# Disc packs with zstd-compressed files (recomp/tools/pack_disc.py --zstd) need libzstd from the portlibs;
-# without it the console still reads uncompressed packs and folders.
-find_library(NX_WII_ZSTD NAMES libzstd.a zstd)
-find_path(NX_WII_ZSTD_INCLUDE zstd.h)
-if(NX_WII_ZSTD AND NX_WII_ZSTD_INCLUDE)
-    target_compile_definitions(wii_runtime_nx PRIVATE WII_DISC_PACK_ZSTD)
-    target_include_directories(wii_runtime_nx PRIVATE ${NX_WII_ZSTD_INCLUDE})
-    target_link_libraries(wii_runtime_nx PUBLIC ${NX_WII_ZSTD})
-    message(STATUS "switch: disc packs with zstd (${NX_WII_ZSTD})")
-else()
-    message(STATUS "switch: disc packs without zstd (no libzstd in the portlibs)")
-endif()
+# Disc packs with compressed chunks (recomp/tools/pack_disc.py --zstd / --lz4): the vendored decoders
+# (third_party/README.md; BSD, unchanged), built into the runtime. The devkitPro portlibs are not needed.
+set(TP ${CMAKE_CURRENT_SOURCE_DIR}/../../third_party)
+target_sources(wii_runtime_nx PRIVATE ${TP}/zstd/zstddeclib.c ${TP}/lz4/lz4.c)
+target_include_directories(wii_runtime_nx PRIVATE ${TP}/zstd ${TP}/lz4)
+target_compile_definitions(wii_runtime_nx PRIVATE WII_DISC_PACK_ZSTD WII_DISC_PACK_LZ4)
+message(STATUS "switch: disc packs with zstd 1.5.7 and LZ4 1.10.0 chunks (vendored)")
 string(REPLACE "-D" "" _ti "${TITLE_INTERFACE}")
 target_compile_definitions(wii_runtime_nx PRIVATE ${_ti})
 
@@ -243,7 +241,7 @@ if(NX_WII_ENV_PRESET)
     target_sources(${NX_WII_NAME} PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/env_preset.c)
     message(STATUS "switch: settings preset ${NX_WII_ENV_PRESET}")
 endif()
-nx_generate_nacp(${NX_WII_NAME}.nacp NAME "${NX_WII_DISPLAY_NAME}" AUTHOR "NativeU" VERSION "0.1-switch1")
+nx_generate_nacp(${NX_WII_NAME}.nacp NAME "${_display_name}" AUTHOR "NativeU" VERSION "0.1-switch1")
 nx_create_nro(${NX_WII_NAME} NACP ${NX_WII_NAME}.nacp)
 
 # ---- the shader pack (deko3d), a standard part of the build when the title's recipes are given ----
@@ -265,16 +263,19 @@ if(NX_WII_RECIPES OR NX_WII_SHADER_TEXTS)
         file(GLOB _dumped CONFIGURE_DEPENDS ${NX_WII_SHADER_TEXTS}/*.glsl)  # New dumps rebuild the pack.
     endif()
     set(_steps COMMAND ${CMAKE_COMMAND} -E rm -rf ${_texts} COMMAND ${CMAKE_COMMAND} -E make_directory ${_texts})
+    # Always run, recipes or not: it also writes the ubershader's texts ("-": none).
+    set(_recipes -)
     if(NX_WII_RECIPES)
-        list(APPEND _steps
-            COMMAND ${NX_WII_HOST_CC} -w -O1 -I${R} ${TOOLS}/wii_recipe_texts.c ${S}/nx_portable.c ${R}/gx_tev.c ${R}/gx_transform.c
-                    ${R}/gx_light.c -o ${CMAKE_CURRENT_BINARY_DIR}/wii_recipe_texts
-            COMMAND ${CMAKE_CURRENT_BINARY_DIR}/wii_recipe_texts ${NX_WII_RECIPES} ${_texts} ${NX_WII_SCALE})
+        set(_recipes ${NX_WII_RECIPES})
     endif()
+    list(APPEND _steps
+        COMMAND ${NX_WII_HOST_CC} -w -O1 -I${R} ${TOOLS}/wii_recipe_texts.c ${S}/nx_portable.c ${R}/gx_tev.c ${R}/gx_transform.c
+                ${R}/gx_light.c ${R}/gx_tint.c ${R}/gx_uber.c -o ${CMAKE_CURRENT_BINARY_DIR}/wii_recipe_texts
+        COMMAND ${CMAKE_CURRENT_BINARY_DIR}/wii_recipe_texts ${_recipes} ${_texts} ${NX_WII_SCALE})
     add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/shaders.dkp ${_steps}
         COMMAND ${Python3_EXECUTABLE} ${TOOLS}/wii_dksh_pack.py ${CMAKE_CURRENT_BINARY_DIR}/shaders.dkp ${_folders}
                 --uam ${DEVKITPRO}/tools/bin/uam
-        DEPENDS ${TOOLS}/wii_recipe_texts.c ${TOOLS}/wii_dksh_pack.py ${R}/gx_tev.c ${R}/gx_transform.c ${R}/gx_light.c ${NX_WII_RECIPES} ${_dumped}
+        DEPENDS ${TOOLS}/wii_recipe_texts.c ${TOOLS}/wii_dksh_pack.py ${R}/gx_tev.c ${R}/gx_transform.c ${R}/gx_light.c ${R}/gx_tint.c ${R}/gx_tint.h ${R}/gx_uber.c ${R}/gx_uber.h ${NX_WII_RECIPES} ${_dumped}
         COMMENT "shader pack: texts -> uam -> shaders.dkp" VERBATIM)
     add_custom_target(wii_shader_pack ALL DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/shaders.dkp)
 endif()

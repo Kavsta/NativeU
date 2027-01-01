@@ -6,6 +6,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "disc_pack.h"
+
 // Puts a disc in the drive: an image file, or a folder holding boot.bin, fst.bin and
 // main.dol beside a files folder. A folder whose boot.bin has no game ID, as a system
 // title's has, leaves the drive empty. Returns 0, leaving it empty, if it can't be read.
@@ -14,6 +16,8 @@
 int drive_insert(const char *path);
 // Whether the disc in the drive is read from a disc pack.
 int drive_is_pack(void);
+// The pack's counters (disc_pack_stats), or 0 when the disc isn't read from a pack.
+int drive_pack_stats(DiscPackStats *stats);
 void drive_eject(void);
 int drive_has_disc(void);
 // Whether the disc in the drive is a GameCube disc (its ID's mark at 0x1c), which the

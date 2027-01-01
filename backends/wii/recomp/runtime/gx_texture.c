@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "cpu.h"
+#include "gx_tint.h"
 #include "gx.h"
 #include "gx_hash.h"
 #include "memory_watch.h"
@@ -289,6 +290,7 @@ DecodedTexture gx_decode_texture(int map, TextureMemo *memo) {
   uint64_t identity = hash_texture_bytes((address << 5) | 0x80000000u, source, bytes, memo) ^ ((uint64_t)image << 20) ^ ((uint64_t)address << 40) ^ palette_offset ^ ((uint64_t)levels << 60);
   // The same image can be drawn with new colors, so the palette is part of what it is.
   identity ^= gx_palette_identity(image, palette);
+  identity ^= gx_tint_identity();  // (gx_tint.h) 0 with no tint on
   if (memo && memo->key == identity) return texture;
   if (memo) memo->key = identity;
   if (pixel_count * RGBA_BYTES > pixels_size) {
@@ -304,11 +306,30 @@ DecodedTexture gx_decode_texture(int map, TextureMemo *memo) {
     source += image_bytes(format, level_width, level_height);
     out += level_width * level_height * RGBA_BYTES;
   }
+  if (gx_tint_on()) gx_tint_pixels(pixels, pixel_count);
   texture.width = width;
   texture.height = height;
   texture.levels = levels;
   texture.rgba = pixels;
   return texture;
+}
+
+// The texture key gx_tint.h's hides name: the map's format, size and level-0 texel bytes. 0 when there are none.
+uint64_t gx_texture_key(int map) {
+  uint32_t image = gx.bp[(map < 4 ? BP_IMAGE_LOW + map : BP_IMAGE_HIGH + map - 4)];
+  uint32_t address = gx.bp[(map < 4 ? BP_ADDRESS_LOW + map : BP_ADDRESS_HIGH + map - 4)] & 0xffffff;
+  uint32_t width = (image & 0x3ff) + 1, height = ((image >> 10) & 0x3ff) + 1;
+  uint32_t bytes = image_bytes((int)((image >> 20) & 15), width, height);
+  const uint8_t *source = host((address << 5) | 0x80000000u);
+  if (!source || !bytes || !host(((address << 5) + bytes - 1) | 0x80000000u)) return 0;
+  return gx_tint_texture_key(image, source, bytes);
+}
+
+// Where a map's texture is: its image register and address (gx_tint.h's places).
+uint64_t gx_texture_where(int map) {
+  uint32_t image = gx.bp[(map < 4 ? BP_IMAGE_LOW + map : BP_IMAGE_HIGH + map - 4)];
+  uint32_t address = gx.bp[(map < 4 ? BP_ADDRESS_LOW + map : BP_ADDRESS_HIGH + map - 4)] & 0xffffff;
+  return (uint64_t)(image & 0xffffff) << 32 | address;
 }
 
 // For gx_inspect: the first entries of the palette at a slot, big-endian 16-bit words.

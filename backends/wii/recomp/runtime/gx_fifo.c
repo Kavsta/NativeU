@@ -31,6 +31,7 @@
 #include "gx_zones.h"
 #include "debug.h"
 #include "title.h"
+#include "gx_tint.h"
 #include "gx.h"
 #include "gx_backend.h"
 #include "gaps.h"
@@ -124,7 +125,61 @@ static _Atomic uint32_t pe_status, pe_token;
 static _Atomic uint32_t token_parsed;
 static int frame_shown;  // A copy to the screen was just read.
 void interrupts_signal_sent(void);  // interrupts.c
-static _Atomic uint64_t finish_due, token_due;
+// Every token and draw done the chip comes to gets its own interrupt, in the order the chip
+// came to them, a token's with its own value. The chip here can be through several before the
+// game's thread looks (a frame's end token, then the next frame's start token, while that
+// thread is busy or not scheduled): kept in one place, a later one overwrote the one waiting,
+// so the game read the frame's start token where its end should have been, never freed the
+// frame, gave up on it 10 retraces later (GXAbortFrame) and showed no picture again (Boom
+// Blox, more often on a loaded machine). Written on the commands thread, taken on the game's.
+enum { SIGNALS = 256 };
+typedef struct { uint64_t due; uint32_t token; int finish; } Signal;
+static Signal signals[SIGNALS];
+static unsigned signal_first, signal_count;  // Under signal_lock.
+static atomic_flag signal_lock = ATOMIC_FLAG_INIT;
+static _Atomic unsigned tokens_waiting, finishes_waiting;
+static _Atomic uint64_t signal_next_due;  // The first's, or 0 with none waiting.
+static unsigned long long signals_merged;  // A full queue: the newest joins the last of its kind.
+
+static void signals_lock(void) { while (atomic_flag_test_and_set_explicit(&signal_lock, memory_order_acquire)) {} }
+static void signals_unlock(void) { atomic_flag_clear_explicit(&signal_lock, memory_order_release); }
+
+static void signal_add(int finish, uint32_t token) {
+  uint64_t due = time_base() + SIGNAL_DELAY_TICKS;
+  signals_lock();
+  if (signal_count == SIGNALS) {
+    signals_merged++;
+    unsigned i = signal_count;
+    while (i-- > 0 && signals[(signal_first + i) % SIGNALS].finish != finish) {}
+    if (i == (unsigned)-1) {  // All of the other kind: the newest becomes this one, so it isn't lost.
+      i = signal_count - 1;
+      atomic_fetch_sub(finish ? &tokens_waiting : &finishes_waiting, 1);
+      atomic_fetch_add(finish ? &finishes_waiting : &tokens_waiting, 1);
+      signals[(signal_first + i) % SIGNALS].finish = finish;
+    }
+    signals[(signal_first + i) % SIGNALS].token = token;
+  } else {
+    signals[(signal_first + signal_count++) % SIGNALS] = (Signal){due, token, finish};
+    atomic_fetch_add(finish ? &finishes_waiting : &tokens_waiting, 1);
+    if (signal_count == 1) atomic_store(&signal_next_due, due);
+  }
+  signals_unlock();
+}
+
+// The first signal waiting, if it's due by `now`.
+static int signal_take(uint64_t now, Signal *taken) {
+  if (!atomic_load(&signal_next_due) || now < atomic_load(&signal_next_due)) return 0;
+  signals_lock();
+  int got = signal_count && now >= signals[signal_first].due;
+  if (got) {
+    *taken = signals[signal_first];
+    signal_first = (signal_first + 1) % SIGNALS;
+    signal_count--;  // The caller lowers the waiting count once the signal is raised.
+    atomic_store(&signal_next_due, signal_count ? signals[signal_first].due : 0);
+  }
+  signals_unlock();
+  return got;
+}
 static int at_breakpoint;
 static uint32_t fifo_flags;  // Overflow and underflow, until the game clears them.
 // Games that drive the chip with breakpoints check at a retrace that the frame token is
@@ -252,6 +307,21 @@ static void hold_for_field(uint32_t address) {
 
 static void write_bp(uint32_t value) {
   uint32_t reg = value >> 24, data = value & 0xffffff;
+  if (reg == GX_TINT_REGISTER) {  // The runtime's own mark (gx_tint.h): no register of the chip's, nothing is stored.
+    if (gx_tint_marked(data)) {  // The colours and the textures differ: nothing kept from the registers holds.
+      gx_settings_written++;
+      for (int part = 0; part < XF_PARTS; part++) gx_xf_written[part]++;
+    }
+    return;
+  }
+  if (reg == GX_TINT_HIDE_REGISTER) {  // The runtime's hide window (gx_tint.h): only which draws are left out changes.
+    gx_tint_hide_marked(data);
+    return;
+  }
+  if (reg == GX_TRACE_REGISTER) {  // A test word's trace mark (gx_tint.h): nothing is stored.
+    gx_trace_now = data;
+    return;
+  }
   gx_settings_written++;
   if (reg == BP_MASK) {
     gx.bp[BP_MASK] = data;
@@ -268,15 +338,15 @@ static void write_bp(uint32_t value) {
   if (reg == BP_DRAW_DONE) {
     TIMELINE_MOMENT("draw done read");
     gx_stats.draw_done++;
-    finish_due = time_base() + SIGNAL_DELAY_TICKS;
+    signal_add(1, 0);
     interrupts_signal_sent();
   }
   else if (reg == BP_TOKEN || reg == BP_TOKEN_NOW) {
     atomic_store(&token_parsed, data & 0xffff);
     // With no interrupt for it, the value shows at once unless a handler is on its way.
-    if (reg == BP_TOKEN_NOW && !atomic_load(&token_due) && !(pe_status & PE_TOKEN_DONE)) pe_token = data & 0xffff;
+    if (reg == BP_TOKEN_NOW && !atomic_load(&tokens_waiting) && !(pe_status & PE_TOKEN_DONE)) pe_token = data & 0xffff;
     TIMELINE_MOMENT("token read");
-    if (reg == BP_TOKEN) token_due = time_base() + SIGNAL_DELAY_TICKS;
+    if (reg == BP_TOKEN) signal_add(0, data & 0xffff);
     interrupts_signal_sent();
     if (reg == BP_TOKEN && paces_by_token) {
       held_at_token = 1;
@@ -336,6 +406,21 @@ static void load_indexed(int command, uint32_t value) {
   gx_xf_note(address, count);
 }
 
+// The memory a called list reads, or 0 when any of it lies outside the memory it starts
+// in, as Dolphin's InterpretDisplayList declines such a list. A length taken from stray
+// bytes, as when the parser has strayed into data, would otherwise walk it past the end of
+// main memory, through the guard pages and out of the window: Boom Blox did so once.
+static uint8_t *list_memory(uint32_t address, uint32_t bytes) {
+  uint8_t *first = host(address);
+  if (!first) return 0;
+  // The end of the one memory it starts in: MEM1, MEM2 or the locked cache. A list may not
+  // cross from one into the next, though both ends would be memory.
+  uint32_t physical = address & 0x3fffffffu;
+  uint32_t end = physical < MEM1_SIZE ? MEM1_SIZE
+               : physical - MEM2_START < MEM2_SIZE ? MEM2_START + MEM2_SIZE : LOCKED_CACHE_PHYSICAL + LOCKED_CACHE_SIZE;
+  return bytes <= end - physical ? first : 0;
+}
+
 // Parses one command, returns its bytes, or 0 if it isn't all here yet.
 static uint32_t parse_command(const uint8_t *p, uint32_t left) {
   int command = p[0];
@@ -371,7 +456,9 @@ static uint32_t parse_command(const uint8_t *p, uint32_t left) {
   if (command == COMMAND_CALL_LIST) {
     if (left < 9) return 0;
     uint32_t address = big32(p + 1) | 0x80000000u, list_bytes = big32(p + 5);
-    uint8_t *list = host(address);
+    uint8_t *list = list_memory(address, list_bytes);
+    static int refused;
+    if (!list && host(address) && refused++ < 20) fprintf(stderr, "gx: a list at %08x of %u bytes runs past its memory, so it's skipped\n", address, list_bytes);
     if (list) {
       GxCalledList outer = gx_called_list;
       // Watched only for keeping its draws (gx_read_list_vertices): watching takes a lock for each call,
@@ -396,6 +483,7 @@ static uint32_t parse_command(const uint8_t *p, uint32_t left) {
         Vertex *room = gx_draw_reserve(count);
         int zone = gx_zone_enter(ZONE_GX_DRAW), part = gx_zone_enter_fine(ZONE_GX_VERTEX);
         int kept = gx_called_list.start ? gx_read_list_vertices(p + 3, format, count, room) : gx_read_vertices(p + 3, format, count, room);
+        if (gx_tint_on()) gx_tint_vertex_colors(room[0].color[0], sizeof(Vertex), kept, 2);  // (gx_tint.h) kept lists stay untinted
         gx_zone_leave(part);
         gx_draw(primitive, kept);
         gx_zone_leave(zone);
@@ -466,6 +554,11 @@ static uint64_t ring_added;  // Every byte handed to the commands thread, for th
 #define EMPTY_SLEEP_NANOSECONDS 50000
 static uint8_t *ring;
 static _Atomic uint64_t ring_written, ring_parsed;
+// Where GXAbortFrame last reset the FIFO, in the ring's bytes. A command begun before it
+// but not finished there is dropped, as Dolphin's PI_FIFO_RESET resets the video thread's
+// buffer: what came after it is the game's fresh FIFO, not the rest of that command, and a
+// draw waiting for vertices that will never come stopped the picture for good.
+static _Atomic uint64_t ring_cut;
 #ifdef __SWITCH__
 int nx_gx_thread_wanted(void);   // NX_WII_GX_THREAD=1; asked on the game's thread.
 void nx_gx_thread_placed(void);  // On the commands thread: its core (NX_WII_GX_CORE) and a log line.
@@ -613,6 +706,24 @@ static uint32_t parse_wrapped(const uint8_t *ring_start, uint32_t ring_bytes, ui
 }
 
 static void linear_mirror_step(uint64_t written);
+// The next command at `parsed`, of at most `left` bytes: a plain ring's may cross its end.
+static uint32_t ring_parse(uint64_t parsed, uint32_t left) {
+  uint32_t at = (uint32_t)(parsed & (RING_BYTES - 1));
+  return ring_copies ? parse_wrapped(ring, RING_BYTES, at, left) : parse_one(ring + at, left);
+}
+
+// Parses the next command in the ring from parsed on. Returns the bytes it took, or 0
+// when the next command isn't all there yet. `written`: ring_written as the caller read it. Before a reset's cut, a command that doesn't
+// end by the cut is dropped whole.
+static uint32_t ring_step(uint64_t parsed, uint64_t written) {
+  uint64_t cut = atomic_load_explicit(&ring_cut, memory_order_acquire);
+  if (cut > parsed) {
+    uint32_t left = (uint32_t)(cut - parsed), used = ring_parse(parsed, left);
+    return used ? used : left;
+  }
+  return written == parsed ? 0 : ring_parse(parsed, (uint32_t)(written - parsed));
+}
+
 static void *commands_thread(void *unused) {
   (void)unused;
   on_commands_thread = 1;
@@ -631,9 +742,7 @@ static void *commands_thread(void *unused) {
   while (1) {
     uint64_t written = atomic_load_explicit(&ring_written, memory_order_acquire);
     linear_mirror_step(written);  // The FIFO's memory before the commands are read (the ring's bytes stay till then).
-    uint32_t used = written == parsed ? 0
-                  : ring_copies ? parse_wrapped(ring, RING_BYTES, (uint32_t)(parsed & (RING_BYTES - 1)), (uint32_t)(written - parsed))
-                  : parse_one(ring + (parsed & (RING_BYTES - 1)), (uint32_t)(written - parsed));
+    uint32_t used = ring_step(parsed, written);
     // Work handed over after commands came in after `written` was read: those commands go
     // first (the hand-over publishes them before the work), so the work sees every command
     // sent before it. Only a part of a command left over lets the work run in between.
@@ -1412,9 +1521,7 @@ void graphics_pipe_reset(void) {
 
 uint64_t graphics_next_due(void) {
   graphics_show_commands();  // The game is going idle: the commands thread gets all it was sent.
-  uint64_t token = atomic_load(&token_due), finish = atomic_load(&finish_due);
-  if (token && finish) return token < finish ? token : finish;
-  return token ? token : finish;
+  return atomic_load(&signal_next_due);
 }
 
 uint64_t gx_field_nanoseconds(void) { return atomic_load(&field_length); }
@@ -1443,16 +1550,17 @@ void graphics_update(void) {
   // The game's acknowledgement rewrites the whole status register, so a signal
   // sent while another is waiting would be wiped. One at a time.
   if (pe_status & (PE_TOKEN_DONE | PE_FINISH_DONE)) return;
-  // The other thread can set either at any moment, so each is taken only if unchanged.
-  uint64_t token = atomic_load(&token_due);
-  if (token && time_base() >= token && atomic_compare_exchange_strong(&token_due, &token, 0)) {
-    pe_token = atomic_load(&token_parsed);
-    raise_pe(PE_TOKEN_DONE, 1, IRQ_PE_TOKEN);
-    return;
-  }
-  uint64_t finish = atomic_load(&finish_due);
-  if (finish && time_base() >= finish && atomic_compare_exchange_strong(&finish_due, &finish, 0)) {
+  Signal signal;
+  if (!signal_take(time_base(), &signal)) return;
+  // The waiting count stays up until the status shows it, so a token written meanwhile
+  // can't take the value this one's handler is about to read.
+  if (signal.finish) {
     raise_pe(PE_FINISH_DONE, 2, IRQ_PE_FINISH);
+    atomic_fetch_sub(&finishes_waiting, 1);
+  } else {
+    pe_token = signal.token;
+    raise_pe(PE_TOKEN_DONE, 1, IRQ_PE_TOKEN);
+    atomic_fetch_sub(&tokens_waiting, 1);
   }
 }
 
@@ -1470,17 +1578,42 @@ void gx_stream_report(void) {
           (unsigned long long)fast_bursts, pipe_fast);
   fprintf(stderr, "\n  the CPU's write pipe holds %u bytes not yet sent:", burst_used);
   for (uint32_t i = 0; i < burst_used; i++) fprintf(stderr, " %02x", burst[i]);
+  if (threaded > 0) {
+    uint64_t parsed = atomic_load(&ring_parsed), written = atomic_load(&ring_written);
+    fprintf(stderr, "\n  the commands thread has %llu bytes it hasn't parsed:", (unsigned long long)(written - parsed));
+    for (uint64_t i = 0; i < 24 && parsed + i < written; i++) fprintf(stderr, " %02x", ring[(parsed + i) & (RING_BYTES - 1)]);
+  }
   fprintf(stderr, "\n  vertex format %x %x, needs %u for one vertex of format 0\n", gx.cp[0x50], gx.cp[0x60], gx_vertices_size(0, 1));
 }
 
 // GXAbortFrame throws away what the chip hasn't drawn yet, as Dolphin's
 // ProcessorInterface.cpp does it: the CPU's half-filled burst and the commands read but
 // not run are dropped, and the chip's FIFO control goes back to linked, with reads and
-// interrupts off and the marks at their limits. Commands already handed to the commands
-// thread count as drawn, as this chip is never behind by more.
+// interrupts off and the marks at their limits. Whole commands already handed to the
+// commands thread count as drawn, as this chip is never behind by more; one it has only
+// part of is dropped there (ring_cut).
 static void fifo_reset(void) {
+  static int told;
+  if (told++ < 8) {
+    fprintf(stderr, "gx: the game aborted the frame (FIFO reset): %llu bytes not yet parsed, stream %u, burst %u, control %x, read %x, write %x, cpu write %x, at breakpoint %d, held at token %d, resume %d, pe status %x, tokens due %u, draws done due %u, merged %llu\n",
+            (unsigned long long)(threaded > 0 ? atomic_load(&ring_written) - atomic_load(&ring_parsed) : 0), stream_used, burst_used,
+            hw_peek(CP_CONTROL, 2), read_pair(CP_FIFO_READ), read_pair(CP_FIFO_WRITE), hw_peek(PI_FIFO_WRITE, 4), at_breakpoint,
+            held_at_token, (int)resume_state, (unsigned)pe_status, atomic_load(&tokens_waiting), atomic_load(&finishes_waiting), signals_merged);
+  }
   burst_used = 0;
   stream_used = 0;
+  if (threaded > 0) {
+    // A cut the commands thread hasn't reached yet must not move: the command cut short
+    // there would run on into the fresh commands. It is microseconds behind at most; a
+    // thread held up longer (a picture held for its field) gets some 20 ms, then the new cut.
+    uint64_t earlier = atomic_load_explicit(&ring_cut, memory_order_relaxed), waited = 0;
+    while (atomic_load_explicit(&ring_parsed, memory_order_acquire) < earlier && waited++ < 400) {
+      wake_idle();
+      wait_briefly();
+    }
+    atomic_store_explicit(&ring_cut, atomic_load_explicit(&ring_written, memory_order_relaxed), memory_order_release);
+    wake_idle();
+  }
   at_breakpoint = 0;
   resume_state = RUNNING;
   fifo_flags = 0;
@@ -1526,13 +1659,13 @@ int graphics_write(uint32_t address, uint32_t value, int bytes) {
     pe_enabled = value & PE_ENABLE_BITS;
     pe_status &= ~(value & (PE_TOKEN_DONE | PE_FINISH_DONE));
     if (value & PE_TOKEN_DONE) clear_irq(IRQ_PE_TOKEN);
-    if ((value & PE_TOKEN_DONE) && !atomic_load(&token_due)) pe_token = atomic_load(&token_parsed);  // Nothing on its way: up to date.
+    if ((value & PE_TOKEN_DONE) && !atomic_load(&tokens_waiting)) pe_token = atomic_load(&token_parsed);  // Nothing on its way: up to date.
     // The SDK's handler acknowledges the token's interrupt once it has read the value and
     // run the game's draw-sync callback. While the chip is held at that token the value
     // can't have moved on, so the game has seen it. Games that pace frames through the
     // callback alone (Mario Power Tennis) never read the token otherwise, and would wait
     // out the hold's last resort, a frame every two seconds.
-    if ((value & PE_TOKEN_DONE) && held_at_token && !atomic_load(&token_due)) token_seen = 1;
+    if ((value & PE_TOKEN_DONE) && held_at_token && !atomic_load(&tokens_waiting)) token_seen = 1;
     if (value & PE_FINISH_DONE) clear_irq(IRQ_PE_FINISH);
     return 1;
   }
@@ -1560,7 +1693,7 @@ int graphics_read(uint32_t address, uint32_t *value) {
     stage_note(NOTE_TOKEN_READ);
     // The SDK's interrupt handler also reads it, which doesn't count. That read comes
     // with the token's signal still up, and can be late enough to land on a newer token.
-    int signal_up = atomic_load(&token_due) || ((pe_status & PE_TOKEN_DONE) && (pe_enabled & 1));
+    int signal_up = atomic_load(&tokens_waiting) || ((pe_status & PE_TOKEN_DONE) && (pe_enabled & 1));
     if (held_at_token && !signal_up) token_seen = 1;
   }
   else return 0;

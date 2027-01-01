@@ -5,14 +5,15 @@
 // packs a Wii or GameCube disc with it). Nothing in it is encrypted.
 //
 //   <name>.cpak         the index (little-endian):
-//     header 64 B   "NXCPAK01", u32 version (1 raw, 2 chunked zstd), u32 files, u32 dirs,
+//     header 64 B   "NXCPAK01", u32 version (1 raw, 2 chunked), u32 files, u32 dirs,
 //                   u32 parts, u32 align, u32 name bytes, u64 total file bytes,
 //                   u64 FNV-1a 64 of every index byte after the header;
 //                   version 2: +48 u32 chunk bytes, u32 chunks, u32 dictionary bytes
 //     parts         16 B each: u64 part size, u64 0
 //     files         56 B each (72 in version 2): u32 name at, u16 name length, u16 part,
 //                   u64 offset in the part, u64 size, sha-256 of the bytes;
-//                   version 2: + u64 stored size, u32 first chunk, u32 method (0 raw, 1 chunked)
+//                   version 2: + u64 stored size, u32 first chunk, u32 method (0 raw, 1 zstd chunks,
+//                   2 LZ4 block chunks)
 //                   sorted by name, bytewise; names are '/'-separated, relative to the disc folder
 //     dirs          8 B each: u32 name at, u16 name length, u16 0
 //     names
@@ -24,6 +25,13 @@
 // the kernel unmaps the pages of the buffer it reads into; guest memory read into directly
 // would vanish under the game's other threads for that time (a translation fault).
 // Like drive.c, a pack is used from one thread at a time.
+//
+// A compressed file is cut into chunks (256 KiB as pack_disc.py writes them), each one zstd
+// frame (with its checksum) or one LZ4 block, or stored raw where that saves too little. A read
+// decodes each chunk it needs on the thread that reads (with NX_WII_ASYNC_IO=1 the disc worker,
+// off the game's thread): a whole chunk straight into the caller's memory, a part of one through
+// a small cache of decoded chunks. The decoders are the vendored ones in third_party/
+// (WII_DISC_PACK_ZSTD, WII_DISC_PACK_LZ4); a build without one refuses packs that need it.
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
@@ -59,6 +67,21 @@ int disc_pack_list(const DiscPack *pack, const char *name,
 // Bytes [offset, offset + bytes) of a file, cut at its end. Returns the count read: short
 // only at the end of the file, or on a failed read or a damaged chunk.
 size_t disc_pack_read(DiscPack *pack, int file, uint64_t offset, void *out, size_t bytes);
+
+// Counters since the pack was opened (any thread; for log lines): chunks decoded, chunks stored
+// raw (copied), bytes the decoded chunks gave, chunks decoded straight into the caller's memory, reads served from the cache;
+// bytes read from the parts and bytes given out to readers; time reading the parts and decoding; the
+// slowest chunk's decode; decode times by powers of two of microseconds ([0] under 2 us, [i]
+// under 2^(i+1)); `methods`: bit n set when a file uses method n.
+enum { DISC_PACK_HISTOGRAM = 20 };
+typedef struct {
+  uint64_t chunks, decoded_bytes, raw_chunks, direct, hits, stored_bytes, out_bytes, card_ns, decode_ns, decode_max_ns;
+  uint64_t histogram[DISC_PACK_HISTOGRAM];
+  uint32_t methods;
+} DiscPackStats;
+void disc_pack_stats(const DiscPack *pack, DiscPackStats *stats);
+// The top of the histogram bucket that holds the given percentile of decode times, in us (0: none).
+uint64_t disc_pack_stats_percentile_us(const DiscPackStats *stats, int percent);
 
 // Tests: the reader every part read goes through (it is only ever given the pack's own
 // buffer), replaceable to watch what it is given or to make it fail; 0 puts back fread.

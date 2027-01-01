@@ -29,7 +29,7 @@ static const char *const prefix =
 // Blocks are found by name, as OpenGL 3.3 can't set their numbers in the shader.
 static const char *const block_names[CONSTANTS_BLOCKS] = {
   [CONSTANTS_PIXEL] = "PixelValues", [CONSTANTS_DRAW] = "DrawValues", [CONSTANTS_MATRICES] = "Matrices",
-  [CONSTANTS_NORMALS] = "NormalMatrices", [CONSTANTS_POST] = "PostMatrices", [CONSTANTS_LIGHTS] = "Lights",
+  [CONSTANTS_NORMALS] = "NormalMatrices", [CONSTANTS_POST] = "PostMatrices", [CONSTANTS_LIGHTS] = "Lights", [CONSTANTS_UBER] = "UberKey",
 };
 
 struct GxTexture {

@@ -7,13 +7,20 @@
 
 #include "disc_pack.h"
 
+#include <stdatomic.h>
+#include <time.h>
+
 #ifdef WII_DISC_PACK_ZSTD
 #include <zstd.h>
+#endif
+#ifdef WII_DISC_PACK_LZ4
+#include <lz4.h>
 #endif
 
 enum {
   HEADER_BYTES = 64, PART_BYTES = 16, FILE_BYTES = 56, FILE_BYTES_CHUNKED = 72, DIR_BYTES = 8,
   RAW_VERSION = 1, CHUNKED_VERSION = 2, MOST_PARTS = 1000,
+  METHOD_RAW = 0, METHOD_ZSTD = 1, METHOD_LZ4 = 2,
   MIN_CHUNK = 4096, MAX_CHUNK = 4 << 20, CACHED_CHUNKS = 4,
   BOUNCE_KIB = 1024, LEAST_BOUNCE_KIB = 64, MOST_BOUNCE_KIB = 8192,
 };
@@ -23,7 +30,7 @@ static const char MAGIC[8] = {'N', 'X', 'C', 'P', 'A', 'K', '0', '1'};
 typedef struct {
   char *name;
   uint16_t part;
-  int chunked;
+  uint32_t method;  // METHOD_RAW: the file's bytes as they are; else 1 frame per chunk.
   uint64_t offset, size, stored;
   uint32_t chunk_first;
 } Entry;
@@ -54,6 +61,9 @@ struct DiscPack {
   size_t bounce_bytes;
   Slot slots[CACHED_CHUNKS];
   uint64_t uses;
+  // disc_pack_stats: written by the one thread that reads, read from any (relaxed: counters for a log line).
+  _Atomic uint64_t stat_chunks, stat_decoded, stat_raw_chunks, stat_direct, stat_hits, stat_stored, stat_out, stat_card_ns, stat_decode_ns,
+      stat_decode_max_ns, stat_histogram[DISC_PACK_HISTOGRAM];
 #ifdef WII_DISC_PACK_ZSTD
   ZSTD_DCtx *context;
 #endif
@@ -221,7 +231,7 @@ DiscPack *disc_pack_open(const char *path, char *error, size_t error_bytes) {
     }
   }
 
-  int any_chunked = 0;
+  int any_zstd = 0, any_lz4 = 0;
   owned = calloc(chunks ? chunks : 1, 1);  // Each chunk belongs to one file.
   if (!owned) { problem = "out of memory"; goto failed; }
   uint32_t folder_room = 0;
@@ -240,16 +250,16 @@ DiscPack *disc_pack_open(const char *path, char *error, size_t error_bytes) {
     if (chunked) {
       entry->stored = little64(at + 56), entry->chunk_first = little32(at + 64);
       uint32_t method = little32(at + 68);
-      if (method > 1 || (method == 0 && entry->stored != entry->size)) { say(error, error_bytes, "%s: bad method for %s", path, entry->name); goto quiet; }
-      entry->chunked = method == 1;
-      any_chunked |= entry->chunked;
+      if (method > METHOD_LZ4 || (method == METHOD_RAW && entry->stored != entry->size)) { say(error, error_bytes, "%s: bad method for %s", path, entry->name); goto quiet; }
+      entry->method = method;
+      any_zstd |= method == METHOD_ZSTD, any_lz4 |= method == METHOD_LZ4;
     }
     if (entry->part >= parts || entry->offset > pack->part_bytes[entry->part] ||
         entry->stored > pack->part_bytes[entry->part] - entry->offset) {
       say(error, error_bytes, "%s: %s lies outside its part", path, entry->name);
       goto quiet;
     }
-    if (entry->chunked) {  // Every chunk inside the file's stored bytes, and adding up to them.
+    if (entry->method != METHOD_RAW) {  // Every chunk inside the file's stored bytes, and adding up to them.
       uint64_t count = entry->size / chunk_bytes + (entry->size % chunk_bytes != 0), offset = entry->offset;
       if (entry->chunk_first > chunks || count > chunks - entry->chunk_first) { say(error, error_bytes, "%s: chunk table range of %s", path, entry->name); goto quiet; }
       for (uint64_t c = 0; c < count; c++) {
@@ -269,15 +279,17 @@ DiscPack *disc_pack_open(const char *path, char *error, size_t error_bytes) {
     if (!add_folder(pack, &folder_room, entry->name, parent_length(entry->name))) { problem = "out of memory"; goto failed; }
   }
 #ifndef WII_DISC_PACK_ZSTD
-  if (any_chunked) { problem = "it has zstd-compressed files, and this build reads only uncompressed packs"; goto failed; }
+  if (any_zstd) { problem = "it has zstd-compressed files, and this build has no zstd decoder"; goto failed; }
 #else
-  if (any_chunked) {
-    pack->context = ZSTD_createDCtx();
-    if (!pack->context) { problem = "out of memory"; goto failed; }
+  if (any_zstd && !(pack->context = ZSTD_createDCtx())) { problem = "out of memory"; goto failed; }
+#endif
+#ifndef WII_DISC_PACK_LZ4
+  if (any_lz4) { problem = "it has LZ4-compressed files, and this build has no LZ4 decoder"; goto failed; }
+#endif
+  if (dictionary_bytes && any_lz4) { problem = "a dictionary with LZ4 files"; goto failed; }
+  if (any_zstd || any_lz4)
     for (int i = 0; i < CACHED_CHUNKS; i++)
       if (!(pack->slots[i].data = malloc(chunk_bytes))) { problem = "out of memory"; goto failed; }
-  }
-#endif
   for (uint32_t i = 0; i < dirs; i++) {
     const uint8_t *at = dir_table + (size_t)i * DIR_BYTES;
     uint32_t name_at = little32(at);
@@ -423,58 +435,139 @@ static int read_part(DiscPack *pack, uint16_t part, uint64_t at, uint8_t *out, s
   return 1;
 }
 
+static uint64_t now_ns(void) {
+  struct timespec now;
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  return (uint64_t)now.tv_sec * 1000000000u + (uint64_t)now.tv_nsec;
+}
+static void add(_Atomic uint64_t *counter, uint64_t amount) { atomic_fetch_add_explicit(counter, amount, memory_order_relaxed); }
+
+// Chunk `chunk` of a compressed file, `raw` bytes, into `into`: its stored bytes through the
+// pack's buffer, then copied (a chunk stored raw) or decoded. 0 on a short read or a damaged chunk.
+static int decode_chunk(DiscPack *pack, int file, uint32_t chunk, uint8_t *into, size_t raw) {
+  const Entry *entry = &pack->files[file];
+  uint32_t word = pack->chunk_words[entry->chunk_first + chunk];
+  uint64_t at = pack->chunk_at[entry->chunk_first + chunk];
+  size_t stored = word & ~RAW_CHUNK;
+  uint64_t began = now_ns();
+  if (reader(pack->parts[entry->part], at, pack->bounce, stored) != stored) return 0;
+  uint64_t read_at = now_ns();
+  add(&pack->stat_card_ns, read_at - began), add(&pack->stat_stored, stored);
+  if (word & RAW_CHUNK) {
+    memcpy(into, pack->bounce, raw);
+    add(&pack->stat_raw_chunks, 1);
+    return 1;
+  }
+  int good = 0;
 #ifdef WII_DISC_PACK_ZSTD
+  if (entry->method == METHOD_ZSTD) {
+    size_t got = pack->dictionary_bytes
+                     ? ZSTD_decompress_usingDict(pack->context, into, raw, pack->bounce, stored, pack->dictionary, pack->dictionary_bytes)
+                     : ZSTD_decompressDCtx(pack->context, into, raw, pack->bounce, stored);
+    good = !ZSTD_isError(got) && got == raw;
+  }
+#endif
+#ifdef WII_DISC_PACK_LZ4
+  if (entry->method == METHOD_LZ4)
+    good = raw <= 0x7fffffff && LZ4_decompress_safe((const char *)pack->bounce, (char *)into, (int)stored, (int)raw) == (int)raw;
+#endif
+  if (!good) {
+    fprintf(stderr, "disc pack: chunk %u of %s is damaged\n", chunk, entry->name);
+    return 0;
+  }
+  uint64_t took = now_ns() - read_at, most = atomic_load_explicit(&pack->stat_decode_max_ns, memory_order_relaxed);
+  add(&pack->stat_decode_ns, took), add(&pack->stat_chunks, 1), add(&pack->stat_decoded, raw);
+  if (took > most) atomic_store_explicit(&pack->stat_decode_max_ns, took, memory_order_relaxed);
+  int bucket = 0;  // Microseconds, by powers of two: [0] under 2, [1] under 4, ...
+  for (uint64_t us = took / 1000; us > 1 && bucket < DISC_PACK_HISTOGRAM - 1; us >>= 1) bucket++;
+  add(&pack->stat_histogram[bucket], 1);
+  return 1;
+}
+
+static size_t chunk_raw_bytes(const DiscPack *pack, const Entry *entry, uint32_t chunk) {
+  uint64_t start = (uint64_t)chunk * pack->chunk_bytes;
+  return entry->size - start < pack->chunk_bytes ? (size_t)(entry->size - start) : pack->chunk_bytes;
+}
+
+static Slot *cached(DiscPack *pack, int file, uint32_t chunk) {
+  for (int i = 0; i < CACHED_CHUNKS; i++)
+    if (pack->slots[i].file == file && pack->slots[i].chunk == chunk) return &pack->slots[i];
+  return 0;
+}
+
 // One chunk of a compressed file, decoded into a cache slot (kept for the reads after it).
 static const Slot *chunk_of(DiscPack *pack, int file, uint32_t chunk) {
-  Slot *slot = 0;
-  for (int i = 0; i < CACHED_CHUNKS; i++)
-    if (pack->slots[i].file == file && pack->slots[i].chunk == chunk) { slot = &pack->slots[i]; break; }
-  if (slot) { slot->used = ++pack->uses; return slot; }
+  Slot *slot = cached(pack, file, chunk);
+  if (slot) {
+    slot->used = ++pack->uses;
+    add(&pack->stat_hits, 1);
+    return slot;
+  }
   slot = &pack->slots[0];
   for (int i = 1; i < CACHED_CHUNKS; i++)
     if (pack->slots[i].used < slot->used) slot = &pack->slots[i];
-  const Entry *entry = &pack->files[file];
-  uint32_t word = pack->chunk_words[entry->chunk_first + chunk];
-  uint64_t at = pack->chunk_at[entry->chunk_first + chunk], start = (uint64_t)chunk * pack->chunk_bytes;
-  size_t stored = word & ~RAW_CHUNK, raw = entry->size - start < pack->chunk_bytes ? (size_t)(entry->size - start) : pack->chunk_bytes;
+  size_t raw = chunk_raw_bytes(pack, &pack->files[file], chunk);
   slot->file = -1;
-  if (reader(pack->parts[entry->part], at, pack->bounce, stored) != stored) return 0;
-  if (word & RAW_CHUNK) {
-    memcpy(slot->data, pack->bounce, raw);
-  } else {
-    size_t got = pack->dictionary_bytes
-                     ? ZSTD_decompress_usingDict(pack->context, slot->data, raw, pack->bounce, stored, pack->dictionary, pack->dictionary_bytes)
-                     : ZSTD_decompressDCtx(pack->context, slot->data, raw, pack->bounce, stored);
-    if (ZSTD_isError(got) || got != raw) {
-      fprintf(stderr, "disc pack: chunk %u of %s is damaged\n", chunk, entry->name);
-      return 0;
-    }
-  }
+  if (!decode_chunk(pack, file, chunk, slot->data, raw)) return 0;
   slot->file = file, slot->chunk = chunk, slot->bytes = raw, slot->used = ++pack->uses;
   return slot;
 }
-#endif
 
 size_t disc_pack_read(DiscPack *pack, int file, uint64_t offset, void *out, size_t bytes) {
   if (!pack || file < 0 || (uint32_t)file >= pack->file_count) return 0;
   const Entry *entry = &pack->files[file];
   if (offset >= entry->size) return 0;
   if (bytes > entry->size - offset) bytes = (size_t)(entry->size - offset);
-  if (!entry->chunked) return read_part(pack, entry->part, entry->offset + offset, out, bytes) ? bytes : 0;
-#ifdef WII_DISC_PACK_ZSTD
+  if (entry->method == METHOD_RAW) {
+    uint64_t began = now_ns();
+    if (!read_part(pack, entry->part, entry->offset + offset, out, bytes)) return 0;
+    add(&pack->stat_card_ns, now_ns() - began), add(&pack->stat_stored, bytes), add(&pack->stat_out, bytes);
+    return bytes;
+  }
   size_t done = 0;
   while (done < bytes) {
     uint64_t at = offset + done;
     uint32_t chunk = (uint32_t)(at / pack->chunk_bytes);
+    size_t inside = (size_t)(at - (uint64_t)chunk * pack->chunk_bytes), raw = chunk_raw_bytes(pack, entry, chunk);
+    // A whole chunk the caller wants and the cache doesn't hold: decoded straight into its memory.
+    // (A damaged chunk can leave part of it written there; the read comes back short, as it says.)
+    if (!inside && bytes - done >= raw && !cached(pack, file, chunk)) {
+      if (!decode_chunk(pack, file, chunk, (uint8_t *)out + done, raw)) break;
+      add(&pack->stat_direct, 1);
+      done += raw;
+      continue;
+    }
     const Slot *slot = chunk_of(pack, file, chunk);
-    if (!slot) return done;
-    size_t inside = (size_t)(at - (uint64_t)chunk * pack->chunk_bytes), step = slot->bytes - inside;
+    if (!slot) break;
+    size_t step = slot->bytes - inside;
     if (step > bytes - done) step = bytes - done;
     memcpy((uint8_t *)out + done, slot->data + inside, step);
     done += step;
   }
+  add(&pack->stat_out, done);
   return done;
-#else
-  return 0;
-#endif
+}
+
+void disc_pack_stats(const DiscPack *pack, DiscPackStats *stats) {
+  memset(stats, 0, sizeof *stats);
+  if (!pack) return;
+  DiscPack *p = (DiscPack *)pack;  // Loads only.
+#define LOAD(x) atomic_load_explicit(&p->x, memory_order_relaxed)
+  stats->chunks = LOAD(stat_chunks), stats->decoded_bytes = LOAD(stat_decoded), stats->raw_chunks = LOAD(stat_raw_chunks), stats->direct = LOAD(stat_direct);
+  stats->hits = LOAD(stat_hits), stats->stored_bytes = LOAD(stat_stored), stats->out_bytes = LOAD(stat_out);
+  stats->card_ns = LOAD(stat_card_ns), stats->decode_ns = LOAD(stat_decode_ns), stats->decode_max_ns = LOAD(stat_decode_max_ns);
+  for (int i = 0; i < DISC_PACK_HISTOGRAM; i++) stats->histogram[i] = LOAD(stat_histogram[i]);
+#undef LOAD
+  for (uint32_t i = 0; i < p->file_count; i++) stats->methods |= 1u << p->files[i].method;
+}
+
+uint64_t disc_pack_stats_percentile_us(const DiscPackStats *stats, int percent) {
+  uint64_t total = 0, seen = 0;
+  for (int i = 0; i < DISC_PACK_HISTOGRAM; i++) total += stats->histogram[i];
+  if (!total) return 0;
+  for (int i = 0; i < DISC_PACK_HISTOGRAM; i++) {
+    seen += stats->histogram[i];
+    if (seen * 100 >= total * (uint64_t)percent) return 2ull << i;  // The bucket's top.
+  }
+  return 2ull << (DISC_PACK_HISTOGRAM - 1);
 }

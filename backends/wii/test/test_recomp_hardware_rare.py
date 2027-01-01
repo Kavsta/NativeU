@@ -69,6 +69,12 @@ class RareHardware(unittest.TestCase):
     def test_fifo_reset(self):
         self.build_and_run([HERE / "c/test_fifo_reset.c"])
 
+    def test_every_token_and_draw_done_gets_its_own_interrupt_in_order(self):
+        self.build_and_run([HERE / "c/test_fifo_signals.c"])
+
+    def test_stall_watch_reports_pictures_stopping(self):
+        self.build_and_run([HERE / "c/test_stall_watch.c"])
+
     def test_translated_traps_fire_on_their_conditions(self):
         checks = []
         for index, (name, word, r3, r4, traps) in enumerate(TRAPS):

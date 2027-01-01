@@ -14,6 +14,8 @@
 #import <Cocoa/Cocoa.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
+#include <dlfcn.h>
+#include <mach-o/loader.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <sys/stat.h>
@@ -24,6 +26,7 @@
 #include "gx_backend.h"
 #include "gx_metal_shader.h"
 #include "gx_shot.h"
+#include "window_title.h"
 
 #define EFB_PIXEL_WIDTH (EFB_WIDTH * EFB_SCALE)
 #define EFB_PIXEL_HEIGHT (EFB_HEIGHT * EFB_SCALE)
@@ -115,6 +118,8 @@ static struct {
   id<MTLBuffer> vertices, constants;
   int vertices_bound, constants_bound[GX_CONSTANT_BLOCKS];
 } set;
+
+static unsigned live_stages, live_pipelines;
 
 static void stop(const char *what, NSError *error) {
   fprintf(stderr, "stop: metal: %s%s%s\n", what, error ? ": " : "", error ? error.localizedDescription.UTF8String : "");
@@ -382,8 +387,10 @@ static int stage_find(uint64_t hash) {
 }
 
 // The MSL made from each stage's text, kept in WII_RECOMP_SHADER_CACHE as metal-msl.bin
-// (records: hash, length, text), so a later run skips GLSL to SPIR-V to MSL. Metal keeps
-// its own cache of what it compiles from MSL.
+// (a header naming the build that made it, then records: hash, length, text), so a later run
+// skips GLSL to SPIR-V to MSL. Another build's file is dropped whole, as its translator may
+// write other MSL for the same text: everything is made again at the start. Metal keeps its
+// own cache of what it compiles from MSL.
 enum { MSL_SLOTS = 1 << 15 };
 static struct { uint64_t hash; char *msl; } msl_slots[MSL_SLOTS];
 static FILE *msl_file;
@@ -395,6 +402,22 @@ static uint32_t msl_slot(uint64_t hash) {
   return slot;
 }
 
+// "WMSL" and the running binary's LC_UUID, which every new link changes.
+typedef struct { char magic[4]; uint8_t uuid[16]; } MslHeader;
+
+static MslHeader msl_header(void) {
+  MslHeader header = {{'W', 'M', 'S', 'L'}, {0}};
+  Dl_info info;
+  if (!dladdr((const void *)&msl_slots, &info)) return header;
+  const struct mach_header_64 *image = info.dli_fbase;
+  const struct load_command *command = (const void *)(image + 1);
+  for (uint32_t i = 0; i < image->ncmds; i++) {
+    if (command->cmd == LC_UUID) memcpy(header.uuid, ((const struct uuid_command *)command)->uuid, sizeof header.uuid);
+    command = (const void *)((const char *)command + command->cmdsize);
+  }
+  return header;
+}
+
 static void msl_cache_open(void) {
   const char *folder = getenv("WII_RECOMP_SHADER_CACHE"), *off = getenv("WII_RECOMP_NO_SHADER_CACHE");
   if (!folder || !*folder || (off && *off && strcmp(off, "0"))) return;
@@ -402,7 +425,14 @@ static void msl_cache_open(void) {
   char path[4096];
   snprintf(path, sizeof path, "%s/metal-msl.bin", folder);
   FILE *in = fopen(path, "rb");
-  int loaded = 0;
+  int loaded = 0, ours = 0;
+  MslHeader own = msl_header(), there;
+  if (in && fread(&there, sizeof there, 1, in) == 1) ours = !memcmp(&there, &own, sizeof own);
+  if (in && !ours) {
+    fprintf(stderr, "shader cache: from another build, made again\n");
+    fclose(in);
+    in = 0;
+  }
   if (in) {
     uint64_t hash;
     uint32_t bytes;
@@ -417,7 +447,8 @@ static void msl_cache_open(void) {
     }
     fclose(in);
   }
-  msl_file = fopen(path, "ab");
+  msl_file = fopen(path, ours ? "ab" : "wb");
+  if (msl_file && !ours) fwrite(&own, sizeof own, 1, msl_file), fflush(msl_file);
   if (loaded) fprintf(stderr, "shader cache: %d metal stages kept from earlier runs\n", loaded);
 }
 
@@ -471,6 +502,8 @@ static GxStage stage_compile(int kind, const char *text) {
   uint64_t hash = gx_metal_text_hash(kind, source, bytes);
   int found = stage_find(hash);
   if (found) return (GxStage)found;
+  // Anything built here wasn't known at the start: a compile in the middle of play.
+  fprintf(stderr, "metal: live compile: stage %u (%s)\n", ++live_stages, kind == GX_STAGE_VERTEX ? "vertex" : "fragment");
   char error[4096];
   char *msl = msl_for(kind, source, bytes, hash, error, sizeof error);
   if (!msl) { fprintf(stderr, "shader: %s\n%s\n", error, source); exit(9); }
@@ -493,6 +526,7 @@ static void stages_prepare(int count, const int *kinds, const char *const *texts
   }
   dispatch_apply((size_t)count, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
     if (stage_find(hashes[i])) return;
+    for (size_t j = 0; j < i; j++) if (hashes[j] == hashes[i]) return;  // Recipes that share a stage: once.
     char error[1024];
     char *msl = msl_for(kinds[i], sources[i], lengths[i], hashes[i], error, sizeof error);
     if (!msl) return;
@@ -601,6 +635,7 @@ static id<MTLRenderPipelineState> pipeline_find(GxShader shader, const GxRenderS
     return nil;
   }
   pipeline_store(key, made);
+  fprintf(stderr, "metal: live compile: pipeline %u\n", ++live_pipelines);
   gx_recipe_note(shader, s);
   return made;
 }
@@ -630,6 +665,76 @@ static void pipelines_prepare(int count, const GxShader *list, const GxRenderSta
   free(descriptors);
   free(keys);
   fprintf(stderr, "metal: %d pipelines built ahead\n", built);
+}
+
+// ---- The compile card ----
+
+// Shown while everything the title is known to draw with is built, before the first picture:
+// a line of text and a bar. Drawn by the processor into a picture the size of the window.
+static void card_picture(uint8_t *bgra, size_t width, size_t height, unsigned done, unsigned total) {
+  CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+  CGContextRef canvas = CGBitmapContextCreate(bgra, width, height, 8, width * 4, space,
+                                              (CGBitmapInfo)kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
+  CGColorSpaceRelease(space);
+  if (!canvas) return;
+  CGContextSetRGBFillColor(canvas, 0, 0, 0, 1);
+  CGContextFillRect(canvas, CGRectMake(0, 0, width, height));
+  CGFloat bar_width = width * 0.6, bar_height = height / 45.0, left = (width - bar_width) / 2, bottom = height * 0.45;
+  CGContextSetRGBFillColor(canvas, 0.25, 0.25, 0.25, 1);
+  CGContextFillRect(canvas, CGRectMake(left, bottom, bar_width, bar_height));
+  CGContextSetRGBFillColor(canvas, 1, 1, 1, 1);
+  CGContextFillRect(canvas, CGRectMake(left, bottom, total ? bar_width * done / total : 0, bar_height));
+  [NSGraphicsContext saveGraphicsState];
+  [NSGraphicsContext setCurrentContext:[NSGraphicsContext graphicsContextWithCGContext:canvas flipped:NO]];
+  NSString *line = [NSString stringWithFormat:@"Compiling shaders  %u / %u", done, total];
+  NSDictionary *style = @{NSFontAttributeName : [NSFont systemFontOfSize:height / 28.0], NSForegroundColorAttributeName : NSColor.whiteColor};
+  [line drawAtPoint:NSMakePoint((width - [line sizeWithAttributes:style].width) / 2, bottom + bar_height * 2) withAttributes:style];
+  char title[WII_TITLE_BYTES];  // Whose card it is, above the progress line.
+  wii_title(title, sizeof title);
+  NSString *heading = [NSString stringWithUTF8String:title];
+  [heading drawAtPoint:NSMakePoint((width - [heading sizeWithAttributes:style].width) / 2, bottom + bar_height * 2 + height / 16.0)
+        withAttributes:style];
+  [NSGraphicsContext restoreGraphicsState];
+  CGContextRelease(canvas);
+}
+
+static void prepare_progress(unsigned done, unsigned total) {
+  if (done == total) fprintf(stderr, "metal: compile card: %u of %u\n", done, total);
+  if (!layer) return;
+  @autoreleasepool {
+    int width, height;
+    window_refresh_size();
+    window_size(&width, &height);
+    if (width <= 0 || height <= 0) return;
+    CGSize size = CGSizeMake(width, height);
+    if (!CGSizeEqualToSize(layer.drawableSize, size)) layer.drawableSize = size;
+    uint8_t *bgra = calloc((size_t)width * height, 4);
+    if (!bgra) return;
+    card_picture(bgra, (size_t)width, (size_t)height, done, total);
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:(NSUInteger)width
+                                                                                height:(NSUInteger)height mipmapped:NO];
+    d.storageMode = MTLStorageModeShared;
+    id<MTLTexture> picture = [device newTextureWithDescriptor:d];
+    [picture replaceRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0 withBytes:bgra bytesPerRow:(NSUInteger)width * 4];
+    free(bgra);
+    id<CAMetalDrawable> drawable = [layer nextDrawable];
+    if (!drawable) return;
+    id<MTLCommandBuffer> card = [queue commandBuffer];
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = drawable.texture;
+    pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> e = [card renderCommandEncoderWithDescriptor:pass];
+    [e setRenderPipelineState:copy_color_pipelines[TARGET_BGRA8]];
+    float whole[4] = {0, 0, 1, 1};
+    [e setVertexBytes:whole length:sizeof whole atIndex:0];
+    [e setFragmentTexture:picture atIndex:0];
+    [e setFragmentSamplerState:nearest_clamp atIndex:0];
+    [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+    [e endEncoding];
+    [card presentDrawable:drawable];
+    [card commit];
+  }
 }
 
 // ---- State ----
@@ -1144,6 +1249,7 @@ const GxBackend gx_backend_metal = {
   .stages_prepare = stages_prepare,
   .pipeline_prepare = pipeline_prepare,
   .pipelines_prepare = pipelines_prepare,
+  .prepare_progress = prepare_progress,
   .shader_use = shader_use,
   .constants_send = constants_send,
   .render_state = render_state,

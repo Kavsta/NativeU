@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from test_recomp_disc_pack import pack_disc, write_disc, zstd_prefix
+from test_recomp_disc_pack import THIRD_PARTY, library, pack_disc, write_disc
 
 HERE = Path(__file__).parent
 RUNTIME = HERE.parent / "recomp/runtime"
@@ -76,8 +76,12 @@ class AsyncReads(unittest.TestCase):
         cls.addClassCleanup(cls.temporary.cleanup)
         cls.folder = Path(cls.temporary.name)
         noise = random.Random(5)
-        cls.discs, cls.zstd_discs = [], []
-        cls.zstd = zstd_prefix()
+        cls.discs, cls.zstd_discs, cls.lz4_discs = [], [], []
+        cls.zstd, cls.lz4 = library("zstd", "NX_CPAK_ZSTD"), library("lz4", "NX_CPAK_LZ4")
+        if cls.zstd:
+            os.environ.setdefault("NX_CPAK_ZSTD", cls.zstd)
+        if cls.lz4:
+            os.environ.setdefault("NX_CPAK_LZ4", cls.lz4)
         for number in range(2):  # Two discs laid out alike, with different bytes in every place.
             files = {"a/first.bin": noise.randbytes(700_000), "b/gap.bin": noise.randbytes(1_001), "c/long.bin": noise.randbytes(2_600_000),
                      "d/text.txt": (b"yarn %d " % number) * 90_000, "e/empty.bin": b"", "f/last.bin": noise.randbytes(300_000)}
@@ -86,14 +90,17 @@ class AsyncReads(unittest.TestCase):
             cls.discs.append(pack_disc.pack(root, cls.folder / f"raw{number}", threads=2))
             if cls.zstd:
                 cls.zstd_discs.append(pack_disc.pack(root, cls.folder / f"zstd{number}", zstd=True, chunk_kb=64, level=3, threads=2))
+            if cls.lz4:
+                cls.lz4_discs.append(pack_disc.pack(root, cls.folder / f"lz4{number}", lz4=True, chunk_kb=64, level=9, threads=2))
         cls.stub = drive_stub(cls.folder)
         cls.plain = cls.build("plain")
 
     @classmethod
     def build(cls, name, *flags, zstd=False, replace=None, runtime=RUNTIME):
         flags = [str(cls.stub), *flags]
-        if zstd:
-            flags += ["-DWII_DISC_PACK_ZSTD", f"-I{cls.zstd}/include", f"-L{cls.zstd}/lib", "-lzstd"]
+        if zstd:  # The vendored decoders, as the consoles are built.
+            flags += [str(THIRD_PARTY / "zstd/zstddeclib.c"), str(THIRD_PARTY / "lz4/lz4.c"), "-DWII_DISC_PACK_ZSTD", "-DWII_DISC_PACK_LZ4",
+                      f"-I{THIRD_PARTY}/zstd", f"-I{THIRD_PARTY}/lz4"]
         return build(cls.folder / name, "test_io_worker.c", SOURCES, *flags, replace=replace, runtime=runtime)
 
     def run_c(self, program, seed, discs=None, timeout=90, **words):
@@ -136,6 +143,17 @@ class AsyncReads(unittest.TestCase):
         if not self.zstd:
             self.skipTest("needs libzstd")
         self.same(self.build("zstd", zstd=True), 7, discs=self.zstd_discs)
+
+    def test_lz4_packs(self):
+        if not self.lz4:
+            self.skipTest("needs liblz4 for the packer")
+        program = self.build("decoders", zstd=True)
+        for seed in (3, 7):
+            self.same(program, seed, discs=self.lz4_discs)
+        # Decoding on the worker while another thread reads the counters (the log line's) as discs come and go.
+        tsan = self.build("decoders_tsan", *SANITIZERS["thread"], zstd=True)
+        for discs in (self.lz4_discs, self.zstd_discs or self.lz4_discs):
+            self.same(tsan, 7, discs=discs, TEST_COUNTERS_THREAD="1")
 
     def test_thread_sanitizer(self):
         program = self.build("tsan", *SANITIZERS["thread"])

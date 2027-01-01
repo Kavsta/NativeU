@@ -1015,7 +1015,8 @@ static int bind_constants(void) {
     uint32_t offset = VERTEX_RING + at;
     DkGpuAddr gpu = dkMemBlockGetGpuAddr(slot->data) + offset;
     memcpy((uint8_t *)dkMemBlockGetCpuAddr(slot->data) + offset, blocks[i].data, blocks[i].bytes);
-    unsigned stages = deko_block_stages(i, CONSTANTS_PIXEL, one_stage_blocks);
+    // The ubershader's key is read by both of its stages, whatever NX_WII_DEKO_ONE_STAGE says.
+    unsigned stages = i == CONSTANTS_UBER ? DEKO_STAGE_VERTEX | DEKO_STAGE_FRAGMENT : deko_block_stages(i, CONSTANTS_PIXEL, one_stage_blocks);
     if (stages & DEKO_STAGE_VERTEX) dkCmdBufBindUniformBuffer(cmd, DkStage_Vertex, (uint32_t)i, gpu, bytes);
     if (stages & DEKO_STAGE_FRAGMENT) dkCmdBufBindUniformBuffer(cmd, DkStage_Fragment, (uint32_t)i, gpu, bytes);
     blocks[i].dirty = 0;
@@ -1320,10 +1321,12 @@ static void log_now(void) {
              chunk_count, retired_count, (unsigned long long)counts.no_memory, (unsigned long long)no_memory_kind[0],
              (unsigned long long)no_memory_kind[1], (unsigned long long)no_memory_kind[2], (unsigned long long)no_memory_kind[3],
              (unsigned long long)no_memory_kind[4], (unsigned long long)no_memory_kind[5]);
-  extern unsigned gx_shader_fallbacks, gx_shader_fallbacks_none, gx_shader_vertex_fallbacks, gx_shader_vertex_fallbacks_none;  // gx_shader.c, NX_WII_SHADER_FALLBACK=1.
-  if (gx_shader_fallbacks || gx_shader_fallbacks_none || gx_shader_vertex_fallbacks || gx_shader_vertex_fallbacks_none) {
-    nx_wii_log_soon("shaders: %u fragment keys drawn with a fallback, %u left out (no stand-in), %u vertex keys with one, %u left out",
-                    gx_shader_fallbacks, gx_shader_fallbacks_none, gx_shader_vertex_fallbacks, gx_shader_vertex_fallbacks_none);
+  // gx_shader.c: NX_WII_SHADER_FALLBACK=1 and NX_WII_UBERSHADER=1.
+  extern unsigned gx_shader_fallbacks, gx_shader_fallbacks_none, gx_shader_vertex_fallbacks, gx_shader_vertex_fallbacks_none, gx_shader_uber_keys;
+  if (gx_shader_fallbacks || gx_shader_fallbacks_none || gx_shader_vertex_fallbacks || gx_shader_vertex_fallbacks_none || gx_shader_uber_keys) {
+    nx_wii_log_soon("shaders: %u fragment keys drawn with a fallback, %u left out (no stand-in), %u vertex keys with one, %u left out, "
+               "%u keys drawn with the ubershader",
+               gx_shader_fallbacks, gx_shader_fallbacks_none, gx_shader_vertex_fallbacks, gx_shader_vertex_fallbacks_none, gx_shader_uber_keys);
   }
 }
 
