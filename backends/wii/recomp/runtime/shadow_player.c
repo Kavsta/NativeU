@@ -5,6 +5,7 @@
 // WII_RECOMP_SHADOW_PLAYERS=1 (or NX_WII_SHADOW_PLAYERS=1) turns it on; default off, and off the game runs exactly as
 // before (no pointer is set, no memory is touched). It needs a title translated with the players' profile
 // (--entry-hooks-extra configs/<title>/players3.txt): without one it says so and stays off.
+// WII_RECOMP_SHADOW_PLAYER_SCAN=1 (test, with LOG=2): links between the shadow and players 1/2 in their bodies.
 // WII_RECOMP_SHADOW_PLAYER_LOG=1 adds a line every few seconds (body, tinted draws, drawables); =2 the positions (`show`) twice a second too.
 // WII_RECOMP_SHADOW_PLAYER_PROFILE=<file> reads the `sp` lines from a file (trying values without a new translation);
 // WII_RECOMP_SHADOW_PLAYER_TINT_ALL=1 tints every draw of the frame (a test of the tint alone).
@@ -218,6 +219,31 @@ static void log_positions(void) {
           (unsigned long long)state.place_misses, (unsigned long long)state.pushes, (unsigned long long)state.leashes, shown);
 }
 
+// A test word (SHADOW_PLAYER_SCAN=1, with LOG=2): where in the shadow's body (its first 0x1400 bytes) a word holds
+// player 1's or player 2's address or points into their bodies, and the reverse in theirs (a link the game keeps, a
+// ride, say), once a second.
+static int scan_on;
+static void scan_body(void) {
+  uint32_t p[2] = {0, 0};
+  if (!state.body || !sp_evaluate(&state, &spec, &machine, "p1", 0, &p[0]) || !sp_evaluate(&state, &spec, &machine, "p2", 0, &p[1])) return;
+  char line[600];
+  int at = 0;
+  for (uint32_t off = 0; off < 0x1400 && at < (int)sizeof line - 24; off += 4) {
+    uint32_t v;
+    if (!machine.read(machine.context, state.body + off, 4, &v)) break;
+    for (int w = 0; w < 2; w++)
+      if (p[w] && v >= p[w] && v < p[w] + 0x1400) at += snprintf(line + at, sizeof line - (size_t)at, " +%x=p%d+%x", off, w + 1, v - p[w]);
+  }
+  // And the other way: in players 1 and 2, words pointing into the shadow's body.
+  for (int w = 0; w < 2; w++)
+    for (uint32_t off = 0; p[w] && off < 0x1400 && at < (int)sizeof line - 24; off += 4) {
+      uint32_t v;
+      if (!machine.read(machine.context, p[w] + off, 4, &v)) break;
+      if (v >= state.body && v < state.body + 0x1400) at += snprintf(line + at, sizeof line - (size_t)at, " p%d+%x=self+%x", w + 1, off, v - state.body);
+    }
+  fprintf(stderr, "shadow: scan %llu:%s\n", frames, at ? line : " none");
+}
+
 // A test word (SHADOW_PLAYER_TRACE=1): who makes drawables, as the guest's return addresses, for a while from just
 // before the shadow is made. Tells which of the game's entries build the body's parts.
 static int trace_on, trace_left, draw_trace, window_open;
@@ -262,7 +288,10 @@ static void watch_hook(Cpu *c, uint32_t address) {
     sp_frame(&state, &spec, &machine, c->r[3]);
     if (tint_all == 1) mark(TINT_NUMBER);
     if (log_on && ++frames % 300 == 0) log_line();
-    else if (log_on == 2 && frames % 30 == 0) log_positions();
+    else if (log_on == 2 && frames % 30 == 0) {
+      log_positions();
+      if (scan_on && frames % 60 == 0) scan_body();
+    }
   } else if (address == spec.tick) {
     running = 1;
     SpEvent event = sp_tick(&state, &spec, &machine, c->r[3]);
@@ -395,6 +424,7 @@ int shadow_player_start(void) {
   }
   sp_state_init(&state);
   machine = (SpMachine){0, machine_reg, machine_read, machine_write, machine_call, machine_say, machine_span};
+  scan_on = word("SHADOW_PLAYER_SCAN") && !strcmp(word("SHADOW_PLAYER_SCAN"), "1");
   log_on = word("SHADOW_PLAYER_LOG") ? (atoi(word("SHADOW_PLAYER_LOG")) == 2 ? 2 : 1) : 0;
   trace_on = word("SHADOW_PLAYER_TRACE") != 0, trace_left = 400, draw_trace = word("SHADOW_PLAYER_DRAW_TRACE") != 0;
   tint_all = spec.has_tint && word("SHADOW_PLAYER_TINT_ALL") ? atoi(word("SHADOW_PLAYER_TINT_ALL")) : 0;
