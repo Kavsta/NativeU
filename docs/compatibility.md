@@ -49,6 +49,14 @@ The builder also accepts ISO, WBFS and extracted discs. ISO and WBFS have passed
 
 The Zelda profiles check the executable revision. Match the region and update before building. For [decrypted WUA archives](dual-native-build.md#wii-u-archives), synthetic archive and execution tests passed. The EU Color Splash route above also ran from a retail WUA. Coverage varies by game and revision.
 
+## Switch 1 cross-builds
+
+These results use the separate Switch backend and do not change the macOS compatibility entries above.
+
+| Game and backend | Verified scope | Performance and limits |
+|---|---|---|
+| **[Color Splash EU v0](../backends/switch-pmcs/)** · independent Switch backend | Opening movie with audio and fixed Port Prisma lab route on hardware; standalone player title boot in Ryujinx with native and dynamic profiles | Native 720p fountain: 25.69 FPS at verified stock clocks with the optional copy worker, versus 23.91 FPS without it. Two 63-second samples at 1,581 MHz CPU / 384 MHz GPU each averaged 29.97 FPS, p95 36.29–36.37 ms. [Measurements and clock ownership](../backends/switch-pmcs/docs/CPU-SUBMISSION.md). The 30 FPS result is clock-dependent and scene-specific. Full-game progression, docked performance and the updated physical player remain unverified. |
+
 ## Related projects
 
 The [bundled Wii backend](../backends/wii/INTEGRATION.md) also documents these **upstream** tests. They have not been reproduced with this project's Apple silicon app builder.

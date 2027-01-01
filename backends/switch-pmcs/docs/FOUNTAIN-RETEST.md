@@ -16,9 +16,9 @@ python3 "$pmcs/prepare.py" "$work/player" --variant player --fountain
 
 | Source | Verified Git tree before private inputs |
 |---|---|
-| Current shared lab | `fc6086796ed3da118ad3d8549405707962ee63a1` |
-| Lab with fixes | `5eedd2237acde43ac36a3429335847136ea95d0b` |
-| Player with fixes | `106cfc50c3277f8e5cadc0a5423e42bf94c1fa37` |
+| Current shared lab | `0c078decf9c2ab3952854f1657c456dfb049e36e` |
+| Lab with fixes | `a2dbc1577c1ba8d82d7b10382d59cd506bb66574` |
+| Player with fixes | `7d3df371eb93587b6b851344c051cce217d6ebc2` |
 
 Continue with the [build instructions](BUILDING-switch-pmcs.md) or [player instructions](PLAYER.md) using the directory already prepared. Use your own EU inputs, shader pack and a disposable copy of your save. Keep the wireless launcher, test saves and HOME saves separate. The patches contain no game data, shaders, save files, device configuration or binaries.
 
@@ -129,6 +129,8 @@ Each row covers 276 consecutive presentation intervals at port +625 through +900
 ### Interpretation and scope
 
 Both orders produced the same result. GPU busy time at the fountain fell by about 6.3 ms at 384 MHz. The five-target pass fell from about 19.2 to 15.7 ms. Presentation remained near 42–43 ms and 23–24 FPS. GPU frequency alone did not reach 30 FPS. In these windows the renderer used about 22–23 ms of CPU per frame, the main thread used about 21 ms and its two DrawDone waits totalled about 19.5–20.2 ms. These are overlapping measurements. They identify graphics submission and CPU/GPU synchronisation as remaining work.
+
+The [follow-up clock ladder and copy-worker comparison](CPU-SUBMISSION.md#stock-clock-and-minimum-clock-verification) verifies actual clocks after disabling the external override. The local candidate measured 25.69 FPS at stock clocks and approximately 30 FPS with 1,581 MHz CPU / 384 MHz GPU. These are separate candidate results, not replacements for the four-run baseline above.
 
 All four hardware receipts completed cleanly, with five captures each, zero logged queue faults or occlusion timeouts, no unimplemented imports, zero live shader compilations and passing render coverage. The same 134 shaders were requested on each physical route. The captured views showed the expected scene and no obvious new defect. Small pixel differences were present across repeat runs. Still images cannot rule out intermittent flashes.
 

@@ -12,7 +12,7 @@ Run one of these commands from the NativeU root with Python 3.11 or newer and Gi
 python3 backends/switch-pmcs/prepare.py --title yoshi "$HOME/nativeu-yoshi-source"
 ```
 
-Follow the [Woolly World build guide](docs/BUILDING-switch-yoshi.md) in the assembled directory. Use `--title yoshi` for recompilation and `-DYEXP_TITLE=yoshi` for CMake. The expected Git tree is `fc6086796ed3da118ad3d8549405707962ee63a1` (one tree for both titles). Source identity is verified. NativeU has no new gameplay or performance measurements for this title on this backend.
+Follow the [Woolly World build guide](docs/BUILDING-switch-yoshi.md) in the assembled directory. Use `--title yoshi` for recompilation and `-DYEXP_TITLE=yoshi` for CMake. The expected Git tree is `0c078decf9c2ab3952854f1657c456dfb049e36e` (one tree for both titles). Source identity is verified. NativeU has no new gameplay or performance measurements for this title on this backend.
 
 ### Paper Mario: Color Splash EU
 
@@ -20,7 +20,7 @@ Follow the [Woolly World build guide](docs/BUILDING-switch-yoshi.md) in the asse
 python3 backends/switch-pmcs/prepare.py --title pmcs "$HOME/nativeu-pmcs-source"
 ```
 
-Follow the [EU build guide](../switch-pmcs/docs/BUILDING-switch-pmcs.md), including the private movie dependencies. Build the same tree with `-DYEXP_TITLE=pmcs`; the expected Git tree is again `fc6086796ed3da118ad3d8549405707962ee63a1`. See the [handheld measurements and limitations](../switch-pmcs/docs/PMCS-HANDHELD.md#physical-results).
+Follow the [EU build guide](../switch-pmcs/docs/BUILDING-switch-pmcs.md), including the private movie dependencies. Build the same tree with `-DYEXP_TITLE=pmcs`; the expected Git tree is again `0c078decf9c2ab3952854f1657c456dfb049e36e`. See the [handheld measurements and limitations](../switch-pmcs/docs/PMCS-HANDHELD.md#physical-results).
 
 Player builds leave `YEXP_DEV_TOOLS` OFF (the default): profilers, samplers, scripted routes, shader export and the remote-test agent are not compiled, and the boot log prints `[yexp] build=release debug=off` (and the file log keeps error lines only) unless a diagnostic word is set (`tools/swhdbase/test_release_defaults.py` checks a build). Developers add their own build-host tools with `prepare.py --local-overlay <folder outside NativeU>` (a `local-paths.txt` of `mode path` rows; it can only add files) and configure with `-DYEXP_DEV_TOOLS=ON`.
 
@@ -36,7 +36,7 @@ Use different directories for each title's generated code, CMake output, shaders
 | Packaging, validation and deployment tools | [swhdbase](tools/swhdbase/) and [host tools](runtime/tools/) |
 | Color Splash movie, audio and handheld additions (title hooks; left out of Woolly World builds) | [Color Splash profile](titles/pmcs/src/), [handheld tools](tools/swhdbase/pmcs-handheld/) and [guides](../switch-pmcs/) |
 
-The [current manifest](source-paths.txt) covers 465 paths. NativeU extends the contributor source with [runtime setting aliases](../switch-pmcs/docs/PLAYER.md#additional-runtime-settings) and EU hook checks for both generator versions. The source commit in `SOURCE.txt` identifies the upstream baseline. The tree hashes above identify the local integration.
+The [current manifest](source-paths.txt) covers 467 paths. NativeU extends the contributor source with [runtime setting aliases](../switch-pmcs/docs/PLAYER.md#additional-runtime-settings) and EU hook checks for both generator versions. The source commit in `SOURCE.txt` identifies the upstream baseline. The tree hashes above identify the local integration.
 
 All 216 changed files from [the Woolly World commit](https://github.com/computerguy526/swhd-switch-share/commit/f7071d0c8ce1603d0c28e14a4b72b9994616d2da) are stored here as complete files, including 65 modified upstream paths. The [second commit](https://github.com/computerguy526/swhd-switch-share/commit/df201c01e87e22d2756cd57dc0d0482aa97fe9c5) revises the notice and changes the title guide. Those [two files](../switch-pmcs/upstream/) were selected for Color Splash in the first NativeU import. The combined contributor diff against scbl-nx adds 25,112 lines and removes 174. The unchanged portions of the 65 modified files count as additional lines in the NativeU import. Since the import, the folder follows the contributor's Switch line commit by commit through [tools/switch_swhd_sync.py](../../tools/switch_swhd_sync.py): each synced commit keeps its author and names its source in a `Switch-Source-Commit:` trailer, [SOURCE.txt](SOURCE.txt) names the last synced source commit, and `switch_swhd_sync.py check` proves the folder equals that commit against the pinned base. The first sync carries Woolly World packages 5 to 8; the second carries the shared line (Color Splash movie/audio/renderer units, which earlier lived as a patch in `../switch-pmcs`, title defaults, audio drain, shader census, translation records), so both titles build from one tree (314 paths).
 

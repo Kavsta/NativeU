@@ -14,6 +14,7 @@
 #include "../runtime.h"
 #include "yexp_home.h"
 #include "yexp_keys.h"
+#include "clock_ownership.h"
 #include "yexp_load_boost.h"
 
 namespace yexp {
@@ -22,6 +23,7 @@ std::atomic<uint32_t> g_want{0}, g_saved{0};  // kHz, Hz
 std::atomic<uint32_t> g_cpuWant{0}, g_cpuSaved{0};  // (base/p8) YEXP_CPU_MHZ: kHz, Hz
 std::atomic<bool> g_stop{false};
 Thread g_thread;
+bool g_threadStarted = false;
 
 Result clock_rate(bool cpu, uint32_t* get, uint32_t set) {
     Result rc;
@@ -44,33 +46,56 @@ Result clock_rate(bool cpu, uint32_t* get, uint32_t set) {
 Result gpu_rate(uint32_t* get, uint32_t set) { return clock_rate(false, get, set); }
 Result cpu_rate(uint32_t* get, uint32_t set) { return clock_rate(true, get, set); }
 
-struct Last { Result gpu = ~0u, cpu = ~0u; };
-void set_held(void* p) {
+struct Last {
+    Result gpu = ~0u, cpu = ~0u;
+    clockownership::Lease gpuLease, cpuLease;
+};
+bool exclusive_clocks() {
+    static const bool exclusive = [] {
+        const char* p = getenv("YEXP_CLOCK_EXCLUSIVE");
+        return p && p[0] == '1' && p[1] == 0;
+    }();
+    return exclusive;
+}
+void hold_one(bool cpu, std::atomic<uint32_t>& requested, Result& previous,
+              clockownership::Lease& lease, uint64_t epoch) {
+    const uint32_t want = requested.load();
+    if (!want) return;
+    uint32_t current = 0;
+    const Result read = clock_rate(cpu, &current, 0);
+    if (lease.external_change(current, R_SUCCEEDED(read), want * 1000u,
+                              epoch, exclusive_clocks())) {
+        LOG("[clk] %s external rate %u kHz replaced our %u kHz request; releasing clock control",
+            cpu ? "CPU" : "GPU", current / 1000, want);
+        requested = 0;  // the external owner also controls the final rate
+        return;
+    }
+    if (lease.confirmed && R_SUCCEEDED(read) && current == want * 1000u) return;
+    const Result rc = clock_rate(cpu, nullptr, want * 1000u);
+    uint32_t actual = 0;
+    const Result after = clock_rate(cpu, &actual, 0);
+    lease.wrote(actual, R_SUCCEEDED(after), want * 1000u, R_SUCCEEDED(rc), exclusive_clocks());
+    if (lease.released) {
+        LOG("[clk] %s request did not retain ownership; external rate %u kHz, releasing clock control",
+            cpu ? "CPU" : "GPU", actual / 1000);
+        requested = 0;
+        return;
+    }
+    if (rc != previous || !lease.confirmed) {
+        LOG("[clk] %s set %u kHz: rc 0x%x, read %u kHz", cpu ? "CPU" : "GPU", want, rc, actual / 1000);
+        previous = rc;
+    }
+}
+void set_held(void* p, uint64_t epoch) {
     Last& last = *static_cast<Last*>(p);
-    if (const uint32_t want = g_want.load()) {
-        const Result rc = gpu_rate(nullptr, want * 1000u);
-        if (rc != last.gpu) {
-            uint32_t now = 0;
-            gpu_rate(&now, 0);
-            LOG("[clk] GPU set %u kHz: rc 0x%x, read %u kHz", want, rc, now / 1000);
-            last.gpu = rc;
-        }
-    }
-    if (const uint32_t want = g_cpuWant.load()) {  // (base/p8) YEXP_CPU_MHZ (a test word: never in a play arm)
-        const Result rc = cpu_rate(nullptr, want * 1000u);
-        if (rc != last.cpu) {
-            uint32_t now = 0;
-            cpu_rate(&now, 0);
-            LOG("[clk] CPU set %u kHz: rc 0x%x, read %u kHz", want, rc, now / 1000);
-            last.cpu = rc;
-        }
-    }
+    hold_one(false, g_want, last.gpu, last.gpuLease, epoch);
+    hold_one(true, g_cpuWant, last.cpu, last.cpuLease, epoch);
 }
 
 void hold(void*) {
     Last last;
     while (!g_stop.load()) {
-        const uint64_t epoch = load_boost_unless_on(set_held, &last);  // (swhd-base port) not during YEXP_LOAD_BOOST
+        const uint64_t epoch = load_boost_unless_on_epoch(set_held, &last);  // (swhd-base port) not during YEXP_LOAD_BOOST
         for (int i = 0; !g_stop.load() && !loadboost::hold_wait_over(i, load_boost_epoch(), epoch); i++)
             svcSleepThread(100'000'000ll);
     }
@@ -135,28 +160,44 @@ bool gpu_clock_word() {
 
 void gpu_clock_start() {
     const bool gpu = gpu_clock_word(), cpu = cpu_clock_word();
-    if ((gpu || cpu) && R_SUCCEEDED(threadCreate(&g_thread, hold, nullptr, nullptr, 16 * 1024, 0x2C, -2))) threadStart(&g_thread);
-}
-
-// on the way out, before any thread is paused (its own thread stops setting it first)
-void gpu_clock_restore() {
-    if (!g_want.load() && !g_cpuWant.load()) return;
-    g_stop = true;
-    svcSleepThread(150'000'000ll);  // (it looks at the flag every 100 ms)
-    if (g_want.load()) {
-        const Result rc = gpu_rate(nullptr, g_saved.load());
-        uint32_t now = 0;
-        gpu_rate(&now, 0);
-        log_msg("[clk] GPU put back to %u kHz: rc 0x%x, read %u kHz", g_saved.load() / 1000, rc, now / 1000);
-        g_want = 0;
+    if ((gpu || cpu) && R_SUCCEEDED(threadCreate(&g_thread, hold, nullptr, nullptr, 16 * 1024, 0x2C, -2))) {
+        const Result rc = threadStart(&g_thread);
+        if (R_SUCCEEDED(rc)) g_threadStarted = true;
+        else threadClose(&g_thread);
     }
-    if (g_cpuWant.load()) {  // (base/p8)
-        const Result rc = cpu_rate(nullptr, g_cpuSaved.load());
-        uint32_t now = 0;
-        cpu_rate(&now, 0);
-        log_msg("[clk] CPU put back to %u kHz: rc 0x%x, read %u kHz", g_cpuSaved.load() / 1000, rc, now / 1000);
+    if ((gpu || cpu) && !g_threadStarted) {
+        LOG("[clk] clock thread unavailable; no held clock request was applied");
+        g_want = 0;
         g_cpuWant = 0;
     }
+}
+
+namespace {
+void restore_one(bool cpu, std::atomic<uint32_t>& wanted, uint32_t saved) {
+    const uint32_t want = wanted.exchange(0);
+    if (!want) return;
+    uint32_t now = 0;
+    const Result read = clock_rate(cpu, &now, 0);
+    if (!clockownership::can_restore(now, R_SUCCEEDED(read), want * 1000u, exclusive_clocks())) {
+        log_msg("[clk] %s exit: preserving external or unreadable clock (read %u kHz, rc 0x%x)",
+                cpu ? "CPU" : "GPU", now / 1000, read);
+        return;
+    }
+    const Result rc = clock_rate(cpu, nullptr, saved);
+    clock_rate(cpu, &now, 0);
+    log_msg("[clk] %s put back to %u kHz: rc 0x%x, read %u kHz", cpu ? "CPU" : "GPU", saved / 1000, rc, now / 1000);
+}
+}
+// Stop the writer before restoring only the rates still owned by this process.
+void gpu_clock_restore() {
+    g_stop = true;
+    if (g_threadStarted) {
+        threadWaitForExit(&g_thread);
+        threadClose(&g_thread);
+        g_threadStarted = false;
+    }
+    restore_one(false, g_want, g_saved.load());
+    restore_one(true, g_cpuWant, g_cpuSaved.load());
 }
 }  // namespace yexp
 #endif

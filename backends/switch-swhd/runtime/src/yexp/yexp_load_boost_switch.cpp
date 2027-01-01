@@ -79,6 +79,13 @@ uint64_t load_boost_epoch() {
     return lb::boost_epoch(g_lb.transitions, g_lb.on);
 }
 
+uint64_t load_boost_unless_on_epoch(void (*fn)(void*, uint64_t), void* arg) {
+    std::lock_guard<std::mutex> lk(g_mx);
+    const uint64_t epoch = lb::boost_epoch(g_lb.transitions, g_lb.on);
+    if (lb::hold_may_set(g_lb.on)) fn(arg, epoch);
+    return epoch;
+}
+
 uint64_t load_boost_unless_on(void (*fn)(void*), void* arg) {
     std::lock_guard<std::mutex> lk(g_mx);  // the timer and the applet hook change the mode under this lock
     if (lb::hold_may_set(g_lb.on)) fn(arg);

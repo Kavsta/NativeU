@@ -32,6 +32,10 @@ class NativeKeys(unittest.TestCase):
                 alias = "NATIVEU_ENGINE_" + suffix
             cases[original] = cases[alias] = original
         cases.update(qualified)
+        cases.update({"NATIVEU_ALLOW_CORE3": "YEXP_CORE3",
+                      "NATIVEU_ASYNC_COPY": "WWHD_DK_ASYNC_COPY",
+                      "NATIVEU_ASYNC_COPY_CORE": "WWHD_DK_ASYNC_COPY_CORE",
+                      "NATIVEU_CLOCK_EXCLUSIVE": "YEXP_CLOCK_EXCLUSIVE"})
         for suffix in ("GPU_MHZ", "CPU_MHZ", "PAD_POPUP", "PAD_POINTER", "TOUCH_ON_TV",
                        "EXPORT_SHADERS", "VPAD_TOUCH", "LOAD_BOOST", "SHADER_SPEC", "HUD_LOAD"):
             cases["NATIVEU_" + suffix] = "YEXP_" + suffix

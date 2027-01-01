@@ -41,6 +41,7 @@ void load_boost_stop();
 uint64_t load_boost_epoch();         // changes whenever the CPU boost mode goes on or off
 // runs fn(arg) with the boost held off for its duration, or not at all while it is on; returns the epoch seen
 uint64_t load_boost_unless_on(void (*fn)(void*), void* arg);
+uint64_t load_boost_unless_on_epoch(void (*fn)(void*, uint64_t), void* arg);
 void export_start();                // yexp_export_switch.cpp
 bool export_finished(int64_t ms);
 bool goal_counting();         // (goal stops) gfx/deko/capture.cpp: a picture asked for now counts for the goal

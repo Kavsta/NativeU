@@ -8,7 +8,7 @@
 >
 > **Switch settings** · New [Color Splash profiles](backends/switch-pmcs/docs/PLAYER.md) use `NATIVEU_FPS=1` for the overlay and `NATIVEU_FPS=0` to disable it. Older binaries still need `WWHD_FPS`. [Wii on Switch](backends/wii/docs/switch.md#the-card) uses the separate `NATIVEU_WII_` prefix. Updated loaders accept existing profiles. Keep only one spelling per setting.
 
-> On stock Switch 1 hardware, Color Splash EU played the opening movie with sound. The fixed 720p camera profile averaged **29.82 FPS in dialogue** and **28.21 FPS approaching the cut**. An earlier build held **30 FPS for a minute of movement**. The current backend averaged **23.15 FPS at the Red District fountain**, or **23.62 FPS with rectangle handling enabled**. Both remain below the native 30 FPS target. The [single-screen player](backends/switch-pmcs/docs/PLAYER.md) has passed emulator checks. Touch battles still need hardware verification.
+> Color Splash EU played its opening movie with sound on Switch 1. The [native 720p fountain comparison](backends/switch-pmcs/docs/CPU-SUBMISSION.md) measured **25.69 FPS at stock clocks** with the optional upload worker, versus **23.91 FPS** without it. At **1,581 MHz CPU / 384 MHz GPU**, two 63-second fountain samples each averaged **29.97 FPS** (p95 36.29–36.37 ms). This covers a warm-cache fixed scene, not whole-game 30 FPS. The [player and dynamic fallback](backends/switch-pmcs/docs/PLAYER.md#optional-fountain-clock-profile) passed separate Ryujinx boot checks; complete hardware progression remains unverified.
 
 Build native macOS apps from your own **Wii and Wii U games** on Apple silicon. One command identifies the platform, recompiles PowerPC code and packages a local app. Both backends are included.
 

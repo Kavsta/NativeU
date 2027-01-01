@@ -9,12 +9,16 @@ inline std::string runtime_key(const std::string& key) {
     if (key.compare(0, 8, "NATIVEU_") != 0) return key;
     struct Entry { const char* setting; const char* runtime; };
     static constexpr Entry entries[] = {
+        {"NATIVEU_ALLOW_CORE3", "YEXP_CORE3"},
+        {"NATIVEU_ASYNC_COPY", "WWHD_DK_ASYNC_COPY"},
+        {"NATIVEU_ASYNC_COPY_CORE", "WWHD_DK_ASYNC_COPY_CORE"},
         {"NATIVEU_ANISO_GAME", "YEXP_ANISO_GAME"},
         {"NATIVEU_AUDIO_POLL", "YEXP_AUDIO_POLL"},
         {"NATIVEU_AUDIO_PRIO", "YEXP_AUDIO_PRIO"},
         {"NATIVEU_AUDOUT_DRAIN", "YEXP_AUDOUT_DRAIN"},
         {"NATIVEU_AXFX_DRY", "YEXP_AXFX_DRY"},
         {"NATIVEU_AX_ELASTIC", "YEXP_AX_ELASTIC"},
+        {"NATIVEU_CLOCK_EXCLUSIVE", "YEXP_CLOCK_EXCLUSIVE"},
         {"NATIVEU_CPU_MHZ", "YEXP_CPU_MHZ"},
         {"NATIVEU_DKSH_PACK", "YEXP_DKSH_PACK"},
         {"NATIVEU_DK_CANON_FETCH", "YEXP_DK_CANON_FETCH"},

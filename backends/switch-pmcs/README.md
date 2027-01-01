@@ -23,6 +23,8 @@ Add `--fountain` to the lab or player preparation command for the [Ruddy Road an
 
 The [January four-run hardware comparison](docs/FOUNTAIN-RETEST.md#january-2-2027--best-0101-handheld-clock-comparison) held Blue District near 30 FPS. The native 720p fountain measured 23.25–23.27 FPS at 307.2 MHz and 23.42–23.59 FPS at 384 MHz. Both speeds passed shader and render coverage. The fountain still misses the target.
 
+The subsequent [CPU submission and clock-ownership investigation](docs/CPU-SUBMISSION.md) separates those baseline results from the local copy-worker candidate. At verified stock clocks, that candidate measured 25.69 FPS at the fountain versus 23.91 FPS with its worker disabled. A 1,581 MHz CPU / 384 MHz GPU combination reached approximately 30 FPS in the same short window. See the report for sustained checks, frame-time limits and the optional per-launch profile; this is not a stock-clock or whole-game 30 FPS claim.
+
 ## Prepare a local source tree
 
 From the NativeU repository root, use Python 3.11 or later and Git. Choose a new directory outside this checkout with an existing parent.
@@ -36,10 +38,10 @@ python3 backends/switch-pmcs/prepare.py "$PMCS_SOURCE"
 The script fetches the pinned scbl-nx base and assembles the shared Switch tree from [the Switch sources included in NativeU](../switch-swhd/). Woolly World and Color Splash EU build from the same tree; the title is chosen at configure time (`-DYEXP_TITLE=pmcs`). For offline preparation use `--cache /path/to/local/scbl-nx`. The default title is `pmcs`. Use a fresh destination and `--title yoshi` for Woolly World. It refuses an existing destination. It makes no changes to your console or to the existing NativeU runtime. Build inside the new directory after the script prints the tree ID below.
 
 ```text
-fc6086796ed3da118ad3d8549405707962ee63a1
+0c078decf9c2ab3952854f1657c456dfb049e36e
 ```
 
-This ID is for the default lab. Choose [`--variant player`](docs/PLAYER.md) for manual play or [`--variant clock-test`](docs/FOUNTAIN.md) to reproduce the timing experiment. Each variant layer (`variants/<name>/`) applies on the verified shared tree and has its own tree check (player `8fb88f0611eb02bf062559515deebb535bab9e70`, clock-test `5bad776614522d6a50e63d13d23fe4cd83f8dbb3`). The player excludes the experimental clock. Woolly World uses the unchanged default path.
+This ID is for the default lab. Choose [`--variant player`](docs/PLAYER.md) for manual play or [`--variant clock-test`](docs/FOUNTAIN.md) to reproduce the timing experiment. Each variant layer (`variants/<name>/`) applies on the verified shared tree and has its own tree check (player `0242b59ec3c4cd6d29ad34929f5581e421257957`, clock-test `6f667d5775b8f0248e596905b5503d19d6dc48f1`). The player excludes the experimental clock. Woolly World uses the unchanged default path.
 
 **Earlier hardware check (stock 307.2 MHz GPU, automated opening route, A-B-A):** the earlier Color Splash build held 30.0 FPS (median frame 33.31 ms, render thread 13.16 ms, main thread 10.26 ms), the same as both runs of the previous Color Splash tree (30.0 FPS, 33.31–33.34 ms, 13.33–13.37 ms, 10.25–10.27 ms). No shaders compiled during play. The unhandled command-buffer packets that the previous tree logged during the movie and preload are gone. Rectangle handling stays off by default for Color Splash. A separate fountain run confirmed that enabling it handled the skipped rectangle draws.
 

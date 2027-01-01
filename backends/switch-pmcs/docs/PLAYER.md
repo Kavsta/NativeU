@@ -29,7 +29,7 @@ cmake -S . -B build/switch -G Ninja \
 cmake --build build/switch --target scbl_nro --parallel 5
 ~~~
 
-The prepared player tree with fixes is `106cfc50c3277f8e5cadc0a5423e42bf94c1fa37`. Omitting `--fountain` gives the separate control tree `8fb88f0611eb02bf062559515deebb535bab9e70`. The variant supplies the player sources. The CMake option enables the player in this build. Keep both settings. You can supply your own 256×256 JPEG through `SCBL_ICON`.
+The prepared player tree with fixes is `7d3df371eb93587b6b851344c051cce217d6ebc2`. Omitting `--fountain` gives the separate control tree `0242b59ec3c4cd6d29ad34929f5581e421257957`. The variant supplies the player sources. The CMake option enables the player in this build. Keep both settings. You can supply your own 256×256 JPEG through `SCBL_ICON`.
 
 ## Use a private installation
 
@@ -50,6 +50,8 @@ New builds accept the NativeU names in the supplied examples and the original ke
 
 Use `NATIVEU_GPU_MHZ=307.2` or `NATIVEU_GPU_MHZ=384` for the paired handheld comparison. Omit the key to leave clock selection to the system. The runtime checks for a supported step, holds it while running and requests the original rate on exit. Verify readback in the lab log. An external clock manager can override the request. Keep `NATIVEU_NO_PCV` unset on hardware. The presence of this key disables the clock service even if the value is zero.
 
+When an external clock manager replaces an app-requested rate, the runtime releases that request and logs the change. It does not repeatedly reapply or restore its earlier rate after external ownership is detected. `NATIVEU_CLOCK_EXCLUSIVE=1` retains periodic enforcement for controlled tests. Keep this unset while using sys-clk. Read the reported rates rather than relying on the requested values. The copy and rendering benchmarks still require matched actual clocks.
+
 The short names include `NATIVEU_HUD_LOAD`, `NATIVEU_PAD_POPUP`, `NATIVEU_PAD_POINTER`, `NATIVEU_VPAD_TOUCH` and `NATIVEU_EXPORT_SHADERS`. Export still requires a developer build. For options without a short name, use the appropriate prefix below and retain the suffix. Existing settings continue to work.
 
 | NativeU prefix | Original runtime prefix | Example |
@@ -58,6 +60,28 @@ The short names include `NATIVEU_HUD_LOAD`, `NATIVEU_PAD_POPUP`, `NATIVEU_PAD_PO
 | `NATIVEU_RUNTIME_` | `YEXP_` | `NATIVEU_RUNTIME_CORE3` |
 | `NATIVEU_PLATFORM_` | `SCBL_` | `NATIVEU_PLATFORM_STATS` |
 | `NATIVEU_TITLE_` | `PMCS_` | `NATIVEU_TITLE_TV` |
+
+### Optional copy worker on core 3
+
+The experimental native 720p copy profile adds `NATIVEU_ALLOW_CORE3=1`, `NATIVEU_ASYNC_COPY=1` and `NATIVEU_ASYNC_COPY_CORE=3`. Use it only when the launch allows core 3. The log must confirm both the permitted mask and the copy thread placement. Without the permission, the runtime clamps the worker to an available core. Keep `NATIVEU_ENGINE_GUEST_CORE3=0` and leave the renderer on its default core when isolating upload overlap.
+
+The worker copies guest vertices into fenced upload memory before GPU submission. The original ordering, resource bounds and completion waits remain active. The profile is opt-in. Compare it with the same save, route, resolution, shaders and measured clock rates. See [CPU submission results](CPU-SUBMISSION.md) for the tested limits.
+
+### Optional fountain clock profile
+
+With the qualified copy-worker build, the native 720p fountain reached approximately 30 FPS at measured 1,581 MHz CPU / 384 MHz GPU / 1,331.2 MHz memory. Stock clocks reached 25.69 FPS in the matched short window. Raising only the GPU to 384 MHz did not improve that result. These results cover the fixed fountain route and do not certify every area.
+
+For an explicit per-launch profile, add these overrides to the native 720p configuration after enabling the copy worker above:
+
+```ini
+NATIVEU_CPU_MHZ=1581
+NATIVEU_GPU_MHZ=384
+NATIVEU_FPS=0
+```
+
+The complete [native 720p example](../profiles/native720-fountain.env.example) and [sharpened dynamic fallback](../profiles/dynamic-fountain.env.example) use FPS disabled and contain no scripted input or automatic timeout. Copy the selected example to the player's `env.txt` while the app is closed, retaining your own game, save and shader-pack paths. Keep the other file for switching back. The dynamic example has a 0.75 resolution floor with the existing phase filter. These examples do not change the ordinary player defaults.
+
+Keep `NATIVEU_CLOCK_EXCLUSIVE` unset. The app requests the CPU and GPU rates, verifies readback and restores the previous rates at normal exit only while it still owns them. It does not change sys-clk or set a memory clock. This is an optional increased-clock profile, with additional power use; stock and the sharpened dynamic-resolution fallback remain available. Intermediate CPU steps and docked operation have not been qualified by this comparison.
 
 ## Which screen should I see?
 
