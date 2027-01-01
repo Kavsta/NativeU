@@ -1626,6 +1626,8 @@ void test_int_settle_after_level_start() {
     s3.r.mem.write32(0x10000000, 0, 0);  // the level is gone
     u.on_frame(s3.r.mem, kBoth);
     test::require(!u.settling(), "a new level: not settling");
+}
+
 // yoshi3p-panelfix: player 1 confirmed on a KPAD controller and player 2 on the other: with gamepad=1 the
 // shadow takes the GamePad (controller id 0), never without the word, never while player 1 is on the main pad.
 void test_gamepad_fallback() {
