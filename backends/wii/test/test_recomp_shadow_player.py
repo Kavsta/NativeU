@@ -135,13 +135,14 @@ class ShadowPlayerLogic(unittest.TestCase):
         texture = (RUNTIME / "gx_texture.c").read_text()
         self.assertLess(texture.index("identity ^= gx_tint_identity();"), texture.index("if (memo && memo->key == identity) return texture;"))
 
-    def test_off_unless_the_word_is_given_and_on_in_kirbys_play_words(self):
-        """The console's default is off (no word, no hooks taken); Kirby's Mac play words turn it on, once (pictures:
-        kirby3p-1231), and no other title's words name it."""
+    def test_off_unless_the_word_is_given_and_off_in_kirbys_play_words(self):
+        """The console's default is off (no word, no hooks taken); Kirby's Mac play words name it once, set to 0 (the
+        3-player mod is a setting: mac-play.env =1 or `nu run kirby-epic-yarn --players 3`), and no other title's words
+        name it."""
         glue = (RUNTIME / "shadow_player.c").read_text()
         self.assertIn('const char *on = word("SHADOW_PLAYERS");\n  if (!on || strcmp(on, "1")) {', glue)
         words = (CONFIGS / "wii-epic-yarn/mac-play.env").read_text().splitlines()
-        self.assertEqual([line for line in words if "SHADOW_PLAYERS" in line and not line.startswith("#")], ["WII_RECOMP_SHADOW_PLAYERS=1"])
+        self.assertEqual([line for line in words if "SHADOW_PLAYERS" in line and not line.startswith("#")], ["WII_RECOMP_SHADOW_PLAYERS=0"])
         for other in CONFIGS.glob("*/*.env"):
             if other.parent.name != "wii-epic-yarn":
                 self.assertNotIn("SHADOW_PLAYERS", other.read_text(), other)
@@ -257,7 +258,7 @@ class ThreeControllers(unittest.TestCase):
             compile_flags, link_flags = build_file.sdl3_flags()
         except SystemExit:
             self.skipTest("needs SDL3")
-        sources = [HERE / "c/test_pads_three.c"] + [RUNTIME / name for name in ("pads.c", "pad_map.c", "input.c", "controllers.c", "settings_file.c")]
+        sources = [HERE / "c/test_pads_three.c"] + [RUNTIME / name for name in ("pads.c", "pad_map.c", "input.c", "controllers.c", "settings_file.c", "swing.c")]
         with tempfile.TemporaryDirectory() as folder:
             program = Path(folder) / "program"
             subprocess.run(["clang", *map(str, sources), "-w", "-O1", "-fwrapv", f"-I{RUNTIME}", f"-I{HERE}", f"-I{HERE / 'c'}", "-I/usr/local/include",
@@ -292,7 +293,7 @@ class ThreeControllers(unittest.TestCase):
             compile_flags, link_flags = build_file.sdl3_flags()
         except SystemExit:
             self.skipTest("needs SDL3")
-        sources = [HERE / "c/test_pads_sticks.c"] + [RUNTIME / name for name in ("pads.c", "pad_map.c", "input.c", "controllers.c", "settings_file.c")]
+        sources = [HERE / "c/test_pads_sticks.c"] + [RUNTIME / name for name in ("pads.c", "pad_map.c", "input.c", "controllers.c", "settings_file.c", "swing.c")]
         with tempfile.TemporaryDirectory() as folder:
             program = Path(folder) / "program"
             ini = Path(folder) / "controls.ini"
