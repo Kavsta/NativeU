@@ -324,7 +324,16 @@ SDL_JoystickID attach(const char* name) {
     return SDL_AttachVirtualJoystick(&desc);
 }
 
-void controller_case() {
+// Gamepads other than `mine` (a virtual pad this test attached).
+int other_gamepads(SDL_JoystickID mine) {
+    int n = 0, other = 0;
+    SDL_JoystickID* ids = SDL_GetGamepads(&n);
+    for (int i = 0; i < n; ++i) other += ids[i] != mine;
+    SDL_free(ids);
+    return other;
+}
+
+bool controller_case() {
     SdlController controller;
     controller.initialize(nullptr);
     const auto pump = [&controller] {
@@ -337,6 +346,15 @@ void controller_case() {
     SDL_Joystick* js = SDL_OpenJoystick(id);
     test::require(js != nullptr, "virtual pad opened");
     pump();
+    // A physical pad that showed up since main's check (Bluetooth pads enumerate late: the pointer case's guest
+    // opened one on the laptop) is merged into every read, so exact per-step values cannot be checked: skip.
+    if (const int other = other_gamepads(id); other != 0) {
+        std::printf("controller case skipped: %d physical gamepad(s) appeared (merged into the reads)\n", other);
+        SDL_CloseJoystick(js);
+        SDL_DetachVirtualJoystick(id);
+        controller.shutdown();
+        return false;
+    }
     int seen = 0;
     for (int i = 0; i < 1000; ++i) {  // 1 kHz: one update per step, read back every step
         const Sint16 lx = Sint16((i % 64) * 512);
@@ -369,6 +387,7 @@ void controller_case() {
     SDL_DetachVirtualJoystick(id2);
     pump();
     controller.shutdown();
+    return true;
 }
 // input-lib2 (run as sdl_input_e2e_pointer: NWIIU_PAD_POINTER=on): the pointer through the real VPADRead import.
 // Panel down: every button is the game's and the mouse touch passes as it was. Panel up: the D-pad moves the cursor
@@ -497,8 +516,8 @@ int main() {
         SDL_Quit();
         return 0;
     }
-    controller_case();
+    const bool ran = controller_case();
     SDL_Quit();
-    std::printf("sdl_input_e2e_test: ok\n");
+    std::printf(ran ? "sdl_input_e2e_test: ok\n" : "sdl_input_e2e_test: ok (controller case skipped)\n");
     return 0;
 }
