@@ -1644,6 +1644,7 @@ void test_gamepad_fallback() {
     test::require(s.pick_device(0b01, 1, 0) == 0, "player 1 on the GamePad itself: none");
     test::require(s.pick_device(0b11, 5, 1) == 2, "player 2 on the main pad: the free KPAD");
     test::require(s.pick_device(0b01, 5, 1) == 0, "player 2 on the main pad, nothing free: not the GamePad either");
+    test::require(s.pick_device(0b10001, 5, 1) == 0, "player 2 on the main pad (its bit set): not the GamePad");
     test::require(s.pick_device(0, 2, 1) == 0, "declined / nothing connected: not the GamePad");
     test::require(s.pick_device(0b01, 2, 1) == 0, "player 2's controller unplugged: not the GamePad");
     test::require(s.pick_device(0b10, 2, 1) == 0, "player 1's controller unplugged: not the GamePad");
