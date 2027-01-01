@@ -1,5 +1,7 @@
 # NativeU
 
+> **Review branch `best-0101`:** gate status per title and build steps are in [docs/best-0101.md](docs/best-0101.md). This branch has no binaries, packs or game data.
+
 ![NativeU — Wii U Recompilation](.github/branding/banner.png)
 
 > **Switch 1** · [Backend source](backends/switch-swhd/) · [Woolly World](backends/switch-swhd/#yoshis-woolly-world) · [Color Splash EU](backends/switch-pmcs/) · [Hardware results](backends/switch-pmcs/docs/FOUNTAIN-RETEST.md#shared-backend-hardware-comparison)
