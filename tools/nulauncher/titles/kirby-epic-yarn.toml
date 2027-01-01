@@ -13,6 +13,9 @@ dol_sha256 = "a73cd2f5b1768268451aa28efa649bcf95461b25a481fc4b6cd053c941cf9079"
 via   = "native_build"
 flags = ["--sideways"]
 level = "ingame"
+# The 3-player mod (a third player in a two-player stage, configs/wii-epic-yarn/players3.txt): OFF by default,
+# `nu run kirby-epic-yarn --target mac --players 3` turns it on.
+players3 = { WII_RECOMP_SHADOW_PLAYERS = "1" }
 
 [target.switch]
 disabled = "pending its hardware gate"
