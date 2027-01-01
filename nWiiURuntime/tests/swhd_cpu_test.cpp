@@ -73,8 +73,8 @@ constexpr uint32_t kImpCode = 0x02000900;
 constexpr uint32_t kTaskMain = 0x02000A00;  // 5 rounds: the task site at kTaskHook, then r9 += 1
 constexpr uint32_t kTaskHook = 0x02000A10;
 constexpr uint32_t kTaskTramp = 0xC0000080;
-constexpr uint32_t kLrFn = 0x02000B00;    // module function that leaves a stale c->lr (as lr elision does)
-constexpr uint32_t kLrCode = 0x02000C00;  // interpreter-only: bl kLrFn ; mflr r9 ; mtlr r10 ; blr  // an import slot whose target is interpreter-only code: addi ; blr
+constexpr uint32_t kLrFn = 0x02000B00;    // module epilogue helper: pops the caller's frame, LR from its save slot
+constexpr uint32_t kLrCode = 0x02000C00;  // interpreter-only: b kLrFn | +4: mflr r9 ; mtlr r10 ; blr  // an import slot whose target is interpreter-only code: addi ; blr
 
 // ---- guest functions in the generator's form ----
 void imp_leaf(Cpu* c) { nwii_swhd_import(c, kLeaf); }
@@ -209,7 +209,8 @@ void f_task_main(Cpu* c) {
 void f_lr_fn(Cpu* c) {
     PPC_ENTER(kLrFn);
     c->r[7] += 1;
-    c->lr = 0x3F800000u;  // stale (the generated code does not keep c->lr)
+    c->r[1] += 0x30;           // the caller's frame
+    c->lr = kLrCode + 4;       // mtlr r0 (the caller's saved LR), then blr
 }
 
 const NwiiSwhdEntry kFuncs[] = {
@@ -307,7 +308,7 @@ struct World {
         image.memory.write32(kLoop + 4, 0x39080001u, 0);
         image.memory.write32(kLoop + 8, 0x4200FFFCu, 0);
         image.memory.write32(kLoop + 12, 0x4E800020u, 0);
-        image.memory.write32(kLrCode, 0x4BFFFF01u, 0);      // bl kLrFn
+        image.memory.write32(kLrCode, 0x4BFFFF00u, 0);      // b kLrFn
         image.memory.write32(kLrCode + 4, 0x7D2802A6u, 0);  // mflr r9
         image.memory.write32(kLrCode + 8, 0x7D4803A6u, 0);  // mtlr r10
         image.memory.write32(kLrCode + 12, 0x4E800020u, 0); // blr
@@ -495,6 +496,7 @@ void test_threads() {
 // A thread whose context is in code the module has no entry for (a loaded state stopped mid-function): the block
 // path runs it in steps of NWIIU_SWHD_STEP instructions (a run of blocks each), not one block per step.
 void test_block_runs() {
+    setenv("NWIIU_SWHD_STEP", "256", 1);  // a run of blocks per step (the default is one block)
     sw::test_reset();
     nwii_swhd_register(&kModule);
     sw::test_force_on(true);
@@ -515,6 +517,7 @@ void test_block_runs() {
     test::require(done && w.exits_atomic.load() == 1, "block runs: the thread returned into its exit");
     test::require(c.gpr[8] == kN, "block runs: every iteration ran (r8)");
     test::require(st.interp_steps * 20 < kN, "block runs: steps are runs of blocks (NWIIU_SWHD_STEP)");
+    unsetenv("NWIIU_SWHD_STEP");
     // A direct import into interpreter-only code returns exactly at its call site.
     CPUContext d;
     d.pc = kImpMain;
@@ -534,7 +537,46 @@ void test_block_runs() {
 // Parallel workers (NWIIU_SWHD_PARALLEL): 3 host threads take guest threads from one queue (a thread's next slice
 // often runs on another worker: its fiber moves), inject callbacks into preempted threads, and the guest threads
 // contend on one word with lwarx/stwcx.
-void test_parallel() {
+// Deterministic injection: a thread in a call-free module loop ends slices only by loop yields (quantum), so the
+// injected-callback path (Machine::begin_callback on a preempted fiber) is taken on every run, not left to load.
+void test_injected_spin() {
+    sw::test_reset();
+    nwii_swhd_register(&kModule);
+    sw::test_force_on(true);
+    World w;
+    Executor& e = *w.executor;
+    constexpr uint32_t kN = 4000000;
+    CPUContext t;
+    t.pc = kSpinMain;
+    t.gpr[3] = kN;
+    t.gpr[1] = 0x0200E000;
+    t.gpr[7] = 11;
+    int injected = 0, quanta = 0;
+    bool done = false;
+    for (int turn = 0; turn < 200000 && !done; ++turn) {
+        const auto sl = e.run_slice(t, t.instruction_count + 20000, 0x6000);
+        if (sl.category == SliceCategory::terminal) {
+            test::require(sl.terminal && sl.terminal->category == StopCategory::guest_exit, "spin injection: exits");
+            done = true;
+        } else if (sl.category == SliceCategory::quantum && ++quanta == 1) {
+            std::lock_guard<std::mutex> hold(w.par_mutex);
+            w.par_saved.emplace(&t, t);
+            t.pc = kCb;
+            t.lr = kParRet;
+            ++injected;
+        }
+    }
+    std::printf("swhd_cpu_test spin injection: quanta=%d injected=%d done=%u r9=%u\n", quanta, injected,
+                w.par_inj_done.load(), t.gpr[9]);
+    test::require(done && w.exits_atomic.load() == 1, "spin injection: the thread exits");
+    test::require(quanta >= 1 && injected == 1, "spin injection: a quantum stop came (loop yield) and a callback was injected");
+    test::require(w.par_inj_done.load() == 1, "spin injection: the callback ran once");
+    test::require(t.gpr[9] == kN && t.gpr[7] == 11, "spin injection: the loop resumed exactly (r9), callback invisible (r7)");
+}
+
+// Returns whether the timing-dependent paths (an stwcx. retry, an injected callback) were exercised; every
+// correctness check is hard on each call.
+bool test_parallel() {
     sw::test_reset();
     nwii_swhd_register(&kModule);
     sw::test_force_on(true);
@@ -582,7 +624,9 @@ void test_parallel() {
             G& t = g[i];
             if (t.last_worker >= 0 && t.last_worker != wid) moves.fetch_add(1);
             t.last_worker = wid;
-            const auto s = e.run_slice(t.ctx, t.ctx.instruction_count + 20000, t.id);
+            // 2 us slices (not 20): an idle build Mac finished most slices by a reschedule before any quantum stop, so no
+            // callback was injected (injected=0 on b1 01-01); short slices make quantum stops certain.
+            const auto s = e.run_slice(t.ctx, t.ctx.instruction_count + 2000, t.id);
             if (s.category == SliceCategory::terminal) {
                 if (!(s.terminal && s.terminal->category == StopCategory::guest_exit)) {
                     failed = true;
@@ -629,11 +673,12 @@ void test_parallel() {
         test::require(t.ctx.gpr[4] == static_cast<uint32_t>(per), "parallel: r4 per thread");
         test::require(t.ctx.gpr[8] == kR, "parallel: interpreter calls per thread (r8)");
     }
-    test::require(w.par_retries.load() > 0 && injected.load() > 0, "parallel: retries and injected callbacks");
+    const bool covered = w.par_retries.load() > 0 && injected.load() > 0;
     test::require(w.par_inj_done.load() == static_cast<uint32_t>(injected.load()),
                   "parallel: every injected callback ran once, invisibly");
     test::require(moves.load() > 0, "parallel: fibers resumed on another worker");
     test::require(st.fibers == kThreads && st.fibers_freed == kThreads, "parallel: every fiber freed");
+    return covered;
 }
 
 // A TaskWait row under the tier: at the site the thread runs the row's trampoline, which parks (reschedule with
@@ -685,7 +730,14 @@ void test_task_site() {
     const auto count = [](const std::vector<std::string>& v, const char* what) {
         return std::count_if(v.begin(), v.end(), [&](const std::string& x) { return x.find(what) != std::string::npos; });
     };
-    // (the code-patch test installed two words at 02100010 / 02100020)
+    // two installed code-patch words of its own (test_code_patch_sites forgets its patches)
+    GuestMemory pm(GmemMode::fast);
+    pm.map(0x02100000, 0x1000, {true, true, true});
+    pm.write32(0x02100010, 0x41800020u, 0);
+    pm.write32(0x02100020, 0x41820010u, 0);
+    test::require(nwii::runtime::code_patch::install(
+                      pm, nwii::runtime::code_patch::parse("unsited", "02100010:41800020>48000020;02100020:41820010>60000000")),
+                  "unsited: patch installed");
     const auto none = sw::unsited_rows(&kModule);
     test::require(count(none, "task row at 02000A10") == 1 && count(none, "code patch word at 02100010") == 1,
                   "unsited: task row and patch word without a module site are reported");
@@ -694,13 +746,14 @@ void test_task_site() {
     m2.sites = kSites;
     m2.site_count = 3;
     test::require(sw::unsited_rows(&m2).empty(), "unsited: listed sites are not reported");
+    nwii::runtime::code_patch::reset_for_tests();
     sw::register_task_site(kTaskHook, 0);  // later tests: no row (a zero trampoline is never a site)
 }
 
-// Normal-path code (a loaded state's unfinished function) calls a module function: after it returns, LR is the
-// return address, whatever the generated code left in c->lr.
+// Normal-path code (a loaded state's unfinished function) reaches a module epilogue helper by a plain b: the
+// dispatch loop goes on where the helper's blr went (c->lr), not at the LR the helper was entered with.
 void test_lr_after_module_call() {
-    setenv("NWIIU_SWHD_STEP", "1", 1);  // one block per step: the step ends at the callee's entry
+    unsetenv("NWIIU_SWHD_STEP");  // the default (1): one block per step, the step ends at the callee's entry
     sw::test_reset();
     nwii_swhd_register(&kModule);
     sw::test_force_on(true);
@@ -710,14 +763,15 @@ void test_lr_after_module_call() {
         c.pc = kLrCode;
         c.gpr[1] = 0x0200D000;
         c.gpr[10] = kExit;
+        c.lr = kLrCode + 0x40;  // LR at the b: stale (0 there: an illegal word, the thread would stop)
         bool done = false;
         for (int t = 0; t < 1000 && !done; ++t)
             done = w.executor->run_slice(c, c.instruction_count + 200000, 0x3200).category == SliceCategory::terminal;
         test::require(done && w.exits_atomic.load() == 1, "lr: the code returned into its exit");
         test::require(c.gpr[7] == 1, "lr: the module function ran (r7)");
-        test::require(c.gpr[9] == kLrCode + 4, "lr: mflr after the module call reads the return address");
+        test::require(c.gpr[9] == kLrCode + 4, "lr: went on at the helper's blr target (mflr reads it)");
+        test::require(c.gpr[1] == 0x0200D030, "lr: the helper popped the frame (r1)");
     }
-    unsetenv("NWIIU_SWHD_STEP");
 }
 
 // Code patches under the tier: a bc on one CR bit made unconditional (or a nop) is honoured at a site hook.
@@ -767,6 +821,8 @@ void test_code_patch_sites() {
     c.cr[0] = 0;
     nwii_swhd_site(&c, 0x02100030);
     test::require(c.cr[0] == 0 && c.cr[5] == 7, "site without a patch changes nothing");
+    // the installed words are process-wide: test_task_site's unsited_rows count must not see these two
+    nwii::runtime::code_patch::reset_for_tests();
 }
 
 }  // namespace
@@ -783,7 +839,15 @@ int main() {
     test_convert();
     test_threads();
     test_block_runs();
-    if (std::getenv("SWHD_CPU_TEST_SKIP_PARALLEL") == nullptr) test_parallel();  // mutant runs: timing-dependent case
+    test_injected_spin();  // deterministic: the injected-callback path on every run
+    if (std::getenv("SWHD_CPU_TEST_SKIP_PARALLEL") == nullptr) {  // mutant runs skip the timing-dependent case
+        bool covered = false;
+        for (int attempt = 0; attempt < 4 && !covered; ++attempt) covered = test_parallel();  // a loaded machine may need more
+        // Coverage, not correctness: on a loaded machine the import's reschedule can end every slice before a tick
+        // preempts one (no injection point). Correctness was checked on every attempt, and test_injected_spin
+        // proves the injection path deterministically; say so instead of failing.
+        if (!covered) std::printf("swhd_cpu_test parallel: COVERAGE-MISS (no injected callback in 4 attempts)\n");
+    }
     test_word_off();
     test_code_patch_sites();
     test_task_site();

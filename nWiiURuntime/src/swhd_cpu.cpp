@@ -9,6 +9,7 @@
 #include "runtime/ppc_semantics_inl.h"
 #include "runtime/savestate.h"
 #include "runtime/code_patch.h"
+#include "runtime/fault_table.h"
 
 #include <dlfcn.h>
 #include <sys/mman.h>
@@ -437,11 +438,12 @@ void run_until(ThreadFiber* tf, uint32_t sentinel) {
             --tf->depth;
             CPUContext& after = *tf->ctx;
             from_cpu(&tf->cpu, after);
-            after.pc = ret;
-            // LR after the callee's blr is its return address. The generated code elides LR (lr elision: c->lr
-            // is not kept), so without this the normal path that called it (a loaded state's unfinished function
-            // on shards) goes on with a stale LR and a later blr / mflr uses it (c2-w56-C: blr to 3F800000).
-            after.lr = ret;
+            // Go on where the function's blr went: c->lr (desktop builds keep it exact, PPC_SET_LR). Not the LR
+            // at entry: normal-path code also reaches module entries by a plain b, e.g. an epilogue helper
+            // (restore registers, pop the caller's frame, mtlr, blr) that returns to the caller's caller
+            // (d2-w56-C: b 02D098C0 with LR 02D011EC returned to 02D0129C; resuming at 02D011EC = blr to 3F800000).
+            after.pc = after.lr;
+            (void)ret;
             tf->recent[tf->recent_n++ % tf->recent.size()] = {2, after.pc, tf->cpu.lr, after.gpr[1]};
             continue;
         }
@@ -605,7 +607,9 @@ void load_words() {
     s.loop_grace_ns = static_cast<uint64_t>(word_num("NWIIU_SWHD_LOOP_US", 2000) * 1000);
     s.stack_bytes = static_cast<size_t>(word_num("NWIIU_SWHD_STACK_KB", 8192)) * 1024;
     s.native_rows = word("NWIIU_SWHD_NATIVE", false);
-    s.step_budget = static_cast<uint32_t>(word_num("NWIIU_SWHD_STEP", 256));
+    // 1: the normal path (a loaded state's unfinished functions) hands back to the module at the next block
+    // boundary, so the next function entry it reaches runs translated (e1-w56-C: step_ms 5457 -> 57 of ~29 s).
+    s.step_budget = static_cast<uint32_t>(word_num("NWIIU_SWHD_STEP", 1));
 }
 
 // The return sentinels the normal path can reach (a blr to a preempt / dynamic return point): there it stops and
@@ -620,6 +624,10 @@ std::atomic<int> g_decided{-1};
 std::mutex& g_on_mutex = *new std::mutex;
 
 bool linked() { return st().module != nullptr; }
+
+bool prepare_memory(GuestMemory& memory) {
+    return fault::fault_mode() || memory.visit_bytes(0, 0, 0, fault::FaultActivate{});
+}
 
 bool active() { return g_decided.load(std::memory_order_acquire) == 1; }
 
@@ -748,6 +756,16 @@ bool on(Executor& executor, GuestMemory& memory) {
                          missing, s.module->import_count, first);
     }
     *s.module->mem_base = base - 0x02000000u;
+    // The generated code reads and writes the arena directly, never marking a page touched; the runtime's checked
+    // accessors read an untouched page as zeros (memory.cpp page()). ASA: the first FSOpenFileAsync read its async
+    // data, built on a fresh page of the main stack by the generated code, as 0 ("invalid FS async callback").
+    // Fault-mode coherence (the rules of generated code with unchecked accesses) marks every mapped page touched,
+    // now and at each later map().
+    if (!prepare_memory(memory)) {
+        std::fprintf(stderr, "SWHD-CPU off: the arena cannot take unchecked accesses (external / flat memory)\n");
+        g_decided.store(0, std::memory_order_release);
+        return false;
+    }
     // Data imports: the module reads them at NativeU's slot (swhd_glue.py --rewrite). Say what each slot holds.
     if (s.module->data_imports != nullptr) {
         for (unsigned i = 0; i < s.module->data_count; ++i) {
