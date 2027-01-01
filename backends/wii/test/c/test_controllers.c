@@ -95,6 +95,46 @@ int main(int count, char **arguments) {
   CHECK(!bound(GLFW_KEY_Q, KEY_SHAKE));
   CHECK(bound(GLFW_KEY_SPACE, KEY_BOARD));  // Space still steps on the board too.
 
+  // [motion]: defaults, every setting, and its mistakes; a fresh load is back to the defaults.
+  const MotionSettings *motion = controllers_motion();
+  CHECK(motion->swing_gain == 1 && !motion->peak_hold && motion->throw_mode == THROW_MOTION);
+  CHECK(!strcmp(motion->throw_button, "r") && motion->throw_hold == BUTTON_A);
+  CHECK_EQ(line_of("[motion]\nswing_gain = 2.5\npeak_hold = yes\nthrow = meter\nthrow_button = zr\nthrow_hold = a, b\n"
+                   "meter_seconds = 0.8\nmeter_curve = 2\nlight_g = 1\nmedium_g = 2.5\nstrong_g = 4\nswing_seconds = 0.3\nswing_direction = 0 1 -1\npush_direction = 0 0 -1\n"), 0);
+  CHECK(motion->swing_gain == 2.5f && motion->peak_hold && motion->throw_mode == THROW_METER);
+  CHECK(!strcmp(motion->throw_button, "zr"));
+  CHECK_EQ(motion->throw_hold, BUTTON_A | BUTTON_B);
+  CHECK(motion->meter_seconds == 0.8f && motion->meter_curve == 2 && motion->light_g == 1 && motion->medium_g == 2.5f && motion->strong_g == 4);
+  CHECK(motion->swing_seconds == 0.3f && motion->direction[1] == 1 && motion->direction[2] == -1);
+  CHECK(motion->push[0] == 0 && motion->push[1] == 0 && motion->push[2] == -1);
+  CHECK_EQ(line_of("[motion]\nthrow = meter\nthrow = motion\n"), 0);
+  CHECK(motion->throw_mode == THROW_MOTION);
+  CHECK_EQ(line_of("[motion]\nthrow_hold = none\n"), 0);
+  CHECK_EQ(motion->throw_hold, 0);
+  CHECK_EQ(line_of("[board]\nsource = none\n"), 0);
+  CHECK(motion->swing_gain == 1 && motion->throw_mode == THROW_MOTION && motion->throw_hold == BUTTON_A);
+  CHECK(motion->push[1] == 1 && motion->push[2] == 0 && motion->direction[2] == -1);
+  CHECK_EQ(line_of("[motion]\nswing_gain = 9\n"), 2);
+  CHECK_EQ(line_of("[motion]\nswing_gain = 0\n"), 2);
+  CHECK_EQ(line_of("[motion]\nswing_gain = big\n"), 2);
+  CHECK_EQ(line_of("[motion]\nswing_gain =\n"), 2);
+  CHECK_EQ(line_of("[motion]\npeak_hold = sometimes\n"), 2);
+  CHECK_EQ(line_of("[motion]\nthrow = button\n"), 2);
+  CHECK_EQ(line_of("[motion]\nthrow_button = q\n"), 2);
+  CHECK_EQ(line_of("[motion]\nthrow_hold = home\n"), 2);
+  CHECK_EQ(line_of("[motion]\nmeter_seconds = 0.1\n"), 2);
+  CHECK_EQ(line_of("[motion]\nstrong_g = 6.5\n"), 2);
+  CHECK_EQ(line_of("[motion]\nmedium_g = -1\n"), 2);
+  CHECK_EQ(line_of("[motion]\npush_direction = 0 0 0\n"), 2);
+  CHECK_EQ(line_of("[motion]\npush_direction = 0 nan 1\n"), 2);
+  CHECK_EQ(line_of("[motion]\nswing_direction = inf 0 0\n"), 2);
+  CHECK_EQ(line_of("[motion]\nswing_seconds = 1\n"), 2);
+  CHECK_EQ(line_of("[motion]\nswing_direction = 0 1\n"), 2);
+  CHECK_EQ(line_of("[motion]\nswing_direction = 0 0 0\n"), 2);
+  CHECK_EQ(line_of("[motion]\nswing_direction = 0 1 0 2\n"), 2);
+  CHECK_EQ(line_of("[motion]\nwobble = yes\n"), 2);
+  CHECK(strstr(controllers_default_text(), "[motion]\n") && strstr(controllers_default_text(), "# throw = motion\n"));
+
   // Each mistake is caught on its own line.
   CHECK_EQ(line_of("[player1]\nsource = keyboard\n[player5]\nsource = pad\n"), 4);
   CHECK_EQ(line_of("\n[player1]\nattachment = guitar\n"), 3);

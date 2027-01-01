@@ -45,6 +45,7 @@ typedef struct {
 // Depth runs from depth_near, for the chip's z of -w, to depth_far, for 0, within 0 to 1.
 typedef struct { float x, y, width, height, depth_near, depth_far; } GxViewport;
 typedef struct { int x, y, width, height; } GxRectangle;
+typedef struct { int x, y, width, height; uint32_t rgba; } GxFill;  // A rectangle of one color, red in the low byte.
 typedef struct { uint8_t red, green, blue, alpha; } GxChannels;  // Where each channel reads from when sampled.
 
 // Levels of detail count in 16ths. Anisotropy is 0, or 1 and 2 for up to 2 and 4 samples
@@ -152,6 +153,9 @@ typedef struct {
   // EFB pokes: `width` of the game's pixels along a row, from x, set to a color, red in the
   // low byte, or a depth.
   void (*poke)(int depth, int x, int y, int width, uint32_t rgba, float depth_value);
+  // Colors rectangles of the picture, in the game's pixels, as pokes would row by row, but
+  // all at once (the overlays of hud.h). Null where a backend has none: pokes stand in.
+  void (*fill)(const GxFill *fills, int count);
   // The bounding box, as four values from left, right, top, bottom: setting two of them
   // from `first` in order with the draws, and reading all four, waiting for the card.
   // Shaders written with their bounding box on widen it (gx_tev_write_shader). Null where

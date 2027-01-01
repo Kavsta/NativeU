@@ -139,7 +139,7 @@ static unsigned signal_first, signal_count;  // Under signal_lock.
 static atomic_flag signal_lock = ATOMIC_FLAG_INIT;
 static _Atomic unsigned tokens_waiting, finishes_waiting;
 static _Atomic uint64_t signal_next_due;  // The first's, or 0 with none waiting.
-static unsigned long long signals_merged;  // A full queue: the newest joins the last of its kind.
+static _Atomic unsigned long long signals_merged;  // A full queue: the newest joins the last of its kind.
 
 static void signals_lock(void) { while (atomic_flag_test_and_set_explicit(&signal_lock, memory_order_acquire)) {} }
 static void signals_unlock(void) { atomic_flag_clear_explicit(&signal_lock, memory_order_release); }
@@ -148,7 +148,7 @@ static void signal_add(int finish, uint32_t token) {
   uint64_t due = time_base() + SIGNAL_DELAY_TICKS;
   signals_lock();
   if (signal_count == SIGNALS) {
-    signals_merged++;
+    atomic_fetch_add(&signals_merged, 1);
     unsigned i = signal_count;
     while (i-- > 0 && signals[(signal_first + i) % SIGNALS].finish != finish) {}
     if (i == (unsigned)-1) {  // All of the other kind: the newest becomes this one, so it isn't lost.
@@ -1598,7 +1598,7 @@ static void fifo_reset(void) {
     fprintf(stderr, "gx: the game aborted the frame (FIFO reset): %llu bytes not yet parsed, stream %u, burst %u, control %x, read %x, write %x, cpu write %x, at breakpoint %d, held at token %d, resume %d, pe status %x, tokens due %u, draws done due %u, merged %llu\n",
             (unsigned long long)(threaded > 0 ? atomic_load(&ring_written) - atomic_load(&ring_parsed) : 0), stream_used, burst_used,
             hw_peek(CP_CONTROL, 2), read_pair(CP_FIFO_READ), read_pair(CP_FIFO_WRITE), hw_peek(PI_FIFO_WRITE, 4), at_breakpoint,
-            held_at_token, (int)resume_state, (unsigned)pe_status, atomic_load(&tokens_waiting), atomic_load(&finishes_waiting), signals_merged);
+            held_at_token, (int)resume_state, (unsigned)pe_status, atomic_load(&tokens_waiting), atomic_load(&finishes_waiting), (unsigned long long)atomic_load(&signals_merged));
   }
   burst_used = 0;
   stream_used = 0;

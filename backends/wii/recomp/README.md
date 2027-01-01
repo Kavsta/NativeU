@@ -37,6 +37,10 @@ The console keeps its controller settings in `controllers.ini`, in the console f
   - `attachment`: `none`, `nunchuk` or `classic`. `WII_RECOMP_ATTACHMENT` wins for player 1.
   - `motionplus`: `yes` puts a Wii MotionPlus between the remote and its attachment, for games that use one. Games without MotionPlus find it switched off and carry on, and a controller's gyro gives its readings.
   - `sideways`, `pointer`, `gyro_speed` and `recenter`: how a controller stands in for the remote.
+- **`[motion]`**: swings and throws for controllers that can't swing like a Wii Remote. A Wii Remote swung hard reads 3 g and more; a controller held in both hands reads far less, and its natural push towards the screen is the remote's length, which games that read an overhand throw as a chop (the remote moving out of its back) ignore.
+  - `swing_gain` (1.0; 0.1 to 8) makes a controller's own motion bigger around gravity. `push_direction` (`0 1 0`) turns a push towards the screen to another way in the remote's axes: `0 0 -1` makes it a chop. `peak_hold = yes` keeps the strongest sample between two of the remote's reports, so a short flick isn't lost.
+  - `throw = meter` (default `motion`): holding `throw_button` (`r`; it no longer shakes) holds `throw_hold` (`a`) on the remote and shows a bar over the picture with a marker sweeping end to end every `meter_seconds` (1.2). Letting go swings the remote: strong with the marker in the middle (red), medium either side (yellow), light at the ends (green), as 1 - |position|^`meter_curve`. The swing peaks at `light_g` (3.35) g over gravity at the ends, `medium_g` (3.75) where the medium part starts and `strong_g` (5.2) in the middle along `swing_direction` (`0 0 -1`, a chop) for `swing_seconds` (0.32): a small pull back, the push, a stop. `throw_hold` lets go where the push ends, as a hand lets go of a ball. The swing replaces the controller's own motion while it lasts, over a remote held flat (0 0 1), so the peaks are what the remote reads less that 1 g. A controller without motion sensors throws this way too. There's no meter while the remote has a Classic Controller.
+  - `WII_RECOMP_INPUT_TRACE=1` logs each controller sample (`trace pad`: accel in g and gyro in SDL's axes, what the remote reads, buttons) and each remote report (`trace wii`: accel in g and its bytes), to see what a game is given.
 - **`[board]`**: `source = keyboard` or `none`, for the simulated Balance Board in games made for one.
 - **`[keys]`**: each keyboard control and up to four keys for it. The defaults are below.
 
@@ -50,7 +54,7 @@ Controllers are read through SDL3 (`runtime/pads.c`). A controller that connects
 | --- | --- | --- |
 | A Nunchuk, or nothing | A, B / ZR, Y, X | A, B, 1, 2 |
 | | Left stick, L, ZL | Nunchuk stick, C, Z |
-| | R | A shake |
+| | R | A shake, or the power meter with `[motion] throw = meter` |
 | | D-pad, +, −, Home | the same |
 | A Classic Controller | Every button and both sticks where a Nintendo controller has them | the same |
 | Held sideways (`sideways = yes`, or one Joy-Con alone) | the D-pad or stick turned a quarter, B, A, X, Y | the D-pad, 1, 2, A, B |
@@ -74,6 +78,7 @@ The control pipe drives virtual controllers through SDL, so scripts and tests ta
 - `pad stick <n> left|right x y` tilts a stick.
 - `pad accel <n> x y z` (in g) and `pad gyro <n> x y z` (degrees a second, SDL's axes) set its motion.
 - `pad turn <n> <right> <up>` turns it by that many degrees.
+- `pad swing <n> <peak g>` swings its player's remote as `[motion] throw = meter` does, at that peak.
 
 ### Real Wii Remotes and the Balance Board
 

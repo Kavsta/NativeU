@@ -16,6 +16,7 @@
 #include "gx_backend.h"
 #include "gx_hash.h"
 #include "gx_inspect.h"
+#include "hud.h"
 #include "memory_watch.h"
 #include "title.h"
 
@@ -783,6 +784,7 @@ void gx_present(void) {
   gx_inspect_frame();
   GxRectangle from;
   gx_copy_rectangle(&from.x, &from.y, &from.width, &from.height);
+  hud_draw(&from);  // Over the finished picture, which the game clears after this copy.
   gx_backend->present(&from);
   gx_efb_shown();  // A backend may hold the picture's pixels apart until it's shown.
   gx_copy_frame_shown();

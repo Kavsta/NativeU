@@ -48,6 +48,7 @@
 #include "nx_census.h"
 #include "nx_wii.h"
 #include "nx_remote.h"
+#include "nxfps.h"
 
 enum {
   SLOTS = 2, SWAP_IMAGES = 2, SCREEN_WIDTH = 1280, SCREEN_HEIGHT = 720,
@@ -1117,6 +1118,25 @@ static void poke(int depth, int x, int y, int width, uint32_t rgba, float depth_
   clear(&c);
 }
 
+// Fills (hud.h's overlays: the throw meter and its hint): one scissored clear of the picture each, in the game's pixels,
+// after the frame and before present's blit, so they reach the screen and the frame shots. As poke's clears, but the
+// state is set once for the lot (boomblox-nxmeter-1231).
+static void fill(const GxFill *fills, int count) {
+  TRACE("fill");
+  if (!started || count <= 0) return;
+  enum { FILLS_MOST = 1024 };
+  static DkScissor areas[FILLS_MOST];
+  static float colors[FILLS_MOST][4];
+  int n = deko_fill_rects(fills, count, gx_scale_numerator, gx_scale_denominator, efb_width, efb_height, areas, colors, FILLS_MOST);
+  if (!n) return;
+  before_3d();
+  for (int i = 0; i < n; i++) {
+    dkCmdBufSetScissors(cmd, 0, &areas[i], 1);
+    dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, colors[i][0], colors[i][1], colors[i][2], colors[i][3]);
+  }
+  scissor_dirty = 1;  // the game's own again for the next draw
+}
+
 // Makes `to` an image of this kind and size, keeping the one it has when it fits: the full barrier
 // before a blit lets every draw sent earlier finish reading it first.
 static int copy_target(GxTexture *to, int width, int height, int depth, GxChannels channels) {
@@ -1330,6 +1350,40 @@ static void log_now(void) {
   }
 }
 
+// NX_WII_SHOW_FPS=1 (boomblox-switch-1231): the frames presented each half second, top-left, cleared onto the
+// screen image after the picture's blit (nxfps.h: rectangles, one scissored clear each; no shader). Not in shots.
+static int fps_meter_on = -1;
+static NxFpsMeter fps_meter;
+static void fps_meter_draw(int image) {
+  if (fps_meter_on < 0) {
+    const char *word = getenv("NX_WII_SHOW_FPS");
+    fps_meter_on = word && !strcmp(word, "1");
+    nxfps_reset(&fps_meter);
+    if (fps_meter_on) nx_wii_log("deko: frame-rate meter on (NX_WII_SHOW_FPS=1): frames presented a second, top-left");
+  }
+  if (!fps_meter_on) return;
+  nxfps_frame(&fps_meter, armTicksToNs(armGetSystemTick()), 500000000ull);
+  char text[8];
+  nxfps_text(fps_meter.shown, text);
+  NxFpsRect rects[1 + 7 * 7];
+  int count = nxfps_rects(text, 16, 16, 4, rects, (int)(sizeof rects / sizeof *rects));
+  float rgb[3];
+  nxfps_colour(fps_meter.shown, rgb);
+  dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);  // the blit's writes land before the clears
+  DkImageView view;
+  dkImageViewDefaults(&view, &swap_images[image]);
+  const DkImageView *colors[] = {&view};
+  dkCmdBufBindRenderTargets(cmd, colors, 1, NULL);
+  for (int i = 0; i < count; i++) {
+    DkScissor area = {(uint32_t)rects[i].x, (uint32_t)rects[i].y, (uint32_t)rects[i].w, (uint32_t)rects[i].h};
+    dkCmdBufSetScissors(cmd, 0, &area, 1);
+    if (i == 0) dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, 0, 0, 0, 1);
+    else dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, rgb[0], rgb[1], rgb[2], 1);
+  }
+  targets_dirty = scissor_dirty = 1;  // the game's own target and scissor again for the next draw
+  drawn_since_transfer = 1;
+}
+
 static void present(const GxRectangle *from) {
   TRACE("present");
   if (!started) return;
@@ -1352,6 +1406,7 @@ static void present(const GxRectangle *from) {
     dkCmdBufBlitImage(cmd, &source, &picture, &target, &screen, DkBlitFlag_FilterLinear, 0);
   }
   transfer_end(0);
+  fps_meter_draw(image);
   if (prof_split) dkCmdBufReportCounter(cmd, DkCounter_Timestamp, prof_report_gpu((int)(slot - slots), 1));
   submit();
   dkQueueSignalFence(queue, &slot->fence, true);
@@ -1393,4 +1448,5 @@ const GxBackend gx_backend_deko = {
   .read_ready = read_ready,
   .read_finish = read_finish,
   .poke = poke,
+  .fill = fill,
 };

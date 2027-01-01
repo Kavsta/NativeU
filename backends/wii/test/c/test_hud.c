@@ -1,0 +1,278 @@
+// The meter's overlay and its hint (hud.c, swing.c's view): a vertical bar inside the
+// picture's right-hand edge, light at the ends and strong in the middle, the marker where
+// the meter is, the strength under it, laid out in the game's pixels so it follows the
+// picture; the canvas turned into few fills that paint exactly it; the same pixels through
+// a backend's fills or its pokes; and the hint shown until the meter is first held.
+// Compiled with hud.c, swing.c and input.c.
+#include <math.h>
+#include <string.h>
+#include "harness.h"
+#include "hud.h"
+#include "swing.h"
+
+static uint64_t now;
+uint64_t time_base(void) { return now; }
+const GxBackend *gx_backend;
+
+enum { LIGHT = 0xff50c050u, MEDIUM = 0xff30c0e0u, STRONG = 0xff3040e0u, EDGE = 0xff181818u, WHITE = 0xffffffffu, GREY = 0xffa0a0a0u };
+
+static HudCanvas canvas;
+static uint32_t at(int x, int y) { return canvas.rgba[(y - canvas.y) * canvas.width + (x - canvas.x)]; }
+
+// The bar's column in picture pixels (its middle), and its top and bottom inner rows, found
+// from the canvas: the rows of the middle column that are a strength's color.
+static int bar_x, bar_top, bar_bottom;
+static int is_zone(uint32_t c) { return c == LIGHT || c == MEDIUM || c == STRONG; }
+static void find_bar(void) {
+  bar_x = canvas.x + canvas.width / 2;
+  bar_top = bar_bottom = -1;
+  // Beside the middle; the marker crosses the bar (a gap of a few rows), the label under it
+  // (in the same colors) is further down.
+  for (int y = canvas.y, gap = 0; y < canvas.y + canvas.height; y++) {
+    if (!is_zone(at(bar_x - 1, y))) {
+      if (bar_top >= 0 && ++gap > 8) break;
+      continue;
+    }
+    gap = 0;
+    if (bar_top < 0) bar_top = y;
+    bar_bottom = y;
+  }
+}
+static int marker_row(uint32_t color) {
+  for (int y = canvas.y; y < canvas.y + canvas.height; y++) if (at(bar_x, y) == color && at(bar_x - 1, y) == color) return y;
+  return -1;
+}
+
+// A picture buffer to paint fills and pokes into.
+static uint32_t painted[EFB_HEIGHT][EFB_WIDTH];
+static int fill_calls, poke_calls;
+static void fill(const GxFill *fills, int count) {
+  fill_calls++;
+  for (int i = 0; i < count; i++) {
+    for (int y = fills[i].y; y < fills[i].y + fills[i].height; y++)
+      for (int x = fills[i].x; x < fills[i].x + fills[i].width; x++) painted[y][x] = fills[i].rgba;
+  }
+}
+static void poke(int depth, int x, int y, int width, uint32_t rgba, float depth_value) {
+  (void)depth_value;
+  CHECK(!depth);
+  poke_calls++;
+  for (int i = x; i < x + width; i++) painted[y][i] = rgba;
+}
+
+int main(void) {
+  // The hint: none until a controller offers the meter, then for THROW_HINT_FIRST seconds,
+  // again for THROW_HINT_AGAIN after each press of A, and never once the meter's been held.
+  CHECK(!throw_meter_view().hint);
+  throw_meter_hint_tick(0.5f);
+  CHECK(!throw_meter_view().hint);
+  throw_meter_offer("r", 0);
+  ThrowMeterView view = throw_meter_view();
+  CHECK(view.hint && !strcmp(view.button, "r") && !view.visible);
+  throw_meter_hint_tick(THROW_HINT_FIRST - 0.5f);
+  CHECK(throw_meter_view().hint);
+  throw_meter_offer("r", 0);
+  throw_meter_hint_tick(1);
+  CHECK(!throw_meter_view().hint);
+  throw_meter_offer("r", 1);
+  CHECK(throw_meter_view().hint);
+  // Two controllers offering it in one poll count its time once.
+  for (int i = 0; i < 11; i++) {
+    throw_meter_offer("r", 0);
+    throw_meter_offer("r", 0);
+    throw_meter_hint_tick(0.5f);
+  }
+  CHECK(throw_meter_view().hint);
+  throw_meter_offer("r", 0);
+  throw_meter_hint_tick(1);
+  CHECK(!throw_meter_view().hint);
+  // No controller offering it any more (unplugged during the hint): gone at the next poll.
+  throw_meter_offer("r", 1);
+  throw_meter_hint_tick(0.01f);
+  CHECK(throw_meter_view().hint);
+  throw_meter_hint_tick(0.01f);
+  CHECK(!throw_meter_view().hint);
+  throw_meter_offer("r", 1);
+  ThrowMeter let_go = {.shown_for = 0.3f};  // A meter showing but not held doesn't count as used.
+  throw_meter_publish(1, &let_go, 1);
+  CHECK(throw_meter_view().hint);
+  ThrowMeter held = {.held = 1};
+  throw_meter_publish(1, &held, 1);
+  CHECK(!throw_meter_view().hint);
+  ThrowMeter cleared = {0};
+  throw_meter_publish(1, &cleared, 1);
+  throw_meter_offer("r", 1);
+  CHECK(!throw_meter_view().hint);
+
+  GxRectangle from = {0, 0, 640, 448};
+  ThrowMeterView hidden = {0};
+  CHECK(!hud_meter_canvas(&hidden, &from, &canvas));
+  CHECK(!hud_hint_canvas(&hidden, &from, &canvas));
+
+  // In the middle, held: a tall narrow bar at the right-hand edge, inside the picture.
+  ThrowMeterView middle = {.visible = 1, .held = 1, .position = 0, .strength = 1, .curve = 1};
+  CHECK(hud_meter_canvas(&middle, &from, &canvas));
+  CHECK(canvas.x >= from.x + from.width * 7 / 8 && canvas.x + canvas.width <= from.x + from.width - 8);
+  CHECK(canvas.y >= 0 && canvas.y + canvas.height <= from.height);
+  CHECK(canvas.height > from.height / 2 && canvas.width < 64);
+  find_bar();
+  CHECK(bar_top > 0 && bar_bottom - bar_top + 1 == from.height * 11 / 20);
+  CHECK((bar_top + bar_bottom) / 2 > from.height / 2 - 20 && (bar_top + bar_bottom) / 2 < from.height / 2 + 20);  // Centred.
+  // Light at both ends, strong in the middle, medium between, as the meter's strengths.
+  int bar_middle = (bar_top + bar_bottom) / 2, quarter = (bar_bottom - bar_top) / 4;
+  CHECK_EQ(at(bar_x - 1, bar_top), LIGHT);
+  CHECK_EQ(at(bar_x - 1, bar_bottom), LIGHT);
+  CHECK_EQ(at(bar_x + 1, bar_middle + 6), STRONG);
+  CHECK_EQ(at(bar_x - 1, bar_middle - quarter), MEDIUM);
+  CHECK_EQ(at(bar_x - 1, bar_middle + quarter), MEDIUM);
+  int eighth = (bar_bottom - bar_top) / 8;  // Strength a quarter: still light.
+  CHECK_EQ(at(bar_x - 1, bar_top + eighth), LIGHT);
+  CHECK_EQ(at(bar_x - 1, bar_bottom - eighth), LIGHT);
+  // A dark edge around it.
+  int left = bar_x - 1;
+  while (is_zone(at(left - 1, bar_middle - quarter))) left--;
+  CHECK_EQ(at(left - 1, bar_middle - quarter), EDGE);
+  CHECK_EQ(at(left - 1, bar_top - 1), EDGE);
+  // The white marker in the middle, wider than the bar.
+  int marker = marker_row(WHITE);
+  CHECK(marker >= bar_middle - 3 && marker <= bar_middle + 1);
+  CHECK_EQ(at(left - 1, marker), WHITE);
+  // Under it, "Strong" in red on dark.
+  int red_text = 0;
+  for (int y = bar_bottom + 4; y < canvas.y + canvas.height; y++)
+    for (int x = canvas.x; x < canvas.x + canvas.width; x++) red_text += at(x, y) == STRONG;
+  CHECK(red_text > 20);
+
+  // At the top end, and let go at the bottom: the marker follows, grey once let go, and the
+  // label goes green.
+  ThrowMeterView top = middle;
+  top.position = 1, top.strength = 0;
+  CHECK(hud_meter_canvas(&top, &from, &canvas));
+  int marker_top = marker_row(WHITE);
+  CHECK(marker_top >= bar_top - 3 && marker_top <= bar_top);  // Centred on the end row.
+  ThrowMeterView bottom = middle;
+  bottom.held = 0, bottom.position = -1, bottom.strength = 0;
+  CHECK(hud_meter_canvas(&bottom, &from, &canvas));
+  CHECK_EQ(marker_row(WHITE), (uint64_t)-1);
+  int marker_bottom = marker_row(GREY);
+  CHECK(marker_bottom >= bar_bottom - 2 && marker_bottom <= bar_bottom);
+  int green_text = 0;
+  for (int y = bar_bottom + 4; y < canvas.y + canvas.height; y++)
+    for (int x = canvas.x; x < canvas.x + canvas.width; x++) green_text += at(x, y) == LIGHT;
+  CHECK(green_text > 20);
+  CHECK(!strcmp(hud_strength_name(0), "Light") && !strcmp(hud_strength_name(0.34f), "Medium") && !strcmp(hud_strength_name(0.67f), "Strong"));
+  CHECK(!strcmp(hud_strength_name(0.33f), "Light") && !strcmp(hud_strength_name(0.66f), "Medium"));
+  // The colors follow meter_curve, as the strengths do: a higher curve, more of the bar strong.
+  ThrowMeterView wide = middle;
+  wide.curve = 3;
+  CHECK(hud_meter_canvas(&wide, &from, &canvas));
+  CHECK_EQ(at(bar_x - 1, bar_middle - quarter), STRONG);
+
+  // Laid out in the game's pixels, by the picture: a picture copied from further in keeps
+  // the bar inside it, a smaller one gets a smaller bar, and one too small gets none.
+  GxRectangle inset = {40, 20, 560, 400};
+  CHECK(hud_meter_canvas(&middle, &inset, &canvas));
+  CHECK(canvas.x + canvas.width <= 600 && canvas.x > 500 && canvas.y >= 20 && canvas.y + canvas.height <= 420);
+  GxRectangle half = {0, 0, 320, 224};
+  CHECK(hud_meter_canvas(&middle, &half, &canvas));
+  find_bar();
+  CHECK_EQ(bar_bottom - bar_top + 1, 224 * 11 / 20);
+  CHECK(canvas.x + canvas.width <= 320);
+  GxRectangle tiny = {0, 0, 60, 60};
+  CHECK(!hud_meter_canvas(&middle, &tiny, &canvas));
+  GxRectangle none = {0, 0, 0, 0};
+  CHECK(!hud_meter_canvas(&middle, &none, &canvas));
+  GxRectangle huge = {-300, -100, 1300, 800};  // Never past the picture buffer, whatever the copy says.
+  CHECK(hud_meter_canvas(&middle, &huge, &canvas));
+  CHECK(canvas.x >= 0 && canvas.x + canvas.width <= EFB_WIDTH && canvas.y >= 0 && canvas.y + canvas.height <= EFB_HEIGHT);
+
+  // Fills: few, inside the picture, not overlapping, and painting exactly the canvas.
+  CHECK(hud_meter_canvas(&middle, &from, &canvas));
+  static GxFill fills[1024];
+  int count = hud_canvas_fills(&canvas, &from, fills, 1024);
+  CHECK(count > 10 && count < 200);
+  memset(painted, 0, sizeof painted);
+  for (int i = 0; i < count; i++) {
+    CHECK(fills[i].width > 0 && fills[i].height > 0 && fills[i].x >= 0 && fills[i].y >= 0);
+    CHECK_EQ(fills[i].rgba >> 24, 0xff);  // The canvas's clear pixels are left out.
+    CHECK(fills[i].x + fills[i].width <= 640 && fills[i].y + fills[i].height <= 448);
+    for (int y = fills[i].y; y < fills[i].y + fills[i].height; y++)
+      for (int x = fills[i].x; x < fills[i].x + fills[i].width; x++) {
+        CHECK(!painted[y][x]);  // No overlaps.
+        painted[y][x] = fills[i].rgba;
+      }
+  }
+  int same = 1;
+  for (int y = 0; y < 448; y++)
+    for (int x = 0; x < 640; x++) {
+      int inside = x >= canvas.x && x < canvas.x + canvas.width && y >= canvas.y && y < canvas.y + canvas.height;
+      uint32_t want = inside ? at(x, y) : 0;
+      if (!(want >> 24)) want = 0;
+      same &= painted[y][x] == want;
+    }
+  CHECK(same);
+  // Tall runs of one color go as one fill: the bar's edges and zones aren't a fill a row.
+  int tall = 0;
+  for (int i = 0; i < count; i++) tall += fills[i].height > 20;
+  CHECK(tall >= 5);
+  CHECK_EQ(hud_canvas_fills(&canvas, &from, fills, 5), 5);  // A full list stops.
+  // Clipped to the picture: a canvas reaching past it paints only inside it.
+  GxRectangle narrow = {0, 0, canvas.x + 3, 448};
+  count = hud_canvas_fills(&canvas, &narrow, fills, 1024);
+  CHECK(count > 0);
+  for (int i = 0; i < count; i++) CHECK(fills[i].x + fills[i].width <= canvas.x + 3);
+  GxRectangle short_one = {0, canvas.y + 3, 640, 40};
+  count = hud_canvas_fills(&canvas, &short_one, fills, 1024);
+  CHECK(count > 0);
+  for (int i = 0; i < count; i++) CHECK(fills[i].y >= canvas.y + 3 && fills[i].y + fills[i].height <= canvas.y + 43);
+
+  // Drawn through the backend's fills in one call, or its pokes a row each, to the same pixels.
+  static GxBackend backend;
+  backend.fill = fill;
+  backend.poke = poke;
+  gx_backend = &backend;
+  ThrowMeter showing = {.held = 1, .position = 0, .strength = 1};
+  throw_meter_publish(0, &showing, 1);
+  memset(painted, 0, sizeof painted);
+  hud_draw(&from);
+  CHECK_EQ(fill_calls, 1);
+  CHECK_EQ(poke_calls, 0);
+  static uint32_t through_fills[EFB_HEIGHT][EFB_WIDTH];
+  memcpy(through_fills, painted, sizeof painted);
+  CHECK_EQ(painted[marker][canvas.x + canvas.width / 2], WHITE);  // The marker, over the middle.
+  backend.fill = 0;
+  memset(painted, 0, sizeof painted);
+  hud_draw(&from);
+  CHECK(poke_calls > 100);
+  CHECK(!memcmp(painted, through_fills, sizeof painted));
+  // Let go, it lingers; gone, nothing is drawn.
+  ThrowMeter gone = {0};
+  throw_meter_publish(0, &gone, 1);
+  fill_calls = poke_calls = 0;
+  backend.fill = fill;
+  hud_draw(&from);
+  CHECK_EQ(fill_calls + poke_calls, 0);
+
+  // The hint: shown in the same place, naming the button, only while no meter shows.
+  ThrowMeterView hinting = {.hint = 1, .button = "zr"};
+  CHECK(hud_hint_canvas(&hinting, &from, &canvas));
+  CHECK(canvas.x + canvas.width <= 640 - 8 && canvas.x > 640 * 3 / 4);
+  int white = 0;
+  for (int i = 0; i < canvas.width * canvas.height; i++) white += canvas.rgba[i] == WHITE;
+  CHECK(white > 60);
+  ThrowMeterView hinting_r = {.hint = 1, .button = "r"};
+  CHECK(hud_hint_canvas(&hinting_r, &from, &canvas));
+  int width_r = canvas.width;
+  CHECK(hud_hint_canvas(&hinting, &from, &canvas));
+  CHECK(canvas.width >= width_r);  // "Hold ZR" is wider than "Hold R" or as wide, never cut.
+  static HudCanvas upper;
+  ThrowMeterView hinting_upper = {.hint = 1, .button = "ZR"};
+  CHECK(hud_hint_canvas(&hinting_upper, &from, &upper));
+  CHECK(!memcmp(upper.rgba, canvas.rgba, (size_t)canvas.width * canvas.height * sizeof *canvas.rgba));  // Named in capitals.
+  hinting.visible = 1;
+  CHECK(!hud_hint_canvas(&hinting, &from, &canvas));
+  ThrowMeterView no_button = {.hint = 1};
+  CHECK(!hud_hint_canvas(&no_button, &from, &canvas));
+
+  return finish();
+}

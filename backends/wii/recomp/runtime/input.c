@@ -11,13 +11,22 @@
 #include "cpu.h"
 #include "input.h"
 
-enum { PRESS_MS = 100, SHAKE_MS = 400, SHAKE_SWING_MS = 50, TICKS_PER_MS = 60750 };
+enum { PRESS_MS = 100, SHAKE_MS = 400, SHAKE_SWING_MS = 50, TICKS_PER_MS = 60750, SWING_MOST = INPUT_SWING_MOST };
 static const float SHAKE_G = 2.5f;  // Well past what KPAD counts as a shake.
 
 typedef struct {
   int connected, attachment_chosen;
   uint32_t held, pulsed, pad;
   uint64_t pulse_until, shake_until;
+  // A made-up swing (input_swing): its motion a sample at a time from swing_start, and the
+  // buttons it holds until the sample `swing_release`.
+  uint64_t swing_start;
+  int swing_count, swing_release;
+  uint32_t swing_hold;
+  float swing[SWING_MOST][3];
+  // peak_hold: the sample furthest from 1 g since the last snapshot.
+  float accel_peak[3], peak_off;
+  int has_peak;
   float pointer_x, pointer_y, roll;
   float sticks[4];
   float accel[3], nunchuk_stick[2], nunchuk_accel[3], gyro[3];
@@ -42,6 +51,7 @@ static struct {
   float kilograms, lean_x, lean_y;
 } board = {.enabled = 1, .kilograms = 60};
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static int peak_hold;
 
 static int valid(int player) { return player >= 0 && player < PLAYERS; }
 
@@ -94,8 +104,14 @@ void input_stick(int player, float x, float y) {
 
 // Called with the lock held.
 static uint32_t current_buttons(Player *p) {
-  if (p->pulsed && time_base() >= p->pulse_until) p->pulsed = 0;
-  return p->held | p->pulsed | p->pad;
+  uint64_t now = time_base();
+  if (p->pulsed && now >= p->pulse_until) p->pulsed = 0;
+  uint32_t swing = 0;
+  if (p->swing_count && now >= p->swing_start) {
+    uint64_t sample = (now - p->swing_start) / (uint64_t)(INPUT_SWING_SAMPLE_MS * TICKS_PER_MS);
+    if (sample < (uint64_t)p->swing_release) swing = p->swing_hold;
+  }
+  return p->held | p->pulsed | p->pad | swing;
 }
 
 void input_pad_buttons(int player, uint32_t buttons) {
@@ -133,7 +149,12 @@ int input_attachment_named(const char *name, Attachment *out) {
 // Controller. Called with the lock held.
 static Attachment attachment_of(Player *p) { return p->attachment_chosen ? p->attachment : ATTACHMENT_CLASSIC; }
 
-void input_snapshot(int player, PlayerState *out) {
+static void snapshot(int player, PlayerState *out, int report);
+void input_snapshot(int player, PlayerState *out) { snapshot(player, out, 0); }
+void input_report_snapshot(int player, PlayerState *out) { snapshot(player, out, 1); }
+
+// A report takes peak_hold's sample and starts the next; other readers see the newest.
+static void snapshot(int player, PlayerState *out, int report) {
   memset(out, 0, sizeof *out);
   if (!valid(player)) return;
   pthread_mutex_lock(&lock);
@@ -144,7 +165,19 @@ void input_snapshot(int player, PlayerState *out) {
   out->pointer_y = p->pointer_y;
   out->roll = p->roll;
   memcpy(out->sticks, p->sticks, sizeof out->sticks);
-  memcpy(out->accel, p->accel, sizeof out->accel);
+  memcpy(out->accel, report && p->has_peak ? p->accel_peak : p->accel, sizeof out->accel);
+  if (report) p->has_peak = 0;
+  if (p->swing_count && now >= p->swing_start) {
+    uint64_t sample = (now - p->swing_start) / (uint64_t)(INPUT_SWING_SAMPLE_MS * TICKS_PER_MS);
+    if (sample < (uint64_t)p->swing_count) {
+      // Over a remote held flat and still, so the controller's own tilt and the hand letting
+      // go of the button don't change how strong the game finds it.
+      static const float flat[3] = AT_REST;
+      for (int i = 0; i < 3; i++) out->accel[i] = flat[i] + p->swing[sample][i];
+    } else {
+      p->swing_count = 0;  // Over, its buttons let go with it.
+    }
+  }
   memcpy(out->nunchuk_stick, p->nunchuk_stick, sizeof out->nunchuk_stick);
   memcpy(out->nunchuk_accel, p->nunchuk_accel, sizeof out->nunchuk_accel);
   out->attachment = attachment_of(p);
@@ -160,9 +193,51 @@ void input_snapshot(int player, PlayerState *out) {
   pthread_mutex_unlock(&lock);
 }
 
+// Called with the lock held: keeps the sample furthest from gravity's 1 g, with peak_hold.
+static void keep_peak(Player *p, const float accel[3]) {
+  if (!peak_hold) return;
+  float off = fabsf(sqrtf(accel[0] * accel[0] + accel[1] * accel[1] + accel[2] * accel[2]) - 1);
+  if (!p->has_peak || off >= p->peak_off) {
+    memcpy(p->accel_peak, accel, sizeof p->accel_peak);
+    p->peak_off = off;
+    p->has_peak = 1;
+  }
+}
+
+void input_peak_hold(int on) {
+  pthread_mutex_lock(&lock);
+  peak_hold = on;
+  for (int p = 0; p < PLAYERS; p++) players[p].has_peak = 0;
+  pthread_mutex_unlock(&lock);
+}
+
+void input_swing(int player, const float samples[][3], int count, int release, uint32_t hold) {
+  if (!valid(player)) return;
+  if (count > SWING_MOST) count = SWING_MOST;
+  if (count < 0) count = 0;
+  pthread_mutex_lock(&lock);
+  Player *p = &players[player];
+  memcpy(p->swing, samples, sizeof p->swing[0] * (size_t)count);
+  p->swing_count = count;
+  p->swing_release = release < 0 ? 0 : release > count ? count : release;
+  p->swing_hold = hold;
+  p->swing_start = time_base();
+  pthread_mutex_unlock(&lock);
+}
+
+int input_swinging(int player) {
+  if (!valid(player)) return 0;
+  pthread_mutex_lock(&lock);
+  Player *p = &players[player];
+  int swinging = p->swing_count && time_base() < p->swing_start + (uint64_t)p->swing_count * INPUT_SWING_SAMPLE_MS * TICKS_PER_MS;
+  pthread_mutex_unlock(&lock);
+  return swinging;
+}
+
 void input_motion(int player, const float accel[3], float roll) {
   if (!valid(player)) return;
   pthread_mutex_lock(&lock);
+  keep_peak(&players[player], accel);
   memcpy(players[player].accel, accel, sizeof players[player].accel);
   players[player].roll = roll;
   pthread_mutex_unlock(&lock);
@@ -171,6 +246,7 @@ void input_motion(int player, const float accel[3], float roll) {
 void input_accel(int player, const float accel[3]) {
   if (!valid(player)) return;
   pthread_mutex_lock(&lock);
+  keep_peak(&players[player], accel);
   memcpy(players[player].accel, accel, sizeof players[player].accel);
   pthread_mutex_unlock(&lock);
 }

@@ -304,9 +304,17 @@ void wii_remote_simulated_update(int device, uint64_t now) {
   remotes[device].next_report = now + REPORT_TICKS;
   uint8_t report[REPORT_BYTES] = {mode->mode};
   PlayerState player = {0};
-  if (!is_board(device)) input_snapshot(device, &player);
+  if (!is_board(device)) input_report_snapshot(device, &player);
   put_buttons(player.buttons, report + 1);
   if (mode->motion) wii_remote_accel_bytes(player.accel, report + 1, report + 3);
+  // WII_RECOMP_INPUT_TRACE: what each report carries, beside pads.c's controller samples.
+  static int trace = -1;
+  if (trace < 0) trace = getenv("WII_RECOMP_INPUT_TRACE") != 0;
+  if (trace && !is_board(device)) {
+    fprintf(stderr, "trace wii d%d t %llu mode %02x accel %.3f %.3f %.3f bytes %02x %02x %02x buttons %04x\n", device,
+            (unsigned long long)(now / 60750), mode->mode, player.accel[0], player.accel[1], player.accel[2],
+            mode->motion ? report[3] : 0, mode->motion ? report[4] : 0, mode->motion ? report[5] : 0, player.buttons & 0xffff);
+  }
   if (mode->camera_bytes && !is_board(device)) {
     camera_fill(device, player.pointer_x, player.pointer_y, player.roll, report + mode->camera_at, mode->camera_bytes);
   } else if (mode->camera_bytes) {

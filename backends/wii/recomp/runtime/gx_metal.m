@@ -1166,6 +1166,16 @@ static void poke(int depth, int x, int y, int pixels, uint32_t rgba, float depth
   clear_area(clip_to_efb(&area), color, depth_value, !depth, !depth, depth);
 }
 
+// Fills (the overlays of hud.h): a clear of each rectangle, as a poke is of one row.
+static void fill(const GxFill *fills, int count) {
+  for (int i = 0; i < count; i++) {
+    GxRectangle area = {fills[i].x, fills[i].y, fills[i].width, fills[i].height};
+    uint32_t rgba = fills[i].rgba;
+    float color[4] = {(rgba & 255) / 255.0f, ((rgba >> 8) & 255) / 255.0f, ((rgba >> 16) & 255) / 255.0f, (rgba >> 24) / 255.0f};
+    clear_area(clip_to_efb(&area), color, 0, 1, 1, 0);
+  }
+}
+
 // ---- The bounding box ----
 
 // Set in order with the draws: the values go through this frame's memory and are copied in
@@ -1270,6 +1280,7 @@ const GxBackend gx_backend_metal = {
   .read_ready = read_ready,
   .read_finish = read_finish,
   .poke = poke,
+  .fill = fill,
   .bounding_box_set = bounding_box_set,
   .bounding_box_get = bounding_box_get,
 };
