@@ -83,10 +83,37 @@ def main():
     check(n == 1 and out.endswith("r3 = r3 + 0x%08Xu;" % ((0xC0000040 - 0xC1010000) & 0xFFFFFFFF)), "negative displacement: %r" % out)
     out, n = swhd_glue.rewrite_data_addresses("r3 = r11 + 0xC1010000u; r3 = r3 + 0xFFFF8000u;", rows8)
     check(n == 1 and out.startswith("r3 = r11 + 0xC1010000u;"), "addis form: %r" % out)
+    # sites: funcs.h declarations -> glue calling nwii_swhd_site; none -> no site code
+    check(swhd_glue.parse_sites("void f_02000000(Cpu* __restrict c);\nvoid site_02B38D7C(Cpu* c);\nvoid site_0200ABC0(Cpu* c);\n")
+          == [0x0200ABC0, 0x02B38D7C], "sites parsed from funcs.h")
+    st = swhd_glue.glue(rows, [0x02B38D7C])
+    check("void site_02B38D7C(Cpu* c) { nwii_swhd_site(c, 0x02B38D7Cu); }" in st, "site glue")
+    check("nwii_swhd_site" not in text, "no sites: no site glue")
+    # forced_cr (mirror of the runtime's): blt -> b same target = cr0.lt 1; bge (bc 4,0) -> b = lt 0; -> nop
+    fc = swhd_glue.forced_cr
+    check(fc(0x02B38D7C, 0x41800020, 0x48000020) == (0, 1), "blt -> b: lt=1")
+    check(fc(0x1000, 0x40800020, 0x48000020) == (0, 0), "bge -> b: lt=0")
+    check(fc(0x1000, 0x41820010, 0x60000000) == (2, 0), "beq -> nop: eq=0")
+    check(fc(0x1000, 0x4082FFD0, 0x4BFFFFD0) == (2, 0), "bne back -> b back: eq=0")
+    check(fc(0x1000, 0x41800020, 0x48000024) is None, "other target refused")
+    check(fc(0x1000, 0x42000020, 0x48000020) is None, "bdnz refused (CTR)")
+    check(fc(0x1000, 0x41800021, 0x48000021) is None, "bcl refused (link)")
+    check(fc(0x1000, 0x41800020, 0x38600000) is None, "new word not b / nop refused")
+    check(fc(0x1000, 0x48000020, 0x60000000) is None, "old word not bc refused")
+    toml = ('[env_profile.yoshi]\nNWIIU_CODE_PATCH_MAP60 = "02B38D7C:41800020>48000020"\n'
+            'NWIIU_CODE_PATCH_X = "02000000:38600000>38600001; 02000010:41820010>60000000"\n')
+    check(swhd_glue.config_sites(toml) == [(0x02000010, "x"), (0x02B38D7C, "map60")], "config sites: %r" % swhd_glue.config_sites(toml))
     # the CLI writes the file and leaves an identical one untouched
     with tempfile.TemporaryDirectory() as d:
         with open(os.path.join(d, "table.c"), "w") as f:
             f.write(TABLE)
+        cfg = os.path.join(d, "t.toml")
+        with open(cfg, "w") as f:
+            f.write(toml)
+        r = subprocess.run([sys.executable, os.path.join(HERE, "swhd_glue.py"), "--sites", cfg], check=True,
+                           capture_output=True, text=True)
+        check(r.stdout.splitlines()[0].startswith("@02000010") and r.stdout.splitlines()[1].startswith("@02B38D7C"),
+              "--sites CLI: %r" % r.stdout)
         out = os.path.join(d, "glue.c")
         subprocess.run([sys.executable, os.path.join(HERE, "swhd_glue.py"), d, out], check=True)
         with open(out) as f:

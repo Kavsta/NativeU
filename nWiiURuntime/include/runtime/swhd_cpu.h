@@ -21,6 +21,7 @@
 #include <atomic>
 
 #include <cstdint>
+#include <optional>
 
 extern "C" {
 struct Cpu;  // swhd/ppc.h
@@ -52,6 +53,9 @@ NwiiSwhdFn nwii_swhd_rt_lookup(uint32_t pc);
 void nwii_swhd_rt_dynamic(Cpu* c);
 void nwii_swhd_rt_yield(Cpu* c, int loop);
 void nwii_swhd_rt_fault(Cpu* c, int kind, uint32_t addr, uint32_t insn);
+// An instruction-level site of the module (recomp.py "@ADDR", listed by tools/swhd_glue.py --sites from the title's
+// code-patch rows): runs before the instruction at `addr`; an installed code patch there is honoured (forced_cr).
+void nwii_swhd_site(Cpu* c, uint32_t addr);
 int nwii_swhd_rt_native_rows(void);
 uint64_t nwii_swhd_rt_timebase(void);
 double nwii_swhd_rt_fres(double x);
@@ -68,6 +72,36 @@ constexpr uint32_t kStopMaxDepth = 512;             // sentinels up to this dept
 static_assert(kStopMaxDepth * 4 <= 0x1000 && 2 * kStopMaxDepth * 4 <= 0x1000, "each stop range is one page");
 inline bool stop_mapping(uint32_t address, uint32_t size) {
     return size == 0x1000u && (address == kStopPageDynamic || address == kStopPagePreempt);
+}
+}  // namespace nwii::runtime::swhd
+
+// Code patches under the tier (runtime/code_patch.h rows, e.g. MAP60): the generated C has the ORIGINAL instruction
+// built in, so a word written into guest memory changes nothing. A patch that turns a `bc` on one CR bit (no CTR
+// test) into `b` to the same target (always taken) or into a nop (never taken) is honoured by a site hook before the
+// instruction that sets that CR bit so the original branch does what the new word does (the bit is a volatile CR
+// field at a branch; the patched code would not read it either way). Anything else: nullopt (not honoured).
+namespace nwii::runtime::swhd {
+struct ForcedCr {
+    uint32_t bit;   // CR bit (4n + lt/gt/eq/so)
+    uint8_t value;  // what the site writes
+};
+inline std::optional<ForcedCr> forced_cr(uint32_t address, uint32_t old_word, uint32_t new_word) {
+    if ((old_word >> 26) != 16 || (old_word & 3u) != 0) return std::nullopt;  // bc, relative, no link
+    const uint32_t bo = (old_word >> 21) & 31u, bi = (old_word >> 16) & 31u;
+    if ((bo & 0x04u) == 0 || (bo & 0x10u) != 0) return std::nullopt;         // CTR tested, or no condition
+    const bool if_true = (bo & 0x08u) != 0;
+    bool take;
+    if (new_word == 0x60000000u) {
+        take = false;
+    } else if ((new_word >> 26) == 18 && (new_word & 3u) == 0) {              // b, relative, no link
+        const int32_t bd = static_cast<int16_t>(old_word & 0xFFFCu);
+        const int32_t li = static_cast<int32_t>((new_word & 0x03FFFFFCu) << 6) >> 6;
+        if (address + static_cast<uint32_t>(bd) != address + static_cast<uint32_t>(li)) return std::nullopt;
+        take = true;
+    } else {
+        return std::nullopt;
+    }
+    return ForcedCr{bi, static_cast<uint8_t>(take == if_true ? 1 : 0)};
 }
 }  // namespace nwii::runtime::swhd
 

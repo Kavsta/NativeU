@@ -22,6 +22,7 @@
 
 #include "runtime/executor.h"
 #include "runtime/swhd_cpu.h"
+#include "runtime/code_patch.h"
 #include "test_support.h"
 
 #include <atomic>
@@ -602,6 +603,45 @@ void test_parallel() {
     test::require(st.fibers == kThreads && st.fibers_freed == kThreads, "parallel: every fiber freed");
 }
 
+// Code patches under the tier: a bc on one CR bit made unconditional (or a nop) is honoured at a site hook.
+void test_code_patch_sites() {
+    test::require(sw::forced_cr(0x02B38D7C, 0x41800020, 0x48000020).value().bit == 0 &&
+                      sw::forced_cr(0x02B38D7C, 0x41800020, 0x48000020)->value == 1,
+                  "blt -> b: cr0.lt forced 1");
+    test::require(sw::forced_cr(0x1000, 0x40800020, 0x48000020)->value == 0, "bge -> b: lt forced 0");
+    test::require(sw::forced_cr(0x1000, 0x41820010, 0x60000000)->bit == 2 &&
+                      sw::forced_cr(0x1000, 0x41820010, 0x60000000)->value == 0,
+                  "beq -> nop: eq forced 0");
+    test::require(sw::forced_cr(0x1000, 0x4082FFD0, 0x4BFFFFD0)->value == 0, "bne back -> b back: eq 0");
+    test::require(sw::forced_cr(0x1000, 0x419E0010, 0x60000000)->value == 0 &&
+                      sw::forced_cr(0x1000, 0x419E0010, 0x60000000)->bit == 30,
+                  "beq cr7 -> nop: bit 30");
+    test::require(!sw::forced_cr(0x1000, 0x41800020, 0x48000024), "another target refused");
+    test::require(!sw::forced_cr(0x1000, 0x42000020, 0x48000020), "bdnz refused (CTR)");
+    test::require(!sw::forced_cr(0x1000, 0x41800021, 0x48000021), "bcl refused (link)");
+    test::require(!sw::forced_cr(0x1000, 0x41800020, 0x38600000), "new word neither b nor nop refused");
+    test::require(!sw::forced_cr(0x1000, 0x48000020, 0x60000000), "old word not a bc refused");
+    // nwii_swhd_site with an installed patch: the original branch's bit is forced; other addresses untouched
+    GuestMemory mem(GmemMode::fast);
+    mem.map(0x02100000, 0x1000, {true, true, true});
+    mem.write32(0x02100010, 0x41800020u, 0);
+    mem.write32(0x02100020, 0x41820010u, 0);
+    test::require(nwii::runtime::code_patch::install(
+                      mem, nwii::runtime::code_patch::parse("swhdsite", "02100010:41800020>48000020;02100020:41820010>60000000")),
+                  "patch installed");
+    Cpu c{};
+    c.cr[0] = 0;
+    c.cr[2] = 1;
+    c.cr[5] = 7;
+    nwii_swhd_site(&c, 0x02100010);
+    test::require(c.cr[0] == 1, "site: blt made always taken (lt=1)");
+    nwii_swhd_site(&c, 0x02100020);
+    test::require(c.cr[2] == 0, "site: beq made never taken (eq=0)");
+    c.cr[0] = 0;
+    nwii_swhd_site(&c, 0x02100030);
+    test::require(c.cr[0] == 0 && c.cr[5] == 7, "site without a patch changes nothing");
+}
+
 }  // namespace
 
 int main() {
@@ -614,6 +654,7 @@ int main() {
     test_block_runs();
     test_parallel();
     test_word_off();
+    test_code_patch_sites();
     std::printf("swhd_cpu_test: ok\n");
     return 0;
 }
