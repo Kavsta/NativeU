@@ -263,24 +263,30 @@ static void trace_print(const char *why, unsigned most) {
   trace_printed = end;
 }
 
-// WII_RECOMP_GX_STALL_TEST=<ms>@<picture>[@<picture>...] (a test word, off by default): the commands thread
-// sleeps that long at those pictures (copies to the screen), as a real chip never would: the game's frame
-// watchdog then aborts the frame, the way a first host shader compile on an emulator made it (boomblox-abortfix-0101).
-static void stall_test(void) {
+// WII_RECOMP_GX_STALL_TEST=<ms>@<picture>[t<token>][@...] (a test word, off by default): the commands thread
+// sleeps that long once, at the first copy to the screen from that picture on (or with t<token>, at the first
+// token of that value, hex), as a real chip never would: the game's frame watchdog then aborts the frame, the
+// way a first host shader compile on an emulator made it (boomblox-abortfix-0101). Up to 8 stalls.
+static void stall_test(int token) {
   static int read;
-  static unsigned ms, pictures[8], count;
+  static unsigned ms, pictures[8], tokens[8], done[8], count;
   if (!read) {
     read = 1;
     const char *word = getenv("WII_RECOMP_GX_STALL_TEST");
     if (word) {
       ms = (unsigned)strtoul(word, 0, 10);
-      for (const char *at = strchr(word, '@'); at && count < 8; at = strchr(at + 1, '@')) pictures[count++] = (unsigned)strtoul(at + 1, 0, 10);
-      fprintf(stderr, "gx: the chip stalls %u ms at %u pictures (WII_RECOMP_GX_STALL_TEST)\n", ms, count);
+      for (const char *at = strchr(word, '@'); at && count < 8; at = strchr(at + 1, '@')) {
+        char *rest;
+        pictures[count] = (unsigned)strtoul(at + 1, &rest, 10);
+        tokens[count++] = *rest == 't' ? (unsigned)strtoul(rest + 1, 0, 16) : 0;
+      }
+      fprintf(stderr, "gx: the chip stalls %u ms at %u places (WII_RECOMP_GX_STALL_TEST)\n", ms, count);
     }
   }
   for (unsigned i = 0; i < count; i++) {
-    if (pictures[i] == gx_stats.to_screen) {
-      trace(T_STALL, ms, gx_stats.to_screen, 0);
+    if (!done[i] && gx_stats.to_screen >= pictures[i] && (unsigned)token == tokens[i]) {
+      done[i] = 1;
+      trace(T_STALL, ms, gx_stats.to_screen, (uint32_t)token);
       struct timespec pause = {ms / 1000, (long)(ms % 1000) * 1000000L};
       nanosleep(&pause, 0);
     }
@@ -422,6 +428,7 @@ static void write_bp(uint32_t value) {
     if (reg == BP_TOKEN_NOW && !atomic_load(&tokens_waiting) && !(pe_status & PE_TOKEN_DONE)) pe_token = data & 0xffff;
     TIMELINE_MOMENT("token read");
     if (reg == BP_TOKEN) signal_add(0, data & 0xffff);
+    if (reg == BP_TOKEN && (data & 0xffff)) stall_test((int)(data & 0xffff));
     interrupts_signal_sent();
     if (reg == BP_TOKEN && paces_by_token) {
       held_at_token = 1;
@@ -446,7 +453,7 @@ static void write_bp(uint32_t value) {
     }
     // The chip copies the picture out first, then clears for the next frame.
     if (data & (1u << COPY_TO_SCREEN_BIT)) {
-      stall_test();
+      stall_test(0);
       hold_for_field(gx.bp[BP_COPY_ADDRESS] << 5);
       gx_bounding_box_off();  // As Dolphin does at a copy to the screen.
       uint64_t present_start = time_base();
