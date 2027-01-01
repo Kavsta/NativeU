@@ -439,6 +439,10 @@ public:
     bool hold_leash() const { return hold_leash_; }
     // true = the source is held this frame (lock=, a boss demo) and the shadow with it (set by on_frame).
     bool held() const { return held_now_; }
+    // yoshi3p int: true = the shadow is in the game's egg / revive / dead acts (runtime/shadow_bubble.h calm=):
+    // the fall and follow placements leave it alone (they would pull the egg to P2). Set before each on_frame.
+    void set_in_egg(bool egg) { in_egg_ = egg; }
+    bool in_egg() const { return in_egg_; }
     uint32_t preferred() const { return preferred_; }
 
     struct Frame {
@@ -1017,7 +1021,7 @@ private:
     }
     // `fall` frames after the intro: off its place next to the source -> the fallback spot.
     bool fall_check(GuestMemory& memory, Frame& f) {
-        if (fall_wait_ == 0 || --fall_wait_ != 0 || f.bodies.source == 0 || !have_side_) return false;
+        if (fall_wait_ == 0 || --fall_wait_ != 0 || f.bodies.source == 0 || !have_side_ || in_egg_) return false;
         const float lim = static_cast<float>(spec_.drop);
         for (uint32_t i = 0; i < 2; ++i) {
             const float d = rdf(memory, f.bodies.shadow + spec_.pos + 4 * i) -
@@ -1040,7 +1044,7 @@ private:
         track_body_ = f.bodies.source;
         last_src_[0] = x;
         last_src_[1] = y;
-        if (spec_.follow == 0 || !same) return false;
+        if (spec_.follow == 0 || !same || in_egg_) return false;
         const float lim = static_cast<float>(spec_.follow);
         if (dx <= lim && dx >= -lim && dy <= lim && dy >= -lim) return false;
         if (!have_side_ && spec_.gap != 0) {  // no level-start offset: gap, on the player 1 -> source side
@@ -1098,6 +1102,7 @@ private:
     uint32_t last_shadow_device_ = 0;
     uint32_t preferred_ = 0;
     bool hold_leash_ = false;
+    bool in_egg_ = false;  // set per frame by the runtime (not kept by reset: the next frame sets it)
     uint32_t cooldown_ = 0;
     uint64_t teleports_ = 0;
     uint32_t source_seen_ = 0;

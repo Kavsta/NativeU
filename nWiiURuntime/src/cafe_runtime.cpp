@@ -536,6 +536,7 @@ bool shadow_frame(CPUContext& cpu, GuestMemory& memory, Machine& machine, CafePa
     if (bub != nullptr) {
         bf = bub->step(memory, prev_body);  // the shadow body of the last frame
         sh.set_hold_leash(bf.hold_leash);
+        sh.set_in_egg(bub->calm_act(bf.act));
         if (run.body != 0 && (bf.act != br.last_act || bf.screen != br.last_screen)) {
             if (NWII_CACHED_GETENV("NWIIU_SHADOW_PLAYER_LOG") != nullptr || bf.act != br.last_act)
                 std::fprintf(stderr, "SBUBBLE frame=%llu body=%08X act=%X screen=%s count=%u hold=%d\n",

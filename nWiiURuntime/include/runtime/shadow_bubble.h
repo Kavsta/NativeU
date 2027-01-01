@@ -158,6 +158,9 @@ public:
         uint32_t count = 0;  // consecutive frames off screen
     };
 
+    // yoshi3p int: the act is one of the game's own egg / revive / dead acts (calm=).
+    bool calm_act(uint32_t act) const { return act < 256 && spec_.calm.test(act); }
+
     // The body's act ctrl (0 = none / unreadable). Throws nothing.
     uint32_t act_ctrl(const GuestMemory& memory, uint32_t body) const {
         try {

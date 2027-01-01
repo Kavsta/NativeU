@@ -1570,6 +1570,30 @@ void test_int_bubble_may_call() {
     test::require(!s.held(), "released with P2");
 }
 
+// yoshi3p int: fall and follow leave the shadow alone while it is in the game's egg (lane B calm acts)
+void test_int_egg_blocks_fall_and_follow() {
+    sh::Shadow s(sh::parse_spec(fresh_spec(",follow=12,fall=3,drop=4")));
+    Start st(s);
+    const auto f = s.on_frame(st.r.mem, kBoth);
+    const uint32_t b = st.body();
+    test::require(f.spawn && s.after_spawn(st.r.mem, f.stage, b), "spawn");
+    while (s.intro_next(st.r.mem, 0).fn != 0) {
+    }
+    s.set_in_egg(true);
+    test::require(s.in_egg(), "in egg");
+    put_xyz(st.r, b, 45.0f, 40.0f, 1.0f);  // the egg floats elsewhere
+    for (int i = 0; i < 5; ++i) test::require(s.on_frame(st.r.mem, kBoth).call_fn == 0, "egg: no fallback");
+    test::require(s.fallbacks() == 0, "no fallback count");
+    put_xyz(st.r, st.p2, 300.0f, 63.0f, 1.0f);  // P2 through a pipe
+    test::require(s.on_frame(st.r.mem, kBoth).call_fn == 0 && s.follows() == 0, "egg: no follow");
+    test::require(getf(st.r, b + 0xA0) == 45.0f, "egg untouched");
+    s.set_in_egg(false);
+    test::require(s.on_frame(st.r.mem, kBoth).call_fn == 0 && s.follows() == 0, "out of the egg: P2 still, no stale jump");
+    put_xyz(st.r, st.p2, 500.0f, 63.0f, 1.0f);
+    const auto g = s.on_frame(st.r.mem, kBoth);
+    test::require(g.call_fn == 0x02000300 && s.follows() == 1, "out of the egg: follow again");
+}
+
 int main() {
     test_parse();
     test_enabled();
@@ -1629,6 +1653,7 @@ int main() {
     test_review_fixes();
     test_int_gap_leash_waits_for_bubble();
     test_int_bubble_may_call();
+    test_int_egg_blocks_fall_and_follow();
     std::puts("shadow_player_test: ok");
     return 0;
 }

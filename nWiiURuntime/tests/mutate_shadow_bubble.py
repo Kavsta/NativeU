@@ -86,6 +86,8 @@ MUTANTS = [
     ("reset: drops counter", "        const uint64_t b = bubbles_;\n        *this = Bubble(spec_);\n        bubbles_ = b;", "        *this = Bubble(spec_);"),
     ("reset: keeps count", "        *this = Bubble(spec_);\n        bubbles_ = b;", "        bubbles_ = b;"),
     ("count: not counted", "        ++bubbles_;\n", ""),
+    ("int: calm_act takes skip", "return act < 256 && spec_.calm.test(act); }", "return act < 256 && (spec_.calm.test(act) || spec_.skip.test(act)); }"),
+    ("int: calm_act never", "return act < 256 && spec_.calm.test(act); }", "return false; }"),
 ]
 
 def main():

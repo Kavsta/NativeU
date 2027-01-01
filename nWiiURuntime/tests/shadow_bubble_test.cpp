@@ -383,6 +383,13 @@ void test_new_body_and_reset() {
 
 } // namespace
 
+// yoshi3p int: calm_act = the egg / revive / dead acts only (not skip acts, not unreadable)
+void test_int_calm_act() {
+    sb::Bubble b(sb::parse_spec(kSpec));
+    test::require(b.calm_act(0x26) && b.calm_act(0x6B) && b.calm_act(0x28), "calm acts");
+    test::require(!b.calm_act(0x1F) && !b.calm_act(0x25) && !b.calm_act(0xFFFFFFFFu) && !b.calm_act(0x126), "others not");
+}
+
 int main() {
     test_parse();
     test_enabled();
@@ -400,6 +407,7 @@ int main() {
     test_not_taken();
     test_level_change();
     test_new_body_and_reset();
+    test_int_calm_act();
     std::puts("shadow_bubble_test: ok");
     return 0;
 }
