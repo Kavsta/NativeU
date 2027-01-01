@@ -537,6 +537,43 @@ void test_block_runs() {
 // Parallel workers (NWIIU_SWHD_PARALLEL): 3 host threads take guest threads from one queue (a thread's next slice
 // often runs on another worker: its fiber moves), inject callbacks into preempted threads, and the guest threads
 // contend on one word with lwarx/stwcx.
+// Deterministic injection: a thread in a call-free module loop ends slices only by loop yields (quantum), so the
+// injected-callback path (Machine::begin_callback on a preempted fiber) is taken on every run, not left to load.
+void test_injected_spin() {
+    sw::test_reset();
+    nwii_swhd_register(&kModule);
+    sw::test_force_on(true);
+    World w;
+    Executor& e = *w.executor;
+    constexpr uint32_t kN = 4000000;
+    CPUContext t;
+    t.pc = kSpinMain;
+    t.gpr[3] = kN;
+    t.gpr[1] = 0x0200E000;
+    t.gpr[7] = 11;
+    int injected = 0, quanta = 0;
+    bool done = false;
+    for (int turn = 0; turn < 200000 && !done; ++turn) {
+        const auto sl = e.run_slice(t, t.instruction_count + 20000, 0x6000);
+        if (sl.category == SliceCategory::terminal) {
+            test::require(sl.terminal && sl.terminal->category == StopCategory::guest_exit, "spin injection: exits");
+            done = true;
+        } else if (sl.category == SliceCategory::quantum && ++quanta == 1) {
+            std::lock_guard<std::mutex> hold(w.par_mutex);
+            w.par_saved.emplace(&t, t);
+            t.pc = kCb;
+            t.lr = kParRet;
+            ++injected;
+        }
+    }
+    std::printf("swhd_cpu_test spin injection: quanta=%d injected=%d done=%u r9=%u\n", quanta, injected,
+                w.par_inj_done.load(), t.gpr[9]);
+    test::require(done && w.exits_atomic.load() == 1, "spin injection: the thread exits");
+    test::require(quanta >= 1 && injected == 1, "spin injection: a quantum stop came (loop yield) and a callback was injected");
+    test::require(w.par_inj_done.load() == 1, "spin injection: the callback ran once");
+    test::require(t.gpr[9] == kN && t.gpr[7] == 11, "spin injection: the loop resumed exactly (r9), callback invisible (r7)");
+}
+
 // Returns whether the timing-dependent paths (an stwcx. retry, an injected callback) were exercised; every
 // correctness check is hard on each call.
 bool test_parallel() {
@@ -798,11 +835,13 @@ int main() {
     test_convert();
     test_threads();
     test_block_runs();
+    test_injected_spin();  // deterministic: the injected-callback path on every run
     if (std::getenv("SWHD_CPU_TEST_SKIP_PARALLEL") == nullptr) {  // mutant runs skip the timing-dependent case
         bool covered = false;
         for (int attempt = 0; attempt < 4 && !covered; ++attempt) covered = test_parallel();  // a loaded machine may need more
         // Coverage, not correctness: on a loaded machine the import's reschedule can end every slice before a tick
-        // preempts one (no injection point). Correctness was checked on every attempt; say so instead of failing.
+        // preempts one (no injection point). Correctness was checked on every attempt, and test_injected_spin
+        // proves the injection path deterministically; say so instead of failing.
         if (!covered) std::printf("swhd_cpu_test parallel: COVERAGE-MISS (no injected callback in 4 attempts)\n");
     }
     test_word_off();
