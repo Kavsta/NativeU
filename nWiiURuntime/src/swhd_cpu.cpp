@@ -508,6 +508,24 @@ void print_line(bool force) {
                  (unsigned long long)x.injected, (unsigned long long)x.nested_max, (unsigned long long)x.fibers,
                  (unsigned long long)x.fibers_freed, g_slot_count.load(std::memory_order_relaxed),
                  (unsigned long long)(x.step_ns / 1000000ull));
+    // Threads that live on the normal path (a loaded state's call-free loop never reaches a module entry): which
+    // code. Racy reads of the event ring (diagnostics only).
+    std::lock_guard<std::mutex> hold(g_fib_mutex);
+    int told = 0;
+    for (const auto& [id, tf] : s.fibers) {
+        if (!tf || told >= 3) continue;
+        const uint64_t n = tf->st.interp_steps.load(std::memory_order_relaxed);
+        if (n < 5000000) continue;
+        ++told;
+        uint32_t lo = 0xFFFFFFFFu, hi = 0;
+        for (const auto& e : tf->recent)
+            if (e[0] == 3) {
+                lo = std::min(lo, e[1]);
+                hi = std::max(hi, e[1]);
+            }
+        std::fprintf(stderr, "SWHD-CPU normal-path thread %08X: steps=%llu step pcs %08X-%08X (last 48 events)\n", id,
+                     (unsigned long long)n, lo, hi);
+    }
 }
 
 void add_into(Stats& to, const FiberStats& f) {
