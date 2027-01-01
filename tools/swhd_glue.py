@@ -95,11 +95,25 @@ def rewrite_data_addresses(text, rows):
     there and the runtime reads them there). Returns (text with each page constant replaced by its slot, count)."""
     n = 0
     data = {addr: slot for slot, addr, _lib, _name, is_func, _fn in rows if not is_func and slot != addr}
-    for addr, slot in data.items():
-        # not a high half (`rN = 0u + 0xC1000000u;` is page 0's address and the base of the others: split pass)
-        pat = re.compile(r"(?<!= 0u \+ )(?<! = r\d \+ )(?<! = r\d\d \+ )\b0x%08Xu\b" % addr)
-        text, k = pat.subn("0x%08Xu" % slot, text)
-        n += k
+    def target(a):
+        """slot of a data page address, or of an address inside the page (asa-mac-swhdcpu: &_iob[1] = page + 0x10)"""
+        if a in data:
+            return data[a]
+        base = a & ~0xFFF
+        return data[base] + (a - base) if base in data else None
+
+    # not a high half (`rN = 0u + 0xC1000000u;` is page 0's address and the base of the others: split pass)
+    pat = re.compile(r"(?<!= 0u \+ )(?<! = r\d \+ )(?<! = r\d\d \+ )\b0x([0-9A-F]{8})u\b")
+    count = [0]
+
+    def full(m):
+        t = target(int(m.group(1), 16))
+        if t is None:
+            return m.group(0)
+        count[0] += 1
+        return "0x%08Xu" % t
+    text = pat.sub(full, text)
+    n += count[0]
     # Split form (lis + d(rN)): `rN = 0u + 0xHHHH0000u;` then `rN + 0x0000LLLLu` until rN is assigned again. The
     # displacement becomes slot - high half (uint32 arithmetic wraps).
     # lis/addis pairs with a negative displacement (lo >= 0x8000) carry the high half rounded up
@@ -113,7 +127,7 @@ def rewrite_data_addresses(text, rows):
             # the reassignment's own right-hand side still reads the old value (`r12 = ld32(r12 + 0x1000u);`)
             end = (text.find(";", nxt.end()) + 1 or len(text)) if nxt else len(text)
             for mm in re.compile(r"\b%s \+ 0x([0-9A-F]{8})u" % reg).finditer(text, m.end(), end):
-                slot = data.get((hi + int(mm.group(1), 16)) & 0xFFFFFFFF)
+                slot = target((hi + int(mm.group(1), 16)) & 0xFFFFFFFF)
                 if slot is not None:
                     edits[mm.start()] = (mm.end(), "%s + 0x%08Xu" % (reg, (slot - hi) & 0xFFFFFFFF))
         out, pos = [], 0

@@ -65,7 +65,7 @@ def main():
     # data page constants are rewritten to the slot, function imports and other constants are left alone
     src = "x = ld32(0xC1001000u); y = 0xC1001000uL; z = ld32(0xC1001004u); w = 0xC0000010u;"
     out, n = swhd_glue.rewrite_data_addresses(src, rows)
-    check(n == 1 and out.startswith("x = ld32(0xC0000018u);") and "0xC1001004u" in out and "0xC0000010u" in out,
+    check(n == 2 and out.startswith("x = ld32(0xC0000018u);") and "ld32(0xC000001Cu)" in out and "0xC0000010u" in out,
           "data page rewrite: %r" % out)
     # split form: lis + displacement, until the register is assigned again
     src = ("r12 = 0u + 0xC1000000u; r12 = ld32(r12 + 0x00001000u); r12 = c->r[12]; x = r12 + 0x00001000u;")
@@ -101,6 +101,15 @@ def main():
     check(n == 1 and out.endswith("r3 = r3 + 0x%08Xu;" % ((0xC0000040 - 0xC1010000) & 0xFFFFFFFF)), "negative displacement: %r" % out)
     out, n = swhd_glue.rewrite_data_addresses("r3 = r11 + 0xC1010000u; r3 = r3 + 0xFFFF8000u;", rows8)
     check(n == 1 and out.startswith("r3 = r11 + 0xC1010000u;"), "addis form: %r" % out)
+    # asa-mac-swhdcpu: an address inside a data page (&_iob[1], &_iob[2]) maps to the slot + the same offset, in the
+    # split form (incl. the carrying addic form) and as a full constant; an address outside every page is left alone
+    out, n = swhd_glue.rewrite_data_addresses(
+        "r3 = 0u + 0xC1010000u; r3 = r3 + 0xFFFF8020u; r0 = 0u + 0xC1010000u; "
+        "{ uint64_t t = (uint64_t)r0 + 0xFFFF8010u; r0 = (uint32_t)t; } x = 0xC1008030u; y = 0xC1009000u;", rows8)
+    hi8 = 0xC1010000
+    check(n == 3 and ("r3 = r3 + 0x%08Xu;" % ((0xC0000040 + 0x20 - hi8) & 0xFFFFFFFF)) in out
+          and ("(uint64_t)r0 + 0x%08Xu;" % ((0xC0000040 + 0x10 - hi8) & 0xFFFFFFFF)) in out
+          and "x = 0xC0000070u;" in out and "y = 0xC1009000u;" in out, "in-page offsets: %r" % out)
     # the CLI writes the file and leaves an identical one untouched
     with tempfile.TemporaryDirectory() as d:
         with open(os.path.join(d, "table.c"), "w") as f:
