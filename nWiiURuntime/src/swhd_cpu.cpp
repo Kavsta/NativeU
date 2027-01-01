@@ -216,6 +216,7 @@ struct State {
     bool native_rows{};
     uint32_t step_budget{256};  // NWIIU_SWHD_STEP: instructions per normal-path step (it stops at a sentinel)
     bool parallel{};            // NWIIU_SWHD_PARALLEL=1 with parallel host workers
+    bool import_quantum{true};  // NWIIU_SWHD_IMPORT_QUANTUM (default 1): a quantum also ends at an import past the deadline
     std::atomic<uint64_t> next_line_ns{};
 };
 State& st() {
@@ -388,13 +389,28 @@ int hle_at(ThreadFiber* tf) {
     CPUContext& ctx = *tf->ctx;
     const uint64_t h0 = now_ns();
     const int r = s.executor->swhd_call_import(ctx, tf->thread, tf->stop);
-    exclude_host_time(tf, now_ns() - h0);
+    const uint64_t h1 = now_ns();
+    exclude_host_time(tf, h1 - h0);
     if (r == 0) return 0;
     bump(tf->st.imports);
     if (r == 3) die(tf);
     if (r == 2) {
         bump(tf->st.yields_wait);
         yield_with(tf, 2);
+        return 1;
+    }
+    // asa-mac-swhdcpu: the quantum ends at the first import past the deadline (imports come every ~1 us in ASA),
+    // not at the ticker's next pass (200 us: quanta of 10k instructions = 10 us ran up to 20x long, and a thread that
+    // became ready waited that long on one core). The pc is past the import: a callback the scheduler starts here
+    // runs from the loop, as at the loop's own quantum stop.
+    if (s.import_quantum && h1 >= g_slots[tf->slot].deadline.load(std::memory_order_relaxed)) {
+        tf->cpu.preempt = 0;
+        bump(tf->st.yields_quantum);
+        // pc and lr: the import may itself have started a callback (pc = its entry), and an injected one can start
+        // at the same entry; a callback start always sets lr to its return stub
+        const uint32_t at = ctx.pc, at_lr = ctx.lr;
+        yield_with(tf, 1);
+        if (tf->ctx->pc != at || tf->ctx->lr != at_lr) bump(tf->st.injected);
     }
     return 1;
 }
@@ -629,6 +645,7 @@ void load_words() {
     // 1: the normal path (a loaded state's unfinished functions) hands back to the module at the next block
     // boundary, so the next function entry it reaches runs translated (e1-w56-C: step_ms 5457 -> 57 of ~29 s).
     s.step_budget = static_cast<uint32_t>(word_num("NWIIU_SWHD_STEP", 1));
+    s.import_quantum = word("NWIIU_SWHD_IMPORT_QUANTUM", true);
 }
 
 // The return sentinels the normal path can reach (a blr to a preempt / dynamic return point): there it stops and

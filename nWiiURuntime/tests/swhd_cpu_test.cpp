@@ -74,6 +74,7 @@ constexpr uint32_t kTaskMain = 0x02000A00;  // 5 rounds: the task site at kTaskH
 constexpr uint32_t kTaskHook = 0x02000A10;
 constexpr uint32_t kTaskTramp = 0xC0000080;
 constexpr uint32_t kLrFn = 0x02000B00;    // module epilogue helper: pops the caller's frame, LR from its save slot
+constexpr uint32_t kImpQ = 0x02000D00;    // r29 rounds of a direct HLE import (kLeaf2: r6 += r3), then exit
 constexpr uint32_t kLrCode = 0x02000C00;  // interpreter-only: b kLrFn | +4: mflr r9 ; mtlr r10 ; blr  // an import slot whose target is interpreter-only code: addi ; blr
 
 // ---- guest functions in the generator's form ----
@@ -206,6 +207,18 @@ void f_task_main(Cpu* c) {
     imp_exit(c);
 }
 
+void f_imp_quantum(Cpu* c) {
+    PPC_ENTER(kImpQ);
+    const uint32_t n = c->r[29];
+    for (uint32_t i = 0; i < n; ++i) {
+        c->r[3] = 1;
+        c->lr = kImpQ + 0x10;
+        nwii_swhd_import(c, kLeaf2);
+    }
+    c->lr = kImpQ + 0x14;
+    imp_exit(c);
+}
+
 void f_lr_fn(Cpu* c) {
     PPC_ENTER(kLrFn);
     c->r[7] += 1;
@@ -215,7 +228,7 @@ void f_lr_fn(Cpu* c) {
 
 const NwiiSwhdEntry kFuncs[] = {
     {kMain, &f_main}, {kAdd, &f_add}, {kCb, &f_cb}, {kSpinMain, &f_spin_main}, {kSpin, &f_spin}, {kPar, &f_par},
-    {kImpMain, &f_imp_main}, {kTaskMain, &f_task_main}, {kLrFn, &f_lr_fn},
+    {kImpMain, &f_imp_main}, {kTaskMain, &f_task_main}, {kLrFn, &f_lr_fn}, {kImpQ, &f_imp_quantum},
 };
 // As the glue's constructor registers a module (tools/swhd_glue.py); swhd_rt.c holds ppc_mem_base_var.
 const NwiiSwhdModule kModule = {kFuncs, sizeof kFuncs / sizeof kFuncs[0], "test", "-", 0, nullptr, &ppc_mem_base_var};
@@ -776,6 +789,27 @@ void test_lr_after_module_call() {
     }
 }
 
+// asa-mac-swhdcpu: a quantum ends at the first import past the deadline (not at the ticker's next pass).
+void test_import_quantum() {
+    sw::test_reset();
+    nwii_swhd_register(&kModule);
+    sw::test_force_on(true);
+    World w;
+    CPUContext c;
+    c.pc = kImpQ;
+    c.gpr[1] = 0x0200D000;
+    c.gpr[29] = 200000;
+    c.lr = kExit;
+    const auto s0 = w.executor->run_slice(c, c.instruction_count + 1, 0x3300);  // deadline 1 ns away
+    std::printf("swhd_cpu_test import quantum: first slice %d, r6=%u\n", static_cast<int>(s0.category), c.gpr[6]);
+    test::require(s0.category == SliceCategory::quantum && c.gpr[6] <= 2,
+                  "import quantum: the slice ended at the first import past its deadline");
+    bool done = false;
+    for (int t = 0; t < 2000000 && !done; ++t)
+        done = w.executor->run_slice(c, c.instruction_count + 20000, 0x3300).category == SliceCategory::terminal;
+    test::require(done && c.gpr[6] == 200000, "import quantum: every import ran once across the slices (r6)");
+}
+
 // Code patches under the tier: a bc on one CR bit made unconditional (or a nop) is honoured at a site hook.
 void test_code_patch_sites() {
     test::require(sw::forced_cr(0x02B38D7C, 0x41800020, 0x48000020).value().bit == 0 &&
@@ -873,6 +907,7 @@ int main() {
     test_code_patch_sites();
     test_task_site();
     test_lr_after_module_call();
+    test_import_quantum();
     test_untouched_pages();
     std::printf("swhd_cpu_test: ok\n");
     return 0;
