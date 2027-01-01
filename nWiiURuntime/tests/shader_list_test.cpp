@@ -816,8 +816,8 @@ void S7_yoshi_shipped_list_consistent() {
     std::vector<shcache::PipelineRecord> list;
     plist::ListInfo info;
     check(plist::read_list(dir / "yoshi-eu-v16.nwpl", list, &info).empty() && !list.empty() &&
-              info.count == list.size() && list.size() == 14082,
-          "S7 yoshi list reads with this build's key/list version (14082 records: the final0101 union incl. W3-9)");
+              info.count == list.size() && list.size() == 14264,
+          "S7 yoshi list reads with this build's key/list version (14264 records: the installed 01-01 list, a superset of the final0101 union)");
     bool ids = true;
     size_t no_raster = 0;  // raster_key 0 = "no raster word" (shader_cache.h): 12 state-load records (macbest2 + later harvests)
     std::set<uint64_t> identities;
