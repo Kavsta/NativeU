@@ -263,6 +263,8 @@ void pad_pointer_update(PadPointer *pointer, const float accel[3], const float g
   // Turning left about the way up moves the pointer left; tipping the front up moves it up.
   static const float upright_across[3] = {1, 0, 0}, sideways_across[3] = {0, 0, 1};
   float yaw = dot(turn, pointer->gravity), pitch = dot(turn, sideways_held ? sideways_across : upright_across);
+  if (pointer->invert_x) yaw = -yaw;
+  if (pointer->invert_y) pitch = -pitch;
   pointer->x = clamp(pointer->x - yaw * seconds * speed / PAD_SCREEN_DEGREES, POINTER_LIMIT);
   pointer->y = clamp(pointer->y - pitch * seconds * speed / (PAD_SCREEN_DEGREES * VERTICAL_SHARE), POINTER_LIMIT);
 }

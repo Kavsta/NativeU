@@ -197,10 +197,9 @@ void throw_meter_publish(int player, const ThrowMeter *meter, const MotionSettin
   // A player's meter that isn't showing only clears the view if the view is theirs.
   int covers = !view.visible || view.player == player || meter->held || !view.held;
   if (visible && covers) {
-    view = (ThrowMeterView){1, player, meter->held, meter->position, meter->strength, curve, medium_from, strong_from};
-    view.seconds = meter->seconds;
-    view.sweep = settings ? settings->meter_seconds : 1.2f;
-    view.published_at = now;
+    view = (ThrowMeterView){.visible = 1, .player = player, .held = meter->held, .position = meter->position,
+                            .strength = meter->strength, .curve = curve, .medium_from = medium_from, .strong_from = strong_from,
+                            .seconds = meter->seconds, .sweep = settings ? settings->meter_seconds : 1.2f, .published_at = now};
   }
   else if (view.player == player) view.visible = 0;
   pthread_mutex_unlock(&view_lock);

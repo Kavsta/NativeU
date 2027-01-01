@@ -9,7 +9,7 @@ HERE = Path(__file__).resolve().parent
 WII = HERE.parents[2]
 SRC = WII / "platform/switch/src"
 RUNTIME = WII / "recomp/runtime"
-REAL = [RUNTIME / "pad_map.c", RUNTIME / "swing.c", SRC / "nx_portable.c", SRC / "nx_remote_logic.c"]
+REAL = [RUNTIME / "pad_map.c", RUNTIME / "swing.c", RUNTIME / "gyro_prefs.c", RUNTIME / "settings_menu.c", SRC / "nx_portable.c", SRC / "nx_remote_logic.c"]
 FLAGS = ["clang", "-std=gnu11", "-O0", "-w", "-Werror=implicit-function-declaration", "-Werror=incompatible-pointer-types"]
 
 

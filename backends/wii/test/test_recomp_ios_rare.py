@@ -65,7 +65,7 @@ class RareRequests(unittest.TestCase):
         self.build_and_run([HERE / "c/test_players.c", RUNTIME / "input.c"])
 
     def test_controller_settings(self):
-        sources = [HERE / "c/test_controllers.c"] + [RUNTIME / name for name in ("controllers.c", "settings_file.c", "input.c", "pad_map.c", "swing.c")]
+        sources = [HERE / "c/test_controllers.c"] + [RUNTIME / name for name in ("controllers.c", "settings_file.c", "input.c", "pad_map.c", "swing.c", "settings_menu.c", "gyro_prefs.c")]
         result = self.build_and_run(sources, self.folder)
         self.assertIn("controllers: wrote", result.stderr)
 
@@ -77,14 +77,18 @@ class RareRequests(unittest.TestCase):
         self.build_and_run(sources)
 
     def test_meter_overlay_and_hint(self):
-        sources = [HERE / "c/test_hud.c"] + [RUNTIME / name for name in ("hud.c", "swing.c", "input.c")]
+        sources = [HERE / "c/test_hud.c"] + [RUNTIME / name for name in ("hud.c", "swing.c", "input.c", "settings_menu.c", "gyro_prefs.c", "pad_map.c")]
         self.build_and_run(sources)
+
+    def test_settings_screen_and_gyro_choices(self):  # (boomblox-meterzones-0102)
+        sources = [HERE / "c/test_settings_menu.c"] + [RUNTIME / name for name in ("settings_menu.c", "gyro_prefs.c", "pad_map.c")]
+        self.build_and_run(sources, self.folder)
 
     def test_controllers_through_sdl(self):
         sys.path.insert(0, str(HERE.parent / "recomp/translate"))
         import build_file
         compile_flags, link_flags = build_file.sdl3_flags()
-        sources = [HERE / "c/test_pads_virtual.c"] + [RUNTIME / name for name in ("pads.c", "pad_map.c", "input.c", "controllers.c", "settings_file.c", "swing.c")]
+        sources = [HERE / "c/test_pads_virtual.c"] + [RUNTIME / name for name in ("pads.c", "pad_map.c", "input.c", "controllers.c", "settings_file.c", "swing.c", "settings_menu.c", "gyro_prefs.c")]
         program = self.folder / "program"
         subprocess.run(["clang", *map(str, sources), *FLAGS, *compile_flags.split(), *link_flags.split(), "-o", str(program)], check=True)
         result = subprocess.run([str(program)], capture_output=True, text=True, timeout=60, env={**os.environ, "SDL_JOYSTICK_HIDAPI": "0"})

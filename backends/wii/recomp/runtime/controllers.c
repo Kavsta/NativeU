@@ -9,6 +9,8 @@
 
 #include "controllers.h"
 #include "settings_file.h"
+#include "settings_menu.h"
+#include "gyro_prefs.h"
 
 enum { KEYS_PER_CONTROL = 4, LIST_MOST = 8 };
 
@@ -49,6 +51,7 @@ static struct {
   PlayerSettings players[PLAYERS];
   int board;
   MotionSettings motion;  // [motion]
+  MenuSettings menu;      // [menu]
   char remote_mode[16];
   int keys[KEY_CONTROLS][KEYS_PER_CONTROL];
   int key_counts[KEY_CONTROLS];
@@ -105,6 +108,7 @@ static void set_defaults(void) {
   settings.ready = 1;
   settings.board = 1;
   motion_defaults(&settings.motion);
+  menu_settings_defaults(&settings.menu);
   strcpy(settings.remote_mode, "auto");
   for (int c = 0; c < KEY_CONTROLS; c++) {
     char why[128];
@@ -303,6 +307,28 @@ static int on_key(void *context, const char *section, const char *key, const cha
     return 0;
   }
   if (!strcmp(section, "motion")) return motion_key(&settings.motion, key, value, why, why_bytes);
+  if (!strcmp(section, "menu")) {
+    MenuSettings *menu = &settings.menu;
+    if (!strcmp(key, "settings")) return yes_or_no(value, &menu->on, key, why, why_bytes);
+    if (!strcmp(key, "button")) {
+      if (one_of(value, pad_buttons, sizeof pad_buttons / sizeof *pad_buttons) < 0) {
+        snprintf(why, why_bytes, "[menu] button is a controller button: a, b, x, y, l, r, zl, zr, plus, minus, left_stick, right_stick or a dpad_ direction");
+        return 0;
+      }
+      snprintf(menu->button, sizeof menu->button, "%s", value);
+      return 1;
+    }
+    if (!strcmp(key, "title_file")) {
+      if (strlen(value) >= sizeof menu->title_file) {
+        snprintf(why, why_bytes, "[menu] title_file is at most %d letters", (int)sizeof menu->title_file - 1);
+        return 0;
+      }
+      snprintf(menu->title_file, sizeof menu->title_file, "%s", !strcmp(value, "none") ? "" : value);
+      return 1;
+    }
+    snprintf(why, why_bytes, "[menu] has settings (yes or no), button and title_file");
+    return 0;
+  }
   if (!strcmp(section, "keys")) {
     int control = one_of(key, control_names, KEY_CONTROLS);
     if (control < 0) {
@@ -421,6 +447,15 @@ const char *controllers_default_text(void) {
       "# strong_from_g = 4.55\n"
       "# swing_seconds = 0.32\n"
       "# swing_direction = 0 0 -1\n");
+  PUT("\n[menu]\n"
+      "# A settings screen of the console's own over the game, for each player's gyro aiming (on or\n"
+      "# off, speed, inverted axes), kept in gyro.ini beside this file, never in the game's save:\n"
+      "# turn settings to yes, then hold `button` (minus) a moment; a tap is still the button.\n"
+      "# title_file is part of a disc file's name read at the game's title, where a hint shows\n"
+      "# (none for no hint). The word WII_RECOMP_SETTINGS_MENU (0 or 1) wins over settings.\n"
+      "# settings = no\n"
+      "# button = minus\n"
+      "# title_file = none\n");
   PUT("\n[board]\n"
       "# The simulated Balance Board, in games made for one: keyboard, or none.\n"
       "# source = keyboard\n\n"
@@ -455,6 +490,10 @@ int controllers_mouse_player(void) { return player_with(SOURCE_MOUSE); }
 int controllers_board(void) {
   ready();
   return settings.board;
+}
+const MenuSettings *controllers_menu(void) {
+  ready();
+  return &settings.menu;
 }
 const MotionSettings *controllers_motion(void) {
   ready();
@@ -524,6 +563,9 @@ void controllers_start(void) {
   input_board_enable(settings.board);
   input_peak_hold(settings.motion.peak_hold);
   controllers_zones_word(&settings.motion, getenv("WII_RECOMP_METER_ZONES"));
+  // (boomblox-meterzones-0102) the settings screen and the player's gyro choices (their own file)
+  settings_menu_configure(&settings.menu, getenv("WII_RECOMP_SETTINGS_MENU"));
+  gyro_prefs_start();
   // Players with a keyboard or mouse are there from the start; the others come with a controller.
   const char *chosen = getenv("WII_RECOMP_ATTACHMENT");
   for (int p = 0; p < PLAYERS; p++) {

@@ -20,6 +20,9 @@
 // (boomblox-nxmeter-1231) [motion] throw = meter (the title's preset or controllers.ini): every player's throw button runs
 // the power meter and letting go swings the remote, as pads.c on the Mac (nxmeter.h); hud.c draws the bar. Routes:
 // "pad rstick <x> <y>" holds player 1's right stick (the pointer's), as "pad stick" the left.
+// (boomblox-meterzones-0102) the settings screen (settings_menu.h, [menu] settings = on): the menu button held opens it,
+// the game gets nothing while it is open; each player's gyro choices (gyro_prefs.h) go into their pointer each poll.
+// Upright motion now goes through [motion] swing_gain / push_direction as on the Mac (it went straight before).
 // TODO(switch): rumble (hidSendVibrationValues).
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,6 +34,8 @@
 #include "../../../recomp/runtime/input.h"
 #include "../../../recomp/runtime/pad_map.h"
 #include "../../../recomp/runtime/pads.h"
+#include "../../../recomp/runtime/gyro_prefs.h"
+#include "../../../recomp/runtime/settings_menu.h"
 #include "nx_remote.h"
 #include "nx_wii.h"
 #define NXPLAYERS_IMPLEMENTATION
@@ -84,6 +89,20 @@ static NxMeter meters[NXP_MAX_PLAYERS];
 static uint64_t meter_tick;
 static float poll_seconds;  // since the last poll, by the system clock (the meter's sweep)
 static uint32_t device_sensor_style[NXP_DEVICES];
+// (boomblox-meterzones-0102) whether each player's controller gave a six-axis sample last poll (the settings screen's
+// "No gyro" line), and gravity for [motion] swing_gain (as pads.c on the Mac), per player.
+static int had_sample[NXP_MAX_PLAYERS];
+static float swing_rest[NXP_MAX_PLAYERS][3];
+static int swing_rest_known[NXP_MAX_PLAYERS];
+
+// The remote's motion from a sample in SDL's axes: upright, through [motion] swing_gain / push_direction as the Mac does
+// (a push becomes a chop for Boom Blox's throws); sideways as before (pad_remote_axes_front_left).
+static void swing_remote(int player, const float accel[3], int sideways, float remote[3]) {
+  const MotionSettings *motion = controllers_motion();
+  pad_rest_update(swing_rest[player], &swing_rest_known[player], accel, (float)pads_wait_seconds());
+  if (sideways) pad_remote_axes_front_left(accel, sideways, motion_front_left, remote);
+  else pad_swing_motion(accel, swing_rest_known[player] ? swing_rest[player] : 0, motion->swing_gain, motion->push, 0, remote);
+}
 static uint64_t device_sensor_retry[NXP_DEVICES];
 
 static int word_is(const char *name, const char *value) {
@@ -174,7 +193,7 @@ static int motion_sample(int player, int sideways) {
   // Gravity, smoothed, for the remote's roll; the gyro's zero while still (pad_map.c).
   pad_pointer_update(&motion_pointer, accel, gyro, (float)pads_wait_seconds(), 1, sideways);
   memcpy(motion_accel, accel, sizeof motion_accel), memcpy(motion_gyro, gyro, sizeof motion_gyro);
-  pad_remote_axes_front_left(accel, sideways, motion_front_left, remote);
+  swing_remote(player, accel, sideways, remote);
   float roll = pad_roll(&motion_pointer, sideways);
   input_motion(player, remote, sideways && motion_front_left ? -roll : roll);
   for (int i = 0; i < 3; i++) turn[i] = gyro[i] - motion_pointer.bias[i];
@@ -206,6 +225,8 @@ static void pointer_poll(int player, const float *accel, const float *gyro, cons
   float seconds = pointer_tick[player] ? (float)armTicksToNs(now - pointer_tick[player]) / 1e9f : 0;
   pointer_tick[player] = now;
   float out[2];
+  GyroPref pref = gyro_prefs_player(player);  // the settings screen's choices, live
+  nxpointer_prefs(&pointer_config[player], pref.on, gyro_prefs_scale(pref.sensitivity), pref.invert_x, pref.invert_y);
   if (nxpointer_step(&pointers[player], &pointer_config[player], accel, gyro, right, pressed, seconds, sideways, out))
     input_pointer(player, out[0], out[1]);
 }
@@ -418,6 +439,8 @@ static void nxp_release(int player) {
   input_nunchuk_stick(player, 0, 0);
   if (player > 0) nxp_last_buttons[player] = 0, nxp_last_stick[player] = 0;
   nxmeter_leave(&meters[player], player);  // (boomblox-nxmeter-1231) no bar left up, no throw from the old hold
+  settings_menu_leave(player);
+  had_sample[player] = 0;
 }
 
 // (nxinput-1230) players 2-4: join / leave with their controllers; buttons and sticks through the player's mapping
@@ -450,6 +473,7 @@ static void other_players(void) {
     state.stick = nxp_last_stick[player] = pad_stick_dpad(state.left[0], state.left[1], nxp_last_stick[player]);
     state.triggers[0] = (p->buttons & NXP_ZL) ? 1.0f : 0.0f;
     state.triggers[1] = (p->buttons & NXP_ZR) ? 1.0f : 0.0f;
+    settings_menu_filter_pad(player, &state, poll_seconds, had_sample[player]);  // (boomblox-meterzones-0102)
     uint32_t pressed = state.buttons & ~nxp_last_buttons[player];
     nxp_last_buttons[player] = state.buttons;
     uint32_t throw_button;
@@ -461,6 +485,7 @@ static void other_players(void) {
     // (boomblox-switch-1231) their own sensor: motion (was flat) and the pointer; gravity / the gyro's zero from the pointer's
     float accel[3], gyro[3];
     int sample = !motion_scripted && other_sample(p, accel, gyro);
+    had_sample[player] = sample;
     pointer_poll(player, sample ? accel : 0, sample ? gyro : 0, state.right, pressed, sideways, layout);
     if (sample) pad_pointer_update(&other_motion[player], accel, gyro, (float)pads_wait_seconds(), 1, sideways);
     if (!sample && !motion_scripted && other_published[player]) {  // lost (controller changed, sensor gone): flat and still, not the last tilt
@@ -472,7 +497,7 @@ static void other_players(void) {
       other_published[player] = 1;
       float remote[3], turn[3], turn_remote[3];
       const PadPointer *pp = &other_motion[player];
-      pad_remote_axes_front_left(accel, sideways, motion_front_left, remote);
+      swing_remote(player, accel, sideways, remote);
       float roll = pad_roll(pp, sideways);
       input_motion(player, remote, sideways && motion_front_left ? -roll : roll);
       for (int i = 0; i < 3; i++) turn[i] = gyro[i] - pp->bias[i];
@@ -501,6 +526,7 @@ void pads_poll(void) {
   meter_tick = now;
   poll_players();
   throw_meter_hint_tick(poll_seconds);  // once a poll, after every player offered the meter or didn't
+  settings_menu_tick(poll_seconds);
 }
 
 static void poll_players(void) {
@@ -577,6 +603,7 @@ static void poll_players(void) {
   state.stick = last_stick = pad_stick_dpad(state.left[0], state.left[1], last_stick);
   state.triggers[0] = (held & HidNpadButton_ZL) ? 1.0f : 0.0f;
   state.triggers[1] = (held & HidNpadButton_ZR) ? 1.0f : 0.0f;
+  settings_menu_filter_pad(player, &state, poll_seconds, had_sample[0]);  // (boomblox-meterzones-0102)
   uint32_t pressed = state.buttons & ~last_buttons;
   last_buttons = state.buttons;
   uint32_t throw_button;
@@ -586,6 +613,7 @@ static void poll_players(void) {
   else if (layout == PAD_AS_REMOTE) input_nunchuk_stick(player, state.left[0], state.left[1]);
   if (pressed & pad_shake_buttons(layout, &settings->buttons) & ~throw_button) input_shake(player);
   int sampled = motion_poll(player, sideways);
+  had_sample[0] = sampled;
   pointer_poll(player, sampled ? motion_accel : 0, sampled ? motion_gyro : 0, state.right, pressed, sideways, layout);
   input_pad_sampled(player);
 }

@@ -5,10 +5,12 @@
 // a backend's fills or its pokes; and the hint shown until the meter is first held.
 // Compiled with hud.c, swing.c and input.c.
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 #include "harness.h"
 #include "hud.h"
 #include "swing.h"
+#include "settings_menu.h"
 
 static uint64_t now;
 uint64_t time_base(void) { return now; }
@@ -311,6 +313,77 @@ int main(void) {
   CHECK(!hud_hint_canvas(&hinting, &from, &canvas));
   ThrowMeterView no_button = {.hint = 1};
   CHECK(!hud_hint_canvas(&no_button, &from, &canvas));
+
+  // (boomblox-meterzones-0102) The settings screen: centred panel inside the picture, the chosen row in its colour,
+  // few enough fills for every backend (Vulkan / deko take 1024 a call), the no-gyro line; the title's hint low in the
+  // middle; and while the screen is open hud_draw draws it instead of the meter.
+  {
+    enum { CHOSEN = 0xff30d0f0u, PANEL = 0xff202020u };
+    SettingsMenuView menu = {.open = 1, .player = 0, .row = MENU_ROW_SPEED, .has_gyro = 1, .pref = {1, 7, 0, 1}};
+    SettingsMenuView closed = menu;
+    closed.open = 0;
+    CHECK(!hud_menu_canvas(&closed, &from, &canvas));
+    GxRectangle small = {0, 0, 150, 120};
+    CHECK(!hud_menu_canvas(&menu, &small, &canvas));
+    const GxRectangle pictures[] = {{0, 0, 640, 448}, {0, 0, 640, 528}, {0, 0, 320, 224}, {40, 20, 560, 400}};
+    for (size_t k = 0; k < sizeof pictures / sizeof *pictures; k++) {
+      const GxRectangle *pic = &pictures[k];
+      CHECK(hud_menu_canvas(&menu, pic, &canvas));
+      CHECK(canvas.x >= pic->x && canvas.y >= pic->y && canvas.x + canvas.width <= pic->x + pic->width && canvas.y + canvas.height <= pic->y + pic->height);
+      int mid_x = canvas.x + canvas.width / 2, mid_y = canvas.y + canvas.height / 2;
+      CHECK(abs(mid_x - (pic->x + pic->width / 2)) <= 1 && abs(mid_y - (pic->y + pic->height / 2)) <= 1);
+      int chosen = 0, panel = 0;
+      for (int i = 0; i < canvas.width * canvas.height; i++) chosen += canvas.rgba[i] == CHOSEN, panel += canvas.rgba[i] == PANEL;
+      CHECK(chosen > 50 && panel > canvas.width * canvas.height / 2);
+      static GxFill menu_fills[4096];
+      int n = hud_canvas_fills(&canvas, pic, menu_fills, 4096);
+      CHECK(n > 50 && n < 2048);  // hud.c / gx_vulkan.c / gx_deko.c take 2048 a call
+      SettingsMenuView worst = {.open = 1, .row = MENU_ROW_SPEED, .has_gyro = 0, .pref = {0, 10, 1, 1}};
+      CHECK(hud_menu_canvas(&worst, pic, &canvas));
+      n = hud_canvas_fills(&canvas, pic, menu_fills, 4096);
+      CHECK(n > 50 && n < 2048);
+    }
+    // The speed row's cells: 7 lit in the chosen colour, 3 dark.
+    CHECK(hud_menu_canvas(&menu, &from, &canvas));
+    SettingsMenuView slower = menu;
+    slower.pref.sensitivity = 2;
+    static HudCanvas other;
+    CHECK(hud_menu_canvas(&slower, &from, &other));
+    int chosen_fast = 0, chosen_slow = 0;
+    for (int i = 0; i < canvas.width * canvas.height; i++) chosen_fast += canvas.rgba[i] == CHOSEN, chosen_slow += other.rgba[i] == CHOSEN;
+    CHECK(chosen_fast > chosen_slow);
+    SettingsMenuView no_gyro = menu;
+    no_gyro.has_gyro = 0;
+    CHECK(hud_menu_canvas(&no_gyro, &from, &other));
+    CHECK(memcmp(canvas.rgba, other.rgba, sizeof(uint32_t) * (size_t)(canvas.width * canvas.height)) != 0);
+    // The hint.
+    SettingsMenuView hint = {.hint = 1, .button = "minus"};
+    CHECK(hud_menu_hint_canvas(&hint, &from, &canvas));
+    CHECK(canvas.y > from.height / 2 && canvas.y + canvas.height <= from.height && abs(canvas.x + canvas.width / 2 - 320) <= 1);
+    hint.open = 1;
+    CHECK(!hud_menu_hint_canvas(&hint, &from, &canvas));
+    hint.open = 0, hint.button[0] = 0;
+    CHECK(!hud_menu_hint_canvas(&hint, &from, &canvas));
+    // hud_draw: the screen open covers the meter.
+    MenuSettings on;
+    menu_settings_defaults(&on);
+    on.on = 1;
+    settings_menu_reset();
+    settings_menu_configure(&on, 0);
+    for (int i = 0; i < 250; i++) settings_menu_poll(0, PAD_MINUS, 0.004f, 1);
+    CHECK(settings_menu_is_open());
+    ThrowMeter meter_up = {.held = 1, .position = 0, .strength = 1};
+    throw_meter_publish(0, &meter_up, 0);
+    memset(painted, 0, sizeof painted);
+    hud_draw(&from);
+    CHECK_EQ(painted[448 / 2][640 / 2] != 0, 1);  // the panel in the middle
+    int red_right = 0;
+    for (int y = 0; y < 448; y++) for (int x = 600; x < 640; x++) red_right += painted[y][x] == STRONG;
+    CHECK_EQ(red_right, 0);  // no meter
+    settings_menu_reset();
+    meter_up.held = 0;
+    throw_meter_publish(0, &meter_up, 0);
+  }
 
   return finish();
 }

@@ -286,8 +286,49 @@ static void test_bias_learnt(void) {
   CHECK(near(out[0], after, 1e-4f) && near(p.pad.bias[1], 2.5f, 1e-3f));
 }
 
+// (boomblox-meterzones-0102) the settings screen's choices: speed step, inverted axes, gyro aiming off (the stick aims).
+static float moved_by(const NxPointerConfig *c, const float gyro[3], int axis) {
+  NxPointer p;
+  nxpointer_reset(&p);
+  float out[2] = {0, 0};
+  turn(&p, c, gyro, 20, out);
+  return out[axis];
+}
+static void test_prefs(void) {
+  NxPointerConfig c;
+  config(&c, "gyro", 0, "0", "0", 0);
+  CHECK(!c.gyro_off && c.scale == 1 && !c.invert_x && !c.invert_y);  // nxpointer_config: on, factor 1
+  const float yaw[3] = {0, 30, 0}, pitch[3] = {30, 0, 0};
+  float x1 = moved_by(&c, yaw, 0), y1 = moved_by(&c, pitch, 1);
+  CHECK(fabsf(x1) > 0.1f && fabsf(y1) > 0.1f);
+  nxpointer_prefs(&c, 1, 2.0f, 0, 0);
+  CHECK(near(moved_by(&c, yaw, 0), 2 * x1, 1e-3f) && near(moved_by(&c, pitch, 1), 2 * y1, 1e-3f));
+  nxpointer_prefs(&c, 1, 0, 0, 0);  // a factor of 0 or less is taken as 1
+  CHECK(near(moved_by(&c, yaw, 0), x1, 1e-4f));
+  nxpointer_prefs(&c, 1, 1, 1, 0);
+  CHECK(near(moved_by(&c, yaw, 0), -x1, 1e-4f) && near(moved_by(&c, pitch, 1), y1, 1e-4f));
+  nxpointer_prefs(&c, 1, 1, 0, 1);
+  CHECK(near(moved_by(&c, yaw, 0), x1, 1e-4f) && near(moved_by(&c, pitch, 1), -y1, 1e-4f));
+  // Off: the gyro moves nothing (gravity and the zero still follow), the right stick aims even in gyro mode.
+  nxpointer_prefs(&c, 0, 1, 0, 0);
+  CHECK(moved_by(&c, yaw, 0) == 0 && moved_by(&c, pitch, 1) == 0);
+  NxPointer p;
+  nxpointer_reset(&p);
+  float out[2] = {0, 0};
+  const float right[2] = {1, 0};
+  for (int i = 0; i < 20; i++) nxpointer_step(&p, &c, FLAT, yaw, right, 0, DT, 0, out);
+  CHECK(out[0] > 0.1f);
+  nxpointer_prefs(&c, 1, 1, 0, 0);  // on again, gyro mode only: the stick does nothing while there is a sample
+  nxpointer_reset(&p);
+  out[0] = out[1] = 0;
+  const float still[3] = {0, 0, 0};
+  for (int i = 0; i < 20; i++) nxpointer_step(&p, &c, FLAT, still, right, 0, DT, 0, out);
+  CHECK(near(out[0], 0, 1e-6f));
+}
+
 int main(void) {
   test_config();
+  test_prefs();
   test_gyro_moves();
   test_sideways();
   test_deadzone();

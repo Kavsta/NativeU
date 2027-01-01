@@ -234,5 +234,22 @@ int main(void) {
   pad_pointer_reset(&pointer);
   for (int i = 0; i < 100; i++) pad_pointer_stick(&pointer, (float[2]){1, 1}, 0.01f, 1);
   CHECK(near(pointer.x, 1, 0.001f) && near(pointer.y, -1, 0.001f));
+  // (boomblox-meterzones-0102) inverted axes (the settings screen): the same turn the other way, size kept.
+  {
+    PadPointer plain, flipped;
+    pad_pointer_reset(&plain), pad_pointer_reset(&flipped);
+    flipped.invert_x = 1;
+    for (int i = 0; i < 40; i++) {
+      pad_pointer_update(&plain, (float[3]){0, 1, 0}, (float[3]){20, 30, 0}, 0.005f, 1, 0);
+      pad_pointer_update(&flipped, (float[3]){0, 1, 0}, (float[3]){20, 30, 0}, 0.005f, 1, 0);
+    }
+    CHECK(plain.x != 0 && fabsf(flipped.x + plain.x) < 1e-6f && fabsf(flipped.y - plain.y) < 1e-6f);
+    pad_pointer_reset(&flipped);
+    flipped.invert_y = 1;
+    for (int i = 0; i < 40; i++) pad_pointer_update(&flipped, (float[3]){0, 1, 0}, (float[3]){20, 30, 0}, 0.005f, 1, 0);
+    CHECK(plain.y != 0 && fabsf(flipped.y + plain.y) < 1e-6f && fabsf(flipped.x - plain.x) < 1e-6f);
+    pad_pointer_reset(&flipped);
+    CHECK(!flipped.invert_x && !flipped.invert_y);  // a reset is upright again
+  }
   return finish();
 }
