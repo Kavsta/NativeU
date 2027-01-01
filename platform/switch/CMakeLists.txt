@@ -67,6 +67,7 @@ add_library(nwiiu_runtime STATIC ${lzma}
     ${R}/metalfx_upscale.cpp ${R}/card_text.cpp ${R}/gpu_time_metal.cpp ${R}/mtl_draw_direct_metal.cpp
     ${R}/msl_convert.cpp ${R}/msl_shgen.cpp ${R}/pretranslate.cpp ${R}/shader_scan.cpp
     ${R}/feat_registry.cpp ${R}/savestate.cpp ${R}/cheats.cpp ${R}/leaf_hooks.cpp ${R}/rewrites.cpp ${R}/heap_index.cpp ${R}/spike_sample.cpp ${R}/code_patch.cpp ${R}/bpe_hook.cpp ${R}/task_wait.cpp ${R}/so_cpu.cpp ${R}/latte_so_gather.cpp ${R}/draw_cull.cpp
+    ${R}/cafe_tls.cpp ${R}/cafe_vmem.cpp ${R}/companion_blocks.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_platform.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_profile_menu.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_present.cpp
