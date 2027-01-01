@@ -496,6 +496,7 @@ void test_threads() {
 // A thread whose context is in code the module has no entry for (a loaded state stopped mid-function): the block
 // path runs it in steps of NWIIU_SWHD_STEP instructions (a run of blocks each), not one block per step.
 void test_block_runs() {
+    setenv("NWIIU_SWHD_STEP", "256", 1);  // a run of blocks per step (the default is one block)
     sw::test_reset();
     nwii_swhd_register(&kModule);
     sw::test_force_on(true);
@@ -516,6 +517,7 @@ void test_block_runs() {
     test::require(done && w.exits_atomic.load() == 1, "block runs: the thread returned into its exit");
     test::require(c.gpr[8] == kN, "block runs: every iteration ran (r8)");
     test::require(st.interp_steps * 20 < kN, "block runs: steps are runs of blocks (NWIIU_SWHD_STEP)");
+    unsetenv("NWIIU_SWHD_STEP");
     // A direct import into interpreter-only code returns exactly at its call site.
     CPUContext d;
     d.pc = kImpMain;
