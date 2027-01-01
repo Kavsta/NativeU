@@ -53,6 +53,7 @@ Result __real_threadClose(Thread*);
 extern "C" void yexp_unimpl_dump(void);  // core.cpp
 namespace render { uint64_t frame_count(); }
 namespace gfxsw { uint64_t request_pictures(); }
+namespace yexp { std::string goal_problems(); }
 namespace yexp { std::atomic<int> g_shot_second{-1}; }  // gfx/deko/capture.cpp names the next picture after it (kUserShot: shot-<frame>.png)
 // (base/p8) reports at the exit, each line once (weak: a part not linked is skipped)
 void yexp_so_cpu_report() __attribute__((weak));        // yexp_so_glue.cpp: the stream-out kernel table
@@ -178,7 +179,9 @@ int check_heap(bool report) {
     if (pgo::training()) pgo::dump_now("the way out");  // (swhd-base port) a SCBL_PGO=GEN build's counters, before the pause
     // (yexp30fix) the end record for nxremote, while every service still runs (the teardown below closes files)
     const std::string id = YEXP_DEV_TOOLS ? fresh::arg_value(g_args, "--remote-id") : std::string();  // agent: dev builds
-    const char* const status = fresh::status_of(reason);
+    const std::string unchecked = yexp::goal_problems();  // (goal stops) a goal word or clause that was never checked
+    if (!unchecked.empty()) say("[yexp] goal: BAD %s", unchecked.c_str());
+    const char* const status = fresh::status_of(reason, !unchecked.empty());
     if (!id.empty()) {
         mkdir("sdmc:/switch/nxremote", 0777);
         const std::string rec = fresh::format_record(uint64_t(time(nullptr)), id, fresh::arm_of(g_args), fresh::build_of(g_args),
@@ -528,24 +531,42 @@ std::atomic<int64_t> g_exit_file_ns{0};  // steady clock ns of that open (0: not
 std::atomic<uint64_t> g_goal_pictures{0};  // (goal stops) route and timed pictures written
 }
 void goal_picture_written() { g_goal_pictures.fetch_add(1); }
+bool goal_counting() {
+    static const char* const part = getenv("YEXP_EXIT_AFTER_FILE");
+    return goal::counting(part, g_exit_file_ns.load(std::memory_order_relaxed));
+}
 
+#if YEXP_DEV_TOOLS
+}  // namespace yexp
+namespace gfxdk {
+bool shcap_goal_value(const std::string& name, uint64_t& v, bool& relative);  // (yshgather2) gfx/deko/shcap_dk.cpp
+}
+namespace yexp {
+#endif
 namespace {
 // (goal stops) YEXP_EXIT_WHEN / YEXP_EXIT_FAIL_WHEN (yexp_goal.h). Developer builds only. -> true once: leave
 // (a player build has neither the route nor the stats units: nothing here may name them)
-bool goal_reached(double play) {
 #if YEXP_DEV_TOOLS
+goal::Goal& the_goal() {
     static goal::Goal g = [] {
         goal::Goal q;
-        const auto word = [](const char* name, std::vector<goal::Clause>& out) {
+        const auto word = [&q](const char* name, std::vector<goal::Clause>& out) {
             const char* e = getenv(name);
-            std::string err;
-            if (!goal::parse(e, out, err)) LOG("[yexp] goal: %s ignored: %s", name, err.c_str());
+            if (!q.load(name, e, out)) LOG("[yexp] goal: BAD word, nothing of it is checked: %s=%s", name, e);
             else if (!out.empty()) LOG("[yexp] goal: %s=%s", name, e);
         };
         word("YEXP_EXIT_WHEN", q.when);
         word("YEXP_EXIT_FAIL_WHEN", q.fail);
+        // (a test queue looks for this line in the NRO: which pictures YEXP_EXIT_WHEN=shots>=N counts)
+        if (!q.empty()) LOG("[yexp] goal: shots count pictures asked for from the counting point on");
         return q;
     }();
+    return g;
+}
+#endif
+bool goal_reached(double play) {
+#if YEXP_DEV_TOOLS
+    goal::Goal& g = the_goal();
     if (g.empty()) return false;
     std::string why;
     const goal::Result r = g.step(
@@ -554,6 +575,7 @@ bool goal_reached(double play) {
             relative = name == "shots" || name == "level_swaps";
             if (name == "shots") return v = g_goal_pictures.load(), true;
             if (name == "level_swaps") return route_since_mark("level", v);
+            if (name.compare(0, 6, "shcap_") == 0) return gfxdk::shcap_goal_value(name, v, relative);  // (yshgather2)
             return counter_value(name, v);
         },
         why);
@@ -567,6 +589,13 @@ bool goal_reached(double play) {
     return false;
 #endif
 }
+}
+std::string goal_problems() {  // for the end record (leave_on_main)
+#if YEXP_DEV_TOOLS
+    return the_goal().problems();
+#else
+    return {};
+#endif
 }
 void exit_file_open(const std::string& path) {
     static const char* const part = getenv("YEXP_EXIT_AFTER_FILE");

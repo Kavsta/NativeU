@@ -19,6 +19,7 @@
 #include "dk_shaders.h"
 #include "shader_manifest.h"
 #include "strict_mul.h"  // (yoshi-exp bow) YEXP_STRICT_MUL
+#include "latte_exact.h"  // (stubaudit) YEXP_LATTE_EXACT point size
 #include "shader_spec.h"  // (swhd-base yexpshspec) YEXP_SHADER_SPEC
 #include "canon_fetch.h"  // (yexpshaderall) YEXP_DK_CANON_FETCH
 #include "gx2/yexp_gx2_counts.h"  // (yoshi-exp)
@@ -2284,8 +2285,8 @@ StreamSlice pack_uniforms(bool vertex, const Shader& sh, const uint32_t* regs, f
     if (offsets.offset_uniformRegister >= 0)
         copy(offsets.offset_uniformRegister, regs + aluBase, size_t(offsets.count_uniformRegister) * 16);
     put(offsets.offset_alphaTestRef, bitsf(regs[Latte::REGADDR::SX_ALPHA_REF]));
-    const float point = float(regs[Latte::REGADDR::PA_SU_POINT_SIZE] & 0xFFFF) / 8.0f;
-    put(offsets.offset_pointSize, (point == 0 ? 0.125f : point) * scaleX);
+    // (stubaudit) YEXP_LATTE_EXACT: WIDTH (Cemu's uf_pointSize); else HEIGHT as before
+    put(offsets.offset_pointSize, latte_exact::point_size(regs[Latte::REGADDR::PA_SU_POINT_SIZE], latte_exact::exact_on()) * scaleX);
     if (offsets.offset_windowSpaceToClipSpaceTransform >= 0) {
         const float width = 2.0f * bitsf(regs[Latte::REGADDR::PA_CL_VPORT_XSCALE]);
         const float height = -2.0f * bitsf(regs[Latte::REGADDR::PA_CL_VPORT_YSCALE]);
@@ -2451,8 +2452,7 @@ StreamSlice pack_uniforms_cached(int mode, bool vertex, Shader& sh, const uint32
         put(uint32_t(c.alphaRef), &ref, 4);
     }
     if (c.pointSize >= 0) {
-        const float point = float(regs[Latte::REGADDR::PA_SU_POINT_SIZE] & 0xFFFF) / 8.0f;
-        const float v = (point == 0 ? 0.125f : point) * scaleX;
+        const float v = latte_exact::point_size(regs[Latte::REGADDR::PA_SU_POINT_SIZE], latte_exact::exact_on()) * scaleX;  // (stubaudit)
         put(uint32_t(c.pointSize), &v, 4);
     }
     if (c.windowToClip >= 0) {

@@ -22,6 +22,17 @@
 // a thread that comes by the fast path right after an unlock takes the mutex before a woken waiter more often than
 // on the old path (the old path had no order either).
 // This header so runtime/tools/mutex_fast_test.cpp runs the same code.
+//
+// (yoshi-heap-1231) YEXP_MUTEX_LEAN=1 (needs YEXP_MUTEX_FAST=1, default off): the template argument Lean = true.
+// HW 12-31 job 740 (Yoshi 1-1, the 146 ms actor-creation frame at music+1712): the engine heap's lock wrappers lock and
+// unlock one guest mutex around every alloc / free; their OSLockMutex / OSUnlockMutex were ~25 of 140 samples, and
+// the samples sit right after the barrier instructions (ldar / ldaxr / stlr / stlxr: on the A57 each one waits for
+// the store buffer, full of the game's own stores). An uncontended lock + unlock had six of them: the claim (CAS
+// acquire) and the release (CAS release) the mutex needs, plus the spin copy's release store and release CAS, plus
+// threads.cpp's two guard loads of the word switch (a function-local static). Lean keeps the two the mutex needs and
+// writes the spin copy relaxed (MutexFast::set_owner_relaxed, mw_clear_copy<true>); threads.cpp reads its switch
+// from a plain byte and skips the yield-park notify for a mutex no parked thread watches (yield_watch.h). The word,
+// the count and every slow path are the same code as without Lean: what the guest can observe does not change.
 #pragma once
 #include <atomic>
 #include <condition_variable>
@@ -45,7 +56,7 @@ static inline const void* mw_owner(const MutexWord& w) {
 
 // M: { std::mutex m; std::condition_variable cv; uint32_t waiters; MutexFast fast; MutexWord mw; }
 // The fast paths: true = done.
-template <class M>
+template <bool Lean = false, class M>
 inline bool mw_lock_fast(M& mx, const void* self, uint32_t core) {
     uintptr_t cur = mx.mw.word.load(std::memory_order_relaxed);
     if ((cur & ~MutexWord::kWait) == mw_self(self)) {  // recursion (the word is ours: nobody else changes it)
@@ -54,7 +65,8 @@ inline bool mw_lock_fast(M& mx, const void* self, uint32_t core) {
     }
     if (cur == 0 && mx.mw.word.compare_exchange_strong(cur, mw_self(self), std::memory_order_acquire, std::memory_order_relaxed)) {
         mx.mw.count.store(1, std::memory_order_relaxed);
-        mx.fast.set_owner(self, core);
+        if (Lean) mx.fast.set_owner_relaxed(self, core);
+        else mx.fast.set_owner(self, core);
         return true;
     }
     return false;
@@ -93,14 +105,14 @@ inline void mw_lock_slow(M& mx, std::unique_lock<std::mutex>& lk, const void* se
     mx.fast.set_owner(self, core);
 }
 
-template <class M, class Park>
+template <bool Lean = false, class M, class Park>
 inline void mw_lock(M& mx, const void* self, uint32_t core, Park park) {
-    if (mw_lock_fast(mx, self, core)) return;
+    if (mw_lock_fast<Lean>(mx, self, core)) return;
     std::unique_lock<std::mutex> lk(mx.m);
     mw_lock_slow(mx, lk, self, core, park);
 }
 
-template <class M>
+template <bool Lean = false, class M>
 inline bool mw_trylock(M& mx, const void* self, uint32_t core) {
     for (;;) {
         uintptr_t cur = mx.mw.word.load(std::memory_order_relaxed);
@@ -111,7 +123,8 @@ inline bool mw_trylock(M& mx, const void* self, uint32_t core) {
         if (cur != 0) return false;
         if (mx.mw.word.compare_exchange_strong(cur, mw_self(self), std::memory_order_acquire, std::memory_order_relaxed)) {
             mx.mw.count.store(1, std::memory_order_relaxed);
-            mx.fast.set_owner(self, core);
+            if (Lean) mx.fast.set_owner_relaxed(self, core);
+            else mx.fast.set_owner(self, core);
             return true;
         }
     }
@@ -120,12 +133,13 @@ inline bool mw_trylock(M& mx, const void* self, uint32_t core) {
 // The unlock. Returns true when the mutex became free (threads.cpp then notifies the yield park, as before).
 // The spin copy is cleared after the word is released, and only while it still names this owner (review: cleared
 // before, a spinner saw "free" while the word was still held, failed its claim and parked).
-template <class M>
+template <bool Lean = false, class M>
 inline void mw_clear_copy(M& mx, const void* self) {
     const void* exp = self;
-    mx.fast.owner.compare_exchange_strong(exp, nullptr, std::memory_order_release, std::memory_order_relaxed);
+    mx.fast.owner.compare_exchange_strong(exp, nullptr, Lean ? std::memory_order_relaxed : std::memory_order_release,
+                                          std::memory_order_relaxed);
 }
-template <class M>
+template <bool Lean = false, class M>
 inline bool mw_unlock(M& mx, const void* self) {
     uintptr_t cur = mx.mw.word.load(std::memory_order_relaxed);
     if ((cur & ~MutexWord::kWait) == mw_self(self)) {
@@ -134,7 +148,7 @@ inline bool mw_unlock(M& mx, const void* self) {
         if (left < 0) mx.mw.count.store(0, std::memory_order_relaxed);  // (after a cross-thread unlock)
         if (!(cur & MutexWord::kWait) &&
             mx.mw.word.compare_exchange_strong(cur, 0, std::memory_order_release, std::memory_order_relaxed)) {
-            mw_clear_copy(mx, self);
+            mw_clear_copy<Lean>(mx, self);
             return true;  // nobody waits
         }
         bool wake;

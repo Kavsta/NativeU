@@ -1073,8 +1073,29 @@ static void _emitStrictMul(LatteDecompilerShaderContext* shaderContext, LatteDec
 	src->add(")");
 }
 
+// (swhd-base gskill) the comparison and the operand type of a KILL* instruction; false for any other opcode
+static bool _getKillOp(uint32 opcode, const char*& compare, sint32& operandType)
+{
+	switch (opcode)
+	{
+	case ALU_OP2_INST_KILLE: compare = " == "; operandType = LATTE_DECOMPILER_DTYPE_FLOAT; return true;
+	case ALU_OP2_INST_KILLGT: compare = " > "; operandType = LATTE_DECOMPILER_DTYPE_FLOAT; return true;
+	case ALU_OP2_INST_KILLGE: compare = " >= "; operandType = LATTE_DECOMPILER_DTYPE_FLOAT; return true;
+	case ALU_OP2_INST_KILLNE: compare = " != "; operandType = LATTE_DECOMPILER_DTYPE_FLOAT; return true;
+	case ALU_OP2_INST_KILLGT_UINT: compare = " > "; operandType = LATTE_DECOMPILER_DTYPE_UNSIGNED_INT; return true;
+	case ALU_OP2_INST_KILLGE_UINT: compare = " >= "; operandType = LATTE_DECOMPILER_DTYPE_UNSIGNED_INT; return true;
+	case ALU_OP2_INST_KILLE_INT: compare = " == "; operandType = LATTE_DECOMPILER_DTYPE_SIGNED_INT; return true;
+	case ALU_OP2_INST_KILLGT_INT: compare = " > "; operandType = LATTE_DECOMPILER_DTYPE_SIGNED_INT; return true;
+	case ALU_OP2_INST_KILLGE_INT: compare = " >= "; operandType = LATTE_DECOMPILER_DTYPE_SIGNED_INT; return true;
+	case ALU_OP2_INST_KILLNE_INT: compare = " != "; operandType = LATTE_DECOMPILER_DTYPE_SIGNED_INT; return true;
+	default: return false;
+	}
+}
+
 void _emitALUOP2InstructionCode(LatteDecompilerShaderContext* shaderContext, LatteDecompilerCFInstruction* cfInstruction, LatteDecompilerALUInstruction* aluInstruction)
 {
+	const char* killCompare = nullptr;
+	sint32 killType = 0;
 	StringBuf* src = shaderContext->shaderSource;
 	sint32 outputType = _getALUInstructionOutputDataType(shaderContext, aluInstruction); // data type of output
 	if( aluInstruction->opcode == ALU_OP2_INST_MOV )
@@ -1615,44 +1636,18 @@ void _emitALUOP2InstructionCode(LatteDecompilerShaderContext* shaderContext, Lat
 		else
 			cemu_assert_debug(false);
 	}
-	else if( aluInstruction->opcode == ALU_OP2_INST_KILLE_INT ||
-		aluInstruction->opcode == ALU_OP2_INST_KILLNE_INT ||
-		aluInstruction->opcode == ALU_OP2_INST_KILLGT_INT)
+	else if( _getKillOp(aluInstruction->opcode, killCompare, killType) )
 	{
 		src->add("if( ");
 		src->add(" (");
-		_emitOperandInputCode(shaderContext, aluInstruction, 0, LATTE_DECOMPILER_DTYPE_SIGNED_INT);
-		if( aluInstruction->opcode == ALU_OP2_INST_KILLE_INT )
-			src->add(" == ");
-		else if (aluInstruction->opcode == ALU_OP2_INST_KILLNE_INT)
-			src->add(" != ");
-		else if (aluInstruction->opcode == ALU_OP2_INST_KILLGT_INT)
-			src->add(" > ");
-		else
-			debugBreakpoint();
-		_emitOperandInputCode(shaderContext, aluInstruction, 1, LATTE_DECOMPILER_DTYPE_SIGNED_INT);
+		_emitOperandInputCode(shaderContext, aluInstruction, 0, killType);
+		src->add(killCompare);
+		_emitOperandInputCode(shaderContext, aluInstruction, 1, killType);
 		src->add(")");
-		src->add(") discard;");
-		src->add(_CRLF);
-	}
-	else if( aluInstruction->opcode == ALU_OP2_INST_KILLGT ||
-		aluInstruction->opcode == ALU_OP2_INST_KILLGE ||
-		aluInstruction->opcode == ALU_OP2_INST_KILLE )
-	{
-		src->add("if( ");
-		src->add(" (");
-		_emitOperandInputCode(shaderContext, aluInstruction, 0, LATTE_DECOMPILER_DTYPE_FLOAT);
-		if( aluInstruction->opcode == ALU_OP2_INST_KILLGT )
-			src->add(" > ");
-		else if( aluInstruction->opcode == ALU_OP2_INST_KILLGE )
-			src->add(" >= ");
-		else if( aluInstruction->opcode == ALU_OP2_INST_KILLE )
-			src->add(" == ");
-		else
-			debugBreakpoint();
-		_emitOperandInputCode(shaderContext, aluInstruction, 1, LATTE_DECOMPILER_DTYPE_FLOAT);
-		src->add(")");
-		src->add(") discard;");
+		// (swhd-base gskill) in a geometry shader a kill ends the invocation; the vertices already emitted stay (the
+		// compiler's ring-full guard in loops that emit). GLSL has discard only in the pixel stage. Every clause is
+		// emitted inline in main (subroutines too: _emitCFCall), so the return leaves the whole program.
+		src->add(shaderContext->shaderType == LatteConst::ShaderType::Geometry ? ") return;" : ") discard;");
 		src->add(_CRLF);
 	}
 	else
@@ -3690,7 +3685,7 @@ void LatteDecompiler_emitClauseCode(LatteDecompilerShaderContext* shaderContext,
 	{
 		_emitCFRingWriteCode(shaderContext, cfInstruction);
 	}
-	else if( cfInstruction->type == GPU7_CF_INST_EMIT_VERTEX )
+	else if( cfInstruction->type == GPU7_CF_INST_EMIT_VERTEX || cfInstruction->type == GPU7_CF_INST_EMIT_CUT_VERTEX )
 	{
 		if( shaderContext->analyzer.modifiesPixelActiveState )
 			src->addFmt("if( {} == true ) {{" _CRLF, _getActiveMaskCVarName(shaderContext, cfInstruction->activeStackDepth + 1));
@@ -3711,7 +3706,18 @@ void LatteDecompiler_emitClauseCode(LatteDecompilerShaderContext* shaderContext,
 			}
 		}
 
+		if (cfInstruction->type == GPU7_CF_INST_EMIT_CUT_VERTEX)
+			src->add("EndPrimitive();" _CRLF);
 		if( shaderContext->analyzer.modifiesPixelActiveState )
+			src->add("}" _CRLF);
+	}
+	else if (cfInstruction->type == GPU7_CF_INST_CUT_VERTEX)
+	{
+		// (swhd-base gskill) a cut without a vertex (compilers put one at the start too: no effect there)
+		if (shaderContext->analyzer.modifiesPixelActiveState)
+			src->addFmt("if( {} == true ) {{" _CRLF, _getActiveMaskCVarName(shaderContext, cfInstruction->activeStackDepth + 1));
+		src->add("EndPrimitive();" _CRLF);
+		if (shaderContext->analyzer.modifiesPixelActiveState)
 			src->add("}" _CRLF);
 	}
 	else if (cfInstruction->type == GPU7_CF_INST_CALL)

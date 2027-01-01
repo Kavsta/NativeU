@@ -54,7 +54,10 @@ pack gate ignores word|return word_on(word) && p != Pack::ok;|return p != Pack::
 pack reason ok text|    default: return "";|    default: return "pack required";
 pack mismatch reason|"pack required: pack not this NRO's"|"pack required: pack"
 pack word name|"YEXP_PACK_REQUIRED"|"YEXP_PACK_REQUIRE"
-port complete not ok|if (reason == "PMCS_PORT_COMPLETE" |if (reason == "PMCS_PORT_DONE" 
+port complete not ok|reason == "PMCS_PORT_COMPLETE"|reason == "PMCS_PORT_DONE"
+goal FAIL ok|return "aborted:goal-fail";|return "ok";
+goal bad ignored|return goal_bad && s == "ok"|return false
+goal bad hides timeout|return goal_bad && s == "ok"|return goal_bad
 LIST
 echo "killed $killed, survived $survived"
 [ $survived -eq 0 ]

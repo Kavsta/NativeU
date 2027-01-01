@@ -45,6 +45,7 @@
 #include "rendezvous.h"
 #include "mutex_spin.h"  // (base/p7) YEXP_MUTEX_SPIN_US
 #include "mutex_fast.h"  // (yoshispikes2) YEXP_MUTEX_FAST
+#include "yield_watch.h"  // (yoshi-heap-1231) YEXP_MUTEX_LEAN
 #include "yexp/yexp_word_defaults.h"  // (base/p6) the word rules
 #include "render_prof.h"
 #include "hle/os_time.h"
@@ -189,6 +190,7 @@ static void suspend_park(HostThread* t);  // (yoshi-exp) OSSuspendThread (end of
 static bool yield_idle_park(HostThread* t);  // (yoshi-exp) OSYieldThread on an idle core (end of this file)
 static std::atomic<int> g_yp_parked{0};
 static void yield_park_notify(uint32_t mutex);
+static threads::YieldWatch g_yp_filter;  // (yoshi-heap-1231) YEXP_MUTEX_LEAN: the watched buckets (yield_watch.h)
 
 bool g_trace_msg = getenv("WWHD_TRACE_MSG") != nullptr;
 static std::mutex g_threads_mutex;
@@ -1604,6 +1606,25 @@ bool mutex_fast() {
     }();
     return on;
 }
+// (yoshi-heap-1231) YEXP_MUTEX_LEAN=1 (default 0, needs YEXP_MUTEX_FAST=1): mutex_fast.h with Lean = true, the switch
+// in a plain byte (no guard load per call) and the yield-park notify only for a watched bucket (yield_watch.h). -1 =
+// not decided yet; any thread may decide (the same answer from the same environment), the first one logs.
+std::atomic<int8_t> g_mutex_lean{-1};
+__attribute__((noinline, cold)) bool mutex_lean_decide() {
+    const bool want = yexpwords::exact_one(getenv("YEXP_MUTEX_LEAN"));
+    const bool v = threads::lean_mode(want, want && mutex_fast());
+    int8_t exp = -1;
+    if (g_mutex_lean.compare_exchange_strong(exp, int8_t(v ? 1 : 0), std::memory_order_relaxed)) {
+        if (v) LOG("[yexp] YEXP_MUTEX_LEAN=1: guest mutex fast paths without the spin copy's barriers; yield-park notify only for watched mutexes");
+        else if (want) LOG("[yexp] YEXP_MUTEX_LEAN=1 needs YEXP_MUTEX_FAST=1: lean mutexes off");
+    }
+    return g_mutex_lean.load(std::memory_order_relaxed) == 1;
+}
+inline bool mutex_lean() {
+    const int8_t v = g_mutex_lean.load(std::memory_order_relaxed);
+    if (__builtin_expect(v >= 0, 1)) return v == 1;
+    return mutex_lean_decide();
+}
 threads::MutexSpinCounters g_mutex_spin_ctr;
 struct MutexSpinHooks {
     uint64_t now_ns() {
@@ -1648,20 +1669,22 @@ static void mutex_spin_maybe(Cpu* c, HMutex* mx, const void* self) {
         if (mx->fast.owner_core.load(std::memory_order_relaxed) != 1) threads::mutex_spin(mx->fast, self, spin, g_mutex_spin_ctr, h);
     }
 }
+template <bool Lean = false>
 static void mutex_lock_fastword(Cpu* c, uint32_t addr) {
     HMutex* mx = mutex_obj(c, addr);
     const void* self = mutex_self(c);
     const uint32_t core = mutex_core(c);
     if (c->thread) ((HostThread*)c->thread)->last_mutex = addr;  // (yoshi-exp) yield_idle_park
-    if (threads::mw_lock_fast(*mx, self, core)) return;
+    if (threads::mw_lock_fast<Lean>(*mx, self, core)) return;
     mutex_spin_maybe(c, mx, self);
-    if (threads::mw_lock_fast(*mx, self, core)) return;
+    if (threads::mw_lock_fast<Lean>(*mx, self, core)) return;
     std::unique_lock<std::mutex> lk(mx->m);
     threads::mw_lock_slow(*mx, lk, self, core, [&](std::unique_lock<std::mutex>& l, auto pred) {
         park_wait(l, mx->cv, pred, W_MUTEX, addr);
     });
 }
 static void mutex_lock(Cpu* c, uint32_t addr) {
+    if (mutex_lean()) { mutex_lock_fastword<true>(c, addr); return; }  // (yoshi-heap-1231)
     if (mutex_fast()) { mutex_lock_fastword(c, addr); return; }
     HMutex* mx = g_mutexes.get(addr);
     const void* self = mutex_self(c);
@@ -1684,6 +1707,11 @@ static void mutex_lock(Cpu* c, uint32_t addr) {
     mx->count = 1;
 }
 static bool mutex_trylock(Cpu* c, uint32_t addr) {
+    if (mutex_lean()) {  // (yoshi-heap-1231)
+        HMutex* mx = mutex_obj(c, addr);
+        if (c->thread) ((HostThread*)c->thread)->last_mutex = addr;  // (yoshi-exp) yield_idle_park
+        return threads::mw_trylock<true>(*mx, mutex_self(c), mutex_core(c));
+    }
     if (mutex_fast()) {
         HMutex* mx = mutex_obj(c, addr);
         if (c->thread) ((HostThread*)c->thread)->last_mutex = addr;  // (yoshi-exp) yield_idle_park
@@ -1701,6 +1729,13 @@ static bool mutex_trylock(Cpu* c, uint32_t addr) {
     return true;
 }
 static void mutex_unlock(Cpu* c, uint32_t addr) {
+    if (mutex_lean()) {  // (yoshi-heap-1231) the notify only when a parked thread may watch this mutex
+        const bool freed = threads::mw_unlock<true>(*mutex_obj(c, addr), mutex_self(c));
+        if (__builtin_expect(threads::yield_should_notify(freed, g_yp_parked.load(std::memory_order_relaxed), true,
+                                                          g_yp_filter, addr), 0))
+            yield_park_notify(addr);  // (yoshi-exp)
+        return;
+    }
     if (mutex_fast()) {
         if (threads::mw_unlock(*mutex_obj(c, addr), mutex_self(c)) &&
             __builtin_expect(g_yp_parked.load(std::memory_order_relaxed) != 0, 0))
@@ -3711,14 +3746,17 @@ static bool yield_idle_park(HostThread* t) {
     const auto deadline = now + std::chrono::microseconds(us);
     std::unique_lock<std::mutex> lk(g_yp_m);
     uint64_t gen0 = 0;
+    const bool lean = mutex_lean();  // (yoshi-heap-1231) the watched buckets (yield_watch.h)
     if (w) {
         auto& e = g_yp_watch[w];
         e.first++;
         gen0 = e.second;
     }
+    threads::watch_begin(g_yp_filter, lean, w);
     g_yp_parked.fetch_add(1, std::memory_order_relaxed);
     const bool woken = park_wait(lk, g_yp_cv, [&] { return w && g_yp_watch[w].second != gen0; }, W_SLEEP, w, &deadline);
     g_yp_parked.fetch_sub(1, std::memory_order_relaxed);
+    threads::watch_end(g_yp_filter, lean, w);  // (under g_yp_m, as the begin)
     if (w && --g_yp_watch[w].first == 0) g_yp_watch.erase(w);
     lk.unlock();
     const uint64_t n = g_yp_parks.fetch_add(1, std::memory_order_relaxed) + 1;

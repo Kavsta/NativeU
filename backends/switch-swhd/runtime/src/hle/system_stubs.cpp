@@ -6,7 +6,9 @@
 
 #include "../runtime.h"
 #include "../scbl/pad.h"
+#include "../yexp/route_merge.h"
 #include "../yexp/yexp_route.h"
+#include "vpad_touch.h"
 
 namespace pad {
 namespace {
@@ -14,8 +16,16 @@ std::atomic<Source> g_source{nullptr};
 }
 void set_source(Source source) { g_source = source; }
 State read() {
-    if (State r; yexp::route_pad(r)) return r;  // (yoshi-exp F) YEXP_ROUTE: the scripted controller
     Source s = g_source.load();
+    if (State r; yexp::route_pad(r)) {  // (yoshi-exp F) YEXP_ROUTE: the scripted controller
+        // (asa-touch-ack) the route alone until a person uses the controller, then both (yexp/route_merge.h)
+        static yexp::LiveLatch latch;
+        bool first = false;
+        const State live = s ? s() : State{};
+        const State o = yexp::route_merge(live, r, latch, &first);
+        if (first) LOG("[route] the controller is live from now on (buttons %08X touch %d): route presses are added to it", live.buttons, live.touch ? 1 : 0);
+        return o;
+    }
     return s ? s() : State{};
 }
 bool pro_controller() {
@@ -87,7 +97,12 @@ HLE(vpad, VPADRead) {
     last_hold = hold;
     stf32(st + 0x0C, p.lx); stf32(st + 0x10, p.ly);
     stf32(st + 0x14, p.rx); stf32(st + 0x18, p.ry);
-    for (uint32_t tp = 0x52; tp <= 0x62; tp += 8) st16(st + tp + 6, 3);  // touch panel: no touch (invalid XY)
+    // touch panel (tpData, tpProcessed1, tpProcessed2): no touch (invalid XY), unless (game-pushmo) YEXP_VPAD_TOUCH=1
+    // hands the platform's touch over (vpad_touch.h)
+    static const bool touch_word = vpadtouch::word_on(getenv("YEXP_VPAD_TOUCH"));
+    static vpadtouch::Raw last_tp;
+    if (touch_word) last_tp = vpadtouch::sample(p.touch, p.tx, p.ty, last_tp);
+    vpadtouch::write_panel(static_cast<uint8_t*>(mem::ptr(st)), touch_word, last_tp);  // (the status was zeroed above)
     st8(st + 0xA0, 0xFF); st8(st + 0xA3, 0xFF);  // slide volume
     st8(st + 0xA1, 0xC0);                        // battery full
     if (err) st32(err, 0);

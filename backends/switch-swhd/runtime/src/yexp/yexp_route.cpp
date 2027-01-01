@@ -46,6 +46,23 @@ bool parse_number(const std::string& s, uint64_t& v) {
     return true;
 }
 
+// (yshgather2) hex word: optional 0x, 1..8 digits
+bool parse_hex32(const std::string& s, uint32_t& v) {
+    const size_t o = s.size() > 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X') ? 2 : 0;
+    if (s.size() == o || s.size() - o > 8) return false;
+    v = 0;
+    for (size_t i = o; i < s.size(); i++) {
+        const char ch = s[i];
+        const int d = ch >= '0' && ch <= '9' ? ch - '0' : ch >= 'a' && ch <= 'f' ? ch - 'a' + 10 : ch >= 'A' && ch <= 'F' ? ch - 'A' + 10 : -1;
+        if (d < 0) return false;
+        v = v << 4 | uint32_t(d);
+    }
+    return true;
+}
+bool guest_word_ok(uint32_t addr, uint32_t words) {
+    return (addr & 3) == 0 && addr >= kPokeLo && addr < kPokeHi && words <= (kPokeHi - addr) / 4;
+}
+
 bool parse_pos(const std::string& s, const RoutePlan& p, RoutePos& out) {
     out = RoutePos{};
     if (parse_number(s, out.off)) return true;
@@ -55,6 +72,28 @@ bool parse_pos(const std::string& s, const RoutePlan& p, RoutePos& out) {
         if (p.marks[i].name == name) out.mark = int(i);
     if (out.mark < 0) return false;
     return plus == std::string::npos || parse_number(s.substr(plus + 1), out.off);
+}
+
+// (asa-light2) a decimal 0..1: "0", "1", "0.5", ".25", "1.0" (digits, at most one '.', at most 8 characters)
+bool parse_unit(const std::string& s, float& v) {
+    if (s.empty() || s.size() > 8) return false;
+    double whole = 0, frac = 0, scale = 1;
+    bool dot = false, digit = false;
+    for (char ch : s) {
+        if (ch == '.') {
+            if (dot) return false;
+            dot = true;
+        } else if (ch >= '0' && ch <= '9') {
+            digit = true;
+            if (dot) frac += (scale /= 10) * (ch - '0');
+            else whole = whole * 10 + (ch - '0');
+        } else
+            return false;
+    }
+    const double d = whole + frac;
+    if (!digit || d > 1.0) return false;
+    v = float(d);
+    return true;
 }
 
 bool parse_buttons(const std::string& s, RouteStep& st) {
@@ -68,6 +107,15 @@ bool parse_buttons(const std::string& s, RouteStep& st) {
     bool any = false;
     while (std::getline(in, b, '+')) {
         bool ok = false;
+        if (b.compare(0, 6, "TOUCH@") == 0) {  // (asa-light2) TOUCH@x,y
+            const size_t comma = b.find(',', 6);
+            if (st.touch || comma == std::string::npos || !parse_unit(b.substr(6, comma - 6), st.tx) ||
+                !parse_unit(b.substr(comma + 1), st.ty))
+                return false;
+            st.touch = true;
+            any = true;
+            continue;
+        }
         for (const auto& k : kButtons)
             if (b == k.name) { st.buttons |= k.bit; ok = true; }
         if (b.compare(0, 7, "LSTICK_") == 0 || b.compare(0, 7, "RSTICK_") == 0) {
@@ -114,6 +162,20 @@ std::string route_parse(const std::string& text, RoutePlan& out) {
             RoutePos p;
             if (w.size() != 2 || !parse_pos(w[1], out, p)) return at + w[0] + " <at>";
             out.shots.push_back({p, w[0][0], 0, false});
+        } else if (w[0] == "poke") {
+            RoutePoke k;
+            if (w.size() != 5 || !parse_pos(w[1], out, k.from) || !parse_pos(w[2], out, k.to) || !parse_hex32(w[3], k.addr) ||
+                !parse_hex32(w[4], k.value) || !guest_word_ok(k.addr, 1))
+                return at + "poke <from> <to> <addr hex, 4-aligned, guest data range> <value hex>";
+            out.pokes.push_back(k);
+        } else if (w[0] == "peek") {
+            RoutePos p;
+            uint32_t addr;
+            uint64_t num;
+            if (w.size() != 4 || !parse_pos(w[1], out, p) || !parse_hex32(w[2], addr) || !parse_number(w[3], num) || num < 1 ||
+                num > 256 || !guest_word_ok(addr, uint32_t(num)))
+                return at + "peek <at> <addr hex, 4-aligned, guest data range> <n 1..256>";
+            out.shots.push_back({p, 'p', int(num), false, addr});
         } else if (w[0] == "opt") {
             RoutePos p;
             uint64_t num, on;
@@ -143,11 +205,29 @@ bool route_in_range(const RouteStep& s, const uint64_t* fired, uint64_t swap) {
     return !resolve(s.to, fired, to) || swap < to;
 }
 
+bool route_poke_active(const RoutePoke& k, const uint64_t* fired, uint64_t swap) {
+    uint64_t from, to;
+    if (!resolve(k.from, fired, from) || swap < from) return false;
+    return !resolve(k.to, fired, to) || swap < to;
+}
+
 bool route_down(const RouteStep& s, const uint64_t* fired, uint64_t swap) {
     if (!route_in_range(s, fired, swap)) return false;
     uint64_t from = 0;
     resolve(s.from, fired, from);
     return !s.period || (swap - from) % s.period < s.hold;
+}
+
+void route_apply(const RoutePlan& plan, const uint64_t* fired, uint64_t swap, pad::State& out) {
+    for (const RouteStep& s : plan.steps) {
+        if (!route_down(s, fired, swap)) continue;
+        out.buttons |= s.buttons;
+        if (s.lx) out.lx = s.lx;
+        if (s.ly) out.ly = s.ly;
+        if (s.rx) out.rx = s.rx;
+        if (s.ry) out.ry = s.ry;
+        if (s.touch) out.touch = true, out.tx = s.tx, out.ty = s.ty;  // (asa-light2)
+    }
 }
 
 #ifndef YEXP_ROUTE_TEST
@@ -157,6 +237,8 @@ struct Player {
     RoutePlan plan;
     std::unique_ptr<uint64_t[]> fired;  // under mu
     std::vector<uint8_t> open, shot;    // the log's state (swap hook only, under mu)
+    std::vector<uint8_t> pokeOpen;      // (yshgather2) per poke: held last swap
+    std::vector<uint64_t> pokeWrites;   // (yshgather2) per poke: writes made (logged at the range's end)
     size_t next_mark = 0;
     std::mutex mu;
     bool loaded = false, log_files = false;
@@ -177,9 +259,11 @@ struct Player {
         for (size_t i = 0; i <= plan.marks.size(); i++) fired[i] = kNotFired;
         open.assign(plan.steps.size(), 0);
         shot.assign(plan.shots.size(), 0);
+        pokeOpen.assign(plan.pokes.size(), 0);
+        pokeWrites.assign(plan.pokes.size(), 0);
         loaded = true;
-        LOG("[route] %s: %zu marks, %zu steps, %zu shots; the host's controller is not read", e, plan.marks.size(),
-            plan.steps.size(), plan.shots.size());
+        LOG("[route] %s: %zu marks, %zu steps, %zu shots, %zu pokes; the host's controller joins once a person uses it (route_merge.h)", e, plan.marks.size(),
+            plan.steps.size(), plan.shots.size(), plan.pokes.size());
     }
 };
 Player& player() {
@@ -215,11 +299,39 @@ void route_on_swap() {
         if (s.period) LOG("[route] swap %llu: %s %s (every %u for %u)", (unsigned long long)swap, s.text.c_str(), in ? "start" : "end", s.period, s.hold);
         else LOG("[route] swap %llu: %s %s", (unsigned long long)swap, s.text.c_str(), in ? "down" : "up");
     }
+    // (yshgather2) pokes: the game's own word is overwritten whenever it differs (a freeze)
+    for (size_t i = 0; i < p.plan.pokes.size(); i++) {
+        const RoutePoke& k = p.plan.pokes[i];
+        const bool in = route_poke_active(k, p.fired.get(), swap);
+        if (in) {
+            const uint32_t now = ld32(k.addr);
+            if (now != k.value) {
+                st32(k.addr, k.value);
+                if (p.pokeWrites[i]++ == 0)
+                    LOG("[route] swap %llu: poke %08X: %08X -> %08X (first write)", (unsigned long long)swap, k.addr, now, k.value);
+            }
+        }
+        if (in != bool(p.pokeOpen[i])) {
+            p.pokeOpen[i] = in;
+            LOG("[route] swap %llu: poke %08X = %08X %s (%llu writes)", (unsigned long long)swap, k.addr, k.value,
+                in ? "held" : "released", (unsigned long long)p.pokeWrites[i]);
+        }
+    }
     for (size_t i = 0; i < p.plan.shots.size(); i++) {
         const RoutePlan::Action& a = p.plan.shots[i];
         uint64_t at;
         if (p.shot[i] || !resolve(a.at, p.fired.get(), at) || swap < at) continue;
         p.shot[i] = 1;
+        if (a.kind == 'p') {  // (yshgather2) peek
+            for (int w = 0; w < a.n; w += 8) {
+                char line[8 * 9 + 1];
+                int len = 0;
+                for (int j = w; j < a.n && j < w + 8; j++)
+                    len += snprintf(line + len, sizeof line - size_t(len), " %08X", ld32(a.addr + 4u * uint32_t(j)));
+                LOG("[route] swap %llu: peek %08X:%s", (unsigned long long)swap, a.addr + 4u * uint32_t(w), line);
+            }
+            continue;
+        }
         if (a.kind == 'o') {
             LOG("[route] swap %llu: opt %d %s", (unsigned long long)swap, a.n, a.on ? "on" : "off");
 #ifdef __SWITCH__
@@ -283,14 +395,7 @@ bool route_pad(pad::State& out) {
     if (!p.loaded) return false;
     const uint64_t swap = g_swap.load();
     std::lock_guard<std::mutex> lk(p.mu);
-    for (const RouteStep& s : p.plan.steps) {
-        if (!route_down(s, p.fired.get(), swap)) continue;
-        out.buttons |= s.buttons;
-        if (s.lx) out.lx = s.lx;
-        if (s.ly) out.ly = s.ly;
-        if (s.rx) out.rx = s.rx;
-        if (s.ry) out.ry = s.ry;
-    }
+    route_apply(p.plan, p.fired.get(), swap, out);
     return true;
 }
 #endif  // YEXP_ROUTE_TEST

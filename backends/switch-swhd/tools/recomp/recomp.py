@@ -437,6 +437,7 @@ class Recompiler(fork_passes.ForkPasses):  # (this fork)
             body = [(a, w, stackplain.transform(s)) for a, w, s in body]
         if not self.fork_frame_free(body):  # (this fork) a function that calls has its frame anyway: the plain check is smaller
             out[enter_at] = "    PPC_ENTER(0x%08Xu);" % start
+        self.fork_slot_decls(out)  # (this fork: recomp-fused, on the last line: no line moves, PGO profiles still match)
         for a, w, s in body:
             if a in self.labels:
                 out.append("L_%08X: ;" % a)

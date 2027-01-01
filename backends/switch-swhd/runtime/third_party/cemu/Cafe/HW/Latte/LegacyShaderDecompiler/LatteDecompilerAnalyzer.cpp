@@ -126,6 +126,7 @@ bool _isIntegerInstruction(const LatteDecompilerALUInstruction& aluInstruction)
 		case ALU_OP2_INST_KILLE:
 		case ALU_OP2_INST_KILLGT:
 		case ALU_OP2_INST_KILLGE:
+		case ALU_OP2_INST_KILLNE:
 		case ALU_OP2_INST_RECIP_CLAMPED:
 		case ALU_OP2_INST_RECIP_FF:
 		case ALU_OP2_INST_RECIP_IEEE:
@@ -164,7 +165,10 @@ bool _isIntegerInstruction(const LatteDecompilerALUInstruction& aluInstruction)
 		case ALU_OP2_INST_PRED_SETNE_INT:
 		case ALU_OP2_INST_KILLE_INT:
 		case ALU_OP2_INST_KILLGT_INT:
+		case ALU_OP2_INST_KILLGE_INT:
 		case ALU_OP2_INST_KILLNE_INT:
+		case ALU_OP2_INST_KILLGT_UINT:
+		case ALU_OP2_INST_KILLGE_UINT:
 		case ALU_OP2_INST_MOVA_FLOOR:
 		case ALU_OP2_INST_MOVA_INT:
 			return true;
@@ -474,7 +478,7 @@ void LatteDecompiler_analyzeSubroutine(LatteDecompilerShaderContext* shaderConte
 		{
 			shaderContext->analyzer.modifiesPixelActiveState = true;
 		}
-		else if (cfInstruction.type == GPU7_CF_INST_EMIT_VERTEX)
+		else if (cfInstruction.type == GPU7_CF_INST_EMIT_VERTEX || cfInstruction.type == GPU7_CF_INST_EMIT_CUT_VERTEX || cfInstruction.type == GPU7_CF_INST_CUT_VERTEX)
 		{
 			// nothing to analyze
 		}
@@ -817,9 +821,10 @@ void LatteDecompiler_analyze(LatteDecompilerShaderContext* shaderContext, LatteD
 				shaderContext->analyzer.gprUseMask[(cfInstruction.exportSourceGPR + i) / 8] |= (1 << ((cfInstruction.exportSourceGPR + i) % 8));
 			}
 		}
-		else if (cfInstruction.type == GPU7_CF_INST_EMIT_VERTEX)
+		else if (cfInstruction.type == GPU7_CF_INST_EMIT_VERTEX || cfInstruction.type == GPU7_CF_INST_EMIT_CUT_VERTEX || cfInstruction.type == GPU7_CF_INST_CUT_VERTEX)
 		{
-			shaderContext->analyzer.numEmitVertex++;
+			if (cfInstruction.type != GPU7_CF_INST_CUT_VERTEX)
+				shaderContext->analyzer.numEmitVertex++;
 		}
 		else if (cfInstruction.type == GPU7_CF_INST_CALL)
 		{
@@ -1141,7 +1146,7 @@ void LatteDecompiler_analyze(LatteDecompilerShaderContext* shaderContext, LatteD
 			// no effect on stack depth
 			cfInstruction.activeStackDepth = cfCurrentStackDepth;
 		}
-		else if (cfInstruction.type == GPU7_CF_INST_EMIT_VERTEX)
+		else if (cfInstruction.type == GPU7_CF_INST_EMIT_VERTEX || cfInstruction.type == GPU7_CF_INST_EMIT_CUT_VERTEX || cfInstruction.type == GPU7_CF_INST_CUT_VERTEX)
 		{
 			// no effect on stack depth
 			cfInstruction.activeStackDepth = cfCurrentStackDepth;

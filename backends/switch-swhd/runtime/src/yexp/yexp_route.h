@@ -14,10 +14,17 @@
 //   capture <at>                        write everything of the frame: picture, render targets, sampled textures, draw trace
 //   blame <at>                          one picture per pixel shader of the frame with its draws hidden (diagnosis)
 //   opt <at> <n> <0|1>                  a renderer option off / on (gfx/switch_renderer.h DrawOpt number; diagnosis)
+//   poke <from> <to> <addr> <value>     (yshgather2) keep the guest u32 at <addr> equal to <value> in those swaps (a data
+//                                       freeze, written at the swap whenever it differs; hex, addr 4-aligned inside the
+//                                       guest data range kPokeLo..kPokeHi). Level warp: the stage label the 1-1 node
+//                                       enters (Yoshi 0x102E02D0) = another course's label, then A on that node
+//   peek <at> <addr> <n>                (yshgather2) log n (1..256) guest u32 from <addr> (hex), 8 a line
 //
 // <from>, <to>, <at>: a swap number, <mark> or <mark>+<n>. A range whose <from> mark has not fired is off; one
 // whose <to> mark has not fired is open. <buttons>: names joined by '+': A B X Y L R ZL ZR PLUS MINUS UP DOWN
-// LEFT RIGHT, LSTICK_UP/DOWN/LEFT/RIGHT, RSTICK_... (full deflection).
+// LEFT RIGHT, LSTICK_UP/DOWN/LEFT/RIGHT, RSTICK_... (full deflection), TOUCH@<x>,<y> (asa-light2: the GamePad touch
+// screen held at x, y, decimals 0..1 from its top left, as pad::State tx / ty; reaches the game with YEXP_VPAD_TOUCH=1;
+// one TOUCH per step, and the last step in the file whose touch is down wins).
 // YEXP_ROUTE_FILES=1 logs every file the game opens with its swap (to find marks); it works without a route.
 #pragma once
 #include <cstdint>
@@ -36,15 +43,25 @@ struct RouteStep {
     RoutePos from, to;
     uint32_t buttons = 0;
     float lx = 0, ly = 0, rx = 0, ry = 0;
+    bool touch = false;   // (asa-light2) TOUCH@x,y
+    float tx = 0, ty = 0;
     uint32_t period = 0, hold = 0;  // period 0: held
     std::string text;               // the buttons as written, for the log
 };
 struct RouteMark { std::string name, file; };
+// (yshgather2) poke: a guest word held at a value over a swap range
+struct RoutePoke {
+    RoutePos from, to;
+    uint32_t addr = 0, value = 0;
+};
+constexpr uint32_t kPokeLo = 0x10000000u, kPokeHi = 0x50000000u;  // [lo, hi): the guest data / heap range
 struct RoutePlan {
     std::vector<RouteMark> marks;
     std::vector<RouteStep> steps;
-    struct Action { RoutePos at; char kind; int n; bool on; };  // kind: 's' shot, 'c' capture, 'o' opt
+    // kind: 's' shot, 'c' capture, 'b' blame, 'o' opt (n, on), 'p' peek (addr, n words)
+    struct Action { RoutePos at; char kind; int n; bool on; uint32_t addr = 0; };
     std::vector<Action> shots;
+    std::vector<RoutePoke> pokes;
 };
 constexpr uint64_t kNotFired = ~0ull;
 
@@ -53,6 +70,10 @@ std::string route_parse(const std::string& text, RoutePlan& out);
 // is the step's range open / its button down in this swap (fired[i]: the swap mark i fired in, or kNotFired)
 bool route_in_range(const RouteStep& s, const uint64_t* fired, uint64_t swap);
 bool route_down(const RouteStep& s, const uint64_t* fired, uint64_t swap);
+// (yshgather2) is the poke held in this swap (same range rule as a step: from <= swap < to; an unfired to = open)
+bool route_poke_active(const RoutePoke& k, const uint64_t* fired, uint64_t swap);
+// the steps down in this swap into out: buttons or'ed, sticks and the touch (asa-light2) of the last such step
+void route_apply(const RoutePlan& plan, const uint64_t* fired, uint64_t swap, pad::State& out);
 
 // ---- the hooks
 void route_on_swap();

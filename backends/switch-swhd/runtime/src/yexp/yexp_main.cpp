@@ -364,7 +364,7 @@ int main(int argc, char** argv) {
     // the host's controllers and keyboard (SDL, input_map) are the game's controller
     pad::set_source([] {
         input::PadState p = input::read();
-        return pad::State{p.buttons, p.lx, p.ly, p.rx, p.ry};
+        return pad::State{p.buttons, p.lx, p.ly, p.rx, p.ry, p.touch, p.tx, p.ty};
     });
     input::set_pro_controller(pad::pro_controller());  // the host's GamePad window stays hidden then
 #ifdef __SWITCH__

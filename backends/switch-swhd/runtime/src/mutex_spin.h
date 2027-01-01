@@ -22,6 +22,14 @@ struct MutexFast {
         owner_core.store(o ? core : ~0u, std::memory_order_relaxed);
         owner.store(o, std::memory_order_release);
     }
+    // (yoshi-heap-1231) YEXP_MUTEX_LEAN=1 (mutex_fast.h): the same copy without the release barrier. The copy is a
+    // hint only: a spinner that sees it free retries the claim on the mutex word (acquire), it never reads data
+    // through it, so a late or early copy changes only how long a spin lasts, or (a copy seen free a few ns before the
+    // word is) sends the spinner to the host-mutex slow path, which claims or parks correctly (review 12-31).
+    void set_owner_relaxed(const void* o, uint32_t core = ~0u) {
+        owner_core.store(o ? core : ~0u, std::memory_order_relaxed);
+        owner.store(o, std::memory_order_relaxed);
+    }
     bool may_spin() {
         const uint32_t s = skip.load(std::memory_order_relaxed);
         if (s == 0) return true;

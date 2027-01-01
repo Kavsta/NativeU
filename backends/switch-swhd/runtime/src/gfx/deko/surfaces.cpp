@@ -29,6 +29,7 @@
 #include "Cafe/HW/Latte/ISA/LatteReg.h"
 #include "Cafe/HW/Latte/ISA/RegDefines.h"
 #include "Cafe/HW/Latte/LatteAddrLib/LatteAddrLib.h"
+#include "detile_fast.h"
 #include "dk_capture.h"
 #include "gfx/render_mips.h"
 #include "gfx/surface_tile_copy.h"  // (swhd-base yoshihub) YEXP_CPU_COPY_TILES=0: off
@@ -42,6 +43,7 @@
 #include "gx2_texture_regs.h"
 #include "runtime.h"
 #include "surf_internal.h"
+#include "postcut.h"  // (yoshi-post-1231) YEXP_PAD_MIRROR
 
 Latte::E_GX2SURFFMT LatteTexture_ReconstructGX2Format(const Latte::LATTE_SQ_TEX_RESOURCE_WORD1_N&,
                                                      const Latte::LATTE_SQ_TEX_RESOURCE_WORD4_N&);
@@ -174,35 +176,26 @@ LevelGeom level_geom(const Surface* s, uint32_t level) {
     return g;
 }
 
-// ---- fast detiling (round 45, WWHD_DK_FAST_DETILE, on unless 0). In thin tile modes the elements of an 8x8 micro
-// tile sit at fixed offsets from the micro tile's first element (the micro tile is contiguous; its pipe, bank and
-// macro tile are the same for all of it), so the address function runs once per micro tile instead of once per
-// element (as Cemu's AddrLibFastDecode). The 64 offsets come from the address function itself (the first micro
-// tile), and the first level decoded for each (tile mode, element size, depth layout) is checked element by element
-// against the address function: a mismatch turns the fast path off for that combination (logged).
+// ---- fast detiling (round 45, WWHD_DK_FAST_DETILE, on unless 0): detile_fast.h. The address function runs once per
+// micro tile instead of once per element (as Cemu's AddrLibFastDecode); the first level decoded for each (tile mode,
+// element size, depth layout) is checked element by element against the address function: a mismatch turns the fast
+// path off for that combination (logged). (yoshi-hitchfix-1231) WWHD_DK_FAST_DETILE_THICK=1 (built-in for Yoshi): the thick
+// modes too (volume textures; before, element by element always).
 const bool g_fastDetile = [] {
     const char* e = getenv("WWHD_DK_FAST_DETILE");
     return !(e && *e == '0');
 }();
-bool thin_tile_mode(Latte::E_HWTILEMODE tm) {
-    switch (uint32_t(tm)) {
-    case 2: case 4: case 5: case 6: case 8: case 9: case 10: case 12: case 14: return true;  // 1D/2D/2B/3D/3B thin
-    default: return false;
-    }
+bool fast_thick() {  // decided at the first decode (the log is up by then)
+    static const bool on = [] {
+        const bool v = detilefast::word_on(getenv("WWHD_DK_FAST_DETILE_THICK"));
+        if (v) LOG("[dk] WWHD_DK_FAST_DETILE_THICK=1: thick tile modes detiled per micro tile (checked per slice)");
+        return v;
+    }();
+    return on;
 }
-enum class FastState : uint8_t { Unchecked, Good, Bad };
-FastState g_fastState[32][17][2];  // [tile mode][bytes per element][depth layout]
+detilefast::Combo g_fastState[32][17][2];  // [tile mode][bytes per element][depth layout]
 uint64_t g_fastLevels = 0, g_slowLevels = 0;
-inline void copy_element(uint8_t* dst, const uint8_t* src, uint32_t bytes) {
-    switch (bytes) {
-    case 1: *dst = *src; break;
-    case 2: memcpy(dst, src, 2); break;
-    case 4: memcpy(dst, src, 4); break;
-    case 8: memcpy(dst, src, 8); break;
-    case 16: memcpy(dst, src, 16); break;
-    default: memcpy(dst, src, bytes); break;
-    }
-}
+uint32_t g_slowLogged = 0;  // (yoshi-hitchfix-1231) tile modes whose element-by-element path was logged once
 
 // guest level -> host rows of bw blocks (converted), written row by row to dst (write-only memory)
 void decode_level(Surface* s, uint32_t level, uint8_t* dst) {
@@ -223,11 +216,13 @@ void decode_level(Surface* s, uint32_t level, uint8_t* dst) {
     const bool linear = tm == Latte::E_HWTILEMODE::TM_LINEAR_GENERAL || tm == Latte::E_HWTILEMODE::TM_LINEAR_ALIGNED;
     const bool macro = Latte::TM_IsMacroTiled(tm);
     const uint32_t bpb = f.bytesPerBlock;
-    FastState* fast = uint32_t(tm) < 32 && bpb <= 16 ? &g_fastState[uint32_t(tm)][bpb][depthData] : nullptr;
-    if (g_fastDetile && fast && *fast != FastState::Bad && thin_tile_mode(tm)) {
+    detilefast::Combo* fast = uint32_t(tm) < 32 && bpb <= 16 ? &g_fastState[uint32_t(tm)][bpb][depthData] : nullptr;
+    if (g_fastDetile && fast && detilefast::use_fast(uint32_t(tm), fast_thick(), *fast)) {
         const size_t rawRow = size_t(lg.bw) * bpb;
         static std::vector<uint8_t> band;
         band.resize(rawRow * 8);
+        const bool wasSettled = detilefast::settled(uint32_t(tm), *fast);
+        bool good = true;
         for (uint32_t z = 0; z < lg.slices; z++) {
             LatteAddrLib::CachedSurfaceAddrInfo ci;
             if (macro)
@@ -238,40 +233,25 @@ void decode_level(Surface* s, uint32_t level, uint8_t* dst) {
                              : LatteAddrLib::ComputeSurfaceAddrFromCoordMicroTiled(x, y, z, bpp, pitch, height, tm, depthData);
             };
             uint32_t rel[64];
-            const uint32_t base0 = ref(0, 0);
-            for (uint32_t i = 0; i < 64; i++) rel[i] = ref(i & 7, i >> 3) - base0;
-            if (*fast == FastState::Unchecked) {  // (once per combination) every element against the address function
-                bool good = true;
-                for (uint32_t y = 0; y < lg.bh && good; y++)
-                    for (uint32_t x = 0; x < lg.bw && good; x++)
-                        good = ref(x, y) == ref(x & ~7u, y & ~7u) + rel[(y & 7) * 8 + (x & 7)];
-                *fast = good ? FastState::Good : FastState::Bad;
-                LOG("[dk] fast detiling for tile mode %u, %u-byte elements%s: %s", uint32_t(tm), bpb,
-                    depthData ? " (depth layout)" : "", good ? "checked, on" : "MISMATCH, off for this combination");
+            detilefast::micro_rel(ref, rel);
+            if (detilefast::check_this_slice(uint32_t(tm), *fast, z)) {  // every element against the address function
+                good = detilefast::check_slice(ref, rel, lg.bw, lg.bh);
+                detilefast::after_slice(*fast, z, good);
                 if (!good) break;
             }
-            for (uint32_t ty = 0; ty < lg.bh; ty += 8) {
-                const uint32_t rows = std::min<uint32_t>(8, lg.bh - ty);
-                for (uint32_t tx = 0; tx < lg.bw; tx += 8) {
-                    const uint32_t cols = std::min<uint32_t>(8, lg.bw - tx);
-                    const uint8_t* tile = src + ref(tx, ty);
-                    for (uint32_t ry = 0; ry < rows; ry++) {
-                        uint8_t* o = band.data() + ry * rawRow + size_t(tx) * bpb;
-                        const uint32_t* r = rel + ry * 8;
-                        for (uint32_t rx = 0; rx < cols; rx++) copy_element(o + rx * bpb, tile + r[rx], bpb);
-                    }
+            detilefast::decode_slice(ref, rel, src, lg.bw, lg.bh, bpb, band.data(), [&](uint32_t y, const uint8_t* raw) {
+                uint8_t* out = dst + (size_t(z) * lg.bh + y) * lg.rowBytes;
+                if (f.convert == Convert::NONE) memcpy(out, raw, lg.rowBytes);
+                else {
+                    convert_row(f.convert, raw, converted.data(), lg.bw);
+                    memcpy(out, converted.data(), lg.rowBytes);
                 }
-                for (uint32_t ry = 0; ry < rows; ry++) {
-                    uint8_t* out = dst + (size_t(z) * lg.bh + ty + ry) * lg.rowBytes;
-                    if (f.convert == Convert::NONE) memcpy(out, band.data() + ry * rawRow, lg.rowBytes);
-                    else {
-                        convert_row(f.convert, band.data() + ry * rawRow, converted.data(), lg.bw);
-                        memcpy(out, converted.data(), lg.rowBytes);
-                    }
-                }
-            }
+            });
         }
-        if (*fast == FastState::Good) {
+        if (!wasSettled && detilefast::settled(uint32_t(tm), *fast))
+            LOG("[dk] fast detiling for tile mode %u, %u-byte elements%s: %s", uint32_t(tm), bpb,
+                depthData ? " (depth layout)" : "", good ? "checked, on" : "MISMATCH, off for this combination");
+        if (good) {
             g_fastLevels++;
             return;
         }
@@ -310,6 +290,11 @@ void decode_level(Surface* s, uint32_t level, uint8_t* dst) {
         if (logged++ < 5) LOG("[dk] linear rows: address mismatch for %ux%u (pitch %u, %u bpp): element by element", lg.bw, lg.bh, pitch, bpp);
     }
     g_slowLevels++;
+    if (!linear && uint32_t(tm) < 32 && !(g_slowLogged & (1u << uint32_t(tm)))) {  // (yoshi-hitchfix-1231) which modes
+        g_slowLogged |= 1u << uint32_t(tm);
+        LOG("[dk] element-by-element detiling: tile mode %u, %u-byte elements%s, %ux%ux%u (first of this mode)",
+            uint32_t(tm), bpb, depthData ? " (depth layout)" : "", lg.bw, lg.bh, lg.slices);
+    }
     for (uint32_t z = 0; z < lg.slices; z++) {
         LatteAddrLib::CachedSurfaceAddrInfo ci;
         if (macro)
@@ -2131,7 +2116,7 @@ void clear_depth_stencil(const uint32_t*, uint32_t db, float depth, uint32_t ste
     before_write(s);
     fit_scale(s, !(d && (st || !s->fmt.stencil)));  // what the clear leaves is kept
     gpu_pass_mark("clear", nullptr, s);
-    if (g_traceFrame) trace_event("clear %s", trace_name(s).c_str());
+    if (g_traceFrame) trace_event("clear %s depth %d (%g) stencil %d (%u)", trace_name(s).c_str(), int(d), depth, int(st), stencil);
     sync_clear_begin(s);
     bind_whole(s->img.pw, s->img.ph);
     for (uint32_t slice = first; slice < first + num; slice++) {
@@ -2346,8 +2331,19 @@ void copy_to_scan(uint32_t cb, uint32_t target) {
         src->drcScanFrame = R.frame;
         // (copied at once: the game draws the next GamePad picture into the same buffer before presenting)
         if (gfxsw::gamepad_picture_drawn() && !src->fmt.depth && src->img.valid) {
-            copy_scan(src, S.drcScan);
-            S.drcScan->drcCopyFrame = R.frame;
+            // (yoshi-post-1231) YEXP_PAD_MIRROR: the buffer the TV scan copy noted this frame, unwritten since: the
+            // GamePad picture is the TV picture, presented from there (scan_flush copies it if it changes first)
+            static const bool mirror = postcut::word_on(getenv("YEXP_PAD_MIRROR"));
+            if (postcut::pad_mirrors_tv(mirror && !S.padMirrorOff, src, S.scanSrc)) {
+                if (!S.padMirrorFrame) LOG("[dk] YEXP_PAD_MIRROR: the GamePad picture is the TV picture (buffer %08X): no copy", src->addr);
+                S.padMirrorFrame = R.frame;
+                if (S.drcScan) S.drcScan->drcCopyFrame = 0;  // an older copy is not the latest GamePad picture any more
+                R.perf.padMirrors++;
+            } else {
+                copy_scan(src, S.drcScan);
+                S.drcScan->drcCopyFrame = R.frame;
+                S.padMirrorFrame = 0;  // this copy is the latest GamePad picture (keep_mirror_before_tv_note: nothing)
+            }
         }
         S.drcSource = src;
     }
@@ -2356,6 +2352,15 @@ void copy_to_scan(uint32_t cb, uint32_t target) {
     if (src->tvScanFrame == ~0ull)
         LOG("[dk] TV picture: buffer %08X, %ux%u, format %X (%s)", src->addr, src->width, src->height, src->format,
             src->fmt.srgb ? "sRGB" : "linear");
+    // (yoshi-post-1231) YEXP_PAD_MIRROR: the GamePad picture of this frame is the TV note about to be replaced: copied now
+    if (postcut::keep_mirror_before_tv_note(R.frame, S.padMirrorFrame)) {
+        Surface* const m = S.scanSrc ? S.scanSrc : S.tvScan.get();
+        if (m && m->img.valid) {
+            copy_scan(m, S.drcScan);
+            S.drcScan->drcCopyFrame = R.frame;
+        }
+        S.padMirrorFrame = 0;
+    }
     src->tvScanFrame = R.frame;
     if (src->derivedFrom) src->derivedFrom->readFrame = R.frame;  // the TV shows what it was made from
     R.scanCopies++;
@@ -2436,12 +2441,35 @@ PresentSource present_source() {
     return p;
 }
 
+Surface* gamepad_picture() {
+    if (!gfxsw::gamepad_picture_drawn()) return nullptr;
+    Surface* const pad = S.drcScan.get();
+    // a copy (or with YEXP_PAD_MIRROR the TV picture) of the last few frames (the game may skip a GamePad picture now
+    // and then); the TV picture: the buffer noted this frame, else its scan copy (as present_source)
+    const postcut::PadPick pick = postcut::pad_pick(R.frame, pad ? pad->drcCopyFrame : 0, S.padMirrorFrame, pad && pad->img.valid);
+    // (yoshi-post-1231) a frame after a mirror without a GamePad scan copy: the mirrored picture is gone (its buffer
+    // changed), so this one frame shows the TV picture; the game does not copy the GamePad picture every frame, so
+    // YEXP_PAD_MIRROR stops here and every later GamePad picture is copied as before
+    if (postcut::mirror_gap(R.frame, pad ? pad->drcCopyFrame : 0, S.padMirrorFrame) && !S.padMirrorOff) {
+        S.padMirrorOff = true;
+        LOG("[dk] YEXP_PAD_MIRROR: frame %llu has no GamePad scan copy after the mirror of frame %llu: mirroring stops",
+            (unsigned long long)R.frame, (unsigned long long)S.padMirrorFrame);
+    }
+    switch (pick) {
+    case postcut::PadPick::kKeep: return pad;
+    case postcut::PadPick::kTv: {
+        Surface* const tv = S.scanSrc ? S.scanSrc : S.tvScan.get();
+        return tv && tv->img.valid ? tv : nullptr;
+    }
+    default: return nullptr;
+    }
+}
+
 PresentSource gamepad_source() {
     PresentSource p;
     p.imageId = kGamepadImageId;
-    Surface* const s = S.drcScan.get();
-    // a copy made in the last few frames (the game may skip a GamePad picture now and then)
-    if (!gfxsw::gamepad_picture_drawn() || !s || !s->img.valid || !s->drcCopyFrame || R.frame - s->drcCopyFrame > 30) return p;
+    Surface* const s = gamepad_picture();
+    if (!s) return p;
     p.surface = s;
     p.pw = s->img.pw;
     p.ph = s->img.ph;
@@ -2638,6 +2666,8 @@ void surface_stats() {
         (unsigned long long)g_evict.out, (unsigned long long)g_evict.idle, double(g_evict.idleBytes) / 1048576.0,
         (unsigned long long)g_evict.pressure, double(g_evict.pressureBytes) / 1048576.0,
         (unsigned long long)g_evict.restores);
+    if (const uint64_t m = d(p.padMirrors, last.padMirrors))  // (yoshi-post-1231) only with YEXP_PAD_MIRROR
+        LOG("[dk] YEXP_PAD_MIRROR: %llu GamePad scan copies left out (the TV picture presented)", (unsigned long long)m);
     last = p;
     lastStaging = st;
 }

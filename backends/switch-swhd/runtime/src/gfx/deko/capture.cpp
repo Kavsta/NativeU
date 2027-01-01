@@ -419,6 +419,7 @@ struct Job {
     DkImageFormat format = DkImageFormat_None;
     bool encodeSrgb = false;
     uint64_t frame = 0;
+    bool goal = false;  // (goal stops) asked for at or after the goal's counting point
     std::vector<uint8_t> data;
 };
 std::mutex g_jobMutex;
@@ -480,7 +481,8 @@ void worker_main(void*) {
                 job.meta.c_str(), note.c_str(), double(now_ns() - t0) / 1e6);
 #ifdef YEXP_HOME
             // (goal stops) the pictures YEXP_EXIT_WHEN=shots>=N counts: a route's and the timed ones, not the user's chord
-            if (ok && (job.path.rfind(yexp::run_file("route-"), 0) == 0 || job.path.rfind(yexp::run_file("frame-"), 0) == 0))
+            if (ok && job.goal &&
+                (job.path.rfind(yexp::run_file("route-"), 0) == 0 || job.path.rfind(yexp::run_file("frame-"), 0) == 0))
                 yexp::goal_picture_written();
 #endif
         }
@@ -860,6 +862,9 @@ void capture_present(const DkImage& window, uint32_t ww, uint32_t wh, const Pres
         r.job.format = f;
         r.job.encodeSrgb = encode;
         r.job.frame = frame;
+#ifdef YEXP_HOME
+        r.job.goal = yexp::goal_counting();  // now, not when the writer is done with it
+#endif
         reads.push_back(std::move(r));
         return &reads.back();
     };

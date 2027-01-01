@@ -81,10 +81,16 @@ inline ExitPlan decide(const ExitIn& in) {
 // The exit reason -> nxremote's last.txt status set (ok | takeover | timeout | error | aborted:<step>). The two ways a
 // run is meant to end (the timed exit, the player's chord) are ok; the watchdog is a timeout; anything else an error.
 inline const char* status_of(std::string_view reason) {
-    if (reason == "YEXP_EXIT_WHEN" || reason == "YEXP_EXIT_FAIL_WHEN") return "ok";  // (goal stops) goal stops
-    if (reason == "PMCS_PORT_COMPLETE" || reason == "YEXP_EXIT_AFTER_S" || reason == "exit chord") return "ok";
+    if (reason == "YEXP_EXIT_FAIL_WHEN") return "aborted:goal-fail";  // (goal stops) the run's answer is no
+    if (reason == "YEXP_EXIT_WHEN" || reason == "PMCS_PORT_COMPLETE" || reason == "YEXP_EXIT_AFTER_S" || reason == "exit chord")
+        return "ok";
     if (reason.rfind("watchdog", 0) == 0) return "timeout";
     return "error";
+}
+// goal_bad (yexp_goal.h problems()): a clean end with a goal clause that was never checked is not ok
+inline const char* status_of(std::string_view reason, bool goal_bad) {
+    const std::string_view s = status_of(reason);
+    return goal_bad && s == "ok" ? "aborted:goal-bad" : status_of(reason);
 }
 
 // (swhd-base shared1) YEXP_PACK_REQUIRED=1 (unattended queue arms): a run whose precompiled shader pack is missing,

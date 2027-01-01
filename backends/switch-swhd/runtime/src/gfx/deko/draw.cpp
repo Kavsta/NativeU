@@ -33,6 +33,7 @@
 #include "dk_sync.h"
 #include "drawcpu.h"  // (swhd-base drawcpu) YEXP_DRAWPROF, YEXP_IDX_PERSIST
 #include "idx_keep.h"  // (base/p7) YEXP_IDX_KEEP
+#include "latte_exact.h"  // (stubaudit) YEXP_LATTE_EXACT, YEXP_STATE_CENSUS
 #include "shader_spec.h"  // (swhd-base yexpshspec) YEXP_SHADER_SPEC
 #include "gfx/switch_renderer.h"
 #include "gx2/yexp_gx2_counts.h"  // (yoshi-exp)
@@ -219,6 +220,7 @@ struct StateCache {
     bool scissorKnown = false;
     DkScissor scissor;
     float pointSize = -1;
+    float lineWidth = -1;  // (stubaudit) YEXP_LATTE_EXACT
     int restart = -1;  // 0: off, else on with restartIndex
     uint32_t restartIndex = 0;
     DkGpuAddr indexAddr = 0;
@@ -526,13 +528,22 @@ bool prepare_stage(const uint32_t* r, Shader* sh, const std::array<Surface*, 8>&
             samplerWords = aoSampler;
         }
         const bool compare = (sh->texCompare >> unit) & 1;
+        // (stubaudit) YEXP_LATTE_EXACT: a REGISTER border colour comes from TD_*_SAMPLER<n>_BORDER (latte_exact.h);
+        // such a sampler is looked up every draw (the caches key on the sampler words only)
+        const uint32_t* const border =
+            r + latte_exact::border_reg(stage == kGeometryStage ? 2 : sh->vertex ? 0 : 1, samplerIndex);
+        const bool borderRegs = latte_exact::exact_on() && latte_exact::border_from_registers(samplerWords[0]) &&
+                                latte_exact::reads_border(samplerWords[0]);
+        const uint32_t* const smpBorder = borderRegs ? border : nullptr;
+        if (__builtin_expect(latte_exact::census_on(), 0)) latte_exact::census_sampler(samplerWords, border, g_yexp_state_census);
         // the last lookup for this unit, reused while its words and the surface set are unchanged
         TextureCacheEntry& cached = textureCache[stage][unit];
         R.perf.textureLookups++;
         Surface* s;
         uint32_t view, smp;
         TextureCacheEntry* found = nullptr;
-        if (texture_entry_hit(cached, words, samplerWords, compare)) found = &cached;
+        if (borderRegs) cached.epoch = 0;
+        else if (texture_entry_hit(cached, words, samplerWords, compare)) found = &cached;
         else {
             g_res.tableLookups++;
             TextureCacheEntry& t = texture_table_entry(words, samplerWords, compare);
@@ -561,7 +572,7 @@ bool prepare_stage(const uint32_t* r, Shader* sh, const std::array<Surface*, 8>&
             bool unique = false;
             s = sampled_texture(words, compare, &unique);
             if (!s) {  // nothing there: transparent black
-                out.tex[slot] = dkMakeTextureHandle(null_image_id(), sampler_id(samplerWords, compare, false));
+                out.tex[slot] = dkMakeTextureHandle(null_image_id(), sampler_id(samplerWords, compare, false, smpBorder));
                 if (g_shcapFrame && stage != kGeometryStage) shcap_note_texture(sh->vertex, slot, nullptr);  // (yexpshbench; best1230: not the GS)
                 out.texMask |= 1u << slot;
                 cached.epoch = 0;
@@ -569,12 +580,12 @@ bool prepare_stage(const uint32_t* r, Shader* sh, const std::array<Surface*, 8>&
                 continue;
             }
             view = sampled_view_id(s, words);
-            smp = sampler_id(samplerWords, compare, s->fmt.kind != FormatInfo::FLOAT);
+            smp = sampler_id(samplerWords, compare, s->fmt.kind != FormatInfo::FLOAT, smpBorder);
             // several surfaces at one address: chosen by their write order, so kept while none is written
             // (WWHD_DK_TEX_SHARED_CACHE); before, never kept
             const bool shared = !unique && s->addrWrites && g_texSharedCache.load(std::memory_order_relaxed);
             if (!unique) g_res.sharedLookups++;
-            cached.epoch = unique || shared ? R.surfaceEpoch : 0;
+            cached.epoch = !borderRegs && (unique || shared) ? R.surfaceEpoch : 0;
             cached.shared = shared ? s->addrWrites : nullptr;
             cached.sharedSeen = shared ? *s->addrWrites : 0;
             cached.textureEpoch = R.textureEpoch;
@@ -635,7 +646,7 @@ bool prepare_stage(const uint32_t* r, Shader* sh, const std::array<Surface*, 8>&
         if (aliases) {  // sampling a bound render target is undefined: a snapshot
             s = feedback_copy(s, colors.data(), colors.size());
             view = sampled_view_id(s, words);
-            smp = sampler_id(samplerWords, compare, s->fmt.kind != FormatInfo::FLOAT);
+            smp = sampler_id(samplerWords, compare, s->fmt.kind != FormatInfo::FLOAT, smpBorder);
         }
         if (s->gpuWritten && (words[0] & 7) == uint32_t(Latte::E_DIM::DIM_3D)) {  // (volume_source's own test first)
             if (Surface* v = volume_source(s, words); v != s) {  // the layers of a 3D color buffer, sampled as 3D
@@ -2456,7 +2467,8 @@ void draw_impl(const uint32_t* r, uint32_t prim, uint32_t count, uint32_t indexT
     // cache epoch; a draw that changes only the depth writes or a blend rebuilds that part alone, and A -> B -> A
     // hits too. Each part is the only writer of its StateCache fields, so the last build of a part is what is bound.
     struct RasterKey {
-        uint32_t words[4];  // PA_SU_SC_MODE_CNTL, PA_CL_CLIP_CNTL, the front poly offset and scale
+        uint32_t words[5];  // PA_SU_SC_MODE_CNTL, PA_CL_CLIP_CNTL, the front poly offset and scale, (stubaudit) the clamp
+                            // under YEXP_LATTE_EXACT (else 0)
         uint32_t points, pointSize;
         float pointScale;
     };
@@ -2483,7 +2495,8 @@ void draw_impl(const uint32_t* r, uint32_t prim, uint32_t count, uint32_t indexT
     if (fixedParts) {
         const bool points = prim == 1;
         const RasterKey rk = {{r[REGADDR::PA_SU_SC_MODE_CNTL], r[REGADDR::PA_CL_CLIP_CNTL],
-                               r[REGADDR::PA_SU_POLY_OFFSET_FRONT_OFFSET], r[REGADDR::PA_SU_POLY_OFFSET_FRONT_SCALE]},
+                               r[REGADDR::PA_SU_POLY_OFFSET_FRONT_OFFSET], r[REGADDR::PA_SU_POLY_OFFSET_FRONT_SCALE],
+                               latte_exact::exact_on() ? r[REGADDR::PA_SU_POLY_OFFSET_CLAMP] : 0u},
                               points, points ? r[REGADDR::PA_SU_POINT_SIZE] : 0u, points ? g_drawScale : 0.0f};
         const DepthKey dk = {{r[REGADDR::DB_DEPTH_CONTROL], r[REGADDR::DB_STENCILREFMASK], r[REGADDR::DB_STENCILREFMASK_BF]},
                              depth ? (depth->fmt.stencil ? 3u : 1u) : 0u};
@@ -2578,7 +2591,9 @@ void draw_impl(const uint32_t* r, uint32_t prim, uint32_t count, uint32_t indexT
             // as Mesa nvc0 does (the clamp from Latte's PA_SU_POLY_OFFSET_CLAMP was the P2-P4 path: grass specks)
             const float units = f32(r[REGADDR::PA_SU_POLY_OFFSET_FRONT_OFFSET]);
             const float slope = f32(r[REGADDR::PA_SU_POLY_OFFSET_FRONT_SCALE]) / 16;
-            const float bias[3] = {units, 0.0f, slope};
+            // (stubaudit) YEXP_LATTE_EXACT: Latte's PA_SU_POLY_OFFSET_CLAMP as Cemu's vkCmdSetDepthBias clamp; else none
+            const float clampBias = latte_exact::exact_on() ? f32(r[REGADDR::PA_SU_POLY_OFFSET_CLAMP]) : 0.0f;
+            const float bias[3] = {units, clampBias, slope};
             if (!gs.depthBiasKnown || memcmp(gs.depthBias, bias, sizeof bias)) {
                 dkCmdBufSetDepthBias(R.cmd, bias[0], bias[1], bias[2]);
                 memcpy(gs.depthBias, bias, sizeof bias);
@@ -2587,13 +2602,22 @@ void draw_impl(const uint32_t* r, uint32_t prim, uint32_t count, uint32_t indexT
         }
     }
     if (doRaster && prim == 1) {  // points: the fixed size (a shader that writes gl_PointSize overrides it)
-        float point = float(r[REGADDR::PA_SU_POINT_SIZE] & 0xFFFF) / 8.0f;
-        point = (point == 0 ? 0.125f : point) * g_drawScale;
+        // (stubaudit) YEXP_LATTE_EXACT: the WIDTH half of the register (Cemu); else HEIGHT, as before
+        const float point = latte_exact::point_size(r[REGADDR::PA_SU_POINT_SIZE], latte_exact::exact_on()) * g_drawScale;
         if (gs.pointSize != point) {
             dkCmdBufSetPointSize(R.cmd, point);
             gs.pointSize = point;
         }
     }
+    if (__builtin_expect(latte_exact::exact_on(), 0) && (latte_exact::line_prim(prim) || gsh)) {  // (a GS may emit lines)
+        // (stubaudit) YEXP_LATTE_EXACT: GX2SetLineWidth's width (deko3d's default is 1 pixel; Cemu draws 1)
+        const float line = latte_exact::line_width(r[mmPA_SU_LINE_CNTL]) * g_drawScale;
+        if (gs.lineWidth != line) {
+            dkCmdBufSetLineWidth(R.cmd, line);
+            gs.lineWidth = line;
+        }
+    }
+    if (__builtin_expect(latte_exact::census_on(), 0)) latte_exact::census_draw(r, prim, g_yexp_state_census);
 
     // ---- depth / stencil
     if (doDepth) {
@@ -2961,12 +2985,13 @@ void draw_impl(const uint32_t* r, uint32_t prim, uint32_t count, uint32_t indexT
                 clip.get_DX_CLIP_SPACE_DEF() ? "0..1" : "-1..1", clip.get_ZCLIP_NEAR_DISABLE() ? "off" : "on",
                 clip.get_ZCLIP_FAR_DISABLE() ? "off" : "on");
             LOG("[trace]   draw #%u c0=%s d=%s vs %08X/%016llX ps %08X/%016llX prim %u count %u inst %u%s; depth %s func %u "
-                "write %u, stencil %u, poly offset %u (%g, %g), blend %08X, mask %08X, trim %u;%s",
+                "write %u, stencil %u (dbctl %08X srm %08X/%08X), poly offset %u (%g, %g), blend %08X, mask %08X, trim %u;%s",
                 drawIndex, trace_name(colors[0]).c_str(), trace_name(depth).c_str(), r[mmSQ_PGM_START_VS] << 8,
                 (unsigned long long)vs->glslHash, r[mmSQ_PGM_START_PS] << 8, (unsigned long long)ps->glslHash, prim, count,
                 instances, indexed ? (indices.format == DkIdxFormat_Uint16 ? " idx16" : " idx32") : "",
                 depth && tdc.get_Z_ENABLE() ? "on" : "off", uint32_t(tdc.get_Z_FUNC()), uint32_t(tdc.get_Z_WRITE_ENABLE()),
-                uint32_t(tdc.get_STENCIL_ENABLE()), (r[REGADDR::PA_SU_SC_MODE_CNTL] >> 11) & 1,
+                uint32_t(tdc.get_STENCIL_ENABLE()), r[REGADDR::DB_DEPTH_CONTROL], r[REGADDR::DB_STENCILREFMASK],
+                r[REGADDR::DB_STENCILREFMASK_BF], (r[REGADDR::PA_SU_SC_MODE_CNTL] >> 11) & 1,
                 f32(r[REGADDR::PA_SU_POLY_OFFSET_FRONT_SCALE]) / 16, f32(r[REGADDR::PA_SU_POLY_OFFSET_FRONT_OFFSET]),
                 r[REGADDR::CB_BLEND0_CONTROL], r[REGADDR::CB_TARGET_MASK], trim, g_traceTextures.c_str());
             // the remapped register constants each stage reads (as pack_uniforms copies them), as floats

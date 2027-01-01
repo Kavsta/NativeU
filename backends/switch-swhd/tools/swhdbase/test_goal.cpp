@@ -98,6 +98,35 @@ int main() {
         g["x"].v = 10;
         CHECK(q.step(1, get, why) == Result::fail);
     }
+    {  // spaces around names, operators' values and '@' are not part of them
+        CHECK(parse(" a >= 5 , b>1 @ 2 ", c, err) && c.size() == 2);
+        CHECK(c.size() == 2 && c[0].name == "a" && c[0].value == 5 && c[0].text == "a >= 5" && c[1].name == "b" &&
+              c[1].value == 1 && c[1].after_s == 2);
+        for (const char* bad : {" ", "a b>=1", "a-b>=1", "a>=1 0", "a> =1", " >=1"}) CHECK(!parse(bad, c, err));
+    }
+    {  // a word that does not parse is kept and reported
+        Goal q;
+        CHECK(!q.load("YEXP_EXIT_FAIL_WHEN", "gx2_skip_gs>>0", q.fail) && q.fail.empty());
+        CHECK(q.problems().find("YEXP_EXIT_FAIL_WHEN: bad clause 'gx2_skip_gs>>0'") != std::string::npos);
+        CHECK(q.load("YEXP_EXIT_WHEN", "a>=1", q.when));
+        CHECK(!q.load("YEXP_EXIT_FAIL_WHEN", "x", q.fail));
+        CHECK(q.problems().find("'x'") != std::string::npos && q.problems().find(">>") != std::string::npos);
+    }
+    {  // a misspelt counter: never true, and reported once the run was judged; a counter that shows up is not
+        Goal q = make("a>=1,late>=1", "gx2_skip_g>0");
+        g = {{"a", {0, false}}};
+        CHECK(q.problems().empty());
+        CHECK(q.step(-1, get, why) == Result::none && q.problems().empty());
+        CHECK(q.step(0, get, why) == Result::none);
+        CHECK(q.problems().find("YEXP_EXIT_FAIL_WHEN: 'gx2_skip_g>0' never checked, no counter 'gx2_skip_g'") != std::string::npos);
+        CHECK(q.problems().find("YEXP_EXIT_WHEN: 'late>=1'") != std::string::npos);
+        CHECK(q.problems().find("'a>=1'") == std::string::npos);
+        g["late"] = {0, false}, g["gx2_skip_g"] = {0, false};
+        CHECK(q.step(1, get, why) == Result::none && q.problems().empty());
+    }
+    {  // the counting point pictures are counted from: the level's open, else the start
+        CHECK(counting(nullptr, 0) && counting("", 0) && !counting("stage/map022", 0) && counting("stage/map022", 5));
+    }
     std::printf(failed ? "test_goal: %d FAILED\n" : "test_goal: ok\n", failed);
     return failed ? 1 : 0;
 }

@@ -26,6 +26,9 @@
 #include "debug_server.h"
 #include "input_switch.h"
 #include "settings_switch.h"
+#include "touch_on_tv.h"
+#include "pad_popup.h"
+#include "padkit/padkit.h"
 
 namespace mods {
 void filter_pad(input::PadState&);
@@ -152,6 +155,11 @@ struct Gyro {
     int current = -1;                   // the handle read now
     u64 last_sampling = 0;
     uint64_t t_ns = 0;                  // sensor time, from the samples' delta times
+    // (input-lib) the pop-up's pointer (padkit): it wants the sensors too while it may use them; the last sample's
+    // turn rates as the pointer takes them (rotations / s: right, down), and how many polls old they are
+    bool pointer_wants = false;
+    float pointer_yaw = 0, pointer_pitch = 0;
+    unsigned pointer_age = 1000;
 };
 Gyro g_gyro;
 
@@ -180,11 +188,17 @@ void gyro_sample(int device, const HidSixAxisSensorState& st) {
     const float accel[3] = {-st.acceleration.x * kG, -st.acceleration.z * kG, st.acceleration.y * kG};
     // delta_time is in ns (200 Hz: ~5 ms); clamped against a missing or bogus value
     g_gyro.t_ns += std::clamp<u64>(st.delta_time, 1000000, 50000000);
-    motion::controller_sample(0x5357000 + device, g_gyro.t_ns, gyro, accel);
+    // (input-lib) the pointer's turn (right, down) from the sensor's axes: padkit::pointer::hos_turn (signs + tests there)
+    padkit::pointer::hos_turn(st.angular_velocity.x, st.angular_velocity.y, st.angular_velocity.z, g_gyro.pointer_yaw,
+                              g_gyro.pointer_pitch);
+    g_gyro.pointer_age = 0;
+    // (the game's motion only when it asked for the sensors: the pointer alone changes nothing for it)
+    if (motion::wants_controller_sensors()) motion::controller_sample(0x5357000 + device, g_gyro.t_ns, gyro, accel);
 }
 
 void update_gyro(const ::PadState& p1) {
-    gyro_start(motion::wants_controller_sensors());
+    gyro_start(motion::wants_controller_sensors() || g_gyro.pointer_wants);
+    if (g_gyro.pointer_age < 1000) g_gyro.pointer_age++;
     int which = -1;
     if (g_source == kHandheld) which = 0;
     else if (g_source == kPlayer1) {
@@ -296,6 +310,56 @@ void init() {
     LOG("[input] Switch controller acts as %s", g_pro.load() ? "Pro Controller" : "GamePad");
 }
 
+namespace {
+bool g_popupRetarget = false;  // (asa-look) the pop-up toggled: a held touch stops being the GamePad's (input thread only)
+// (input-lib) the pop-up's state machine (platform/padkit): the hold, and over the popped-up panel the pointer
+// (YEXP_PAD_POINTER) and the touch dot (YEXP_PAD_TOUCH_MARK). Input thread only.
+padkit::Session g_popup;
+bool g_popupOn = false;     // YEXP_PAD_POPUP parsed
+bool g_popupPanel = false;  // a GamePad panel is drawn beside the TV picture (there is something to pop up)
+
+// The pointer's half of the poll, once the touch screen is read: the cursor (right stick, D-pad, the gyro on a TV),
+// A = a touch where it is, B = back; the dot and the log line for every touch the guest gets.
+void popup_pointer(PadState& s, float screen_x, float screen_y) {
+    if (!g_popupOn) return;
+    const padkit::Words& w = g_popup.words;
+    padkit::In in;
+    in.now = armTicksToNs(armGetSystemTick());
+    in.buttons = s.buttons, in.sx = s.rx, in.sy = s.ry;
+    in.host.docked = appletGetOperationMode() == AppletOperationMode_Console;
+    in.host.touch = !in.host.docked, in.host.fullscreen = true;
+    in.popped = gfxsw::gamepad_popup(), in.panel = g_popupPanel;
+    in.blocked = overlay::blocks_input() || background_shaders::card().up || prepare_graphics::running();
+    in.direct = padkit::pointer::Touch{s.touch, s.tx, s.ty};
+    // the gyro: the sensors run while the pointer may use them (a TV, or forced on); a fresh sample only
+    g_gyro.pointer_wants = w.pointer.enabled && in.popped && in.panel &&
+                           padkit::screen::decide(w.pointer.policy, in.host).controller_pointer;
+    in.gyro = g_gyro.started && g_gyro.pointer_age < 20;
+    in.yaw = g_gyro.pointer_yaw, in.pitch = g_gyro.pointer_pitch;
+    // (rig) YEXP_PAD_POINTER_TEST_GYRO=<right>,<down> (rotations / s): a steady turn, as if from the sensor
+    static const struct TestGyro { bool on = false; float yaw = 0, pitch = 0; } test = [] {
+        TestGyro t;
+        const char* e = getenv("YEXP_PAD_POINTER_TEST_GYRO");
+        t.on = e && sscanf(e, "%f,%f", &t.yaw, &t.pitch) == 2;
+        return t;
+    }();
+    if (test.on) in.gyro = true, in.yaw = test.yaw, in.pitch = test.pitch;
+    const padkit::Out o = g_popup.pointer(in);
+    s.buttons = o.buttons;
+    if (o.stick_taken) s.rx = s.ry = 0;
+    s.touch = o.touch.down, s.tx = o.touch.u, s.ty = o.touch.v;
+    if (o.toggled) gfxsw::toggle_gamepad_popup(), g_popupRetarget = true;
+    gfxsw::set_gamepad_pointer(o.cursor, o.cu, o.cv, o.mark_alpha, o.mark_u, o.mark_v);
+    if (o.touch_edge && w.touch_mark) {
+        char line[160];
+        const bool cursor = o.from_cursor;
+        padkit::marker::touch_log(line, sizeof line, g_popup.mark.downs, cursor ? "pointer" : "touch screen", cursor ? -1.0f : screen_x,
+                                  cursor ? -1.0f : screen_y, 1280, 720, o.touch.u, o.touch.v);
+        LOG("[input] %s", line);
+    }
+}
+}  // namespace
+
 void update() {
     // pad: both together (buttons, sticks); hh and p1 apart, for the controller the gyro and rumble follow
     static ::PadState pad, hh, p1;
@@ -354,6 +418,50 @@ void update() {
         if (now < pulseUntil) s.buttons |= screen_mode::single_screen() && !g_pro.load(std::memory_order_relaxed) ? kPlus : kMinus;
     }
 #endif
+    // (asa-look) YEXP_PAD_POPUP=<Wii U button>[:<ms>] (a title's word table; ASA: X:2000): holding that button pops the
+    // GamePad panel up to the middle of the window (80 %) and back; the button reaches the game only as a short press,
+    // after its release (platform/pad_popup.h). Before the menu / loading card filter below, so it never toggles there.
+    {
+        static padpopup::Config cfg;
+        static const char* button = [] {
+            const char* w = getenv("YEXP_PAD_POPUP");
+            if (!padpopup::parse(w, cfg)) return (const char*)nullptr;
+            static char name[32] = {};  // "X 2 S": the hint's words for the hold
+            size_t n = 0;
+            while (w[n] && w[n] != ':' && n + 1 < 16) name[n] = w[n], n++;
+            const unsigned ms = unsigned(cfg.hold_ns / 1000000ull);
+            if (ms % 1000) snprintf(name + n, sizeof name - n, " %u.%u S", ms / 1000, (ms % 1000) / 100);
+            else snprintf(name + n, sizeof name - n, " %u S", ms / 1000);
+            LOG("[input] GamePad panel pop-up: hold %s (YEXP_PAD_POPUP)", name);
+            return (const char*)name;
+        }();
+        if (button) {
+            // (input-lib) the hold is padkit's (platform/padkit/padkit.h: Session::hold_button): as before, and a
+            // press has one fate (a menu or a picture change in the middle of a hold never delivers half of it)
+            static const bool words_read = [] {
+                const unsigned bad = padkit::parse_words(getenv("YEXP_PAD_POPUP"), getenv("YEXP_PAD_POINTER"), g_popup.words,
+                                                         getenv("YEXP_PAD_HOTSPOTS"), getenv("YEXP_PAD_TOUCH_MARK"));
+                if (bad) LOG("[input] GamePad panel words: bad value(s), mask %u (1 pop-up, 2 pointer, 4 hotspots, 8 shared button)", bad);
+                if (g_popup.words.pointer.enabled)
+                    LOG("[input] GamePad panel pointer on (YEXP_PAD_POINTER): stick / D-pad%s, %d hotspot(s)",
+                        g_popup.words.pointer.policy == padkit::screen::Policy::off ? "" : " / gyro on a TV", g_popup.words.hotspot_count);
+                return true;
+            }();
+            (void)words_read;
+            const u64 now = armTicksToNs(armGetSystemTick());
+            // (review) the window shows the GamePad picture itself, or the controller is a Pro Controller (no GamePad
+            // picture drawn): nothing to pop up, the button is the game's as it is
+            g_popupPanel = !(gfxsw::gamepad_view() || g_pro.load(std::memory_order_relaxed));
+            // the settings menu, the first start's loading card and Prepare graphics take the controller: no toggle
+            const bool menu = overlay::blocks_input() || background_shaders::card().up || prepare_graphics::running();
+            bool toggled = false;
+            float progress = 0;
+            s.buttons = g_popup.hold_button(now, s.buttons, g_popupPanel, menu, toggled, progress);
+            if (toggled) gfxsw::toggle_gamepad_popup(), g_popupRetarget = true;
+            gfxsw::set_gamepad_popup_hint(g_popupPanel ? button : nullptr, progress);
+            g_popupOn = true;
+        }
+    }
     // both sticks clicked together: a capture of the next frame (its passes in the log, its pictures on the
     // SD card) for a picture that goes wrong, when turned on in the Switch tab; the game gets the clicks as usual
     {
@@ -407,11 +515,39 @@ void update() {
         s.virt = controller_state(map, v).virt;
     }
     // the console's touch screen (1280x720 panel) is the GamePad's while the window shows the GamePad picture
+    float touchX = -1, touchY = -1;  // (input-lib) where the finger is, for the touch's log line
     if (gfxsw::gamepad_view()) {
         HidTouchScreenState ts = {};
         if (hidGetTouchScreenStates(&ts, 1) && ts.count > 0)
+            touchX = float(ts.touches[0].x), touchY = float(ts.touches[0].y),
             s.touch = gfxsw::gamepad_touch(ts.touches[0].x / 1280.0f, ts.touches[0].y / 720.0f, s.tx, s.ty);
+    } else if (static const bool touch_on_tv = touchtv::word_on(getenv("YEXP_TOUCH_ON_TV")); touch_on_tv) {
+        // (game-pushmo) a game whose GamePad mirrors the TV: the touch screen on the TV picture is the GamePad's
+        // the GamePad picture in a corner (PiP) takes the touches that start in it; the rest of the panel is the TV
+        // picture (touchtv::route keeps one target per touch)
+        static touchtv::Latch latch;
+        HidTouchScreenState ts = {};
+        const bool down = hidGetTouchScreenStates(&ts, 1) && ts.count > 0;
+        const float x = down ? float(ts.touches[0].x) : 0.0f, y = down ? float(ts.touches[0].y) : 0.0f;
+        if (down) touchX = x, touchY = y;
+        float cx = 0, cy = 0;
+        const bool corner = down && (gfxsw::gamepad_pip() || gfxsw::gamepad_popup()) &&
+                            gfxsw::gamepad_touch(x / 1280.0f, y / 720.0f, cx, cy);
+        s.touch = touchtv::route(latch, down, corner, cx, cy, x, y, s.tx, s.ty);
+    } else if (gfxsw::gamepad_pip() || gfxsw::gamepad_popup()) {
+        // (asa) the GamePad corner over a TV picture that is not the GamePad's: touches that start in the corner only
+        // ((asa-look) or in the popped-up panel: g_padRect is where the picture was drawn, either way)
+        static touchtv::Latch latch;
+        // (review) a finger held across a toggle: the panel moved under it, so it is nobody's until lifted
+        if (g_popupRetarget) g_popupRetarget = false, latch.target = touchtv::Latch::kTv;
+        HidTouchScreenState ts = {};
+        const bool down = hidGetTouchScreenStates(&ts, 1) && ts.count > 0;
+        float cx = 0, cy = 0;
+        const bool corner = down && gfxsw::gamepad_touch(ts.touches[0].x / 1280.0f, ts.touches[0].y / 720.0f, cx, cy);
+        if (down) touchX = float(ts.touches[0].x), touchY = float(ts.touches[0].y);
+        s.touch = touchtv::route_corner(latch, down, corner, cx, cy, s.tx, s.ty);
     }
+    popup_pointer(s, touchX, touchY);  // (input-lib) the pop-up's pointer, dot and touch log
     // (this fork) nor behind a loading card: the first start's (B there is read by background_shaders itself) and
     // Prepare graphics' (its warps drive the game)
     if (overlay::blocks_input() || background_shaders::card().up || prepare_graphics::running()) s = PadState{};
