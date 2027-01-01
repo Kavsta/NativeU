@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <stdexcept>
+#include <vector>
 
 namespace {
 namespace bh = nwii::runtime::bhearts;
@@ -21,16 +22,25 @@ bool throws(const char* text) {
 }
 
 void test_parse() {
-    const bh::Spec d = bh::parse_spec("");
-    require(d.ctrl == 0x4D8 && d.counter == 0x5D0 && d.max == 0x4B0, "defaults");
-    const bh::Spec s = bh::parse_spec("ctrl=100,,counter=20,max=10");
+    const bh::Spec y = bh::parse_spec("ctrl=4D8,counter=5D0,max=4B0,thr=102ED6A4+102ED6A8");
+    require(y.ctrl == 0x4D8 && y.counter == 0x5D0 && y.max == 0x4B0, "the Yoshi spec");
+    require(y.thresholds.size() == 2 && y.thresholds[0] == 0x102ED6A4 && y.thresholds[1] == 0x102ED6A8, "two thresholds");
+    const bh::Spec s = bh::parse_spec("ctrl=100,,counter=20,max=10,thr=30");
     require(s.ctrl == 0x100 && s.counter == 0x20 && s.max == 0x10, "hex keys");
-    require(throws("ctrl"), "no '='");
-    require(throws("ctrl=zz"), "bad hex");
-    require(throws("ctrl="), "empty value");
-    require(throws("ctrl=12x"), "trailing junk");
-    require(throws("life=4D8"), "unknown key");
-    require(throws("ctrl=100000000"), "over 32 bits");
+    require(s.thresholds.size() == 1 && s.thresholds[0] == 0x30, "one threshold");
+    require(bh::parse_spec("thr=1+2,thr=3,ctrl=1,counter=1,max=1").thresholds.size() == 1, "a later thr replaces");
+    require(throws(""), "no spec: nothing assumed");
+    require(throws("ctrl=4D8,counter=5D0"), "max missing");
+    require(throws("ctrl=4D8,max=4B0"), "counter missing");
+    require(throws("counter=5D0,max=4B0"), "ctrl missing");
+    require(throws("ctrl=1,counter=1,max=1,thr=1+"), "empty threshold");
+    require(throws("ctrl=1,counter=1,max=1,thr=1+zz"), "bad threshold");
+    require(throws("ctrl,counter=1,max=1"), "no '='");
+    require(throws("ctrl=zz,counter=1,max=1"), "bad hex");
+    require(throws("ctrl=,counter=1,max=1"), "empty value");
+    require(throws("ctrl=12x,counter=1,max=1"), "trailing junk");
+    require(throws("life=4D8,ctrl=1,counter=1,max=1"), "unknown key");
+    require(throws("ctrl=1,counter=100000001,max=1"), "over 32 bits");
 }
 
 void test_suppress() {
@@ -42,7 +52,7 @@ void test_suppress() {
 void test_clear() {
     GuestMemory mem;
     mem.map(0x10000000, 0x10000, {true, true, false});
-    const bh::Spec sp;
+    const bh::Spec sp = bh::parse_spec("ctrl=4D8,counter=5D0,max=4B0");
     // three bodies with display objects; counters 7, 0, 0x4B0
     const uint32_t b[3] = {0x10000000, 0x10001000, 0x10002000};
     const uint32_t c[3] = {0x10004000, 0x10005000, 0x10006000};
@@ -73,6 +83,27 @@ void test_clear() {
     r = bh::clear_idle(mem, some, sp);
     require(r.cleared == 0 && r.odd == 0, "missing / null / unmapped skipped");
     require(mem.read32(c[0] + sp.counter, 0) == 3 && mem.read32(sp.counter, 0) == 4, "nothing followed through 0");
+    // a read-only display: the write faults, nothing counted, no throw
+    std::vector<uint8_t> page(0x1000, 0);
+    page[sp.counter + 3] = 7;  // big-endian counter 7 at display + counter
+    mem.map(0x10010000, 0x1000, {true, false, false}, page);
+    require(mem.read32(0x10010000 + sp.counter, 0) == 7, "read-only counter set up");
+    const uint32_t ro[3] = {0x1000A000, 0, 0};
+    mem.write32(0x1000A000 + sp.ctrl, 0x10010000, 0);
+    bool threw = false;
+    try {
+        r = bh::clear_idle(mem, ro, sp);
+    } catch (...) {
+        threw = true;
+    }
+    require(!threw && r.cleared == 0 && mem.read32(0x10010000 + sp.counter, 0) == 7, "a write fault is swallowed and not counted");
+    // thresholds text
+    mem.write32(0x1000B000, 300, 0);
+    const bh::Spec t = bh::parse_spec("ctrl=1,counter=1,max=1,thr=1000B000+20000000");
+    require(bh::thresholds_text(mem, t) == "1000B000=300 20000000=?", "thresholds logged, unreadable as ?");
+    mem.write32(0x1000B004, 2, 0);
+    const bh::Spec t2 = bh::parse_spec("ctrl=1,counter=1,max=1,thr=1000B000+1000B004");
+    require(bh::thresholds_text(mem, t2) == "1000B000=300 1000B004=2", "two readable thresholds");
     // a custom layout
     const bh::Spec other = bh::parse_spec("ctrl=10,counter=8,max=5");
     const uint32_t one[3] = {0x10008000, 0, 0};

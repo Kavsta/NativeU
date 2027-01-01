@@ -20,19 +20,22 @@ RT = HERE.parent
 REL = "runtime/bump_hearts.h"
 
 MUTANTS = [
-    ("default ctrl", "uint32_t ctrl = 0x4D8;", "uint32_t ctrl = 0x4DC;"),
-    ("default counter", "uint32_t counter = 0x5D0;", "uint32_t counter = 0x5CC;"),
-    ("default max", "uint32_t max = 0x4B0;", "uint32_t max = 0x4AF;"),
     # (no "no '='" mutant: without the check such an item still fails the hex or the key check - equivalent)
     ("hex base", "std::strtoul(value.c_str(), &end, 16);", "std::strtoul(value.c_str(), &end, 10);"),
     ("empty value ok", "if (value.empty() || end == nullptr", "if (end == nullptr"),
     ("junk ok", "|| *end != '\\0' ||", "||"),
     ("32-bit ok", "|| v > 0xFFFFFFFFul)", ")"),
-    ("ctrl key dropped", "if (key == \"ctrl\") s.ctrl = static_cast<uint32_t>(v);", "if (key == \"ctrl\") {}"),
-    ("counter key dropped", "else if (key == \"counter\") s.counter = static_cast<uint32_t>(v);", "else if (key == \"counter\") {}"),
-    ("max key dropped", "else if (key == \"max\") s.max = static_cast<uint32_t>(v);", "else if (key == \"max\") {}"),
+    ("ctrl key dropped", "if (key == \"ctrl\") s.ctrl = v;", "if (key == \"ctrl\") {}"),
+    ("counter key dropped", "else if (key == \"counter\") s.counter = v;", "else if (key == \"counter\") {}"),
+    ("max key dropped", "else if (key == \"max\") s.max = v;", "else if (key == \"max\") {}"),
     ("unknown key ok", 'else throw std::runtime_error("bump hearts: unknown key " + key);', ""),
     ("empty item throws", "if (item.empty()) continue;", ""),
+    ("spec not required", "if (s.ctrl == 0 || s.counter == 0 || s.max == 0)", "if (false)"),
+    ("max not required", "if (s.ctrl == 0 || s.counter == 0 || s.max == 0)", "if (s.ctrl == 0 || s.counter == 0)"),
+    ("thr not replaced", "            s.thresholds.clear();\n", ""),
+    ("thr one only", "more = plus != std::string_view::npos;", "more = false;"),
+    ("thr text sep", 'out.empty() ? "" : " ", a, memory', 'out.empty() ? "" : ",", a, memory'),
+    ("thr fault", '            std::snprintf(buf, sizeof buf, "%s%08X=?", out.empty() ? "" : " ", a);', '            throw;'),
     ("unset suppresses", "if (env == nullptr) return false;", "if (env == nullptr) return true;"),
     ("off word", 'return v == "off" ||', 'return v == "of" ||'),
     ("zero word", '|| v == "0" ||', '|| v == "00" ||'),
@@ -45,6 +48,7 @@ MUTANTS = [
     ("no write", "            memory.write32(at, 0, 0);\n", ""),
     ("wrong word", "memory.write32(at, 0, 0);", "memory.write32(at + 4, 0, 0);"),
     ("not counted", "            ++r.cleared;\n", ""),
+    ("counted before write", "            memory.write32(at, 0, 0);\n            ++r.cleared;", "            ++r.cleared;\n            memory.write32(at, 0, 0);"),
     ("fault escapes", "        } catch (...) {  // never throw into the game thread\n        }", "        } catch (const std::bad_alloc&) {\n        }"),
     ("first body only", "    for (const uint32_t body : bodies) {", "    for (const uint32_t body : {bodies[0]}) {"),
 ]
