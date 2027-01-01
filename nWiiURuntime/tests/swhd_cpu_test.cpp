@@ -73,6 +73,9 @@ constexpr uint32_t kImpCode = 0x02000900;
 constexpr uint32_t kTaskMain = 0x02000A00;  // 5 rounds: the task site at kTaskHook, then r9 += 1
 constexpr uint32_t kTaskHook = 0x02000A10;
 constexpr uint32_t kTaskTramp = 0xC0000080;
+constexpr uint32_t kTaskLoop = 0x02000D00;    // interpreter-only worker loop: bl +0x20 | hook: addi r8 ; cmpwi r9,5 ; blt
+constexpr uint32_t kTaskLoopHook = kTaskLoop + 4;
+constexpr uint32_t kTaskTramp2 = 0xC0000090;
 constexpr uint32_t kLrFn = 0x02000B00;    // module epilogue helper: pops the caller's frame, LR from its save slot
 constexpr uint32_t kLrCode = 0x02000C00;  // interpreter-only: b kLrFn | +4: mflr r9 ; mtlr r10 ; blr  // an import slot whose target is interpreter-only code: addi ; blr
 
@@ -308,6 +311,9 @@ struct World {
         image.memory.write32(kLoop + 4, 0x39080001u, 0);
         image.memory.write32(kLoop + 8, 0x4200FFFCu, 0);
         image.memory.write32(kLoop + 12, 0x4E800020u, 0);
+        const uint32_t loop[] = {0x48000021u, 0x39080001u, 0x2C090005u, 0x4180FFF4u, 0x7D4803A6u, 0x4E800020u,
+                                 0, 0, 0x39290001u, 0x4E800020u};  // +0x20: addi r9,r9,1 ; blr
+        for (uint32_t i = 0; i < 10; ++i) image.memory.write32(kTaskLoop + 4 * i, loop[i], 0);
         image.memory.write32(kLrCode, 0x4BFFFF00u, 0);      // b kLrFn
         image.memory.write32(kLrCode + 4, 0x7D2802A6u, 0);  // mflr r9
         image.memory.write32(kLrCode + 8, 0x7D4803A6u, 0);  // mtlr r10
@@ -315,7 +321,7 @@ struct World {
         image.memory.write32(kLrFn, 0x4E800020u, 0);        // (guest copy of the function: blr)
         image.memory.write32(kImpCode, 0x39080001u, 0);
         image.memory.write32(kImpCode + 4, 0x4E800020u, 0);
-        for (uint32_t a : {kLeaf, kLeaf2, kExit, kCbRet, kInjRet, kParImp, kParRet, kTaskTramp})
+        for (uint32_t a : {kLeaf, kLeaf2, kExit, kCbRet, kInjRet, kParImp, kParRet, kTaskTramp, kTaskTramp2})
             image.imports.emplace(a, nwii::runtime::ImportTarget{"test", "imp"});
         executor.emplace(image);
         Executor& e = *executor;
@@ -748,6 +754,31 @@ void test_task_site() {
     test::require(sw::unsited_rows(&m2).empty(), "unsited: listed sites are not reported");
     nwii::runtime::code_patch::reset_for_tests();
     sw::register_task_site(kTaskHook, 0);  // later tests: no row (a zero trampoline is never a site)
+    // The same row reached on the normal path (a loaded state's worker loop never enters the module): the
+    // dispatch loop goes to the trampoline, and back at the hook runs the hooked block once.
+    uint32_t t2 = 0, p2 = 0;
+    w.executor->register_hle(kTaskTramp2, [&](CPUContext& cpu, GuestMemory&) {
+        if (++t2 % 2 == 1) {
+            ++p2;
+            return HleAction::reschedule;
+        }
+        cpu.pc = kTaskLoopHook;
+        return HleAction::reschedule;
+    });
+    sw::register_task_site(kTaskLoopHook, kTaskTramp2, [](const CPUContext&) { return true; });
+    CPUContext l;
+    l.pc = kTaskLoop;
+    l.gpr[1] = 0x0200D000;
+    l.gpr[10] = kExit;
+    const uint32_t exits0 = w.exits_atomic.load();
+    done = false;
+    for (int t = 0; t < 1000 && !done; ++t)
+        done = w.executor->run_slice(l, l.instruction_count + 200000, 0x3102).category == SliceCategory::terminal;
+    std::printf("swhd_cpu_test task loop: tramp=%u parks=%u r8=%u r9=%u\n", t2, p2, l.gpr[8], l.gpr[9]);
+    test::require(done && w.exits_atomic.load() == exits0 + 1, "task loop: the loop exits");
+    test::require(t2 == 10 && p2 == 5, "task loop: normal-path hook goes to the trampoline each round (park, hand back)");
+    test::require(l.gpr[8] == 5 && l.gpr[9] == 5, "task loop: the hooked block ran once per round");
+    sw::register_task_site(kTaskLoopHook, 0);
 }
 
 // Normal-path code (a loaded state's unfinished function) reaches a module epilogue helper by a plain b: the

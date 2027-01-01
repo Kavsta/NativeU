@@ -9,6 +9,7 @@
 #include "runtime/ppc_semantics_inl.h"
 #include "runtime/savestate.h"
 #include "runtime/code_patch.h"
+#include "runtime/patch_bypass.h"
 #include "runtime/fault_table.h"
 
 #include <dlfcn.h>
@@ -183,6 +184,7 @@ struct ThreadFiber {
     // the dispatch loop's last events (kind, a, b, r1): 1 = module call (fn, lr), 2 = its return (pc, lr),
     // 3 = normal-path step (pc before, pc after). Printed when the interpreter stops the thread.
     std::array<std::array<uint32_t, 4>, 48> recent{};
+    uint32_t site_bypass{};  // a task row's hook the thread comes back to from its trampoline: run the block once
     unsigned recent_n{};
     Cpu cpu{};
     std::unique_ptr<Fiber> fiber;
@@ -381,6 +383,24 @@ void preempt_yield(Cpu* c, bool loop) {
 
 // HLE at the context's pc (import / dynamic target): 0 none, 1 done (moved on), else does not return (dies) or
 // yields and returns 1 after the reschedule (the loop looks at the pc again).
+struct TaskSite {
+    uint32_t hook;
+    uint32_t trampoline;
+    std::function<bool(const CPUContext&)> enter;
+};
+std::vector<TaskSite>& task_sites() {
+    static auto* v = new std::vector<TaskSite>;
+    return *v;
+}
+
+std::atomic<uint64_t> g_task_loop_runs{};  // task rows honoured on the normal path (tests)
+
+const TaskSite* task_site_at(uint32_t pc) {
+    for (const TaskSite& t : task_sites())
+        if (t.hook == pc && t.trampoline != 0) return &t;
+    return nullptr;
+}
+
 int hle_at(ThreadFiber* tf) {
     State& s = st();
     sync_count(tf);
@@ -446,6 +466,23 @@ void run_until(ThreadFiber* tf, uint32_t sentinel) {
             (void)ret;
             tf->recent[tf->recent_n++ % tf->recent.size()] = {2, after.pc, tf->cpu.lr, after.gpr[1]};
             continue;
+        }
+        // A task row's hook reached on the normal path (a loaded state's worker loop, e.g. the job poller at
+        // 02C30E94): the row as task_wait_hook does it on the block path, with this thread's context: the
+        // trampoline while the row says so (a wait row: idle), then the hooked block once (w51: the loaded job
+        // poller never parked and spun one host core; 570-600 ms guest frames).
+        if (const TaskSite* ts = task_site_at(pc)) {
+            if (tf->site_bypass == pc) {
+                tf->site_bypass = 0;
+                request_patch_bypass(ctx, pc);
+            } else if (!ts->enter || ts->enter(ctx)) {
+                tf->site_bypass = pc;
+                g_task_loop_runs.fetch_add(1, std::memory_order_relaxed);
+                ctx.pc = ts->trampoline;
+                continue;
+            } else {
+                request_patch_bypass(ctx, pc);  // work queued: the block runs (as the hook would let it)
+            }
         }
         if (hle_at(tf) != 0) continue;
         // Not translated and not HLE: the interpreter, one instruction (counted; a slice end checks time).
@@ -650,15 +687,6 @@ bool prepare_memory(GuestMemory& memory) {
 bool active() { return g_decided.load(std::memory_order_acquire) == 1; }
 
 // Task sites (register_task_site): hook -> trampoline, filled at machine construction, read-only afterwards.
-struct TaskSite {
-    uint32_t hook;
-    uint32_t trampoline;
-    std::function<bool(const CPUContext&)> enter;
-};
-std::vector<TaskSite>& task_sites() {
-    static auto* v = new std::vector<TaskSite>;
-    return *v;
-}
 std::atomic<uint64_t> g_task_site_runs{0};
 
 void prepare_executor(Executor& executor) { add_stops(executor); }
