@@ -13,6 +13,8 @@
 //              Every register result must equal the arithmetic (injected callbacks leave no trace); slices of both kinds must have happened.
 //   block runs a context in interpreter-only code (a loaded state mid-function) runs in multi-block steps that
 //              stop at the tier's return sentinels (the kInterp indirect call above returns to one).
+//   parallel   3 worker threads, 6 guest threads from one queue (fibers move between workers), injected callbacks,
+//              lwarx/stwcx. contention on one word; every result exact.
 //   word off   test_force_on(false): run_slice is the block path (interpreter here).
 #undef NDEBUG
 #define NWIIU_SWHD 1
@@ -22,8 +24,13 @@
 #include "runtime/swhd_cpu.h"
 #include "test_support.h"
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <deque>
+#include <map>
+#include <mutex>
+#include <thread>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -54,6 +61,10 @@ constexpr uint32_t kLeaf2 = 0xC0000020;
 constexpr uint32_t kExit = 0xC0000030;
 constexpr uint32_t kCbRet = 0xC0000040;
 constexpr uint32_t kInjRet = 0xC0000050;
+constexpr uint32_t kPar = 0x02000700;
+constexpr uint32_t kParImp = 0xC0000060;
+constexpr uint32_t kParRet = 0xC0000070;
+constexpr uint32_t kShared = 0x02008000;
 
 // ---- guest functions in the generator's form ----
 void imp_leaf(Cpu* c) { nwii_swhd_import(c, kLeaf); }
@@ -132,8 +143,34 @@ void f_spin_main(Cpu* c) {
     imp_exit(c);
 }
 
+// parallel: r30 = rounds. Per round: an lwarx/stwcx. increment of the shared word, a direct import (atomic add;
+// some calls reschedule first), an indirect call into interpreter-only code, a loop back-edge. Then exit.
+void imp_par(Cpu* c) { nwii_swhd_import(c, kParImp); }
+void f_par(Cpu* c) {
+    PPC_ENTER(kPar);
+    const uint32_t rounds = c->r[30];
+    for (uint32_t i = 0; i < rounds; ++i) {
+        do {
+            const uint32_t v = ppc_lwarx(c, kShared);
+            ppc_stwcx(c, kShared, v + 1);
+        } while (!c->cr[2]);
+        c->r[3] = i;
+        c->lr = kPar + 0x10;
+        imp_par(c);
+        {
+            uint32_t t = kInterp;
+            c->lr = kPar + 0x14;
+            c->pc = t;
+            PPC_ICALL(c, t);
+        }
+        PPC_LOOP();
+    }
+    c->lr = kPar + 0x18;
+    imp_exit(c);
+}
+
 const NwiiSwhdEntry kFuncs[] = {
-    {kMain, &f_main}, {kAdd, &f_add}, {kCb, &f_cb}, {kSpinMain, &f_spin_main}, {kSpin, &f_spin},
+    {kMain, &f_main}, {kAdd, &f_add}, {kCb, &f_cb}, {kSpinMain, &f_spin_main}, {kSpin, &f_spin}, {kPar, &f_par},
 };
 // As the glue's constructor registers a module (tools/swhd_glue.py); swhd_rt.c holds ppc_mem_base_var.
 const NwiiSwhdModule kModule = {kFuncs, sizeof kFuncs / sizeof kFuncs[0], "test", "-", 0, nullptr, &ppc_mem_base_var};
@@ -208,9 +245,13 @@ void test_convert() {
 struct World {
     ExecutionImage image;
     std::optional<Executor> executor;
-    uint32_t leaf_calls{}, retries{}, sync_cbs{}, injected{}, inj_done{}, exits{};
+    uint32_t leaf_calls{}, retries{}, sync_cbs{}, injected{}, inj_done{};
     std::vector<CPUContext> sync_saved;
     std::optional<CPUContext> inj_saved;
+    std::atomic<uint32_t> exits_atomic{}, par_calls{}, par_retries{}, par_inj_done{};
+    std::atomic<uint64_t> par_sum{};
+    std::mutex par_mutex;
+    std::map<const CPUContext*, CPUContext> par_saved;
 
     World() {
         image.memory = GuestMemory(GmemMode::fast);
@@ -222,7 +263,7 @@ struct World {
         image.memory.write32(kLoop + 4, 0x39080001u, 0);
         image.memory.write32(kLoop + 8, 0x4200FFFCu, 0);
         image.memory.write32(kLoop + 12, 0x4E800020u, 0);
-        for (uint32_t a : {kLeaf, kLeaf2, kExit, kCbRet, kInjRet})
+        for (uint32_t a : {kLeaf, kLeaf2, kExit, kCbRet, kInjRet, kParImp, kParRet})
             image.imports.emplace(a, nwii::runtime::ImportTarget{"test", "imp"});
         executor.emplace(image);
         Executor& e = *executor;
@@ -266,8 +307,28 @@ struct World {
             return HleAction::resume;
         });
         e.register_hle(kExit, [this](CPUContext&, GuestMemory&) {
-            ++exits;
+            exits_atomic.fetch_add(1);
             return HleAction::exit;
+        });
+        // parallel: thread-safe handlers (the runtime's HLE gate is not in this test)
+        e.register_hle(kParImp, [this](CPUContext& cpu, GuestMemory&) {
+            const uint32_t n = par_calls.fetch_add(1) + 1;
+            if (n % 13 == 0 && cpu.gpr[20] != cpu.gpr[3] + 1) {  // retry once per call: reschedule, nothing done
+                cpu.gpr[20] = cpu.gpr[3] + 1;
+                par_retries.fetch_add(1);
+                return HleAction::reschedule;
+            }
+            cpu.gpr[4] += cpu.gpr[3];
+            par_sum.fetch_add(cpu.gpr[3]);
+            return HleAction::return_to_lr;
+        });
+        e.register_hle(kParRet, [this](CPUContext& cpu, GuestMemory&) {
+            std::lock_guard<std::mutex> hold(par_mutex);
+            const auto it = par_saved.find(&cpu);
+            if (cpu.gpr[7] == it->second.gpr[7] + 1) par_inj_done.fetch_add(1);
+            cpu = it->second;
+            par_saved.erase(it);
+            return HleAction::resume;
         });
     }
 };
@@ -362,7 +423,7 @@ void test_threads() {
     test::require(f14 == f14_0 + kRounds * 0.5, "A: FPR local kept across calls and yields");
     test::require(w.retries > 0 && w.sync_cbs > 0 && w.injected > 0, "A: retries, sync and injected callbacks");
     test::require(b.gpr[9] == kSpinN, "B: loop count after yields (r9)");
-    test::require(w.exits == 2, "two exits");
+    test::require(w.exits_atomic.load() == 2, "two exits");
     const auto st = sw::stats();
     std::printf("swhd_cpu_test threads: slices=%llu wait=%llu quantum=%llu loop=%llu imports=%llu calls=%llu "
                 "interp=%llu injected=%llu nested_max=%llu fibers=%llu freed=%llu a_quanta=%u b_quanta=%u\n",
@@ -399,9 +460,104 @@ void test_block_runs() {
     }
     const auto st = sw::stats();
     std::printf("swhd_cpu_test block runs: r8=%u steps=%llu\n", c.gpr[8], (unsigned long long)st.interp_steps);
-    test::require(done && w.exits == 1, "block runs: the thread returned into its exit");
+    test::require(done && w.exits_atomic.load() == 1, "block runs: the thread returned into its exit");
     test::require(c.gpr[8] == kN, "block runs: every iteration ran (r8)");
     test::require(st.interp_steps * 20 < kN, "block runs: steps are runs of blocks (NWIIU_SWHD_STEP)");
+}
+
+// Parallel workers (NWIIU_SWHD_PARALLEL): 3 host threads take guest threads from one queue (a thread's next slice
+// often runs on another worker: its fiber moves), inject callbacks into preempted threads, and the guest threads
+// contend on one word with lwarx/stwcx.
+void test_parallel() {
+    sw::test_reset();
+    nwii_swhd_register(&kModule);
+    sw::test_force_on(true);
+    World w;
+    Executor& e = *w.executor;
+    constexpr int kThreads = 6, kWorkers = 3;
+    constexpr uint32_t kR = 3000;
+    w.image.memory.write32(kShared, 0, 0);
+    struct G {
+        CPUContext ctx;
+        uint32_t id{};
+        int last_worker{-1};
+        uint32_t quanta{};
+        bool done{};
+    };
+    std::vector<G> g(kThreads);
+    std::deque<int> queue;
+    for (int i = 0; i < kThreads; ++i) {
+        g[i].id = 0x5000u + static_cast<uint32_t>(i);
+        g[i].ctx.pc = kPar;
+        g[i].ctx.lr = kExit;
+        g[i].ctx.gpr[30] = kR;
+        g[i].ctx.gpr[1] = 0x0200C000u - static_cast<uint32_t>(i) * 0x400u;
+        queue.push_back(i);
+    }
+    std::mutex qm;
+    std::atomic<int> finished{0}, moves{0}, injected{0};
+    std::atomic<bool> failed{false};
+    auto worker = [&](int wid) {
+        for (;;) {
+            int i = -1;
+            {
+                std::lock_guard<std::mutex> hold(qm);
+                if (!queue.empty()) {
+                    i = queue.front();
+                    queue.pop_front();
+                }
+            }
+            if (i < 0) {
+                if (finished.load() == kThreads) return;
+                std::this_thread::yield();
+                continue;
+            }
+            G& t = g[i];
+            if (t.last_worker >= 0 && t.last_worker != wid) moves.fetch_add(1);
+            t.last_worker = wid;
+            const auto s = e.run_slice(t.ctx, t.ctx.instruction_count + 20000, t.id);
+            if (s.category == SliceCategory::terminal) {
+                if (!(s.terminal && s.terminal->category == StopCategory::guest_exit)) failed = true;
+                t.done = true;
+                finished.fetch_add(1);
+                continue;
+            }
+            if (s.category == SliceCategory::quantum && ++t.quanta % 3 == 0) {
+                std::lock_guard<std::mutex> hold(w.par_mutex);
+                if (!w.par_saved.contains(&t.ctx)) {  // Machine::begin_callback on a preempted thread
+                    w.par_saved.emplace(&t.ctx, t.ctx);
+                    t.ctx.pc = kCb;
+                    t.ctx.lr = kParRet;
+                    injected.fetch_add(1);
+                }
+            }
+            std::lock_guard<std::mutex> hold(qm);
+            queue.push_back(i);
+        }
+    };
+    std::vector<std::thread> pool;
+    for (int k = 0; k < kWorkers; ++k) pool.emplace_back(worker, k);
+    for (auto& th : pool) th.join();
+    const auto st = sw::stats();
+    const uint32_t shared = w.image.memory.read32(kShared, 0);
+    std::printf("swhd_cpu_test parallel: shared=%u calls=%u retries=%u injected=%d done=%u moves=%d slices=%llu "
+                "interp=%llu fibers=%llu freed=%llu\n",
+                shared, w.par_calls.load(), w.par_retries.load(), injected.load(), w.par_inj_done.load(), moves.load(),
+                (unsigned long long)st.slices, (unsigned long long)st.interp_steps, (unsigned long long)st.fibers,
+                (unsigned long long)st.fibers_freed);
+    test::require(!failed && finished.load() == kThreads, "parallel: every thread exits");
+    test::require(shared == kThreads * kR, "parallel: lwarx/stwcx. increments under contention (none lost)");
+    const uint64_t per = static_cast<uint64_t>(kR) * (kR - 1) / 2;
+    test::require(w.par_sum.load() == kThreads * per, "parallel: import results");
+    for (const G& t : g) {
+        test::require(t.ctx.gpr[4] == static_cast<uint32_t>(per), "parallel: r4 per thread");
+        test::require(t.ctx.gpr[8] == kR, "parallel: interpreter calls per thread (r8)");
+    }
+    test::require(w.par_retries.load() > 0 && injected.load() > 0, "parallel: retries and injected callbacks");
+    test::require(w.par_inj_done.load() == static_cast<uint32_t>(injected.load()),
+                  "parallel: every injected callback ran once, invisibly");
+    test::require(moves.load() > 0, "parallel: fibers resumed on another worker");
+    test::require(st.fibers == kThreads && st.fibers_freed == kThreads, "parallel: every fiber freed");
 }
 
 }  // namespace
@@ -418,6 +574,7 @@ int main() {
     test_convert();
     test_threads();
     test_block_runs();
+    test_parallel();
     test_word_off();
     std::printf("swhd_cpu_test: ok\n");
     return 0;

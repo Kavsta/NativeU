@@ -331,6 +331,9 @@ inline void call_pinned(NativeThunk block, CPUContext& cpu,
 
 Executor::Executor(ExecutionImage& image)
     : image_(image), native_pages_(0x10000), chain_directory_(0x10000, empty_chain_page()) {
+    // macyoshi-swhdcpu: the tier's stop addresses before any worker runs (the import map is not guarded).
+    if (const char* w = std::getenv("NWIIU_SWHD_CPU"); w != nullptr && w[0] != '\0' && !(w[0] == '0' && w[1] == '\0'))
+        swhd::prepare_executor(*this);
     if (const char* indirect = std::getenv("NWIIU_INDIRECT_CHAIN");
         indirect != nullptr && indirect[0] == '1' && !dispatch_diagnostics_enabled()) {
         indirect_chain_ = true;
@@ -2015,6 +2018,7 @@ int Executor::swhd_step(CPUContext& cpu, std::optional<ExecutionStop>& stop, uin
 }
 
 void Executor::swhd_add_stops(uint32_t base, uint32_t count, uint32_t stride) {
+    if (swhd_stops_.contains(base)) return;  // done (prepare_executor at construction, then on())
     const uint32_t page = base & ~0xFFFu;
     const uint32_t end = (base + count * stride + 0xFFFu) & ~0xFFFu;
     try {

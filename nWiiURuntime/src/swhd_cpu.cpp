@@ -162,13 +162,27 @@ constexpr uint32_t kPreemptBase = 0xFFFF0000u;         // + 8 * depth (+4: a loo
 constexpr uint32_t kDynamicBase = 0xFFFE0000u;         // + 4 * depth: return point of a dynamic HLE call
 constexpr uint32_t kMaxDepth = 512;                    // sentinels up to this depth are stop addresses (add_stops)
 
+// Counters of one fiber: written only by the worker running it (relaxed load + store, no read-modify-write
+// contention), read by anyone for the line. Fiber code never touches thread_locals: a fiber resumes on whichever
+// worker runs its guest thread's next slice.
+struct FiberStats {
+    std::atomic<uint64_t> slices{}, yields_wait{}, yields_quantum{}, yields_loop{}, imports{}, calls{},
+        interp_steps{}, injected{}, nested_max{};
+};
+inline void bump(std::atomic<uint64_t>& a, uint64_t n = 1) {
+    a.store(a.load(std::memory_order_relaxed) + n, std::memory_order_relaxed);
+}
+
 struct ThreadFiber {
     uint32_t thread{};
     CPUContext* ctx{};
     Cpu cpu{};
     std::unique_ptr<Fiber> fiber;
-    bool dead{};
+    std::atomic<bool> dead{};
+    std::atomic<bool> running{};  // inside run_slice on some worker
     uint32_t depth{};
+    int slot{};                   // the running worker's ticker slot (set by run_slice before each resume)
+    FiberStats st;
     // per slice
     uint64_t slice_t0{};
     uint64_t slice_count0{};
@@ -178,34 +192,57 @@ struct ThreadFiber {
 };
 
 struct State {
-    std::vector<void (*)(Cpu*)> table;  // (pc - lo) / 4
+    std::vector<void (*)(Cpu*)> table;  // (pc - lo) / 4; filled at module registration, read-only afterwards
     uint32_t lo{}, hi{};
     const NwiiSwhdModule* module{};
+    // fibers, graveyard, freed: under g_fib_mutex (any worker starts, ends and frees fibers)
     std::unordered_map<uint32_t, std::unique_ptr<ThreadFiber>> fibers;
     std::vector<std::unique_ptr<ThreadFiber>> graveyard;  // dead fibers to free outside them
-    ThreadFiber* current{};
-    Executor* executor{};
+    Stats freed{};                                        // counters of freed fibers
+    std::atomic<uint64_t> fibers_made{}, fibers_freed{};
+    Executor* executor{};  // set by on() before g_decided = 1 (release), read after
     int forced{-1};
     double ipns{1.0};  // guest instructions credited per host ns
     uint64_t loop_grace_ns{2000000};
     size_t stack_bytes{8u << 20};
     bool native_rows{};
     uint32_t step_budget{256};  // NWIIU_SWHD_STEP: instructions per normal-path step (it stops at a sentinel)
-    Stats stats{};
-    uint64_t next_line_ns{};
+    bool parallel{};            // NWIIU_SWHD_PARALLEL=1 with parallel host workers
+    std::atomic<uint64_t> next_line_ns{};
 };
 State& st() {
     static State s;
     return s;
 }
 
-// The ticker: sets the running fiber's preempt byte at its deadline (1) and after the loop grace (2).
-std::atomic<Cpu*> g_running{nullptr};
-std::atomic<uint64_t> g_deadline{0};
-std::atomic<uint64_t> g_loop_deadline{0};
+// Fibers, graveyard and the freed totals. Never destroyed (static destruction vs. a detached ticker / workers).
+std::mutex& g_fib_mutex = *new std::mutex;
+// The current fiber of this worker: run_slice only (outside any fiber), for nested-slice detection.
+thread_local ThreadFiber* t_current = nullptr;
+
+// The ticker: sets each running fiber's preempt byte at its deadline (1) and after the loop grace (2). One slot per
+// worker thread that ever ran a slice (serial: one).
+struct TickSlot {
+    std::atomic<Cpu*> cpu{nullptr};
+    std::atomic<uint64_t> deadline{0}, loop_deadline{0};
+};
+constexpr int kSlots = 16;
+TickSlot g_slots[kSlots];
+std::atomic<int> g_slot_count{0};
+thread_local int t_slot = -1;  // run_slice only
+int my_slot() {
+    if (t_slot < 0) {
+        t_slot = g_slot_count.fetch_add(1, std::memory_order_relaxed);
+        if (t_slot >= kSlots) {
+            std::fprintf(stderr, "SWHD-CPU: more than %d worker threads ran slices\n", kSlots);
+            std::abort();
+        }
+    }
+    return t_slot;
+}
 std::once_flag g_ticker_once;
-// Held by the ticker across its load of g_running and the store to that Cpu, and by every free of a fiber (whose
-// Cpu g_running may have pointed at): no store into a freed ThreadFiber.
+// Held by the ticker across its load of a slot's Cpu and the store to it, and by every free of a fiber (whose Cpu
+// a slot may have pointed at): no store into a freed ThreadFiber.
 // Never destroyed: the detached ticker may still take it during static destruction.
 std::mutex& g_tick_mutex = *new std::mutex;
 void start_ticker() {
@@ -215,14 +252,19 @@ void start_ticker() {
             const auto period = std::chrono::nanoseconds(static_cast<int64_t>(us * 1000));
             for (;;) {
                 std::this_thread::sleep_for(period);
+                const int n = std::min(g_slot_count.load(std::memory_order_acquire), kSlots);
                 std::lock_guard<std::mutex> hold(g_tick_mutex);
-                Cpu* c = g_running.load(std::memory_order_acquire);
-                if (c == nullptr) continue;
                 const uint64_t t = now_ns();
-                if (t >= g_loop_deadline.load(std::memory_order_relaxed))
-                    c->preempt = 2;
-                else if (t >= g_deadline.load(std::memory_order_relaxed) && c->preempt == 0)
-                    c->preempt = 1;
+                for (int i = 0; i < n; ++i) {
+                    TickSlot& sl = g_slots[i];
+                    Cpu* c = sl.cpu.load(std::memory_order_acquire);
+                    if (c == nullptr) continue;
+                    if (t >= sl.loop_deadline.load(std::memory_order_relaxed))
+                        __atomic_store_n(&c->preempt, 2, __ATOMIC_RELAXED);
+                    else if (t >= sl.deadline.load(std::memory_order_relaxed) &&
+                             __atomic_load_n(&c->preempt, __ATOMIC_RELAXED) == 0)
+                        __atomic_store_n(&c->preempt, 1, __ATOMIC_RELAXED);
+                }
             }
         }).detach();
     });
@@ -255,15 +297,16 @@ void sync_count(ThreadFiber* tf) {
 // and the deadlines later.
 void exclude_host_time(ThreadFiber* tf, uint64_t dt) {
     tf->slice_t0 += dt;
-    g_deadline.fetch_add(dt, std::memory_order_relaxed);
-    g_loop_deadline.fetch_add(dt, std::memory_order_relaxed);
+    TickSlot& sl = g_slots[tf->slot];
+    sl.deadline.fetch_add(dt, std::memory_order_relaxed);
+    sl.loop_deadline.fetch_add(dt, std::memory_order_relaxed);
 }
 
 void yield_with(ThreadFiber* tf, int outcome) {
     tf->outcome = outcome;
-    g_running.store(nullptr, std::memory_order_release);
+    g_slots[tf->slot].cpu.store(nullptr, std::memory_order_release);
     tf->fiber->yield();
-    // resumed by run_slice (it set tf->ctx, the slice clock and g_running)
+    // resumed by run_slice (it set tf->ctx, tf->slot, the slice clock and the slot's Cpu)
 }
 
 void run_until(ThreadFiber* tf, uint32_t sentinel);
@@ -273,8 +316,7 @@ void run_until(ThreadFiber* tf, uint32_t sentinel);
 // until the context is back at the sentinel.
 void preempt_yield(Cpu* c, bool loop) {
     auto* tf = static_cast<ThreadFiber*>(c->thread);
-    State& s = st();
-    loop ? ++s.stats.yields_loop : ++s.stats.yields_quantum;
+    bump(loop ? tf->st.yields_loop : tf->st.yields_quantum);
     c->preempt = 0;
     CPUContext& ctx = *tf->ctx;
     from_cpu(c, ctx);
@@ -288,7 +330,7 @@ void preempt_yield(Cpu* c, bool loop) {
     sync_count(tf);
     yield_with(tf, 1);
     if (tf->ctx->pc != sentinel) {
-        ++s.stats.injected;
+        bump(tf->st.injected);
         Cpu saved;
         std::memcpy(&saved, c, sizeof saved);
         ++tf->depth;
@@ -310,10 +352,10 @@ int hle_at(ThreadFiber* tf) {
     const int r = s.executor->swhd_call_import(ctx, tf->thread, tf->stop);
     exclude_host_time(tf, now_ns() - h0);
     if (r == 0) return 0;
-    ++s.stats.imports;
+    bump(tf->st.imports);
     if (r == 3) die(tf);
     if (r == 2) {
-        ++s.stats.yields_wait;
+        bump(tf->st.yields_wait);
         yield_with(tf, 2);
     }
     return 1;
@@ -322,7 +364,8 @@ int hle_at(ThreadFiber* tf) {
 // The dispatch loop: run guest code on this fiber until the context is at `sentinel`.
 void run_until(ThreadFiber* tf, uint32_t sentinel) {
     State& s = st();
-    if (tf->depth > s.stats.nested_max) s.stats.nested_max = tf->depth;
+    if (tf->depth > tf->st.nested_max.load(std::memory_order_relaxed))
+        tf->st.nested_max.store(tf->depth, std::memory_order_relaxed);
     uint32_t steps = 0;
     for (;;) {
         CPUContext& ctx = *tf->ctx;
@@ -339,7 +382,7 @@ void run_until(ThreadFiber* tf, uint32_t sentinel) {
             const uint32_t ret = ctx.lr;
             to_cpu(ctx, &tf->cpu);
             tf->cpu.pc = pc;
-            ++s.stats.calls;
+            bump(tf->st.calls);
             ++tf->depth;
             fn(&tf->cpu);
             --tf->depth;
@@ -350,25 +393,25 @@ void run_until(ThreadFiber* tf, uint32_t sentinel) {
         }
         if (hle_at(tf) != 0) continue;
         // Not translated and not HLE: the interpreter, one instruction (counted; a slice end checks time).
-        ++s.stats.interp_steps;
+        bump(tf->st.interp_steps);
         sync_count(tf);
         const int r = s.executor->swhd_step(ctx, tf->stop, s.step_budget);
         if (r == 3) die(tf);
         if (r == 2) {
-            ++s.stats.yields_wait;
+            bump(tf->st.yields_wait);
             yield_with(tf, 2);
             continue;
         }
         // The time check every step once a step is a run of blocks (every 64 single-block steps).
         if (s.step_budget > 16 || (++steps & 63u) == 0) {
             const Cpu* c = &tf->cpu;
-            if (c->preempt != 0 || now_ns() >= g_deadline.load(std::memory_order_relaxed)) {
+            if (c->preempt != 0 || now_ns() >= g_slots[tf->slot].deadline.load(std::memory_order_relaxed)) {
                 tf->cpu.preempt = 0;
-                ++s.stats.yields_quantum;
+                bump(tf->st.yields_quantum);
                 const uint32_t at = tf->ctx->pc;
                 yield_with(tf, 1);
                 // A callback the scheduler started here runs from the loop (it returns through its own lr).
-                if (tf->ctx->pc != at) ++s.stats.injected;
+                if (tf->ctx->pc != at) bump(tf->st.injected);
             }
         }
     }
@@ -385,20 +428,55 @@ void fiber_main(void* arg) {
     tf->outcome = 3;
 }
 
+Stats sum_stats();
+
 void print_line(bool force) {
     State& s = st();
     const uint64_t t = now_ns();
-    if (!force && t < s.next_line_ns) return;
-    s.next_line_ns = t + 2000000000ull;
-    const Stats& x = s.stats;
+    uint64_t next = s.next_line_ns.load(std::memory_order_relaxed);
+    if (!force && t < next) return;
+    if (!s.next_line_ns.compare_exchange_strong(next, t + 2000000000ull, std::memory_order_relaxed)) return;
+    const Stats x = sum_stats();
     std::fprintf(stderr,
                  "SWHD-CPU slices=%llu wait=%llu quantum=%llu loop=%llu imports=%llu calls=%llu interp=%llu "
-                 "injected=%llu nested_max=%llu fibers=%llu freed=%llu\n",
+                 "injected=%llu nested_max=%llu fibers=%llu freed=%llu workers=%d\n",
                  (unsigned long long)x.slices, (unsigned long long)x.yields_wait,
                  (unsigned long long)x.yields_quantum, (unsigned long long)x.yields_loop,
                  (unsigned long long)x.imports, (unsigned long long)x.calls, (unsigned long long)x.interp_steps,
                  (unsigned long long)x.injected, (unsigned long long)x.nested_max, (unsigned long long)x.fibers,
-                 (unsigned long long)x.fibers_freed);
+                 (unsigned long long)x.fibers_freed, g_slot_count.load(std::memory_order_relaxed));
+}
+
+void add_into(Stats& to, const FiberStats& f) {
+    const auto r = [](const std::atomic<uint64_t>& a) { return a.load(std::memory_order_relaxed); };
+    to.slices += r(f.slices);
+    to.yields_wait += r(f.yields_wait);
+    to.yields_quantum += r(f.yields_quantum);
+    to.yields_loop += r(f.yields_loop);
+    to.imports += r(f.imports);
+    to.calls += r(f.calls);
+    to.interp_steps += r(f.interp_steps);
+    to.injected += r(f.injected);
+    to.nested_max = std::max(to.nested_max, r(f.nested_max));
+}
+
+Stats sum_stats() {
+    State& s = st();
+    std::lock_guard<std::mutex> hold(g_fib_mutex);
+    Stats x = s.freed;
+    for (const auto& [id, tf] : s.fibers)
+        if (tf) add_into(x, tf->st);
+    x.fibers = s.fibers_made.load(std::memory_order_relaxed);
+    x.fibers_freed = s.fibers_freed.load(std::memory_order_relaxed);
+    return x;
+}
+
+// Under g_fib_mutex: a dead fiber's counters go into the totals and the fiber to the graveyard.
+void bury_locked(std::unique_ptr<ThreadFiber> tf) {
+    State& s = st();
+    add_into(s.freed, tf->st);
+    s.fibers_freed.fetch_add(1, std::memory_order_relaxed);
+    s.graveyard.push_back(std::move(tf));
 }
 
 void build_table(const NwiiSwhdEntry* funcs, unsigned count) {
@@ -476,11 +554,14 @@ void add_stops(Executor& executor) {
 }
 }  // namespace
 
-int g_decided = -1;
+std::atomic<int> g_decided{-1};
+std::mutex& g_on_mutex = *new std::mutex;
 
 bool linked() { return st().module != nullptr; }
 
-bool active() { return g_decided == 1; }
+bool active() { return g_decided.load(std::memory_order_acquire) == 1; }
+
+void prepare_executor(Executor& executor) { add_stops(executor); }
 
 bool on(Executor& executor, GuestMemory& memory) {
     State& s = st();
@@ -492,11 +573,21 @@ bool on(Executor& executor, GuestMemory& memory) {
             if (uint8_t* p = memory.checked_span(0x02000000u, 4, 0, MemoryAccess::read))
                 if (s.module != nullptr && s.module->mem_base != nullptr) *s.module->mem_base = p - 0x02000000u;
         }
-        return s.forced == 1 && s.current == nullptr;
+        return s.forced == 1 && t_current == nullptr;
     }
-    if (g_decided >= 0) return g_decided == 1 && s.current == nullptr;
-    g_decided = 0;
-    if (!word("NWIIU_SWHD_CPU", false)) return false;
+    {
+        const int d = g_decided.load(std::memory_order_acquire);
+        if (d >= 0) return d == 1 && t_current == nullptr;
+    }
+    std::lock_guard<std::mutex> decide(g_on_mutex);  // workers may arrive together: one decides
+    {
+        const int d = g_decided.load(std::memory_order_acquire);
+        if (d >= 0) return d == 1 && t_current == nullptr;
+    }
+    if (!word("NWIIU_SWHD_CPU", false)) {
+        g_decided.store(0, std::memory_order_release);
+        return false;
+    }
     const char* why = nullptr;
     uint8_t* base = nullptr;
     std::string lib;
@@ -517,8 +608,9 @@ bool on(Executor& executor, GuestMemory& memory) {
     }
     if (!linked()) why = "no SWHD module (NWIIU_SWHD_LIB / swhd-game.dylib next to the exe; tools/swhd_lib.sh)";
     else if (st().module->mem_base == nullptr) why = "module without a memory base slot";
-    else if (guestcores::host_threads_from(std::getenv("NWIIU_GUEST_CORES"), std::getenv("NWIIU_HOST_THREADS")) != 0)
-        why = "parallel host workers (NWIIU_GUEST_CORES / NWIIU_HOST_THREADS): the tier needs the serial scheduler";
+    else if (guestcores::host_threads_from(std::getenv("NWIIU_GUEST_CORES"), std::getenv("NWIIU_HOST_THREADS")) != 0 &&
+             !word("NWIIU_SWHD_PARALLEL", false))
+        why = "parallel host workers (NWIIU_GUEST_CORES / NWIIU_HOST_THREADS) without NWIIU_SWHD_PARALLEL=1";
     // A state LOADS at boot, before any guest code (savestate.cpp at_run_boundary; a later load relaunches the
     // process), so loading is fine. A SAVE would write the contexts of preempted fibers, which are not complete
     // (registers live in C locals): saves are refused while the tier runs (savestate::request_save checks).
@@ -528,6 +620,7 @@ bool on(Executor& executor, GuestMemory& memory) {
         why = "no guest arena (NWIIU_GMEM_FAST)";
     if (why != nullptr) {
         std::fprintf(stderr, "SWHD-CPU off: %s\n", why);
+        g_decided.store(0, std::memory_order_release);
         return false;
     }
     // Every function import the glue binds must be an import of the loaded image at the same address, else its calls
@@ -568,114 +661,144 @@ bool on(Executor& executor, GuestMemory& memory) {
     }
     s.executor = &executor;
     load_words();
+    s.parallel = guestcores::host_threads_from(std::getenv("NWIIU_GUEST_CORES"), std::getenv("NWIIU_HOST_THREADS")) != 0;
+    // Stop addresses: registered at executor construction (prepare_executor), before any worker ran; a repeat
+    // here only checks (no map change once present).
     add_stops(executor);
-    g_decided = 1;
     start_ticker();
+    g_decided.store(1, std::memory_order_release);
     std::fprintf(stderr,
                  "SWHD-CPU on (%s): %zu functions %08X-%08X, variant \"%s\", rpx %.16s, ipns %.2f, stack %zu KB, "
-                 "native rows %s; code patches / rewrites / save states are not honoured in this mode\n",
+                 "native rows %s, %s; code patches / rewrites / save states are not honoured in this mode\n",
                  lib.empty() ? "linked" : lib.c_str(), static_cast<size_t>(s.module->func_count), s.lo, s.hi,
                  s.module && s.module->variant ? s.module->variant : "-",
                  s.module && s.module->rpx_sha256 ? s.module->rpx_sha256 : "-", s.ipns, s.stack_bytes >> 10,
-                 s.native_rows ? "on" : "off");
+                 s.native_rows ? "on" : "off", s.parallel ? "parallel workers" : "serial");
     return true;
 }
 
 ExecutionSlice run_slice(Executor& executor, CPUContext& cpu, uint64_t endpoint, uint32_t thread) {
     State& s = st();
-    s.executor = &executor;
-    // Fibers that ended (exit / finished elsewhere): free them here, on the scheduler's stack.
-    if (!s.graveyard.empty()) {
-        std::lock_guard<std::mutex> hold(g_tick_mutex);
-        s.graveyard.clear();
-    }
-    auto& slot = s.fibers[thread];
-    if (!slot || slot->dead) {
-        if (slot) {
-            ++s.stats.fibers_freed;
-            std::lock_guard<std::mutex> hold(g_tick_mutex);
-            slot.reset();
+    const int slot_index = my_slot();
+    ThreadFiber* tf = nullptr;
+    {
+        std::lock_guard<std::mutex> hold(g_fib_mutex);
+        // Fibers that ended (exit / finished elsewhere): free them here, on a scheduler stack, none running.
+        if (!s.graveyard.empty()) {
+            std::lock_guard<std::mutex> tick(g_tick_mutex);
+            s.graveyard.erase(std::remove_if(s.graveyard.begin(), s.graveyard.end(),
+                                             [](const std::unique_ptr<ThreadFiber>& f) {
+                                                 return !f->running.load(std::memory_order_acquire);
+                                             }),
+                              s.graveyard.end());
         }
-        slot = std::make_unique<ThreadFiber>();
-        slot->thread = thread;
-        slot->cpu.thread = slot.get();
-        slot->fiber = std::make_unique<Fiber>(&fiber_main, slot.get(), s.stack_bytes);
-        ++s.stats.fibers;
+        auto& slot = s.fibers[thread];
+        if (slot && slot->dead.load(std::memory_order_acquire)) bury_locked(std::move(slot));
+        if (!slot) {
+            slot = std::make_unique<ThreadFiber>();
+            slot->thread = thread;
+            slot->cpu.thread = slot.get();
+            slot->fiber = std::make_unique<Fiber>(&fiber_main, slot.get(), s.stack_bytes);
+            s.fibers_made.fetch_add(1, std::memory_order_relaxed);
+        }
+        tf = slot.get();
+        if (tf->running.exchange(true, std::memory_order_acq_rel)) {
+            std::fprintf(stderr, "SWHD-CPU: thread %08X started on two workers at once\n", thread);
+            std::abort();
+        }
     }
-    ThreadFiber* tf = slot.get();
     tf->ctx = &cpu;
     tf->stop.reset();
     tf->outcome = 0;
-    ++s.stats.slices;
+    tf->slot = slot_index;
+    bump(tf->st.slices);
     const uint64_t allowance = endpoint > cpu.instruction_count ? endpoint - cpu.instruction_count : 1;
     const uint64_t t0 = now_ns();
     tf->slice_t0 = t0;
     tf->slice_count0 = cpu.instruction_count;
     const uint64_t budget_ns = static_cast<uint64_t>(static_cast<double>(allowance) / s.ipns) + 1;
-    g_deadline.store(t0 + budget_ns, std::memory_order_relaxed);
-    g_loop_deadline.store(t0 + budget_ns + s.loop_grace_ns, std::memory_order_relaxed);
+    TickSlot& sl = g_slots[slot_index];
+    sl.deadline.store(t0 + budget_ns, std::memory_order_relaxed);
+    sl.loop_deadline.store(t0 + budget_ns + s.loop_grace_ns, std::memory_order_relaxed);
     tf->cpu.preempt = 0;
-    g_running.store(&tf->cpu, std::memory_order_release);
-    s.current = tf;
+    sl.cpu.store(&tf->cpu, std::memory_order_release);
+    t_current = tf;
     tf->fiber->resume();
-    s.current = nullptr;
-    g_running.store(nullptr, std::memory_order_release);
+    t_current = nullptr;
+    sl.cpu.store(nullptr, std::memory_order_release);
     // Credit the slice's guest instructions (host time x IPNS, at least 1).
-    const uint64_t credit = static_cast<uint64_t>(static_cast<double>(now_ns() - std::min(tf->slice_t0, now_ns())) * s.ipns);
+    const uint64_t t1 = now_ns();
+    const uint64_t credit = static_cast<uint64_t>(static_cast<double>(t1 - std::min(tf->slice_t0, t1)) * s.ipns);
     const uint64_t at = tf->slice_count0 + std::max<uint64_t>(credit, 1);
     if (at > cpu.instruction_count) cpu.instruction_count = at;
     print_line(false);
-    if (tf->error) {
-        auto error = tf->error;
-        s.graveyard.push_back(std::move(slot));
-        s.fibers.erase(thread);
-        std::rethrow_exception(error);
+    std::exception_ptr error = tf->error;
+    const bool ended = error || tf->dead.load(std::memory_order_acquire) || tf->outcome == 3;
+    std::optional<ExecutionStop> stop;
+    const int outcome = tf->outcome;
+    if (ended) stop = std::move(tf->stop);
+    {
+        std::lock_guard<std::mutex> hold(g_fib_mutex);
+        if (ended) {
+            const auto it = s.fibers.find(thread);
+            if (it != s.fibers.end() && it->second.get() == tf) {
+                bury_locked(std::move(it->second));
+                s.fibers.erase(it);
+            }
+        }
+        tf->running.store(false, std::memory_order_release);  // from here another worker may free it
     }
-    if (tf->dead || tf->outcome == 3) {
-        std::optional<ExecutionStop> stop = std::move(tf->stop);
-        s.graveyard.push_back(std::move(slot));
-        s.fibers.erase(thread);
-        ++s.stats.fibers_freed;
+    if (error) std::rethrow_exception(error);
+    if (ended) {
         if (stop) return ExecutionSlice{SliceCategory::terminal, std::move(stop)};
         // The thread ended inside a handler that rescheduled (OSExitThread): the scheduler moves on.
         return ExecutionSlice{SliceCategory::reschedule, std::nullopt};
     }
-    if (tf->outcome == 2) return ExecutionSlice{SliceCategory::reschedule, std::nullopt};
+    if (outcome == 2) return ExecutionSlice{SliceCategory::reschedule, std::nullopt};
     return ExecutionSlice{SliceCategory::quantum, std::nullopt};
 }
 
 void thread_finished(uint32_t thread) {
     State& s = st();
+    std::lock_guard<std::mutex> hold(g_fib_mutex);
     const auto it = s.fibers.find(thread);
     if (it == s.fibers.end()) return;
-    it->second->dead = true;
-    if (it->second.get() == s.current) return;  // freed by run_slice when it yields
-    s.graveyard.push_back(std::move(it->second));
+    it->second->dead.store(true, std::memory_order_release);
+    // A running fiber (it finished itself, or another worker runs it): its run_slice buries it when it yields.
+    if (it->second->running.load(std::memory_order_acquire)) return;
+    bury_locked(std::move(it->second));
     s.fibers.erase(it);
-    ++s.stats.fibers_freed;
 }
 
 void reset_all() {
     State& s = st();
-    if (s.current != nullptr) std::abort();
-    std::lock_guard<std::mutex> hold(g_tick_mutex);
+    std::lock_guard<std::mutex> hold(g_fib_mutex);
+    for (const auto& [id, tf] : s.fibers)
+        if (tf && tf->running.load()) std::abort();
+    std::lock_guard<std::mutex> tick(g_tick_mutex);
     s.fibers.clear();
     s.graveyard.clear();
 }
 
-Stats stats() { return st().stats; }
+Stats stats() { return sum_stats(); }
 
 void test_reset() {
     State& s = st();
-    std::lock_guard<std::mutex> hold(g_tick_mutex);
-    s.fibers.clear();
-    s.graveyard.clear();
+    {
+        std::lock_guard<std::mutex> hold(g_fib_mutex);
+        std::lock_guard<std::mutex> tick(g_tick_mutex);
+        s.fibers.clear();
+        s.graveyard.clear();
+        s.freed = {};
+        s.fibers_made = 0;
+        s.fibers_freed = 0;
+    }
     s.table.clear();
     s.module = nullptr;
     s.lo = s.hi = 0;
-    s.stats = {};
     s.executor = nullptr;
-    g_decided = -1;
+    s.parallel = false;
+    g_decided.store(-1);
     s.forced = -1;
     s.ipns = 1.0;
     s.loop_grace_ns = 2000000;
