@@ -365,7 +365,10 @@ void run_until(ThreadFiber* tf, uint32_t sentinel) {
             if (c->preempt != 0 || now_ns() >= g_deadline.load(std::memory_order_relaxed)) {
                 tf->cpu.preempt = 0;
                 ++s.stats.yields_quantum;
+                const uint32_t at = tf->ctx->pc;
                 yield_with(tf, 1);
+                // A callback the scheduler started here runs from the loop (it returns through its own lr).
+                if (tf->ctx->pc != at) ++s.stats.injected;
             }
         }
     }
