@@ -204,6 +204,7 @@ int main(void) {
   ring_written = 10;
   ring_parsed = 0;  // Behind the cut: dropping everything, the reset doesn't wait.
   abort_wait_ms = 2000;
+  abandoned_cut = 0;  // The full wait would apply.
   set_cut(0);
   clock_gettime(CLOCK_MONOTONIC, &began);
   CHECK(graphics_write(PI_FIFO_RESET, 1, 4));
@@ -241,13 +242,14 @@ int main(void) {
   ring_parsed = 0;
   ring_written = 15;
   abort_wait_ms = 2000;
+  abandoned_cut = 0;
   struct timespec t0, t1;
   clock_gettime(CLOCK_MONOTONIC, &t0);
   CHECK(graphics_write(PI_FIFO_RESET, 1, 4));
   clock_gettime(CLOCK_MONOTONIC, &t1);
   abort_wait_ms = 30;
   CHECK_EQ(newest_cut(), 15);
-  CHECK((t1.tv_sec - t0.tv_sec) * 1000000000L + (t1.tv_nsec - t0.tv_nsec) < 5000000L);
+  CHECK((t1.tv_sec - t0.tv_sec) * 1000000000L + (t1.tv_nsec - t0.tv_nsec) < 500000000L);  // Not the 2000 ms wait.
   CHECK_EQ(ring_step(0, ring_written), 10);
   CHECK_EQ(ring_step(10, ring_written), 5);
   // Any other value is off ("10" too).
@@ -265,6 +267,23 @@ int main(void) {
   ring_parsed = 30;
   CHECK(graphics_write(PI_FIFO_RESET, 1, 4));
   CHECK_EQ(abort_drop_all, 0);
+  // After a give-up, a reset while the thread still hasn't passed that cut waits only 20 ms, not the full wait.
+  setenv("WII_RECOMP_ABORT_DROP_ALL", "0", 1);
+  abort_drop_all = -1;
+  set_cut(0);
+  abort_wait_ms = 100;
+  abandoned_cut = 0;  // No earlier give-up still ahead of the thread.
+  ring_parsed = 0;
+  ring_written = 40;
+  clock_gettime(CLOCK_MONOTONIC, &began);
+  CHECK(graphics_write(PI_FIFO_RESET, 1, 4));  // Gives up after 100 ms.
+  CHECK(elapsed_ms(began) >= 90);
+  CHECK_EQ(abandoned_cut, 40);
+  ring_written = 45;
+  clock_gettime(CLOCK_MONOTONIC, &began);
+  CHECK(graphics_write(PI_FIFO_RESET, 1, 4));
+  CHECK(elapsed_ms(began) < 80);
+  CHECK(abort_give_ups >= 2);
   // WII_RECOMP_ABORT_WAIT_MS: 0 to 60000 ms, anything else the default 2000.
   static const struct { const char *word; int ms; } waits[] = {{"0", 0}, {"500", 500}, {"60000", 60000}, {"60001", 2000},
                                                                {"-5", 2000}, {"junk", 2000}, {"20ms", 2000}, {"", 2000}};

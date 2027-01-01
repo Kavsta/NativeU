@@ -1,10 +1,15 @@
 """Mutants of the boomblox-abortfix change in gx_fifo.c: each must fail test_fifo_reset.c or the abort scenario."""
 import subprocess, sys, os, pathlib
 W = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else pathlib.Path(__file__).resolve().parent.parent  # backends/wii
+import shutil, tempfile
+OUT = pathlib.Path(sys.argv[2]) if len(sys.argv) > 2 else pathlib.Path(tempfile.mkdtemp())
+# Mutants go into a copy of runtime + tests, never the tree (a killed run leaves nothing behind).
+COPY = OUT / "wii"
+for part in ("recomp/runtime", "test"):
+    shutil.copytree(W / part, COPY / part, dirs_exist_ok=True)
+W = COPY
 SRC = W / "recomp/runtime/gx_fifo.c"
 orig = SRC.read_text()
-import tempfile
-OUT = pathlib.Path(sys.argv[2]) if len(sys.argv) > 2 else pathlib.Path(tempfile.mkdtemp())
 MUTANTS = {
   "single newest cut (old)": ("return passed != added ? atomic_load_explicit(&cut_at[passed % CUTS], memory_order_acquire) : 0;",
                                "return passed != added ? atomic_load_explicit(&cut_at[(added - 1) % CUTS], memory_order_acquire) : 0;"),
