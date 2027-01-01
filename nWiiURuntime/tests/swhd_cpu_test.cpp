@@ -537,7 +537,9 @@ void test_block_runs() {
 // Parallel workers (NWIIU_SWHD_PARALLEL): 3 host threads take guest threads from one queue (a thread's next slice
 // often runs on another worker: its fiber moves), inject callbacks into preempted threads, and the guest threads
 // contend on one word with lwarx/stwcx.
-void test_parallel() {
+// Returns whether the timing-dependent paths (an stwcx. retry, an injected callback) were exercised; every
+// correctness check is hard on each call.
+bool test_parallel() {
     sw::test_reset();
     nwii_swhd_register(&kModule);
     sw::test_force_on(true);
@@ -634,11 +636,12 @@ void test_parallel() {
         test::require(t.ctx.gpr[4] == static_cast<uint32_t>(per), "parallel: r4 per thread");
         test::require(t.ctx.gpr[8] == kR, "parallel: interpreter calls per thread (r8)");
     }
-    test::require(w.par_retries.load() > 0 && injected.load() > 0, "parallel: retries and injected callbacks");
+    const bool covered = w.par_retries.load() > 0 && injected.load() > 0;
     test::require(w.par_inj_done.load() == static_cast<uint32_t>(injected.load()),
                   "parallel: every injected callback ran once, invisibly");
     test::require(moves.load() > 0, "parallel: fibers resumed on another worker");
     test::require(st.fibers == kThreads && st.fibers_freed == kThreads, "parallel: every fiber freed");
+    return covered;
 }
 
 // A TaskWait row under the tier: at the site the thread runs the row's trampoline, which parks (reschedule with
@@ -795,7 +798,11 @@ int main() {
     test_convert();
     test_threads();
     test_block_runs();
-    if (std::getenv("SWHD_CPU_TEST_SKIP_PARALLEL") == nullptr) test_parallel();  // mutant runs: timing-dependent case
+    if (std::getenv("SWHD_CPU_TEST_SKIP_PARALLEL") == nullptr) {  // mutant runs skip the timing-dependent case
+        bool covered = false;
+        for (int attempt = 0; attempt < 4 && !covered; ++attempt) covered = test_parallel();  // a loaded machine may need more
+        test::require(covered, "parallel: retries and injected callbacks (4 attempts)");
+    }
     test_word_off();
     test_code_patch_sites();
     test_task_site();
