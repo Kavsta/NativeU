@@ -1252,6 +1252,8 @@ void test_gamepad_claims_third() {
     auto f = s.on_frame(r.mem, 0b11);
     test::require(f.fn == 0x02000300 && f.a0 == third && f.a1 == 0 && std::strcmp(f.what, "claim") == 0, "A edge: claimed for the GamePad");
     s.after_call(r.mem, 1);
+    s.gamepad_buttons(0x8000, 0x8000);
+    test::require(s.on_frame(r.mem, 0b11).fn == 0, "claim not taken yet, A still held: no second claim");
     r.claim(third, 0, 1);
     s.gamepad_buttons(0x8000, 0x8000);
     test::require(s.on_frame(r.mem, 0b11).fn == 0 && r.mem.read32(third + 0x38, 0) == 1, "held A is no new edge");
