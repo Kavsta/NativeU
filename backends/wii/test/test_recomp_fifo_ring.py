@@ -127,6 +127,20 @@ class FifoRing(unittest.TestCase):
                     digests.add(re.search(r"relink: .*", out).group(0))
             self.assertEqual(len(digests), 1, digests)
 
+    def test_an_abort_while_the_chip_is_held_up_keeps_every_token_in_order(self):
+        """boomblox-abortfix-0101: GXAbortFrame twice while the chip is held up, the FIFO handed back, a present
+        list in a second FIFO: every token once, in order, no unknown command; with the reset's wait (default)
+        the frame's tokens come before the reset returns, and without it (0) every cut still stands."""
+        program = self.build(HERE / "c/test_fifo_ring.c", "-DWII_RECOMP_PIPE_INLINE")
+        for mode, env in MODES.items():
+            for wait in ("", "0"):
+                with self.subTest(mode=mode, wait=wait):
+                    extra = dict(env, WII_RECOMP_GX_STALL_TEST="300@0t8000")
+                    if wait:
+                        extra["WII_RECOMP_ABORT_WAIT_MS"] = wait
+                    out = self.run_program(program, "abort", env=extra)
+                    self.assertIn("tokens: 8000 8001 9000 8002 8003 8004 8005, 0 unknown", out)
+
     def test_the_linear_words(self):
         """WII_RECOMP_PIPE_LINEAR=1 needs the fast path; the block is whole bursts, 64 B to 1 MiB, else 4096."""
         program = self.build(HERE / "c/test_fifo_ring.c", "-DWII_RECOMP_PIPE_INLINE")

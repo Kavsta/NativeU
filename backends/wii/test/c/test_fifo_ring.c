@@ -591,6 +591,151 @@ static void relink_test(size_t total) {
   free(made);
 }
 
+// boomblox-abortfix-0101: GXAbortFrame while the chip is held up (a first shader compile), as Boom Blox's
+// frame watchdog does it, then the game's FIFO handed back (__GXCleanGPFifo: read = write = the GP FIFO's
+// write position, the CPU's the same, linked), a burst of fresh commands, a present list in a second FIFO
+// (GXSetCPUFifo unlinked, then GXSetGPFifo), and a second abort. The chip is held at the frame's first token
+// (WII_RECOMP_GX_STALL_TEST=300@0t8000, set by the caller) for longer than both aborts take. Every token the
+// game sent must come, once each, in order; a command the reset cut short is dropped at its own cut, never
+// finished with fresh bytes; nothing reads as an unknown command. With the reset's wait on (the default), the
+// frame's tokens have come before the reset returns, as they would from a chip that is never behind.
+static uint32_t tokens_seen[64], tokens_count, unknown_seen;
+static void scan_seen(size_t from) {
+  size_t at = 0;
+  tokens_count = unknown_seen = 0;
+  // seen holds whole commands back to back, as parsed; walk them with the parser's own lengths.
+  while (at < seen_bytes) {
+    uint32_t n = command_bytes(seen + at, seen_bytes - at < 8 ? (uint32_t)(seen_bytes - at) : 8u);
+    if (!n || at + n > seen_bytes) break;
+    int c = seen[at];
+    int known = c == COMMAND_NOP || c == COMMAND_BP || c == COMMAND_CP || c == COMMAND_XF || c == COMMAND_CALL_LIST ||
+                c == COMMAND_INVALIDATE || c == COMMAND_METRICS || (c >= COMMAND_DRAW && c <= COMMAND_DRAW_LAST) ||
+                (c >= COMMAND_XF_INDEXED_A && c <= COMMAND_XF_INDEXED_D && !(c & 7));
+    if (!known && at >= from) unknown_seen++;
+    if (c == COMMAND_BP && seen[at + 1] == BP_TOKEN && tokens_count < 64) tokens_seen[tokens_count++] = big16(seen + at + 3);
+    at += n;
+  }
+}
+static void store_all(const uint8_t *p, size_t n) { for (size_t i = 0; i < n; i++) store(p + i, 1); }
+static void store_token(uint32_t token) {
+  const uint8_t now[5] = {COMMAND_BP, BP_TOKEN_NOW, 0, (uint8_t)(token >> 8), (uint8_t)token};
+  const uint8_t irq[5] = {COMMAND_BP, BP_TOKEN, 0, (uint8_t)(token >> 8), (uint8_t)token};
+  store_all(now, 5);
+  store_all(irq, 5);
+}
+static void store_flush(void) { while (gx_pipe_part_bytes()) { uint8_t nop = COMMAND_NOP; store(&nop, 1); } }  // GXFlush's padding.
+static void store_draw_done(void) {
+  const uint8_t done[5] = {COMMAND_BP, BP_DRAW_DONE, 0, 0, 2};
+  store_all(done, 5);
+}
+static void store_frame(int draws) {
+  uint8_t command[3 + 60 * VERTEX_BYTES + 64];
+  for (int i = 0; i < draws; i++) store_all(command, make_command(command, 60));
+}
+// GXSetGPFifo: reads off, the chip's pointers, linked when the CPU's FIFO is the same, reads on.
+static void set_gp_fifo(uint32_t base, uint32_t end, uint32_t read, uint32_t write, int linked) {
+  hw_write(CP_CONTROL, 0, 2);
+  write_register_pair(CP_FIFO_BASE, base);
+  write_register_pair(CP_FIFO_END, end);
+  write_register_pair(CP_FIFO_WRITE, write);
+  write_register_pair(CP_FIFO_READ, read);
+  hw_write(CP_CONTROL, linked ? CONTROL_LINK : 0, 2);
+  hw_write(CP_CONTROL, CONTROL_READ_ENABLE | (linked ? CONTROL_LINK : 0), 2);
+}
+// GXSetCPUFifo: the CPU's pointers; linked only when the chip's FIFO is the same (as the SDK compares them).
+static void set_cpu_fifo(uint32_t base, uint32_t end, uint32_t write) {
+  int linked = read_pair(CP_FIFO_BASE) == base && read_pair(CP_FIFO_END) == end;
+  uint32_t control = hw_peek(CP_CONTROL, 2) & ~(uint32_t)CONTROL_LINK;
+  hw_write(CP_CONTROL, control, 2);
+  hw_write(PI_FIFO_BASE, base, 4);
+  hw_write(PI_FIFO_END, end, 4);
+  hw_write(PI_FIFO_WRITE, write, 4);
+  if (linked) hw_write(CP_CONTROL, control | CONTROL_LINK, 2);
+}
+// __GXCleanGPFifo after the reset: the chip's read and write at the GP FIFO's write position, the CPU's too when linked.
+static void clean_gp_fifo(uint32_t write, int linked) {
+  hw_write(CP_CONTROL, linked ? CONTROL_LINK : 0, 2);
+  write_register_pair(CP_DISTANCE_LOW, 0);
+  write_register_pair(CP_FIFO_WRITE, write);
+  write_register_pair(CP_FIFO_READ, write);
+  if (linked) hw_write(PI_FIFO_WRITE, write, 4);
+  hw_write(CP_CONTROL, CONTROL_READ_ENABLE | (linked ? CONTROL_LINK : 0), 2);
+}
+static int chip_caught_up(void) {
+  for (int i = 0; i < 3000 && graphics_busy(); i++) { struct timespec pause = {0, 1000000}; nanosleep(&pause, 0); }
+  return !graphics_busy();
+}
+static void abort_test(void) {
+  const char *wait = getenv("WII_RECOMP_ABORT_WAIT_MS");
+  int waits = !wait || atoi(wait) > 0;
+  gx_recording = 1;
+  seen_bytes = seen_commands = 0;
+  hw_write(PI_FIFO_BASE, BASE, 4);
+  hw_write(PI_FIFO_END, END, 4);
+  hw_write(PI_FIFO_WRITE, BASE, 4);
+  set_gp_fifo(BASE, END, BASE, BASE, 1);
+  // A frame, linked: its start token holds the chip up; the game writes on and ends it (0x8001 + draw done).
+  store_token(0x8000);
+  store_flush();
+  store_frame(40);
+  store_token(0x8001);
+  store_draw_done();
+  store_flush();
+  // The start of an XF load in a whole burst, its values in a part burst the reset drops: cut short.
+  while (gx_pipe_part_bytes() != 24) { uint8_t nop = COMMAND_NOP; store(&nop, 1); }
+  const uint8_t xf[8] = {COMMAND_XF, 0, 3, 0, 0x10, 0xaa, 0xbb, 0xcc};  // Four values: 16 bytes, 3 here.
+  store_all(xf, 8);
+  uint8_t more = 0xdd;
+  store(&more, 1);  // A part burst: dropped by the reset, as Dolphin's ResetGatherPipe.
+  if (gx_linear_active) gx_linear_settle(1);
+  size_t before_abort = seen_commands;
+  hw_write(PI_FIFO_RESET, 1, 4);  // GXAbortFrame, the chip still held at 0x8000.
+  hw_write(PI_FIFO_RESET, 0, 4);
+  scan_seen(0);
+  if (waits) {  // The frame's tokens came before the reset returned.
+    CHECK(tokens_count >= 2 && tokens_seen[0] == 0x8000 && tokens_seen[1] == 0x8001);
+    if (threaded > 0) CHECK(seen_commands > before_abort);  // Run while the reset waited (inline: all run before it).
+  }
+  uint32_t gp_write = game_peek(PI_FIFO_WRITE, 4);
+  clean_gp_fifo(gp_write, 1);
+  // Fresh commands, linked, right after the cut (GXAbortFrame's own GXFlush, then the game's next words).
+  store_token(0x9000);
+  store_flush();
+  // The present list in the second FIFO: the CPU moves there (unlinked), writes it, and hands it to the chip.
+  set_cpu_fifo(OTHER, OTHER_END, OTHER);
+  store_token(0x8002);
+  store_frame(6);
+  store_token(0x8003);
+  store_draw_done();
+  store_flush();
+  uint32_t list_end = game_peek(PI_FIFO_WRITE, 4);
+  set_gp_fifo(OTHER, OTHER_END, OTHER, list_end, 0);
+  // A second abort (the watchdog again, the chip maybe still held up), the chip's FIFO cleaned unlinked.
+  if (gx_linear_active) gx_linear_settle(1);
+  hw_write(PI_FIFO_RESET, 1, 4);
+  hw_write(PI_FIFO_RESET, 0, 4);
+  clean_gp_fifo(list_end, 0);
+  // The next frame: back in the first FIFO, handed to the chip linked.
+  set_cpu_fifo(BASE, END, gp_write + 64);
+  set_gp_fifo(BASE, END, gp_write + 64, gp_write + 64, 1);
+  store_token(0x8004);
+  store_frame(10);
+  store_token(0x8005);
+  store_flush();
+  if (gx_linear_active) gx_linear_settle(1);
+  CHECK(chip_caught_up());
+  gx_run_on_graphics(count_parsed, 0);
+  scan_seen(0);
+  static const uint32_t want[] = {0x8000, 0x8001, 0x9000, 0x8002, 0x8003, 0x8004, 0x8005};
+  printf("abort: wait %d, %u tokens:", waits, tokens_count);
+  for (uint32_t i = 0; i < tokens_count; i++) printf(" %x", tokens_seen[i]);
+  printf(", %u unknown\n", unknown_seen);
+  CHECK_EQ(tokens_count, (uint32_t)(sizeof want / sizeof *want));
+  for (uint32_t i = 0; i < tokens_count && i < sizeof want / sizeof *want; i++) CHECK_EQ(tokens_seen[i], want[i]);
+  CHECK_EQ(unknown_seen, 0);
+  CHECK_EQ(cuts_added - cuts_passed, 0);  // Every cut passed.
+}
+
 int main(int count, char **arguments) {
   memory_start();
   static const GxBackend none = {.name = "none"};
@@ -606,6 +751,8 @@ int main(int count, char **arguments) {
     handover_test();
   } else if (!strcmp(what, "relink")) {
     relink_test(count > 2 ? (size_t)atol(arguments[2]) : 4u << 20);
+  } else if (!strcmp(what, "abort")) {
+    abort_test();
   } else if (!strcmp(what, "breakpoint")) {
     breakpoint_test();
   } else {
