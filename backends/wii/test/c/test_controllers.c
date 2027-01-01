@@ -136,7 +136,7 @@ int main(int count, char **arguments) {
   CHECK_EQ(line_of("[motion]\nwobble = yes\n"), 2);
   // (boomblox-meterzones-0102) meter_zones / strong_from_g, the zones word, and [menu].
   CHECK_EQ(line_of("[board]\nsource = none\n"), 0);
-  CHECK(fabsf(motion->meter_zones[0] - 0.4333f) < 1e-6f && fabsf(motion->meter_zones[1] - 0.4333f) < 1e-6f && motion->strong_from_g == 4.55f);
+  CHECK(fabsf(motion->meter_zones[0] - 0.56f) < 1e-6f && fabsf(motion->meter_zones[1] - 0.30f) < 1e-6f && motion->strong_from_g == 4.55f);
   CHECK_EQ(line_of("[motion]\nmeter_zones = 0.3 0.5\nstrong_from_g = 4.6\n"), 0);
   CHECK(motion->meter_zones[0] == 0.3f && motion->meter_zones[1] == 0.5f && motion->strong_from_g == 4.6f);
   CHECK_EQ(line_of("[motion]\nmeter_zones = 0.5 0.5\n"), 2);

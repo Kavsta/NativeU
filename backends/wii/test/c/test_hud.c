@@ -121,7 +121,7 @@ int main(void) {
   CHECK(bar_top > 0 && bar_bottom - bar_top + 1 == from.height * 11 / 20);
   CHECK((bar_top + bar_bottom) / 2 > from.height / 2 - 20 && (bar_top + bar_bottom) / 2 < from.height / 2 + 20);  // Centred.
   // Light at both ends, strong in the middle, medium between, as the meter's strengths.
-  int bar_middle = (bar_top + bar_bottom) / 2, quarter = (bar_bottom - bar_top) / 4;
+  int bar_middle = (bar_top + bar_bottom) / 2, quarter = (bar_bottom - bar_top) * 3 / 20;  // strength 0.7: inside the default yellow (0.56-0.86)
   CHECK_EQ(at(bar_x - 1, bar_top), LIGHT);
   CHECK_EQ(at(bar_x - 1, bar_bottom), LIGHT);
   CHECK_EQ(at(bar_x + 1, bar_middle + 6), STRONG);
@@ -162,10 +162,10 @@ int main(void) {
   for (int y = bar_bottom + 4; y < canvas.y + canvas.height; y++)
     for (int x = canvas.x; x < canvas.x + canvas.width; x++) green_text += at(x, y) == LIGHT;
   CHECK(green_text > 20);
-  // The label's word follows the parts (meter_zones): by default light under 0.4333, strong from 0.8667.
-  CHECK(!strcmp(hud_strength_name(&middle, 0), "Light") && !strcmp(hud_strength_name(&middle, 0.44f), "Medium") &&
+  // The label's word follows the parts (meter_zones): by default light under 0.56, strong from 0.86.
+  CHECK(!strcmp(hud_strength_name(&middle, 0), "Light") && !strcmp(hud_strength_name(&middle, 0.57f), "Medium") &&
         !strcmp(hud_strength_name(&middle, 0.87f), "Strong"));
-  CHECK(!strcmp(hud_strength_name(&middle, 0.43f), "Light") && !strcmp(hud_strength_name(&middle, 0.86f), "Medium"));
+  CHECK(!strcmp(hud_strength_name(&middle, 0.55f), "Light") && !strcmp(hud_strength_name(&middle, 0.85f), "Medium"));
   ThrowMeterView thirds = middle;
   thirds.medium_from = 1.0f / 3, thirds.strong_from = 2.0f / 3;  // The old parts, given by the view.
   CHECK(!strcmp(hud_strength_name(&thirds, 0.34f), "Medium") && !strcmp(hud_strength_name(&thirds, 0.67f), "Strong"));
@@ -176,7 +176,7 @@ int main(void) {
   CHECK_EQ(at(bar_x - 1, bar_middle - quarter), MEDIUM);
   CHECK_EQ(at(bar_x + 1, bar_middle + 6), STRONG);
   CHECK_EQ(at(bar_x - 1, bar_top + eighth), LIGHT);
-  // The parts' sizes: green and yellow each 30 % bigger than a third, red the rest, and the bar
+  // The parts' sizes: green 56 %, yellow 30 %, red the rest, and the bar
   // no taller than before (11/20 of the picture) whatever the parts.
   {
     const float zone_sets[][2] = {{METER_ZONE_LIGHT_DEFAULT, METER_ZONE_MEDIUM_DEFAULT}, {1.0f / 3, 1.0f / 3}, {0.2f, 0.3f}, {0.6f, 0.35f}};
@@ -204,8 +204,8 @@ int main(void) {
       held_meter.held = 0, held_meter.shown_for = 0;
       throw_meter_publish(2, &held_meter, &m);
     }
-    // The default parts exactly: 0.4333 / 0.4333 / 0.1334, against a third each before.
-    CHECK(fabsf(METER_ZONE_LIGHT_DEFAULT - 1.3f / 3) < 1e-3f && fabsf(METER_ZONE_MEDIUM_DEFAULT - 1.3f / 3) < 1e-3f);
+    // The default parts exactly: 0.56 / 0.30 / 0.14 (USER 01-01; was 0.4333 / 0.4333 / 0.1334).
+    CHECK(fabsf(METER_ZONE_LIGHT_DEFAULT - 0.56f) < 1e-6f && fabsf(METER_ZONE_MEDIUM_DEFAULT - 0.30f) < 1e-6f);
   }
 
   // Laid out in the game's pixels, by the picture: a picture copied from further in keeps

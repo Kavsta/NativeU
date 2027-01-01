@@ -96,18 +96,18 @@ int main(void) {
   CHECK(near(throw_meter_strength(-1.5f, 1), 0, 0));
   CHECK(near(throw_meter_strength(0.5f, 2), 0.75f, 1e-6f));
   CHECK(near(throw_meter_strength(0.5f, 0), 0.5f, 1e-6f));  // A curve of 0 is taken as 1.
-  // The parts: by default green and yellow each 30 % bigger than a third, red the rest.
-  CHECK(near(motion.meter_zones[0], 0.4333f, 1e-6f) && near(motion.meter_zones[1], 0.4333f, 1e-6f));
+  // The parts: by default green 56 %, yellow 30 %, red the rest (14 %).
+  CHECK(near(motion.meter_zones[0], 0.56f, 1e-6f) && near(motion.meter_zones[1], 0.30f, 1e-6f));
   CHECK(near(motion.strong_from_g, 4.55f, 1e-6f));
   float medium_from, strong_from;
   throw_meter_zone_starts(motion.meter_zones, 1, &medium_from, &strong_from);
-  CHECK(near(medium_from, 0.4333f, 1e-5f) && near(strong_from, 0.8666f, 1e-4f));
+  CHECK(near(medium_from, 0.56f, 1e-5f) && near(strong_from, 0.86f, 1e-4f));
   throw_meter_zone_starts(motion.meter_zones, 2, &medium_from, &strong_from);  // by place: the curve moves the strengths
-  CHECK(near(medium_from, 1 - 0.5667f * 0.5667f, 1e-4f) && near(strong_from, 1 - 0.1334f * 0.1334f, 1e-4f));
-  CHECK_EQ(throw_meter_zone(0.4f, 0.4333f, 0.8666f), METER_LIGHT);
-  CHECK_EQ(throw_meter_zone(0.4333f, 0.4333f, 0.8666f), METER_MEDIUM);
-  CHECK_EQ(throw_meter_zone(0.86f, 0.4333f, 0.8666f), METER_MEDIUM);
-  CHECK_EQ(throw_meter_zone(0.8666f, 0.4333f, 0.8666f), METER_STRONG);
+  CHECK(near(medium_from, 1 - 0.44f * 0.44f, 1e-4f) && near(strong_from, 1 - 0.14f * 0.14f, 1e-4f));
+  CHECK_EQ(throw_meter_zone(0.55f, 0.56f, 0.86f), METER_LIGHT);
+  CHECK_EQ(throw_meter_zone(0.56f, 0.56f, 0.86f), METER_MEDIUM);
+  CHECK_EQ(throw_meter_zone(0.85f, 0.56f, 0.86f), METER_MEDIUM);
+  CHECK_EQ(throw_meter_zone(0.86f, 0.56f, 0.86f), METER_STRONG);
   // Zones words: two shares, each 0.05..0.9, red at least 0.05; anything else leaves them.
   float zones[2] = {0.1f, 0.2f};
   CHECK(throw_meter_zones_parse("0.4 0.35", zones) && near(zones[0], 0.4f, 1e-6f) && near(zones[1], 0.35f, 1e-6f));
@@ -148,11 +148,13 @@ int main(void) {
       CHECK(g >= last - 1e-5f);  // never weaker for a stronger place
       last = g;
     }
-    // Hold times for the rig route (meter_seconds 1.2, from the bottom end): 0.53 s is in red, 0.50 s yellow, 0.2 s green.
+    // Hold times for the rig route (meter_seconds 1.2, from the bottom end): 0.53 s is in red, 0.50 s and 0.36 s yellow,
+    // 0.2 s green. With the 0.56 / 0.30 default a 0.30 s hold (strength 0.5) is green now (it was yellow with 0.4333).
     CHECK_EQ(throw_meter_zone(throw_meter_strength(throw_meter_position(0.53f, 1.2f), 1), mf, sf), METER_STRONG);
     CHECK_EQ(throw_meter_zone(throw_meter_strength(throw_meter_position(0.50f, 1.2f), 1), mf, sf), METER_MEDIUM);
     CHECK_EQ(throw_meter_zone(throw_meter_strength(throw_meter_position(0.20f, 1.2f), 1), mf, sf), METER_LIGHT);
-    CHECK_EQ(throw_meter_zone(throw_meter_strength(throw_meter_position(0.30f, 1.2f), 1), mf, sf), METER_MEDIUM);
+    CHECK_EQ(throw_meter_zone(throw_meter_strength(throw_meter_position(0.36f, 1.2f), 1), mf, sf), METER_MEDIUM);
+    CHECK_EQ(throw_meter_zone(throw_meter_strength(throw_meter_position(0.30f, 1.2f), 1), mf, sf), METER_LIGHT);
   }
   motion_defaults(&motion);
   motion.light_g = 1.2f, motion.medium_g = 2, motion.strong_g = 4.5f;
@@ -222,10 +224,11 @@ int main(void) {
   for (int i = 0; i < 100; i++) CHECK(!throw_meter_step(&meter, &motion, 0, 0.01f, &peak));
   throw_meter_publish(0, &meter, 0);
   CHECK(!throw_meter_view().visible);
-  // Let go at a quarter: medium. At the end: light.
-  for (int i = 0; i < 30; i++) throw_meter_step(&meter, &motion, 1, 0.01f, &peak);
+  // Let go a third of the way in (strength ~0.67, inside the yellow of the 0.56 / 0.30 default): medium. At the end: light.
+  for (int i = 0; i < 40; i++) throw_meter_step(&meter, &motion, 1, 0.01f, &peak);
   CHECK(throw_meter_step(&meter, &motion, 0, 0.01f, &peak));
-  CHECK(near(peak, throw_peak_g(&motion, 0.5f), 0.1f));
+  CHECK(near(peak, throw_peak_g(&motion, 0.6667f), 0.1f));
+  CHECK(throw_meter_zone(0.6667f, 0.56f, 0.86f) == METER_MEDIUM);
   throw_meter_step(&meter, &motion, 1, 0.01f, &peak);
   CHECK(throw_meter_step(&meter, &motion, 0, 0.01f, &peak));
   CHECK(near(peak, throw_peak_g(&motion, throw_meter_strength(throw_meter_position(0.01f, motion.meter_seconds), 1)), 1e-5f));  // the release poll's 10 ms count
