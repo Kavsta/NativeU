@@ -1567,6 +1567,11 @@ CafeFilesystem::Completion CafeFilesystem::prepare_async(
     const uint32_t queue = memory_.read32(async_data + 8, cpu.pc);
     if (queue == 0) {
         if (!callback || !async_callback_ || (callback & 3u)) {
+            // say what the guest passed (asa-mac-swhdcpu: the first async open of the SWHD tier stopped here)
+            std::fprintf(stderr, "FS async refused: data %08X callback %08X param %08X queue %08X block %08X lr %08X r1 %08X"
+                                 " r3-r9 %08X %08X %08X %08X %08X %08X %08X hook %d\n",
+                         async_data, callback, param, queue, block, cpu.lr, cpu.gpr[1], cpu.gpr[3], cpu.gpr[4],
+                         cpu.gpr[5], cpu.gpr[6], cpu.gpr[7], cpu.gpr[8], cpu.gpr[9], async_callback_ ? 1 : 0);
             throw GuestFault("invalid FS async callback", callback, 4,
                              cpu.pc, MemoryAccess::execute);
         }
