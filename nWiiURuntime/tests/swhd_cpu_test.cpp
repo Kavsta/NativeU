@@ -67,7 +67,10 @@ constexpr uint32_t kParImp = 0xC0000060;
 constexpr uint32_t kParRet = 0xC0000070;
 constexpr uint32_t kShared = 0x02008000;
 constexpr uint32_t kImpMain = 0x02000800;
-constexpr uint32_t kImpCode = 0x02000900;  // an import slot whose target is interpreter-only code: addi ; blr
+constexpr uint32_t kImpCode = 0x02000900;
+constexpr uint32_t kTaskMain = 0x02000A00;  // 5 rounds: the task site at kTaskHook, then r9 += 1
+constexpr uint32_t kTaskHook = 0x02000A10;
+constexpr uint32_t kTaskTramp = 0xC0000080;  // an import slot whose target is interpreter-only code: addi ; blr
 
 // ---- guest functions in the generator's form ----
 void imp_leaf(Cpu* c) { nwii_swhd_import(c, kLeaf); }
@@ -184,9 +187,21 @@ void f_imp_main(Cpu* c) {
     imp_exit(c);
 }
 
+void f_task_main(Cpu* c) {
+    PPC_ENTER(kTaskMain);
+    uint32_t r9 = c->r[9];  // a local across the site (the site hands Cpu back unchanged)
+    for (int i = 0; i < 5; ++i) {
+        nwii_swhd_site(c, kTaskHook);
+        r9 += 1;
+    }
+    c->r[9] = r9;
+    c->lr = kTaskMain + 0x40;
+    imp_exit(c);
+}
+
 const NwiiSwhdEntry kFuncs[] = {
     {kMain, &f_main}, {kAdd, &f_add}, {kCb, &f_cb}, {kSpinMain, &f_spin_main}, {kSpin, &f_spin}, {kPar, &f_par},
-    {kImpMain, &f_imp_main},
+    {kImpMain, &f_imp_main}, {kTaskMain, &f_task_main},
 };
 // As the glue's constructor registers a module (tools/swhd_glue.py); swhd_rt.c holds ppc_mem_base_var.
 const NwiiSwhdModule kModule = {kFuncs, sizeof kFuncs / sizeof kFuncs[0], "test", "-", 0, nullptr, &ppc_mem_base_var};
@@ -281,7 +296,7 @@ struct World {
         image.memory.write32(kLoop + 12, 0x4E800020u, 0);
         image.memory.write32(kImpCode, 0x39080001u, 0);
         image.memory.write32(kImpCode + 4, 0x4E800020u, 0);
-        for (uint32_t a : {kLeaf, kLeaf2, kExit, kCbRet, kInjRet, kParImp, kParRet})
+        for (uint32_t a : {kLeaf, kLeaf2, kExit, kCbRet, kInjRet, kParImp, kParRet, kTaskTramp})
             image.imports.emplace(a, nwii::runtime::ImportTarget{"test", "imp"});
         executor.emplace(image);
         Executor& e = *executor;
@@ -603,6 +618,41 @@ void test_parallel() {
     test::require(st.fibers == kThreads && st.fibers_freed == kThreads, "parallel: every fiber freed");
 }
 
+// A TaskWait row under the tier: at the site the thread runs the row's trampoline, which parks (reschedule with
+// pc still on it) and, on the next turn, hands back to the hook; the generated code then goes on.
+void test_task_site() {
+    sw::test_reset();
+    nwii_swhd_register(&kModule);
+    sw::test_force_on(true);
+    World w;
+    uint32_t tramp_calls = 0, parks = 0;
+    w.executor->register_hle(kTaskTramp, [&](CPUContext& cpu, GuestMemory&) {
+        if (++tramp_calls % 2 == 1) {  // idle: park (the scheduler runs others; the check runs again after)
+            ++parks;
+            return HleAction::reschedule;
+        }
+        cpu.pc = kTaskHook;  // work: back to the hooked block
+        return HleAction::reschedule;
+    });
+    sw::register_task_site(kTaskHook, kTaskTramp);
+    CPUContext c;
+    c.pc = kTaskMain;
+    c.gpr[1] = 0x0200D000;
+    c.gpr[9] = 100;
+    bool done = false;
+    int turns = 0;
+    for (; turns < 1000 && !done; ++turns) {
+        const auto s = w.executor->run_slice(c, c.instruction_count + 200000, 0x3100);
+        done = s.category == SliceCategory::terminal;
+    }
+    std::printf("swhd_cpu_test task site: tramp=%u parks=%u r9=%u turns=%d\n", tramp_calls, parks, c.gpr[9], turns);
+    test::require(done && w.exits_atomic.load() == 1, "task site: the thread ran to its exit");
+    test::require(tramp_calls == 10 && parks == 5, "task site: the trampoline ran twice per site (park, then hand back)");
+    test::require(c.gpr[9] == 105, "task site: the generated code went on after each site (r9)");
+    test::require(turns >= 6, "task site: each park was a reschedule (a turn of its own)");
+    sw::register_task_site(kTaskHook, 0);  // later tests: no row (a zero trampoline is never a site)
+}
+
 // Code patches under the tier: a bc on one CR bit made unconditional (or a nop) is honoured at a site hook.
 void test_code_patch_sites() {
     test::require(sw::forced_cr(0x02B38D7C, 0x41800020, 0x48000020).value().bit == 0 &&
@@ -659,6 +709,7 @@ int main() {
     test_parallel();
     test_word_off();
     test_code_patch_sites();
+    test_task_site();
     std::printf("swhd_cpu_test: ok\n");
     return 0;
 }

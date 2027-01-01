@@ -127,9 +127,12 @@ def main():
     check(fc(0x1000, 0x41800021, 0x48000021) is None, "bcl refused (link)")
     check(fc(0x1000, 0x41800020, 0x38600000) is None, "new word not b / nop refused")
     check(fc(0x1000, 0x48000020, 0x60000000) is None, "old word not bc refused")
-    toml = ('[env_profile.yoshi]\nNWIIU_CODE_PATCH_MAP60 = "02B38D7C:41800020>48000020"\n'
+    toml = ('[hle_hooks]\n"02C30E94" = "TaskWait(rewrite=taskmgr_wait,idle=[102FE850],key=102FE81C)"\n'
+            '"02C30F00" = "TaskSignal(key=102FE81C)"\n"02BBFD30" = "ExpHeapFitLoop(node=r27)"\n'
+            '[env_profile.yoshi]\nNWIIU_CODE_PATCH_MAP60 = "02B38D7C:41800020>48000020"\n'
             'NWIIU_CODE_PATCH_X = "02000000:38600000>38600001; 02000010:41820010>60000000"\n')
-    check(swhd_glue.config_sites(toml) == [(0x02000010, "x"), (0x02B38D7C, "map60")], "config sites: %r" % swhd_glue.config_sites(toml))
+    check(swhd_glue.config_sites(toml) == [(0x02000010, "x"), (0x02B38D7C, "map60"), (0x02C30E94, "taskwait"),
+                                           (0x02C30F00, "tasksignal")], "config sites: %r" % swhd_glue.config_sites(toml))
     # the CLI writes the file and leaves an identical one untouched
     with tempfile.TemporaryDirectory() as d:
         with open(os.path.join(d, "table.c"), "w") as f:
@@ -139,7 +142,8 @@ def main():
             f.write(toml)
         r = subprocess.run([sys.executable, os.path.join(HERE, "swhd_glue.py"), "--sites", cfg], check=True,
                            capture_output=True, text=True)
-        check(r.stdout.splitlines()[0].startswith("@02000010") and r.stdout.splitlines()[1].startswith("@02B38D7C"),
+        check(r.stdout.splitlines()[0].startswith("@02000010") and r.stdout.splitlines()[1].startswith("@02B38D7C")
+              and r.stdout.splitlines()[2].startswith("@02C30E94") and len(r.stdout.splitlines()) == 4,
               "--sites CLI: %r" % r.stdout)
         out = os.path.join(d, "glue.c")
         subprocess.run([sys.executable, os.path.join(HERE, "swhd_glue.py"), d, out], check=True)

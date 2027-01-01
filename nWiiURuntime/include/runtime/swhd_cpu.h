@@ -115,6 +115,7 @@ inline ExecutionSlice run_slice(Executor&, CPUContext&, uint64_t, uint32_t) { re
 inline void thread_finished(uint32_t) {}
 inline void reset_all() {}
 inline void prepare_executor(Executor&) {}
+inline void register_task_site(uint32_t, uint32_t) {}
 }  // namespace nwii::runtime::swhd
 #else
 namespace nwii::runtime::swhd {
@@ -160,6 +161,11 @@ void test_force_on(bool on);
 // Executor construction with NWIIU_SWHD_CPU=1 (single-threaded, before any worker runs): the return sentinels
 // become stop addresses of the normal path (Executor::swhd_add_stops); on() does it too for tests.
 void prepare_executor(Executor& executor);
+// TaskWait / TaskSignal rows (runtime/task_wait.h) under the tier: the row's block start is a module site
+// (swhd_glue.py --sites lists it); there the thread runs the row's HLE trampoline (park while idle, signal) until
+// the trampoline hands back to the hook address, then the generated code goes on. Machine construction registers
+// the installed rows (before any guest thread runs).
+void register_task_site(uint32_t hook, uint32_t trampoline);
 
 // A host fiber (exposed for its unit test).
 class Fiber {
