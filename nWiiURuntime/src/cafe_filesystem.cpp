@@ -1572,6 +1572,16 @@ CafeFilesystem::Completion CafeFilesystem::prepare_async(
                                  " r3-r9 %08X %08X %08X %08X %08X %08X %08X hook %d\n",
                          async_data, callback, param, queue, block, cpu.lr, cpu.gpr[1], cpu.gpr[3], cpu.gpr[4],
                          cpu.gpr[5], cpu.gpr[6], cpu.gpr[7], cpu.gpr[8], cpu.gpr[9], async_callback_ ? 1 : 0);
+            {
+                // the arena as linear from 0x02000000 (what the SWHD tier's generated code uses) vs this address
+                uint8_t* lin = memory_.checked_span(0x02000000u, 4, cpu.pc, MemoryAccess::read);
+                uint8_t* at = memory_.checked_span(async_data, 12, cpu.pc, MemoryAccess::read);
+                const uint8_t* via = lin != nullptr ? lin - 0x02000000u + async_data : nullptr;
+                std::fprintf(stderr, "FS async refused: span %p linear %p raw", static_cast<void*>(at),
+                             static_cast<const void*>(via));
+                for (int i = 0; via != nullptr && i < 12; ++i) std::fprintf(stderr, " %02X", via[i]);
+                std::fprintf(stderr, "\n");
+            }
             throw GuestFault("invalid FS async callback", callback, 4,
                              cpu.pc, MemoryAccess::execute);
         }
