@@ -160,7 +160,6 @@ double word_num(const char* name, double fallback) {
 constexpr uint32_t kNever = 0x00000001u;               // the fiber's top level: no return point
 constexpr uint32_t kPreemptBase = 0xFFFF0000u;         // + 8 * depth (+4: a loop yield)
 constexpr uint32_t kDynamicBase = 0xFFFE0000u;         // + 4 * depth: return point of a dynamic HLE call
-constexpr uint32_t kImportBase = 0xFFFD0000u;          // + 4 * depth: return point of a direct import call
 
 struct ThreadFiber {
     uint32_t thread{};
@@ -689,19 +688,12 @@ void nwii_swhd_import(Cpu* c, uint32_t slot) {
     auto* tf = static_cast<ThreadFiber*>(c->thread);
     CPUContext& ctx = *tf->ctx;
     from_cpu(c, ctx);  // the generated code wrote every live register back before the call
-    // The return point is a sentinel, not c->lr: with the Switch form's LR elision a tail call to an import (`b`)
-    // leaves c->lr at whatever an earlier call stored, so it cannot mark the return.
-    const uint32_t real_lr = c->lr;
-    const uint32_t ret = kImportBase + 4u * (tf->depth & 0x3FFFu);
+    const uint32_t ret = c->lr;  // set by the generated code: the call's real return address
     ctx.pc = slot;
-    ctx.lr = ret;
-    ++tf->depth;
     run_until(tf, ret);
-    --tf->depth;
     const uint8_t pre = c->preempt;
     to_cpu(*tf->ctx, c);
     c->preempt = pre;
-    c->lr = real_lr;
 }
 
 NwiiSwhdFn nwii_swhd_rt_lookup(uint32_t pc) { return lookup(pc); }

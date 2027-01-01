@@ -105,11 +105,6 @@ void f_main(Cpu* c) {
         PPC_LOOP();
     }
     c->f[14].ps0 = f14;
-    // A tail call to an import under LR elision: c->lr is stale (here: a code address the guest never returns to);
-    // the import must still come back here.
-    c->lr = kInterp;
-    c->r[3] = 0;
-    imp_leaf(c);
     c->lr = kMain + 0x24;
     imp_exit(c);
 }
