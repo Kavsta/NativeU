@@ -2029,8 +2029,9 @@ void Executor::swhd_add_stops(uint32_t base, uint32_t count, uint32_t stride) {
     for (uint32_t i = 0; i < count; ++i) {
         const uint32_t a = base + i * stride;
         if (!swhd_stops_.insert(a).second) continue;
-        image_.imports.emplace(a, ImportTarget{"swhd", "stop"});
-        hle_handlers_.emplace(a, [](CPUContext&, GuestMemory&) { return HleAction::reschedule; });
+        if (!image_.imports.emplace(a, ImportTarget{"swhd", "stop"}).second ||
+            !hle_handlers_.emplace(a, [](CPUContext&, GuestMemory&) { return HleAction::reschedule; }).second)
+            throw std::logic_error("SWHD stop address collides with an import or HLE handler");
     }
 }
 

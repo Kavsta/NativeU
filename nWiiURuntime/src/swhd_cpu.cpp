@@ -229,16 +229,35 @@ struct TickSlot {
 constexpr int kSlots = 16;
 TickSlot g_slots[kSlots];
 std::atomic<int> g_slot_count{0};
-thread_local int t_slot = -1;  // run_slice only
+// Slots of exited worker threads are reused (workers are created per host run).
+std::mutex& g_slot_mutex = *new std::mutex;
+std::vector<int>& g_free_slots = *new std::vector<int>;
+struct SlotOwner {
+    int index{-1};
+    ~SlotOwner() {
+        if (index < 0) return;
+        g_slots[index].cpu.store(nullptr, std::memory_order_release);
+        std::lock_guard<std::mutex> hold(g_slot_mutex);
+        g_free_slots.push_back(index);
+    }
+};
+thread_local SlotOwner t_slot;  // run_slice only
 int my_slot() {
-    if (t_slot < 0) {
-        t_slot = g_slot_count.fetch_add(1, std::memory_order_relaxed);
-        if (t_slot >= kSlots) {
-            std::fprintf(stderr, "SWHD-CPU: more than %d worker threads ran slices\n", kSlots);
-            std::abort();
+    if (t_slot.index < 0) {
+        std::lock_guard<std::mutex> hold(g_slot_mutex);
+        if (!g_free_slots.empty()) {
+            t_slot.index = g_free_slots.back();
+            g_free_slots.pop_back();
+        } else {
+            t_slot.index = g_slot_count.load(std::memory_order_relaxed);
+            if (t_slot.index >= kSlots) {
+                std::fprintf(stderr, "SWHD-CPU: more than %d worker threads run slices at once\n", kSlots);
+                std::abort();
+            }
+            g_slot_count.store(t_slot.index + 1, std::memory_order_release);
         }
     }
-    return t_slot;
+    return t_slot.index;
 }
 std::once_flag g_ticker_once;
 // Held by the ticker across its load of a slot's Cpu and the store to it, and by every free of a fiber (whose Cpu
@@ -364,6 +383,12 @@ int hle_at(ThreadFiber* tf) {
 // The dispatch loop: run guest code on this fiber until the context is at `sentinel`.
 void run_until(ThreadFiber* tf, uint32_t sentinel) {
     State& s = st();
+    // Multi-block steps only when the normal path stops at the return point by itself (a registered stop) or
+    // there is none (the fiber's top level). A real guest address (a direct import's caller) is noticed only
+    // between steps, so those runs take one block per step: an import that returns, or a callback that ends in a
+    // handler resuming the caller, must not run on into the caller's code.
+    const uint32_t budget =
+        sentinel == kNever || s.executor->swhd_is_stop(sentinel) ? s.step_budget : 1u;
     if (tf->depth > tf->st.nested_max.load(std::memory_order_relaxed))
         tf->st.nested_max.store(tf->depth, std::memory_order_relaxed);
     uint32_t steps = 0;
@@ -395,7 +420,7 @@ void run_until(ThreadFiber* tf, uint32_t sentinel) {
         // Not translated and not HLE: the interpreter, one instruction (counted; a slice end checks time).
         bump(tf->st.interp_steps);
         sync_count(tf);
-        const int r = s.executor->swhd_step(ctx, tf->stop, s.step_budget);
+        const int r = s.executor->swhd_step(ctx, tf->stop, budget);
         if (r == 3) die(tf);
         if (r == 2) {
             bump(tf->st.yields_wait);
@@ -403,7 +428,7 @@ void run_until(ThreadFiber* tf, uint32_t sentinel) {
             continue;
         }
         // The time check every step once a step is a run of blocks (every 64 single-block steps).
-        if (s.step_budget > 16 || (++steps & 63u) == 0) {
+        if (budget > 16 || (++steps & 63u) == 0) {
             const Cpu* c = &tf->cpu;
             if (c->preempt != 0 || now_ns() >= g_slots[tf->slot].deadline.load(std::memory_order_relaxed)) {
                 tf->cpu.preempt = 0;
@@ -726,9 +751,10 @@ ExecutionSlice run_slice(Executor& executor, CPUContext& cpu, uint64_t endpoint,
     sl.loop_deadline.store(t0 + budget_ns + s.loop_grace_ns, std::memory_order_relaxed);
     tf->cpu.preempt = 0;
     sl.cpu.store(&tf->cpu, std::memory_order_release);
+    ThreadFiber* const outer = t_current;
     t_current = tf;
     tf->fiber->resume();
-    t_current = nullptr;
+    t_current = outer;
     sl.cpu.store(nullptr, std::memory_order_release);
     // Credit the slice's guest instructions (host time x IPNS, at least 1).
     const uint64_t t1 = now_ns();
@@ -743,7 +769,9 @@ ExecutionSlice run_slice(Executor& executor, CPUContext& cpu, uint64_t endpoint,
     if (ended) stop = std::move(tf->stop);
     {
         std::lock_guard<std::mutex> hold(g_fib_mutex);
-        if (ended) {
+        // thread_finished may have marked it dead after the look above (it left the fiber to us: running)
+        const bool bury = ended || tf->dead.load(std::memory_order_acquire);
+        if (bury) {
             const auto it = s.fibers.find(thread);
             if (it != s.fibers.end() && it->second.get() == tf) {
                 bury_locked(std::move(it->second));
