@@ -559,6 +559,8 @@ public:
     Decision decision() const { return decision_; }
     // The controller id (1..4) that confirmed the third panel; 0 unless joined.
     uint32_t joined_device() const { return joined_dev_; }
+    // The third panel was confirmed on the GamePad (controller id 0).
+    bool joined_gamepad() const { return decision_ == Decision::joined && joined_dev_ == 0; }
     uint32_t third() const { return third_; }
     uint64_t creates() const { return creates_; }
     uint64_t destroys() const { return destroys_; }
@@ -653,7 +655,7 @@ private:
         for (int guard = 0; child != 0 && guard < kMaxTasks; ++guard) {
             const uint32_t owner = memory.read32(child + spec_.t_owner, 0);
             bool skip = owner == 0 || owner == p0 || owner == p1;
-            for (size_t i = 0; i < n && !skip; ++i) skip = owner == held[i];
+            for (size_t i = 0; i < n && !skip && owner != third_; ++i) skip = owner == held[i];  // ours stays ours
             if (!skip && name_is(memory, child, spec_.panel)) return owner;
             child = memory.read32(child + spec_.t_next, 0);
         }

@@ -87,9 +87,11 @@
 //                      and no other KPAD controller is free, the shadow takes
 //                      the GamePad (controller id 0, the host's main pad),
 //                      which then belongs to nobody else. Only once a button
-//                      went down on the GamePad (gamepad_buttons; a claim on
-//                      the controller screen is such a press): an idle GamePad
-//                      spawns no third body (reviewfix 01-01).
+//                      went down on the GamePad while players 1 and 2 were on
+//                      KPAD controllers (gamepad_buttons), or it confirmed the
+//                      third panel (gamepad_joined): an idle GamePad spawns no
+//                      third body; P1 or P2 on the GamePad forgets the press
+//                      (reviewfix 01-01).
 //
 //   Level start (yoshi3p-laneC 12-31): the shadow takes part in the level's
 //   own start like the source player, instead of joining after the intro.
@@ -455,9 +457,11 @@ public:
     static constexpr uint32_t kGamePad = 0x100;
     // The host GamePad's buttons this frame (before on_frame): the first press makes the GamePad a candidate
     // for the shadow (pick_device, gamepad=1); it stays one (kept across reset()).
-    void gamepad_buttons(uint32_t held) {
-        if (held != 0) gamepad_pressed_ = true;
-    }
+    // (review 2: only a press made while players 1 and 2 are known to be on KPAD controllers counts; a press
+    // while one of them reads the GamePad is theirs, and that also forgets an earlier one; see on_frame.)
+    void gamepad_buttons(uint32_t held) { gamepad_held_ = held; }
+    // The third player confirmed the third panel on the GamePad (controller screen): that is the press.
+    void gamepad_joined() { gamepad_pressed_ = true; }
     bool gamepad_pressed() const { return gamepad_pressed_; }
     // Controller id 1..4 the third player asked for; 0 = none. Kept across reset().
     void set_preferred(uint32_t device) { preferred_ = device; }
@@ -550,6 +554,17 @@ public:
         try {
             if (f.bodies.first != 0) first_device = body_device(memory, f.bodies.first);
         } catch (const GuestFault&) {
+        }
+        {   // the GamePad press latch (spec gamepad=1): P1 and P2 both on KPAD = a GamePad press is a third person's;
+            // P1 or P2 on the GamePad (0) / main pad (5) = the GamePad is theirs, an earlier press is forgotten
+            const uint32_t src_dev = f.bodies.source != 0 ? f.bodies.source_device : 0;
+            const auto kpad = [](uint32_t d) { return d >= 1 && d <= 4; };
+            const auto main_pad = [](uint32_t d) { return d == 0 || d == 5; };
+            if ((f.bodies.first != 0 && main_pad(first_device)) || (f.bodies.source != 0 && main_pad(src_dev)))
+                gamepad_pressed_ = false;
+            else if (gamepad_held_ != 0 && kpad(first_device) && kpad(src_dev))  // (no body: device 0)
+                gamepad_pressed_ = true;
+            gamepad_held_ = 0;
         }
         f.device = pick_device(connected, f.bodies.source != 0 ? f.bodies.source_device : last_source_device_, first_device);
         if (f.device != 0) last_shadow_device_ = f.device;
@@ -1145,7 +1160,8 @@ private:
     uint32_t last_source_device_ = 0;
     uint32_t last_shadow_device_ = 0;
     uint32_t preferred_ = 0;
-    bool gamepad_pressed_ = false;  // a button went down on the host GamePad (kept across reset)
+    bool gamepad_pressed_ = false;  // a third person pressed on the host GamePad (kept across reset)
+    uint32_t gamepad_held_ = 0;     // the GamePad's buttons of this frame (gamepad_buttons, used by on_frame)
     bool hold_leash_ = false;
     bool source_in_egg_ = false;  // the same for the source (set per frame, not kept by reset)
     bool in_egg_ = false;  // set per frame by the runtime (not kept by reset: the next frame sets it)

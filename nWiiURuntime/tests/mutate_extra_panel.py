@@ -118,7 +118,8 @@ MUTANTS = [
     ("task: owner filter a", "bool skip = owner == 0 || owner == p0 || owner == p1;", "bool skip = owner == 0 || owner == p1;"),
     ("task: owner filter b", "bool skip = owner == 0 || owner == p0 || owner == p1;", "bool skip = owner == 0 || owner == p0;"),
     # reviewfix 01-01: panels any screen task holds are never the third
-    ("third: held panels ignored", "            for (size_t i = 0; i < n && !skip; ++i) skip = owner == held[i];\n", ""),
+    ("third: held panels ignored", "            for (size_t i = 0; i < n && !skip && owner != third_; ++i) skip = owner == held[i];  // ours stays ours\n", ""),
+    ("third: ours skipped when held", "i < n && !skip && owner != third_; ++i)", "i < n && !skip; ++i)"),
     ("third: only the first held", "held[n++] = memory.read32(owner + spec_.panels, 0);\n                held[n++] = memory.read32(owner + spec_.panels + 4, 0);",
      "held[n++] = memory.read32(owner + spec_.panels, 0);\n                held[n++] = 0;"),
     ("third: held from any task", "if (owner != 0 && n + 2 <= 16 && name_is(memory, child, spec_.screen)) {", "if (owner != 0 && n + 2 <= 16) {"),

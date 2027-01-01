@@ -1209,14 +1209,29 @@ void test_kept_screen_panels_are_not_the_third() {
         test::require(f.screen == Rig::kScreen && f.third == 0 && std::strcmp(f.what, "ctx") == 0,
                       "nine kept screens: the live screen's panels are skipped by name");
     }
-    {   // a task of another name with a panel pointer at the same offset does not hide the third panel
+    {   // review 2: a kept screen still holding the address of a freed panel that our new third panel reuses
         Rig r;
         r.open_screen();
         xp::Panel s(xp::parse_spec(kSpec));
-        r.add_task("Other", 0x10040000);
-        r.mem.write32(0x10040000 + 0x70, r.next_panel(), 0);
+        const uint32_t old = 0x10018000;
+        r.add_task("Screen", old);
+        r.mem.write32(old + 0x24, 4, 0);
+        r.mem.write32(old + 0x70, r.next_panel(), 0);  // the address the constructor hands out next
+        r.mem.write32(old + 0x74, 0x10070000, 0);
         const uint32_t third = create_third(r, s);
-        test::require(s.on_frame(r.mem, kThree).third == third, "found: only screen tasks hold panels");
+        const auto g = s.on_frame(r.mem, kThree);
+        test::require(g.third == third && g.fn == 0 && s.creates() == 1, "our own panel is never skipped: no second create");
+    }
+    {   // a task of another name with a panel pointer at the same offset does not hide the third panel
+        // (after a savestate load: the third panel is adopted from the task walk, nothing is ours yet)
+        Rig r;
+        r.open_screen();
+        const uint32_t third = r.make_panel();
+        r.add_task("Other", 0x10040000);
+        r.mem.write32(0x10040000 + 0x70, third, 0);
+        xp::Panel s(xp::parse_spec(kSpec));
+        const auto f = s.on_frame(r.mem, kThree);
+        test::require(f.third == third && *f.what == '\0', "adopted: only screen tasks hold panels");
     }
 }
 
