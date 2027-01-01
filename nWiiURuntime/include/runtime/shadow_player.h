@@ -86,7 +86,10 @@
 //                      both on KPAD controllers (player 1 confirmed on one)
 //                      and no other KPAD controller is free, the shadow takes
 //                      the GamePad (controller id 0, the host's main pad),
-//                      which then belongs to nobody else.
+//                      which then belongs to nobody else. Only once a button
+//                      went down on the GamePad (gamepad_buttons; a claim on
+//                      the controller screen is such a press): an idle GamePad
+//                      spawns no third body (reviewfix 01-01).
 //
 //   Level start (yoshi3p-laneC 12-31): the shadow takes part in the level's
 //   own start like the source player, instead of joining after the intro.
@@ -441,7 +444,7 @@ public:
         }
         // both players on KPAD controllers: the GamePad is nobody's (spec gamepad=1)
         // (their controllers still connected: a declined panel or unplugged pads give none)
-        if (spec_.gamepad != 0 && first_device >= 1 && first_device <= 4 && source_device >= 1 && source_device <= 4 &&
+        if (spec_.gamepad != 0 && gamepad_pressed_ && first_device >= 1 && first_device <= 4 && source_device >= 1 && source_device <= 4 &&
             ((connected >> (first_device - 1)) & 1u) && ((connected >> (source_device - 1)) & 1u))
             return kGamePad;
         return 0;
@@ -450,6 +453,12 @@ public:
     static uint32_t device_id(uint32_t device) { return device == kGamePad ? 0 : device; }
     // pick_device's GamePad (controller id 0; 0 itself means "none").
     static constexpr uint32_t kGamePad = 0x100;
+    // The host GamePad's buttons this frame (before on_frame): the first press makes the GamePad a candidate
+    // for the shadow (pick_device, gamepad=1); it stays one (kept across reset()).
+    void gamepad_buttons(uint32_t held) {
+        if (held != 0) gamepad_pressed_ = true;
+    }
+    bool gamepad_pressed() const { return gamepad_pressed_; }
     // Controller id 1..4 the third player asked for; 0 = none. Kept across reset().
     void set_preferred(uint32_t device) { preferred_ = device; }
     // true = the leash does not act (the body is in the game's own bubble /
@@ -463,6 +472,10 @@ public:
     // the fall and follow placements leave it alone (they would pull the egg to P2). Set before each on_frame.
     void set_in_egg(bool egg) { in_egg_ = egg; }
     bool in_egg() const { return in_egg_; }
+    // reviewfix 01-01: true = the source player is in those acts (it died and floats or respawns: the game puts
+    // it back somewhere else, which is no door or pipe). The follow placement forgets the source's last spot
+    // and starts again from the first frame after. Set before each on_frame.
+    void set_source_in_egg(bool egg) { source_in_egg_ = egg; }
     // yoshi3p int: true while a level-start shadow settles (spec settle=); counted down by on_frame.
     bool settling() const { return settle_left_ != 0; }
     uint32_t preferred() const { return preferred_; }
@@ -793,9 +806,10 @@ public:
         const uint64_t starts = fresh_starts_, intros = intros_, ifaults = intro_faults_, fbs = fallbacks_, fls = follows_;
         const uint64_t locks = lock_syncs_, mirrors = mirrors_;
         const uint32_t preferred = preferred_;
-        const bool hold = hold_leash_;
+        const bool hold = hold_leash_, pad = gamepad_pressed_;
         *this = Shadow(spec);
         preferred_ = preferred;
+        gamepad_pressed_ = pad;
         hold_leash_ = hold;
         colour_sets_ = colours;
         spawns_ = spawns;
@@ -1064,6 +1078,10 @@ private:
     // The source jumped (door, pipe, warp): the shadow goes next to it again.
     bool follow_check(GuestMemory& memory, Frame& f) {
         if (f.bodies.source == 0) return false;
+        if (source_in_egg_) {  // its respawn spot is no jump to follow
+            track_body_ = 0;
+            return false;
+        }
         const float x = rdf(memory, f.bodies.source + spec_.pos), y = rdf(memory, f.bodies.source + spec_.pos + 4);
         const bool same = track_body_ == f.bodies.source;
         const float dx = x - last_src_[0], dy = y - last_src_[1];
@@ -1127,7 +1145,9 @@ private:
     uint32_t last_source_device_ = 0;
     uint32_t last_shadow_device_ = 0;
     uint32_t preferred_ = 0;
+    bool gamepad_pressed_ = false;  // a button went down on the host GamePad (kept across reset)
     bool hold_leash_ = false;
+    bool source_in_egg_ = false;  // the same for the source (set per frame, not kept by reset)
     bool in_egg_ = false;  // set per frame by the runtime (not kept by reset: the next frame sets it)
     uint32_t cooldown_ = 0;
     uint64_t teleports_ = 0;
@@ -1170,6 +1190,13 @@ private:
 // would fight the demo). A refused call is asked for again (not_taken).
 inline bool bubble_may_call(const Shadow::Frame& f, bool same_body, bool held) {
     return f.call_fn == 0 && !f.spawn && !f.intro && same_body && !held;
+}
+
+// The bubble request made for last frame's shadow body still applies: the body is there this frame and the
+// level is the same (reviewfix 01-01: `prev_stage` is the stage word of the last frame, kept by the caller; a
+// stage read twice in one frame always matched).
+inline bool same_shadow_body(uint32_t prev_body, uint32_t prev_stage, uint32_t body, uint32_t stage) {
+    return prev_body != 0 && body == prev_body && stage == prev_stage;
 }
 
 } // namespace nwii::runtime::shadow

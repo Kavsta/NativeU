@@ -407,6 +407,26 @@ void test_int_settle_counts_as_on_screen() {
     test::require(b.step(r.mem, kBody, true).act == 0x26, "calm acts still read while settling");
 }
 
+// reviewfix 01-01: calm_body = the body's act is a calm act (the source's egg / revive, for the follow skip)
+void test_calm_body() {
+    Rig r;
+    sb::Bubble b(sb::parse_spec(kSpec));
+    r.act(0x26);
+    test::require(b.calm_body(r.mem, kBody), "egg act");
+    r.act(0x6B);
+    test::require(b.calm_body(r.mem, kBody), "revive act");
+    r.act(0x1F);
+    test::require(!b.calm_body(r.mem, kBody), "a skip act is not calm");
+    r.act(0x14);
+    test::require(!b.calm_body(r.mem, kBody), "a normal act");
+    r.act(0x26);
+    test::require(!b.calm_body(r.mem, 0), "no body");
+    r.mem.write32(0x10011000 + 0x28, 0x30000000, 0);  // act ctrl unmapped
+    test::require(!b.calm_body(r.mem, kBody), "unreadable act");
+    r.mem.write32(kBody + 0x4FC, 0, 0);
+    test::require(!b.calm_body(r.mem, kBody), "no act ctrl");
+}
+
 int main() {
     test_parse();
     test_enabled();
@@ -425,6 +445,7 @@ int main() {
     test_level_change();
     test_new_body_and_reset();
     test_int_calm_act();
+    test_calm_body();
     test_int_settle_counts_as_on_screen();
     std::puts("shadow_bubble_test: ok");
     return 0;

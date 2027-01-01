@@ -279,6 +279,8 @@ struct ShadowRun {
     uint64_t frames = 0;
     uint64_t load_generation = 0;
     uint32_t body = 0;  // the shadow body of the last frame (0 = none)
+    uint32_t stage = 0;  // the stage word of the last frame (the bubble request's level)
+    uint32_t source = 0;  // the source body of the last frame (its egg / revive acts: no follow)
     uint64_t seen = ~0ull;  // the last "why no body" logged (panelfix: one line per change)
     uint64_t bump_cleared = 0, bump_odd = 0;  // NWIIU_BUMP_HEARTS=off counters
     bool bump_thr_logged = false;
@@ -339,7 +341,7 @@ sbubble::Bubble* bubble_for(BubbleRun& run, const GuestMemory& memory) {
     }
     return run.bubble.get();
 }
-// NWIIU_SHADOW_PLAYER_TRACE=N (dev): every N frames one line per player body:
+// NWIIU_SHADOW_STRACE=N (dev): every N frames one line per player body:
 // number, position, act, time in act (needs the bubble spec for the act path).
 void shadow_trace(const GuestMemory& memory, const shadow::Shadow& sh, const sbubble::Bubble* bub, uint64_t frame) {
     const shadow::Spec& sp = sh.spec();
@@ -535,7 +537,7 @@ bool shadow_intro_chain(CPUContext& cpu, GuestMemory& memory, Machine& machine, 
 // up on this thread: the handler returns reschedule and the read's own result
 // (r3, the status buffer) is restored when the call returns.
 bool shadow_frame(CPUContext& cpu, GuestMemory& memory, Machine& machine, CafePadscore& padscore,
-                  const void* owner, uint32_t swap_now) {
+                  const void* owner, uint32_t swap_now, uint32_t gamepad_held) {
     ShadowRun& run = shadow_run(owner);
     if (run.off) return false;
     if (!run.shadow) {
@@ -565,6 +567,7 @@ bool shadow_frame(CPUContext& cpu, GuestMemory& memory, Machine& machine, CafePa
         run.load_generation = padscore.load_generation();
         sh.reset();
         run.body = 0;  // the old world's body: the bubble step must not read it
+        run.source = 0;
         if (auto& b = bubble_run(owner).bubble) b->reset();
     }
     uint32_t connected = 0;
@@ -577,15 +580,12 @@ bool shadow_frame(CPUContext& cpu, GuestMemory& memory, Machine& machine, CafePa
     sbubble::Bubble* bub = bubble_for(br, memory);
     sbubble::Bubble::Frame bf;
     const uint32_t prev_body = run.body;
-    uint32_t prev_stage = 0;
-    try {
-        prev_stage = memory.read32(sh.spec().stage, 0);
-    } catch (const GuestFault&) {
-    }
+    const uint32_t prev_stage = run.stage;
     if (bub != nullptr) {
         bf = bub->step(memory, prev_body, sh.settling());  // the shadow body of the last frame
         sh.set_hold_leash(bf.hold_leash);
         sh.set_in_egg(bub->calm_act(bf.act));
+        sh.set_source_in_egg(bub->calm_body(memory, run.source));  // reviewfix 01-01: a respawn is no door
         if (run.body != 0 && (bf.act != br.last_act || bf.screen != br.last_screen)) {
             if (NWII_CACHED_GETENV("NWIIU_SHADOW_PLAYER_LOG") != nullptr || bf.act != br.last_act)
                 std::fprintf(stderr, "SBUBBLE frame=%llu body=%08X act=%X screen=%s count=%u hold=%d\n",
@@ -596,8 +596,10 @@ bool shadow_frame(CPUContext& cpu, GuestMemory& memory, Machine& machine, CafePa
             br.last_screen = bf.screen;
         }
     }
+    sh.gamepad_buttons(gamepad_held);  // reviewfix 01-01: an idle GamePad is no player 3 (spec gamepad=1)
     const shadow::Shadow::Frame f = sh.on_frame(memory, connected);
     run.body = f.bodies.shadow;
+    run.source = f.bodies.source;
     {   // yoshi3p-panelfix: why there is no third body, once per change (the USER log has no SHADOW_PLAYER_LOG)
         uint32_t p1dev = 0xFF, p2dev = f.bodies.source != 0 ? f.bodies.source_device & 0xFF : 0xFF;
         try {
@@ -616,10 +618,10 @@ bool shadow_frame(CPUContext& cpu, GuestMemory& memory, Machine& machine, CafePa
                          connected, panel_declined(owner) ? " (declined on the controller screen)" : "");
         }
     }
-    if (const char* tr = NWII_CACHED_GETENV("NWIIU_SHADOW_PLAYER_TRACE"); tr != nullptr) {
-        const long every = std::strtol(tr, nullptr, 10);
-        if (every > 0 && run.frames % static_cast<uint64_t>(every) == 0) shadow_trace(memory, sh, bub, run.frames);
-    }
+    // (reviewfix 01-01: its own word; NWIIU_SHADOW_PLAYER_TRACE is the PTRACE word below)
+    if (static const uint32_t every = ptrace::interval_in(NWII_CACHED_GETENV("NWIIU_SHADOW_STRACE"));
+        every != 0 && run.frames % every == 0)
+        shadow_trace(memory, sh, bub, run.frames);
     uint32_t stage_now = 0;
     try {
         stage_now = memory.read32(sh.spec().stage, 0);
@@ -628,7 +630,8 @@ bool shadow_frame(CPUContext& cpu, GuestMemory& memory, Machine& machine, CafePa
     // the request was made for last frame's body: issue it only when this
     // frame's scan still has that body in the same level and the shadow
     // module has no call of its own; otherwise ask again next frame
-    const bool same_body = prev_body != 0 && f.bodies.shadow == prev_body && stage_now == prev_stage;
+    run.stage = stage_now;
+    const bool same_body = shadow::same_shadow_body(prev_body, prev_stage, f.bodies.shadow, stage_now);
     const bool bubble_ok = shadow::bubble_may_call(f, same_body, sh.held());
     if (bf.call_fn != 0 && !bubble_ok) bub->not_taken();
     if (bubble_ok && bf.call_fn != 0 && bf.call_a0 != 0) {
@@ -2545,7 +2548,7 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
             }
             if (channel == 0 && machine_ != nullptr && shadow::enabled_in(NWII_CACHED_GETENV("NWIIU_SHADOW_PLAYERS"))) {
                 if (panel_frame(cpu, memory, *machine_, padscore_, this, vpad_last_buttons_)) return HleAction::reschedule;
-                if (shadow_frame(cpu, memory, *machine_, padscore_, this, gx2_.state().swap_count)) return HleAction::reschedule;
+                if (shadow_frame(cpu, memory, *machine_, padscore_, this, gx2_.state().swap_count, vpad_last_buttons_)) return HleAction::reschedule;
                 if (label_frame(cpu, memory, *machine_, padscore_, this)) return HleAction::reschedule;
             }
             return HleAction::return_to_lr;
