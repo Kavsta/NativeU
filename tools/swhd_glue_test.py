@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""Tests of tools/swhd_glue.py on a synthetic table.c (macyoshi-swhdcpu 2026-12-31)."""
+import os
+import re
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import swhd_glue  # noqa: E402
+
+TABLE = '''#include "recomp_table.h"
+const RecompEntry g_recomp_funcs[] = {
+    {0x02000000u, f_02000000},
+};
+const unsigned g_recomp_func_count = 1;
+const RecompImport g_recomp_imports[] = {
+    {0xC0000010u, 0xC1000000u, "coreinit", "OSGetTime", 1, imp_coreinit_OSGetTime},
+    {0xC0000018u, 0xC1001000u, "coreinit", "MEMAllocFromDefaultHeap", 0, 0},
+    {0xC0000020u, 0xC1002000u, "gx2", "GX2DrawEx", 1, imp_gx2_GX2DrawEx},
+};
+const unsigned g_recomp_import_count = 3;
+'''
+
+
+def check(cond, what):
+    if not cond:
+        print("FAIL:", what)
+        sys.exit(1)
+
+
+def main():
+    rows = swhd_glue.parse_imports(TABLE)
+    check(len(rows) == 3, "three rows")
+    check(rows[0] == (0xC0000010, 0xC1000000, "coreinit", "OSGetTime", True, "imp_coreinit_OSGetTime"), "row 0")
+    check(rows[1][4] is False, "data import")
+    text = swhd_glue.glue(rows)
+    check("void imp_coreinit_OSGetTime(Cpu* c) { nwii_swhd_import(c, 0xC0000010u); }" in text, "glue OSGetTime")
+    check("void imp_gx2_GX2DrawEx(Cpu* c) { nwii_swhd_import(c, 0xC0000020u); }" in text, "glue GX2DrawEx")
+    check("void imp_coreinit_MEMAllocFromDefaultHeap" not in text, "no glue for a data import")
+    check("0xC0000018u, 0xC1001000u, /* coreinit.MEMAllocFromDefaultHeap */" in text, "data import pair")
+    check("data_count = 1u;" in text, "data import count")
+    # the module struct matches runtime/swhd_cpu.h's NwiiSwhdModule field for field
+    hdr = open(os.path.join(HERE, "..", "nWiiURuntime", "include", "runtime", "swhd_cpu.h")).read()
+    fields = lambda t: re.findall(r"^\s+(?:const )?[\w*]+\s*\**\s*(\w+);", t[t.index("struct NwiiSwhdModule {"):].split("};")[0], re.M)
+    check(fields(text) == fields(hdr) and len(fields(hdr)) == 9, "module struct fields %s vs %s" % (fields(text), fields(hdr)))
+    check("import_count = 2u;" in text and "0xC0000020u," in text, "slot list")
+    check("nwii_swhd_register(&g_nwii_swhd_module);" in text, "registration")
+    check("g_nwii_swhd_module.mem_base = &ppc_mem_base_var;" in text, "memory base slot")
+    # a count that does not match the rows is refused
+    bad = TABLE.replace("g_recomp_import_count = 3", "g_recomp_import_count = 4")
+    try:
+        swhd_glue.parse_imports(bad)
+        check(False, "count mismatch refused")
+    except SystemExit:
+        pass
+    # two rows binding one function are refused
+    dup = TABLE.replace("imp_gx2_GX2DrawEx}", "imp_coreinit_OSGetTime}")
+    try:
+        swhd_glue.glue(swhd_glue.parse_imports(dup))
+        check(False, "duplicate binding refused")
+    except SystemExit:
+        pass
+    # data page constants are rewritten to the slot, function imports and other constants are left alone
+    src = "x = ld32(0xC1001000u); y = 0xC1001000uL; z = ld32(0xC1001004u); w = 0xC0000010u;"
+    out, n = swhd_glue.rewrite_data_addresses(src, rows)
+    check(n == 1 and out.startswith("x = ld32(0xC0000018u);") and "0xC1001004u" in out and "0xC0000010u" in out,
+          "data page rewrite: %r" % out)
+    # split form: lis + displacement, until the register is assigned again
+    src = ("r12 = 0u + 0xC1000000u; r12 = ld32(r12 + 0x00001000u); r12 = c->r[12]; x = r12 + 0x00001000u;")
+    out, n = swhd_glue.rewrite_data_addresses(src, rows)
+    want = (0xC0000018 - 0xC1000000) & 0xFFFFFFFF
+    check(n == 1 and out.startswith("r12 = 0u + 0xC1000000u;") and ("ld32(r12 + 0x%08Xu)" % want) in out and out.endswith("x = r12 + 0x00001000u;"),
+          "split data page rewrite: %r" % out)
+    # two sites live at once (a second high half inside the first one's range)
+    src = "r9 = 0u + 0xC1000000u; r7 = 0u + 0xC1000000u; st32(r9 + 0x00001000u, r0); st32(r7 + 0x00001000u, r6);"
+    out, n = swhd_glue.rewrite_data_addresses(src, rows)
+    check(n == 2 and out.count("+ 0x%08Xu" % want) == 2, "overlapping sites: %r" % out)
+    # negative displacement: high half rounded up (0xC1010000 - 0x8000 = page 8)
+    rows8 = rows + [(0xC0000040, 0xC1008000, "coreinit", "_iob", 0, None)]
+    out, n = swhd_glue.rewrite_data_addresses("r3 = 0u + 0xC1010000u; r3 = r3 + 0xFFFF8000u;", rows8)
+    check(n == 1 and out.endswith("r3 = r3 + 0x%08Xu;" % ((0xC0000040 - 0xC1010000) & 0xFFFFFFFF)), "negative displacement: %r" % out)
+    out, n = swhd_glue.rewrite_data_addresses("r3 = r11 + 0xC1010000u; r3 = r3 + 0xFFFF8000u;", rows8)
+    check(n == 1 and out.startswith("r3 = r11 + 0xC1010000u;"), "addis form: %r" % out)
+    # the CLI writes the file and leaves an identical one untouched
+    with tempfile.TemporaryDirectory() as d:
+        with open(os.path.join(d, "table.c"), "w") as f:
+            f.write(TABLE)
+        out = os.path.join(d, "glue.c")
+        subprocess.run([sys.executable, os.path.join(HERE, "swhd_glue.py"), d, out], check=True)
+        with open(out) as f:
+            check(f.read() == text, "CLI output")
+        t0 = os.stat(out).st_mtime_ns
+        os.utime(out, ns=(t0 - 10**9, t0 - 10**9))
+        subprocess.run([sys.executable, os.path.join(HERE, "swhd_glue.py"), d, out], check=True)
+        check(os.stat(out).st_mtime_ns == t0 - 10**9, "unchanged output not rewritten")
+    print("swhd_glue_test: ok")
+
+
+if __name__ == "__main__":
+    main()
