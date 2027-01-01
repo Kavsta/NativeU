@@ -1,0 +1,156 @@
+#pragma once
+// macyoshi-swhdcpu (2026-12-31): the SWHD CPU tier. Guest threads run the swhd-base translation of the game
+// (tools/recomp/recomp.py: one C function per guest function, registers in C locals; built into a dylib by
+// tools/swhd_lib.sh, game-derived, local only) instead of the block shards, on host fibers driven by the unchanged cooperative
+// scheduler. Runtime word NWIIU_SWHD_CPU=1 (default off; needs a linked module and the GuestMemory arena,
+// NWIIU_GMEM_FAST). Word off: Executor::run_slice is unchanged (one predictable test per slice).
+//
+// Model (log: work/research/macyoshi-2026-12-30.md ## macyoshi-swhdcpu-1231):
+//   - CPUContext stays the state of record between slices; the generated code runs on SWHD's Cpu (swhd/ppc.h).
+//     They are converted at the boundaries: an import call (the generated code writes every live register back
+//     to Cpu before it), a function entered from the dispatch loop, a yield.
+//   - Each guest thread gets a fiber (own host stack). run_slice resumes it; it yields on an HLE reschedule, on
+//     the slice deadline (preempt byte set by a ticker thread) and ends on thread exit / fault.
+//   - The dispatch loop (run_until) at a guest pc: SWHD function -> C call; HLE import -> the executor's import
+//     path; anything else -> the interpreter (counted). A context moved by a handler (synchronous callbacks,
+//     module entries, resume) or by the scheduler (a callback in a preempted thread) is followed until it is back
+//     at the point the fiber left.
+#include "runtime/cpu_context.h"
+#include "runtime/executor.h"
+
+#include <atomic>
+
+#include <cstdint>
+
+extern "C" {
+struct Cpu;  // swhd/ppc.h
+// One generated module (gen/table.c + the import glue written by tools/swhd_glue.py + swhd/swhd_rt.c), registered by
+// a constructor of the glue file when the dylib loads.
+struct NwiiSwhdEntry {
+    uint32_t addr;
+    void (*fn)(Cpu*);
+};
+struct NwiiSwhdModule {
+    const NwiiSwhdEntry* funcs;
+    unsigned func_count;
+    const char* variant;      // g_recomp_variant
+    const char* rpx_sha256;   // g_guest_build_rpx_sha256
+    unsigned import_count;
+    const uint32_t* import_slots;  // the guest address of every function import the glue binds
+    uint8_t** mem_base;            // the module's ppc_mem_base_var (swhd/swhd_rt.c): set to the guest arena
+    // Data imports: pairs (NativeU's slot, swhd-base's page 0xC1000000 + 0x1000 * i). tools/swhd_lib.sh rewrites
+    // the page constants in the generated code to the slots (swhd_glue.py --rewrite); kept for diagnostics.
+    const uint32_t* data_imports;
+    unsigned data_count;
+};
+void nwii_swhd_register(const NwiiSwhdModule* module);
+// The generated imp_<lib>_<name>(Cpu*) of a direct import call: `slot` is the import's guest address.
+void nwii_swhd_import(Cpu* c, uint32_t slot);
+// The runtime side of swhd/ppc.h, called by swhd/swhd_rt.c (in the module).
+typedef void (*NwiiSwhdFn)(Cpu*);
+NwiiSwhdFn nwii_swhd_rt_lookup(uint32_t pc);
+void nwii_swhd_rt_dynamic(Cpu* c);
+void nwii_swhd_rt_yield(Cpu* c, int loop);
+void nwii_swhd_rt_fault(Cpu* c, int kind, uint32_t addr, uint32_t insn);
+int nwii_swhd_rt_native_rows(void);
+uint64_t nwii_swhd_rt_timebase(void);
+double nwii_swhd_rt_fres(double x);
+double nwii_swhd_rt_frsqrte(double x);
+}
+
+// The tier's return-sentinel pages (Executor::swhd_add_stops maps them at executor construction with the word on).
+// They are host bookkeeping, not guest code: Machine::guest_layout leaves them out, so a state saved by a build or
+// run without the tier (block path, another exe) still loads with NWIIU_SWHD_CPU=1 (r3-w51-C: LOAD-REFUSED).
+namespace nwii::runtime::swhd {
+constexpr uint32_t kStopPageDynamic = 0xFFFE0000u;  // + 4 * depth: return point of a dynamic HLE call
+constexpr uint32_t kStopPagePreempt = 0xFFFF0000u;  // + 8 * depth (+4: a loop yield)
+constexpr uint32_t kStopMaxDepth = 512;             // sentinels up to this depth are stop addresses
+static_assert(kStopMaxDepth * 4 <= 0x1000 && 2 * kStopMaxDepth * 4 <= 0x1000, "each stop range is one page");
+inline bool stop_mapping(uint32_t address, uint32_t size) {
+    return size == 0x1000u && (address == kStopPageDynamic || address == kStopPagePreempt);
+}
+}  // namespace nwii::runtime::swhd
+
+#if !(defined(__APPLE__) && defined(__aarch64__))
+// Other hosts (the Switch build, x86): no tier; the hooks compile to nothing.
+namespace nwii::runtime::swhd {
+inline bool maybe() { return false; }
+inline bool active() { return false; }
+inline bool on(Executor&, GuestMemory&) { return false; }
+inline ExecutionSlice run_slice(Executor&, CPUContext&, uint64_t, uint32_t) { return {}; }
+inline void thread_finished(uint32_t) {}
+inline void reset_all() {}
+inline void prepare_executor(Executor&) {}
+}  // namespace nwii::runtime::swhd
+#else
+namespace nwii::runtime::swhd {
+
+// True once a generated module registered itself (the dylib written by tools/swhd_lib.sh, loaded by on()).
+bool linked();
+// -1 undecided, 0 off, 1 on (Executor::run_slice tests it on every slice: one relaxed load).
+extern std::atomic<int> g_decided;
+inline bool maybe() { return g_decided.load(std::memory_order_relaxed) != 0; }
+// The tier runs guest threads (savestate refuses saves then).
+bool active();
+// The word: NWIIU_SWHD_CPU=1, the module loaded (NWIIU_SWHD_LIB=<dylib>, default swhd-game.dylib next to the exe),
+// the executor's memory has an arena, no save states; parallel host workers (NWIIU_GUEST_CORES / HOST_THREADS)
+// only with NWIIU_SWHD_PARALLEL=1. Decided once per process (first call, any worker); prints one SWHD-CPU line
+// with the verdict and why. False on a nested call (a slice started from inside a running fiber's handler).
+bool on(Executor& executor, GuestMemory& memory);
+// Executor::run_slice with the word on: run `thread`'s fiber until the endpoint (instructions -> ns), a
+// reschedule, exit or fault. thread 0 (no scheduler thread) is refused: the caller uses the block path.
+ExecutionSlice run_slice(Executor& executor, CPUContext& cpu, uint64_t endpoint, uint32_t thread);
+// Machine::finish_thread: the thread's fiber (if any) never runs again; its stack is freed outside it.
+void thread_finished(uint32_t thread);
+// Save-state load / machine reset: drop every fiber (refused while one is running).
+void reset_all();
+
+// Counters for the SWHD-CPU line and tests (live fibers summed + the totals of freed ones).
+struct Stats {
+    uint64_t slices{}, yields_wait{}, yields_quantum{}, yields_loop{}, imports{}, import_slow{}, calls{},
+        interp_steps{}, injected{}, nested_max{}, fibers{}, fibers_freed{};
+};
+Stats stats();
+
+// ---- pieces with their own tests ----
+// CPUContext <-> Cpu (all registers, CR nibbles <-> bytes, XER word <-> bytes, reservation).
+void to_cpu(const CPUContext& from, Cpu* to);
+void from_cpu(const Cpu* from, CPUContext& to);
+
+// Tests: clear everything (the module too).
+void test_reset();
+// Tests: force the word (skips the env and arena checks; base = the memory's arena).
+void test_force_on(bool on);
+// Executor construction with NWIIU_SWHD_CPU=1 (single-threaded, before any worker runs): the return sentinels
+// become stop addresses of the normal path (Executor::swhd_add_stops); on() does it too for tests.
+void prepare_executor(Executor& executor);
+
+// A host fiber (exposed for its unit test).
+class Fiber {
+public:
+    using Entry = void (*)(void* arg);
+    Fiber(Entry entry, void* arg, size_t stack_bytes);
+    ~Fiber();
+    Fiber(const Fiber&) = delete;
+    Fiber& operator=(const Fiber&) = delete;
+    // From the owner: run the fiber until it yields or its entry returns.
+    void resume();
+    // From inside the fiber: back to the owner's resume().
+    void yield();
+    bool finished() const { return finished_; }
+    bool running() const { return running_; }
+
+private:
+    static void trampoline(void* self);
+    Entry entry_;
+    void* arg_;
+    void* stack_{};
+    size_t stack_bytes_{};
+    void* fiber_sp_{};
+    void* owner_sp_{};
+    bool finished_{};
+    bool running_{};
+};
+
+}  // namespace nwii::runtime::swhd
+#endif

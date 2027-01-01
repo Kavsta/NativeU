@@ -39,7 +39,7 @@ add_library(nwiiu_runtime STATIC ${lzma920_sources} src/cafe_lzma.cpp src/memory
                                   src/cemu_entries.cpp
                                   src/metalfx_upscale.cpp src/card_text.cpp
                                   src/gpu_time_metal.cpp src/mtl_draw_direct_metal.cpp src/so_cpu.cpp src/latte_so_gather.cpp src/draw_cull.cpp
-                                  src/feat_registry.cpp)
+                                  src/feat_registry.cpp src/swhd_cpu.cpp)
 # socpu: stream-out kernels on the CPU must round like the kernel text says, on
 # every host (Mac and Switch): no FMA contraction, no fast-math.
 set_source_files_properties(src/so_cpu.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-fno-fast-math")
@@ -2424,4 +2424,19 @@ find_package(Python3 COMPONENTS Interpreter QUIET)
 if(UNIX AND Python3_Interpreter_FOUND AND TARGET nx_dksh_build)
     add_test(NAME nx_dksh_input_test COMMAND "${Python3_EXECUTABLE}" -I -B
              ${PROJECT_SOURCE_DIR}/platform/switch/tests/nx_dksh_input_test.py $<TARGET_FILE:nx_dksh_build>)
+endif()
+
+# macyoshi-swhdcpu: the SWHD CPU tier (fibers, conversion, dispatch loop) on synthetic generator-form code.
+# swhd/swhd_rt.c is the module side (in the real module it is built by tools/swhd_lib.sh with the game code).
+if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")  # the tier is macOS arm64 only
+    enable_language(C)
+    add_executable(swhd_cpu_test tests/swhd_cpu_test.cpp swhd/swhd_rt.c)
+    set_source_files_properties(swhd/swhd_rt.c PROPERTIES COMPILE_DEFINITIONS NWIIU_SWHD=1)
+    target_include_directories(swhd_cpu_test PRIVATE swhd)
+    target_link_libraries(swhd_cpu_test PRIVATE nwiiu_runtime)
+    target_include_directories(swhd_cpu_test PRIVATE ../nWiiUAnalyzer/tests)
+    add_test(NAME swhd_cpu_test COMMAND swhd_cpu_test)
+endif()
+if(Python3_Interpreter_FOUND)
+    add_test(NAME swhd_glue_test COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/swhd_glue_test.py")
 endif()
