@@ -228,7 +228,8 @@ int main(void) {
   CHECK(near(peak, throw_peak_g(&motion, 0.5f), 0.1f));
   throw_meter_step(&meter, &motion, 1, 0.01f, &peak);
   CHECK(throw_meter_step(&meter, &motion, 0, 0.01f, &peak));
-  CHECK(near(peak, 1.2f, 0.01f));
+  CHECK(near(peak, throw_peak_g(&motion, throw_meter_strength(throw_meter_position(0.01f, motion.meter_seconds), 1)), 1e-5f));  // the release poll's 10 ms count
+  CHECK(peak < 1.3f);
   // Another player's hidden meter leaves the one showing.
   for (int i = 0; i < 3; i++) throw_meter_step(&meter, &motion, 1, 0.01f, &peak);
   throw_meter_publish(1, &meter, 0);
@@ -382,9 +383,9 @@ int main(void) {
     ThrowMeterView late = throw_meter_view_at(0.5);
     CHECK(near(late.position, throw_meter_position(0.3f, 1.2f), 1e-4f));
     CHECK(near(late.strength, throw_meter_strength(late.position, 1), 1e-6f));
-    // The throw itself is the poll's: letting go gives the poll's strength, and the view then stays put.
+    // The throw itself is the poll's (with its own 4 ms): letting go gives that strength, and the view then stays put.
     CHECK(throw_meter_step(&held, &m, 0, 0.004f, &peak));
-    CHECK(near(peak, throw_peak_g(&m, throw_meter_strength(throw_meter_position(0.2f, 1.2f), 1)), 1e-5f));
+    CHECK(near(peak, throw_peak_g(&m, throw_meter_strength(throw_meter_position(0.204f, 1.2f), 1)), 1e-5f));
     throw_meter_publish(0, &held, &m);
     ThrowMeterView let_go = throw_meter_view_at(5);
     CHECK(!let_go.held && near(let_go.position, held.position, 1e-6f));
@@ -394,5 +395,25 @@ int main(void) {
     CHECK(throw_meter_clock() > 0);
   }
 
+  // (review) the release poll's own time counts; an old strong_g under strong_from_g never inverts the peaks.
+  {
+    MotionSettings m;
+    motion_defaults(&m);
+    ThrowMeter t = {0};
+    float peak;
+    throw_meter_step(&t, &m, 1, 0, &peak);
+    throw_meter_step(&t, &m, 1, 0.4f, &peak);
+    CHECK(throw_meter_step(&t, &m, 0, 0.13f, &peak));
+    CHECK(near(t.position, throw_meter_position(0.53f, 1.2f), 1e-5f));
+    CHECK(peak >= 4.5f);  // 0.53 s: red
+    m.strong_g = 4.5f, m.medium_g = 4.45f;
+    float last = 0;
+    for (int i = 0; i <= 1000; i++) {
+      float g = throw_peak_g(&m, i / 1000.0f);
+      CHECK(g >= last - 1e-5f);
+      last = g;
+    }
+    CHECK(near(throw_peak_g(&m, 1), 4.5f, 1e-5f));
+  }
   return finish();
 }

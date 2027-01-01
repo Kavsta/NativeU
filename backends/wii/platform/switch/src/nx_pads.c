@@ -440,7 +440,7 @@ static void nxp_release(int player) {
   if (player > 0) nxp_last_buttons[player] = 0, nxp_last_stick[player] = 0;
   nxmeter_leave(&meters[player], player);  // (boomblox-nxmeter-1231) no bar left up, no throw from the old hold
   settings_menu_leave(player);
-  had_sample[player] = 0;
+  had_sample[player] = 0, swing_rest_known[player] = 0;
 }
 
 // (nxinput-1230) players 2-4: join / leave with their controllers; buttons and sticks through the player's mapping
@@ -473,7 +473,8 @@ static void other_players(void) {
     state.stick = nxp_last_stick[player] = pad_stick_dpad(state.left[0], state.left[1], nxp_last_stick[player]);
     state.triggers[0] = (p->buttons & NXP_ZL) ? 1.0f : 0.0f;
     state.triggers[1] = (p->buttons & NXP_ZR) ? 1.0f : 0.0f;
-    settings_menu_filter_pad(player, &state, poll_seconds, had_sample[player]);  // (boomblox-meterzones-0102)
+    // (boomblox-meterzones-0102) the screen open: a meter being charged is dropped, never thrown (review)
+    if (settings_menu_filter_pad(player, &state, poll_seconds, had_sample[player])) nxmeter_leave(&meters[player], player);
     uint32_t pressed = state.buttons & ~nxp_last_buttons[player];
     nxp_last_buttons[player] = state.buttons;
     uint32_t throw_button;
@@ -566,6 +567,7 @@ static void poll_players(void) {
       nxmeter_leave(&meters[0], 0);
       input_pad_buttons(0, 0);
     }
+    settings_menu_leave(0);
     return;
   }
   int player = 0;
@@ -603,7 +605,7 @@ static void poll_players(void) {
   state.stick = last_stick = pad_stick_dpad(state.left[0], state.left[1], last_stick);
   state.triggers[0] = (held & HidNpadButton_ZL) ? 1.0f : 0.0f;
   state.triggers[1] = (held & HidNpadButton_ZR) ? 1.0f : 0.0f;
-  settings_menu_filter_pad(player, &state, poll_seconds, had_sample[0]);  // (boomblox-meterzones-0102)
+  if (settings_menu_filter_pad(player, &state, poll_seconds, had_sample[0])) nxmeter_leave(&meters[0], player);  // (boomblox-meterzones-0102)
   uint32_t pressed = state.buttons & ~last_buttons;
   last_buttons = state.buttons;
   uint32_t throw_button;

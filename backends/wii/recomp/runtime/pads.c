@@ -293,7 +293,11 @@ static void pass_to_player(Pad *pad, float seconds, uint64_t now_ms) {
   state.right[1] = axis(pad->gamepad, SDL_GAMEPAD_AXIS_RIGHTY, 1);
   state.stick = pad->last_stick = pad_stick_dpad(state.left[0], state.left[1], pad->last_stick);
   // (boomblox-meterzones-0102) the settings screen: the menu button held opens it; while open the game gets nothing
-  settings_menu_filter_pad(player, &state, seconds, pad->has_gyro);
+  // While the screen is open a meter being charged is dropped, never thrown (its button reads as let go) (review).
+  if (settings_menu_filter_pad(player, &state, seconds, pad->has_gyro) && (pad->meter.held || pad->meter.shown_for > 0)) {
+    pad->meter = (ThrowMeter){0};
+    throw_meter_publish(player, &pad->meter, controllers_motion());
+  }
   uint32_t pressed = state.buttons & ~pad->last_buttons;
   pad->last_buttons = state.buttons;
   // throw = meter: the throw button runs the meter and is nothing else, and the remote holds

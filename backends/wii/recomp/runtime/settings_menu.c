@@ -68,6 +68,16 @@ int settings_menu_is_open(void) {
   return open;
 }
 
+// Called with the lock held, as the screen closes: every button down now (the closing B, A on Done, all held with it,
+// on every controller) stays off the game until let go; a held menu button can't start a new hold or tap (review).
+static void keep_held_locked(int player, uint32_t buttons) {
+  for (int p = 0; p < MENU_PLAYERS; p++) {
+    menu.kept[p] = p == player ? buttons : menu.last[p];
+    if (menu.kept[p] & menu.button) menu.swallow[p] = 1;
+    menu.down[p] = 0;
+  }
+}
+
 // Called with the lock held.
 static void close_locked(void) {
   menu.open = 0;
@@ -132,8 +142,7 @@ uint32_t settings_menu_poll(int player, uint32_t buttons, float seconds, int has
   if (menu.open) {
     if (player == menu.opener) drive_locked(pressed & ~(menu.swallow[player] ? menu.button : 0));
     menu.down[player] = 0, menu.held[player] = 0, menu.tap_left[player] = 0;
-    if (!menu.open)  // closed just now: the closing press (B, A on Done) and all held with it stay off the game till let go
-      for (int p = 0; p < MENU_PLAYERS; p++) menu.kept[p] = p == player ? buttons : menu.last[p];
+    if (!menu.open) keep_held_locked(player, buttons);
     pthread_mutex_unlock(&lock);
     return 0;
   }
@@ -185,7 +194,10 @@ void settings_menu_leave(int player) {
   menu.down[player] = 0, menu.held[player] = 0, menu.tap_left[player] = 0, menu.last[player] = 0, menu.swallow[player] = 0;
   menu.kept[player] = 0;
   menu.has_gyro[player] = 0;
-  if (menu.open && menu.opener == player) close_locked();
+  if (menu.open && menu.opener == player) {
+    close_locked();
+    keep_held_locked(player, 0);
+  }
   pthread_mutex_unlock(&lock);
 }
 

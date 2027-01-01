@@ -226,7 +226,14 @@ int main(int count, char **arguments) {
   // The menu button closes it too; a controller gone closes it (saving) if it drove it.
   polls(2, PAD_MINUS, 220, 0);
   polls(2, 0, 2, 0);
-  press(2, PAD_MINUS);
+  // Closing with the menu button and holding it on (review): no tap on release, no reopening.
+  polls(0, PAD_MINUS, 20, 0);  // another controller holding it at the close too
+  CHECK_EQ(polls(2, PAD_MINUS, 300, 0), 0);
+  CHECK(!settings_menu_is_open());
+  any = 0;
+  polls(2, 0, 40, &any);
+  polls(0, 0, 40, &any);
+  CHECK(!(any & PAD_MINUS));
   CHECK(!settings_menu_is_open());
   polls(2, PAD_MINUS, 220, 0);
   CHECK(settings_menu_is_open());

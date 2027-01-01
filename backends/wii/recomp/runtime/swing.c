@@ -88,14 +88,20 @@ float throw_peak_g(const MotionSettings *settings, float strength) {
   float medium_from, strong_from;
   throw_meter_zone_starts(settings->meter_zones, settings->meter_curve, &medium_from, &strong_from);
   // Each part's peaks stay inside the part, so what the bar shows is what the game is sent.
+  // Never weaker for a stronger place, whatever an old controllers.ini says (strong_g under strong_from_g, review):
+  // each part's range is clamped to start no lower than the part before it ends.
+  float light_top = fmaxf(settings->light_g, settings->medium_g - METER_ZONE_GAP_G);
+  float medium_from_g = fmaxf(settings->medium_g, light_top);
+  float strong_from_g = fmaxf(fminf(settings->strong_from_g, settings->strong_g), medium_from_g);
+  float medium_top = fmaxf(medium_from_g, strong_from_g - METER_ZONE_GAP_G);
+  float strong_g = fmaxf(settings->strong_g, strong_from_g);
   switch (throw_meter_zone(strength, medium_from, strong_from)) {
   case METER_LIGHT:
-    return between(settings->light_g, settings->medium_g - METER_ZONE_GAP_G, strength / medium_from);
+    return between(settings->light_g, light_top, strength / medium_from);
   case METER_MEDIUM:
-    return between(settings->medium_g, settings->strong_from_g - METER_ZONE_GAP_G, (strength - medium_from) / (strong_from - medium_from));
+    return between(medium_from_g, medium_top, (strength - medium_from) / (strong_from - medium_from));
   default:
-    return strong_from < 1 ? between(settings->strong_from_g, settings->strong_g, (strength - strong_from) / (1 - strong_from))
-                           : settings->strong_g;
+    return strong_from < 1 ? between(strong_from_g, strong_g, (strength - strong_from) / (1 - strong_from)) : strong_g;
   }
 }
 
@@ -139,6 +145,10 @@ int throw_meter_step(ThrowMeter *meter, const MotionSettings *settings, int butt
   } else if (button_down) {
     meter->seconds += seconds;
   } else if (meter->held) {
+    // The release poll's own time counts (review): the throw is where the marker is now, as drawn.
+    meter->seconds += seconds;
+    meter->position = throw_meter_position(meter->seconds, settings->meter_seconds);
+    meter->strength = throw_meter_strength(meter->position, settings->meter_curve);
     meter->held = 0;
     meter->shown_for = THROW_METER_LINGER;
     *peak_g = throw_peak_g(settings, meter->strength);
