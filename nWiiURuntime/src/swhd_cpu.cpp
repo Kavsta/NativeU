@@ -8,12 +8,14 @@
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics_inl.h"
 #include "runtime/savestate.h"
+#include "runtime/code_patch.h"
 
 #include <dlfcn.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -21,6 +23,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -167,7 +170,7 @@ constexpr uint32_t kMaxDepth = kStopMaxDepth;           // sentinels up to this 
 // worker runs its guest thread's next slice.
 struct FiberStats {
     std::atomic<uint64_t> slices{}, yields_wait{}, yields_quantum{}, yields_loop{}, imports{}, calls{},
-        interp_steps{}, injected{}, nested_max{};
+        interp_steps{}, injected{}, nested_max{}, step_ns{};
 };
 inline void bump(std::atomic<uint64_t>& a, uint64_t n = 1) {
     a.store(a.load(std::memory_order_relaxed) + n, std::memory_order_relaxed);
@@ -176,6 +179,10 @@ inline void bump(std::atomic<uint64_t>& a, uint64_t n = 1) {
 struct ThreadFiber {
     uint32_t thread{};
     CPUContext* ctx{};
+    // the dispatch loop's last events (kind, a, b, r1): 1 = module call (fn, lr), 2 = its return (pc, lr),
+    // 3 = normal-path step (pc before, pc after). Printed when the interpreter stops the thread.
+    std::array<std::array<uint32_t, 4>, 48> recent{};
+    unsigned recent_n{};
     Cpu cpu{};
     std::unique_ptr<Fiber> fiber;
     std::atomic<bool> dead{};
@@ -295,6 +302,16 @@ inline void (*lookup(uint32_t pc))(Cpu*) {
     return s.table[(pc - s.lo) >> 2];
 }
 
+void print_recent(const ThreadFiber* tf) {
+    const unsigned n = std::min<unsigned>(tf->recent_n, static_cast<unsigned>(tf->recent.size()));
+    for (unsigned i = 0; i < n; ++i) {
+        const auto& e = tf->recent[(tf->recent_n - n + i) % tf->recent.size()];
+        static const char* const kinds[] = {"?", "call fn/lr", "ret pc/c.lr", "step pc/after"};
+        std::fprintf(stderr, "SWHD-CPU recent %u/%u: thread %08X %s %08X %08X r1 %08X\n", i + 1, n, tf->thread,
+                     kinds[e[0] < 4 ? e[0] : 0], e[1], e[2], e[3]);
+    }
+}
+
 [[noreturn]] void die(ThreadFiber* tf) {
     tf->dead = true;
     tf->outcome = 3;
@@ -405,6 +422,13 @@ void run_until(ThreadFiber* tf, uint32_t sentinel) {
         }
         if (auto* fn = lookup(pc)) {
             const uint32_t ret = ctx.lr;
+            tf->recent[tf->recent_n++ % tf->recent.size()] = {1, pc, ret, ctx.gpr[1]};
+            if (!plausible_return(ret, sentinel)) {
+                static std::atomic<int> told{};
+                if (told.fetch_add(1, std::memory_order_relaxed) < 4)
+                    std::fprintf(stderr, "SWHD-CPU odd return: thread %08X enters %08X with LR %08X (r1 %08X, depth %u)\n",
+                                 tf->thread, pc, ret, ctx.gpr[1], tf->depth);
+            }
             to_cpu(ctx, &tf->cpu);
             tf->cpu.pc = pc;
             bump(tf->st.calls);
@@ -414,14 +438,25 @@ void run_until(ThreadFiber* tf, uint32_t sentinel) {
             CPUContext& after = *tf->ctx;
             from_cpu(&tf->cpu, after);
             after.pc = ret;
+            // LR after the callee's blr is its return address. The generated code elides LR (lr elision: c->lr
+            // is not kept), so without this the normal path that called it (a loaded state's unfinished function
+            // on shards) goes on with a stale LR and a later blr / mflr uses it (c2-w56-C: blr to 3F800000).
+            after.lr = ret;
+            tf->recent[tf->recent_n++ % tf->recent.size()] = {2, after.pc, tf->cpu.lr, after.gpr[1]};
             continue;
         }
         if (hle_at(tf) != 0) continue;
         // Not translated and not HLE: the interpreter, one instruction (counted; a slice end checks time).
         bump(tf->st.interp_steps);
         sync_count(tf);
+        const uint64_t s0 = now_ns();
         const int r = s.executor->swhd_step(ctx, tf->stop, budget);
-        if (r == 3) die(tf);
+        tf->recent[tf->recent_n++ % tf->recent.size()] = {3, pc, ctx.pc, ctx.gpr[1]};
+        bump(tf->st.step_ns, now_ns() - s0);  // normal-path time (a loaded state's unfinished functions + their callees)
+        if (r == 3) {
+            print_recent(tf);
+            die(tf);
+        }
         if (r == 2) {
             bump(tf->st.yields_wait);
             yield_with(tf, 2);
@@ -464,12 +499,13 @@ void print_line(bool force) {
     const Stats x = sum_stats();
     std::fprintf(stderr,
                  "SWHD-CPU slices=%llu wait=%llu quantum=%llu loop=%llu imports=%llu calls=%llu interp=%llu "
-                 "injected=%llu nested_max=%llu fibers=%llu freed=%llu workers=%d\n",
+                 "injected=%llu nested_max=%llu fibers=%llu freed=%llu workers=%d step_ms=%llu\n",
                  (unsigned long long)x.slices, (unsigned long long)x.yields_wait,
                  (unsigned long long)x.yields_quantum, (unsigned long long)x.yields_loop,
                  (unsigned long long)x.imports, (unsigned long long)x.calls, (unsigned long long)x.interp_steps,
                  (unsigned long long)x.injected, (unsigned long long)x.nested_max, (unsigned long long)x.fibers,
-                 (unsigned long long)x.fibers_freed, g_slot_count.load(std::memory_order_relaxed));
+                 (unsigned long long)x.fibers_freed, g_slot_count.load(std::memory_order_relaxed),
+                 (unsigned long long)(x.step_ns / 1000000ull));
 }
 
 void add_into(Stats& to, const FiberStats& f) {
@@ -483,6 +519,7 @@ void add_into(Stats& to, const FiberStats& f) {
     to.interp_steps += r(f.interp_steps);
     to.injected += r(f.injected);
     to.nested_max = std::max(to.nested_max, r(f.nested_max));
+    to.step_ns += r(f.step_ns);
 }
 
 Stats sum_stats() {
@@ -586,7 +623,50 @@ bool linked() { return st().module != nullptr; }
 
 bool active() { return g_decided.load(std::memory_order_acquire) == 1; }
 
+// Task sites (register_task_site): hook -> trampoline, filled at machine construction, read-only afterwards.
+struct TaskSite {
+    uint32_t hook;
+    uint32_t trampoline;
+    std::function<bool(const CPUContext&)> enter;
+};
+std::vector<TaskSite>& task_sites() {
+    static auto* v = new std::vector<TaskSite>;
+    return *v;
+}
+std::atomic<uint64_t> g_task_site_runs{0};
+
 void prepare_executor(Executor& executor) { add_stops(executor); }
+
+std::vector<std::string> unsited_rows(const NwiiSwhdModule* module) {
+    std::vector<uint32_t> have;
+    if (module != nullptr && module->sites != nullptr) have.assign(module->sites, module->sites + module->site_count);
+    const auto has = [&](uint32_t a) { return std::find(have.begin(), have.end(), a) != have.end(); };
+    std::vector<std::string> out;
+    char buf[160];
+    for (const code_patch::Word& w : code_patch::installed())
+        if (!has(w.address)) {
+            std::snprintf(buf, sizeof buf, "code patch word at %08X (the module has no site there: swhd_glue.py --sites)",
+                          w.address);
+            out.emplace_back(buf);
+        }
+    for (const TaskSite& t : task_sites())
+        if (t.trampoline != 0 && !has(t.hook)) {
+            std::snprintf(buf, sizeof buf, "task row at %08X (the module has no site there: swhd_glue.py --sites)", t.hook);
+            out.emplace_back(buf);
+        }
+    return out;
+}
+
+void register_task_site(uint32_t hook, uint32_t trampoline, std::function<bool(const CPUContext&)> enter) {
+    auto& v = task_sites();
+    for (auto& t : v)
+        if (t.hook == hook) {
+            t.trampoline = trampoline;
+            t.enter = std::move(enter);
+            return;
+        }
+    v.push_back(TaskSite{hook, trampoline, std::move(enter)});
+}
 
 bool on(Executor& executor, GuestMemory& memory) {
     State& s = st();
@@ -695,6 +775,7 @@ bool on(Executor& executor, GuestMemory& memory) {
     // here only checks (no map change once present).
     add_stops(executor);
     start_ticker();
+    for (const std::string& w : unsited_rows(s.module)) std::fprintf(stderr, "SWHD-CPU not honoured: %s\n", w.c_str());
     g_decided.store(1, std::memory_order_release);
     std::fprintf(stderr,
                  "SWHD-CPU on (%s): %zu functions %08X-%08X, variant \"%s\", rpx %.16s, ipns %.2f, stack %zu KB, "
@@ -827,6 +908,7 @@ void test_reset() {
     }
     s.table.clear();
     s.module = nullptr;
+    task_sites().clear();
     s.lo = s.hi = 0;
     s.executor = nullptr;
     s.parallel = false;
@@ -848,15 +930,18 @@ void test_force_on(bool enabled) {
 // The runtime side of swhd/ppc.h and of the generated tables.
 using namespace nwii::runtime;
 using namespace nwii::runtime::swhd;
+// The module (swhd-game.dylib, -undefined dynamic_lookup) binds these from the exe at dlopen: keep them exported
+// through LTO / dead stripping (a PGO + ThinLTO exe dropped them: "symbol not found in flat namespace").
+#define NWII_SWHD_EXPORT __attribute__((used, visibility("default")))
 
 extern "C" {
 
-void nwii_swhd_register(const NwiiSwhdModule* module) {
+NWII_SWHD_EXPORT void nwii_swhd_register(const NwiiSwhdModule* module) {
     st().module = module;
     build_table(module->funcs, module->func_count);
 }
 
-void nwii_swhd_import(Cpu* c, uint32_t slot) {
+NWII_SWHD_EXPORT void nwii_swhd_import(Cpu* c, uint32_t slot) {
     auto* tf = static_cast<ThreadFiber*>(c->thread);
     CPUContext& ctx = *tf->ctx;
     from_cpu(c, ctx);  // the generated code wrote every live register back before the call
@@ -868,11 +953,11 @@ void nwii_swhd_import(Cpu* c, uint32_t slot) {
     c->preempt = pre;
 }
 
-NwiiSwhdFn nwii_swhd_rt_lookup(uint32_t pc) { return lookup(pc); }
+NWII_SWHD_EXPORT NwiiSwhdFn nwii_swhd_rt_lookup(uint32_t pc) { return lookup(pc); }
 
 // An indirect call / jump to something that is not a translated function entry (an import slot, an HLE stub, code
 // outside the table): run it through the dispatch loop until it returns.
-void nwii_swhd_rt_dynamic(Cpu* c) {
+NWII_SWHD_EXPORT void nwii_swhd_rt_dynamic(Cpu* c) {
     auto* tf = static_cast<ThreadFiber*>(c->thread);
     CPUContext& ctx = *tf->ctx;
     from_cpu(c, ctx);
@@ -894,10 +979,63 @@ void nwii_swhd_rt_dynamic(Cpu* c) {
     c->lr = real_lr;
 }
 
-void nwii_swhd_rt_yield(Cpu* c, int loop) { preempt_yield(c, loop != 0); }
+NWII_SWHD_EXPORT void nwii_swhd_rt_yield(Cpu* c, int loop) { preempt_yield(c, loop != 0); }
+
+// Site hooks: the installed code-patch words the tier can honour (forced_cr), built at the first site call (patches
+// install at boot, before guest code; save states, which revert / reapply them, are refused while the tier runs).
+NWII_SWHD_EXPORT void nwii_swhd_site(Cpu* c, uint32_t addr) {
+    for (const TaskSite& t : task_sites()) {
+        const uint32_t hook = t.hook, tramp = t.trampoline;
+        if (hook != addr || tramp == 0) continue;
+        // The row's trampoline on this thread's context (registers as the generated code last wrote them back;
+        // the rows read memory): it parks (reschedule, pc stays on it) or signals, and ends by setting pc = hook.
+        auto* tf = static_cast<ThreadFiber*>(c->thread);
+        if (tf == nullptr) return;
+        CPUContext& ctx = *tf->ctx;
+        from_cpu(c, ctx);
+        if (t.enter && !t.enter(ctx)) return;  // work queued: the generated code goes on (no turn given up)
+        ctx.pc = tramp;
+        ++tf->depth;
+        run_until(tf, hook);
+        --tf->depth;
+        const uint8_t pre = c->preempt;
+        to_cpu(*tf->ctx, c);
+        c->preempt = pre;
+        if (g_task_site_runs.fetch_add(1, std::memory_order_relaxed) == 0)
+            std::fprintf(stderr, "SWHD-SITE %08X: task row honoured (trampoline %08X)\n", addr, tramp);
+        return;
+    }
+    struct Row {
+        uint32_t address;
+        std::optional<ForcedCr> force;
+        mutable std::atomic<bool> logged{false};
+    };
+    static const std::vector<std::unique_ptr<Row>>& rows = *[] {
+        auto* v = new std::vector<std::unique_ptr<Row>>;
+        for (const code_patch::Word& w : code_patch::installed()) {
+            auto r = std::make_unique<Row>();
+            r->address = w.address;
+            r->force = forced_cr(w.address, w.old_word, w.new_word);
+            v->push_back(std::move(r));
+        }
+        return v;
+    }();
+    for (const auto& r : rows) {
+        if (r->address != addr) continue;
+        if (r->force) c->cr[r->force->bit] = r->force->value;
+        if (!r->logged.exchange(true, std::memory_order_relaxed)) {
+            if (r->force)
+                std::fprintf(stderr, "SWHD-SITE %08X: code patch honoured (cr bit %u = %u before the branch)\n", addr,
+                             r->force->bit, r->force->value);
+            else
+                std::fprintf(stderr, "SWHD-SITE %08X: code patch NOT honoured (not a one-bit bc -> b / nop)\n", addr);
+        }
+        return;
+    }
+}
 
 // kind 0 unimplemented instruction, 1 trap, 2 failed check (abort)
-void nwii_swhd_rt_fault(Cpu* c, int kind, uint32_t addr, uint32_t insn) {
+NWII_SWHD_EXPORT void nwii_swhd_rt_fault(Cpu* c, int kind, uint32_t addr, uint32_t insn) {
     auto* tf = static_cast<ThreadFiber*>(c->thread);
     std::fprintf(stderr, "SWHD-CPU %s at %08X insn %08X (thread %08X)\n",
                  kind == 0 ? "unimplemented instruction" : kind == 1 ? "guest trap" : "check failed", addr, insn,
@@ -911,17 +1049,17 @@ void nwii_swhd_rt_fault(Cpu* c, int kind, uint32_t addr, uint32_t insn) {
     die(tf);
 }
 
-int nwii_swhd_rt_native_rows(void) { return st().native_rows ? 1 : 0; }
+NWII_SWHD_EXPORT int nwii_swhd_rt_native_rows(void) { return st().native_rows ? 1 : 0; }
 
-uint64_t nwii_swhd_rt_timebase(void) {
+NWII_SWHD_EXPORT uint64_t nwii_swhd_rt_timebase(void) {
     // The Espresso timebase (bus clock / 4) from host time; the OS layer's clock stays the guest's reference.
     return static_cast<uint64_t>(static_cast<double>(now_ns()) * (248625000.0 / 4.0 / 1e9));
 }
 
 // fres / frsqrte: the Espresso estimates of the interpreter and the shards (ppc_semantics_inl.h, Dolphin's tables;
 // the generated code rounds fres to single itself, as the fork's espresso_fp.c expects).
-double nwii_swhd_rt_fres(double x) { return nwii::runtime::ppc::approximate_reciprocal(x); }
-double nwii_swhd_rt_frsqrte(double x) { return nwii::runtime::ppc::approximate_rsqrt(x); }
+NWII_SWHD_EXPORT double nwii_swhd_rt_fres(double x) { return nwii::runtime::ppc::approximate_reciprocal(x); }
+NWII_SWHD_EXPORT double nwii_swhd_rt_frsqrte(double x) { return nwii::runtime::ppc::approximate_rsqrt(x); }
 
 }  // extern "C"
 #endif  // __APPLE__ && __aarch64__

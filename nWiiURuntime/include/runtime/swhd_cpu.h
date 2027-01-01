@@ -21,6 +21,10 @@
 #include <atomic>
 
 #include <cstdint>
+#include <functional>
+#include <optional>
+#include <string>
+#include <vector>
 
 extern "C" {
 struct Cpu;  // swhd/ppc.h
@@ -42,6 +46,10 @@ struct NwiiSwhdModule {
     // the page constants in the generated code to the slots (swhd_glue.py --rewrite); kept for diagnostics.
     const uint32_t* data_imports;
     unsigned data_count;
+    // Instruction-level sites (recomp.py "@ADDR", swhd_glue.py): on() warns for an installed code patch or task row
+    // the module has no site for (not honoured). Both the exe and the glue must carry these fields.
+    const uint32_t* sites;
+    unsigned site_count;
 };
 void nwii_swhd_register(const NwiiSwhdModule* module);
 // The generated imp_<lib>_<name>(Cpu*) of a direct import call: `slot` is the import's guest address.
@@ -52,6 +60,9 @@ NwiiSwhdFn nwii_swhd_rt_lookup(uint32_t pc);
 void nwii_swhd_rt_dynamic(Cpu* c);
 void nwii_swhd_rt_yield(Cpu* c, int loop);
 void nwii_swhd_rt_fault(Cpu* c, int kind, uint32_t addr, uint32_t insn);
+// An instruction-level site of the module (recomp.py "@ADDR", listed by tools/swhd_glue.py --sites from the title's
+// code-patch rows): runs before the instruction at `addr`; an installed code patch there is honoured (forced_cr).
+void nwii_swhd_site(Cpu* c, uint32_t addr);
 int nwii_swhd_rt_native_rows(void);
 uint64_t nwii_swhd_rt_timebase(void);
 double nwii_swhd_rt_fres(double x);
@@ -66,8 +77,46 @@ constexpr uint32_t kStopPageDynamic = 0xFFFE0000u;  // + 4 * depth: return point
 constexpr uint32_t kStopPagePreempt = 0xFFFF0000u;  // + 8 * depth (+4: a loop yield)
 constexpr uint32_t kStopMaxDepth = 512;             // sentinels up to this depth are stop addresses
 static_assert(kStopMaxDepth * 4 <= 0x1000 && 2 * kStopMaxDepth * 4 <= 0x1000, "each stop range is one page");
+// A return address the dispatch loop can go on at (diagnostics: 'SWHD-CPU odd return'): guest code, this tier's
+// two stop pages, or the slice sentinel.
+inline bool plausible_return(uint32_t ret, uint32_t sentinel) {
+    if (ret == sentinel || (ret & ~0x1FFFFu) == kStopPageDynamic) return true;
+    return ret >= 0x01000000u && ret < 0x10000000u && (ret & 3u) == 0;
+}
+
 inline bool stop_mapping(uint32_t address, uint32_t size) {
     return size == 0x1000u && (address == kStopPageDynamic || address == kStopPagePreempt);
+}
+}  // namespace nwii::runtime::swhd
+
+// Code patches under the tier (runtime/code_patch.h rows, e.g. MAP60): the generated C has the ORIGINAL instruction
+// built in, so a word written into guest memory changes nothing. A patch that turns a `bc` on one CR bit (no CTR
+// test) into `b` to the same target (always taken) or into a nop (never taken) is honoured by a site hook before the
+// instruction that sets that CR bit so the original branch does what the new word does (the bit is a volatile CR
+// field at a branch; the patched code would not read it either way). Anything else: nullopt (not honoured).
+namespace nwii::runtime::swhd {
+struct ForcedCr {
+    uint32_t bit;   // CR bit (4n + lt/gt/eq/so)
+    uint8_t value;  // what the site writes
+};
+inline std::optional<ForcedCr> forced_cr(uint32_t address, uint32_t old_word, uint32_t new_word) {
+    if ((old_word >> 26) != 16 || (old_word & 3u) != 0) return std::nullopt;  // bc, relative, no link
+    const uint32_t bo = (old_word >> 21) & 31u, bi = (old_word >> 16) & 31u;
+    if ((bo & 0x04u) == 0 || (bo & 0x10u) != 0) return std::nullopt;         // CTR tested, or no condition
+    if (bi >= 8 && bi < 20) return std::nullopt;  // cr2-cr4 are nonvolatile: a forced bit could be read later
+    const bool if_true = (bo & 0x08u) != 0;
+    bool take;
+    if (new_word == 0x60000000u) {
+        take = false;
+    } else if ((new_word >> 26) == 18 && (new_word & 3u) == 0) {              // b, relative, no link
+        const int32_t bd = static_cast<int16_t>(old_word & 0xFFFCu);
+        const int32_t li = static_cast<int32_t>((new_word & 0x03FFFFFCu) << 6) >> 6;
+        if (address + static_cast<uint32_t>(bd) != address + static_cast<uint32_t>(li)) return std::nullopt;
+        take = true;
+    } else {
+        return std::nullopt;
+    }
+    return ForcedCr{bi, static_cast<uint8_t>(take == if_true ? 1 : 0)};
 }
 }  // namespace nwii::runtime::swhd
 
@@ -81,6 +130,7 @@ inline ExecutionSlice run_slice(Executor&, CPUContext&, uint64_t, uint32_t) { re
 inline void thread_finished(uint32_t) {}
 inline void reset_all() {}
 inline void prepare_executor(Executor&) {}
+inline void register_task_site(uint32_t, uint32_t, std::function<bool(const CPUContext&)> = {}) {}
 }  // namespace nwii::runtime::swhd
 #else
 namespace nwii::runtime::swhd {
@@ -109,6 +159,8 @@ void reset_all();
 struct Stats {
     uint64_t slices{}, yields_wait{}, yields_quantum{}, yields_loop{}, imports{}, import_slow{}, calls{},
         interp_steps{}, injected{}, nested_max{}, fibers{}, fibers_freed{};
+    uint64_t step_ns{};  // host ns in the normal path (swhd_step, incl. HLE calls made from it): ~0 after a cold boot
+
 };
 Stats stats();
 
@@ -124,6 +176,15 @@ void test_force_on(bool on);
 // Executor construction with NWIIU_SWHD_CPU=1 (single-threaded, before any worker runs): the return sentinels
 // become stop addresses of the normal path (Executor::swhd_add_stops); on() does it too for tests.
 void prepare_executor(Executor& executor);
+// TaskWait / TaskSignal rows (runtime/task_wait.h) under the tier: the row's block start is a module site
+// (swhd_glue.py --sites lists it); there the thread runs the row's HLE trampoline (park while idle, signal) until
+// the trampoline hands back to the hook address, then the generated code goes on. `enter` (optional) says whether
+// to go to the trampoline at all (a TaskWait row: only while its idle words read 0, as the block path's hook does;
+// otherwise the generated code goes on at once). Machine construction registers the installed rows (before any
+// guest thread runs).
+void register_task_site(uint32_t hook, uint32_t trampoline, std::function<bool(const CPUContext&)> enter = {});
+// The installed code-patch words and task rows the module has no site for (on() prints them; tests).
+std::vector<std::string> unsited_rows(const NwiiSwhdModule* module);
 
 // A host fiber (exposed for its unit test).
 class Fiber {

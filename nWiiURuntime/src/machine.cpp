@@ -179,6 +179,13 @@ Machine::Machine(ExecutionImage& image, std::filesystem::path title_root,
         executor_.register_hle(row.trampoline, [this, row](CPUContext& cpu, GuestMemory&) {
             return row.signal ? coreinit_.task_signal(cpu, row) : coreinit_.task_wait_park(cpu, row);
         });
+        // yoshi-bob: the same row at a SWHD module site (a wait row enters only while idle, as task_wait_hook)
+        swhd::register_task_site(row.hook, row.trampoline,
+                                 row.signal ? std::function<bool(const CPUContext&)>{}
+                                            : [this, row](const CPUContext& c) {
+                                                  return taskwait::check(row.wait, c, image_.memory) ==
+                                                         taskwait::State::idle;
+                                              });
     }
 
     CPUContext main;

@@ -44,7 +44,7 @@ def main():
     # the module struct matches runtime/swhd_cpu.h's NwiiSwhdModule field for field
     hdr = open(os.path.join(HERE, "..", "nWiiURuntime", "include", "runtime", "swhd_cpu.h")).read()
     fields = lambda t: re.findall(r"^\s+(?:const )?[\w*]+\s*\**\s*(\w+);", t[t.index("struct NwiiSwhdModule {"):].split("};")[0], re.M)
-    check(fields(text) == fields(hdr) and len(fields(hdr)) == 9, "module struct fields %s vs %s" % (fields(text), fields(hdr)))
+    check(fields(text) == fields(hdr) and len(fields(hdr)) == 11, "module struct fields %s vs %s" % (fields(text), fields(hdr)))
     check("import_count = 2u;" in text and "0xC0000020u," in text, "slot list")
     check("nwii_swhd_register(&g_nwii_swhd_module);" in text, "registration")
     check("g_nwii_swhd_module.mem_base = &ppc_mem_base_var;" in text, "memory base slot")
@@ -83,10 +83,49 @@ def main():
     check(n == 1 and out.endswith("r3 = r3 + 0x%08Xu;" % ((0xC0000040 - 0xC1010000) & 0xFFFFFFFF)), "negative displacement: %r" % out)
     out, n = swhd_glue.rewrite_data_addresses("r3 = r11 + 0xC1010000u; r3 = r3 + 0xFFFF8000u;", rows8)
     check(n == 1 and out.startswith("r3 = r11 + 0xC1010000u;"), "addis form: %r" % out)
+    # sites: funcs.h declarations -> glue calling nwii_swhd_site; none -> no site code
+    check(swhd_glue.parse_sites("void f_02000000(Cpu* __restrict c);\nvoid site_02B38D7C(Cpu* c);\nvoid site_0200ABC0(Cpu* c);\n")
+          == [0x0200ABC0, 0x02B38D7C], "sites parsed from funcs.h")
+    st = swhd_glue.glue(rows, [0x02B38D7C])
+    check("void site_02B38D7C(Cpu* c) { nwii_swhd_site(c, 0x02B38D7Cu); }" in st, "site glue")
+    check("site_count = 1u;" in st and "    0x02B38D7Cu," in st and "sites = g_nwii_swhd_sites;" in st, "site list in the module")
+    check("site_count = 0u;" in text, "no sites: empty site list")
+    check(swhd_glue.config_sites("NWIIU_CODE_PATCH_Q = '02000010:41820010>60000000'\n") == [(0x02000010, "q")],
+          "single-quoted row")
+    check("nwii_swhd_site(" not in text, "no sites: no site glue")
+    # forced_cr (mirror of the runtime's): blt -> b same target = cr0.lt 1; bge (bc 4,0) -> b = lt 0; -> nop
+    fc = swhd_glue.forced_cr
+    check(fc(0x02B38D7C, 0x41800020, 0x48000020) == (0, 1), "blt -> b: lt=1")
+    check(fc(0x1000, 0x40800020, 0x48000020) == (0, 0), "bge -> b: lt=0")
+    check(fc(0x1000, 0x41820010, 0x60000000) == (2, 0), "beq -> nop: eq=0")
+    check(fc(0x1000, 0x4082FFD0, 0x4BFFFFD0) == (2, 0), "bne back -> b back: eq=0")
+    check(fc(0x1000, 0x41800020, 0x48000024) is None, "other target refused")
+    check(fc(0x1000, 0x42000020, 0x48000020) is None, "bdnz refused (CTR)")
+    check(fc(0x1000, 0x41000020, 0x48000020) is None, "bdnzt refused (CTR and a CR bit)")
+    check(fc(0x1000, 0x41880020, 0x48000020) is None and fc(0x1000, 0x41930020, 0x48000020) is None,
+          "cr2 / cr4 bits refused (nonvolatile)")
+    check(fc(0x1000, 0x41940020, 0x48000020) == (20, 1), "cr5 bit accepted")
+    check(fc(0x1000, 0x41800021, 0x48000021) is None, "bcl refused (link)")
+    check(fc(0x1000, 0x41800020, 0x38600000) is None, "new word not b / nop refused")
+    check(fc(0x1000, 0x48000020, 0x60000000) is None, "old word not bc refused")
+    toml = ('[hle_hooks]\n"02C30E94" = "TaskWait(rewrite=taskmgr_wait,idle=[102FE850],key=102FE81C)"\n'
+            '"02C30F00" = "TaskSignal(key=102FE81C)"\n"02BBFD30" = "ExpHeapFitLoop(node=r27)"\n'
+            '[env_profile.yoshi]\nNWIIU_CODE_PATCH_MAP60 = "02B38D7C:41800020>48000020"\n'
+            'NWIIU_CODE_PATCH_X = "02000000:38600000>38600001; 02000010:41820010>60000000"\n')
+    check(swhd_glue.config_sites(toml) == [(0x02000010, "x"), (0x02B38D7C, "map60"), (0x02C30E94, "taskwait"),
+                                           (0x02C30F00, "tasksignal")], "config sites: %r" % swhd_glue.config_sites(toml))
     # the CLI writes the file and leaves an identical one untouched
     with tempfile.TemporaryDirectory() as d:
         with open(os.path.join(d, "table.c"), "w") as f:
             f.write(TABLE)
+        cfg = os.path.join(d, "t.toml")
+        with open(cfg, "w") as f:
+            f.write(toml)
+        r = subprocess.run([sys.executable, os.path.join(HERE, "swhd_glue.py"), "--sites", cfg], check=True,
+                           capture_output=True, text=True)
+        check(r.stdout.splitlines()[0].startswith("@02000010") and r.stdout.splitlines()[1].startswith("@02B38D7C")
+              and r.stdout.splitlines()[2].startswith("@02C30E94") and len(r.stdout.splitlines()) == 4,
+              "--sites CLI: %r" % r.stdout)
         out = os.path.join(d, "glue.c")
         subprocess.run([sys.executable, os.path.join(HERE, "swhd_glue.py"), d, out], check=True)
         with open(out) as f:

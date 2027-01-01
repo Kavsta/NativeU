@@ -22,8 +22,10 @@
 
 #include "runtime/executor.h"
 #include "runtime/swhd_cpu.h"
+#include "runtime/code_patch.h"
 #include "test_support.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -35,6 +37,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <optional>
+#include <string>
 #include <vector>
 
 namespace sw = nwii::runtime::swhd;
@@ -66,7 +69,12 @@ constexpr uint32_t kParImp = 0xC0000060;
 constexpr uint32_t kParRet = 0xC0000070;
 constexpr uint32_t kShared = 0x02008000;
 constexpr uint32_t kImpMain = 0x02000800;
-constexpr uint32_t kImpCode = 0x02000900;  // an import slot whose target is interpreter-only code: addi ; blr
+constexpr uint32_t kImpCode = 0x02000900;
+constexpr uint32_t kTaskMain = 0x02000A00;  // 5 rounds: the task site at kTaskHook, then r9 += 1
+constexpr uint32_t kTaskHook = 0x02000A10;
+constexpr uint32_t kTaskTramp = 0xC0000080;
+constexpr uint32_t kLrFn = 0x02000B00;    // module function that leaves a stale c->lr (as lr elision does)
+constexpr uint32_t kLrCode = 0x02000C00;  // interpreter-only: bl kLrFn ; mflr r9 ; mtlr r10 ; blr  // an import slot whose target is interpreter-only code: addi ; blr
 
 // ---- guest functions in the generator's form ----
 void imp_leaf(Cpu* c) { nwii_swhd_import(c, kLeaf); }
@@ -183,9 +191,30 @@ void f_imp_main(Cpu* c) {
     imp_exit(c);
 }
 
+void f_task_main(Cpu* c) {
+    PPC_ENTER(kTaskMain);
+    uint32_t r9 = c->r[9];  // a local across the site
+    uint32_t seen = 0;
+    for (int i = 0; i < 5; ++i) {
+        nwii_swhd_site(c, kTaskHook);
+        r9 += 1;
+        seen += c->r[12];  // what the trampoline left in the context reaches the generated code
+    }
+    c->r[9] = r9;
+    c->r[11] = seen;
+    c->lr = kTaskMain + 0x40;
+    imp_exit(c);
+}
+
+void f_lr_fn(Cpu* c) {
+    PPC_ENTER(kLrFn);
+    c->r[7] += 1;
+    c->lr = 0x3F800000u;  // stale (the generated code does not keep c->lr)
+}
+
 const NwiiSwhdEntry kFuncs[] = {
     {kMain, &f_main}, {kAdd, &f_add}, {kCb, &f_cb}, {kSpinMain, &f_spin_main}, {kSpin, &f_spin}, {kPar, &f_par},
-    {kImpMain, &f_imp_main},
+    {kImpMain, &f_imp_main}, {kTaskMain, &f_task_main}, {kLrFn, &f_lr_fn},
 };
 // As the glue's constructor registers a module (tools/swhd_glue.py); swhd_rt.c holds ppc_mem_base_var.
 const NwiiSwhdModule kModule = {kFuncs, sizeof kFuncs / sizeof kFuncs[0], "test", "-", 0, nullptr, &ppc_mem_base_var};
@@ -278,9 +307,14 @@ struct World {
         image.memory.write32(kLoop + 4, 0x39080001u, 0);
         image.memory.write32(kLoop + 8, 0x4200FFFCu, 0);
         image.memory.write32(kLoop + 12, 0x4E800020u, 0);
+        image.memory.write32(kLrCode, 0x4BFFFF01u, 0);      // bl kLrFn
+        image.memory.write32(kLrCode + 4, 0x7D2802A6u, 0);  // mflr r9
+        image.memory.write32(kLrCode + 8, 0x7D4803A6u, 0);  // mtlr r10
+        image.memory.write32(kLrCode + 12, 0x4E800020u, 0); // blr
+        image.memory.write32(kLrFn, 0x4E800020u, 0);        // (guest copy of the function: blr)
         image.memory.write32(kImpCode, 0x39080001u, 0);
         image.memory.write32(kImpCode + 4, 0x4E800020u, 0);
-        for (uint32_t a : {kLeaf, kLeaf2, kExit, kCbRet, kInjRet, kParImp, kParRet})
+        for (uint32_t a : {kLeaf, kLeaf2, kExit, kCbRet, kInjRet, kParImp, kParRet, kTaskTramp})
             image.imports.emplace(a, nwii::runtime::ImportTarget{"test", "imp"});
         executor.emplace(image);
         Executor& e = *executor;
@@ -454,6 +488,7 @@ void test_threads() {
     test::require(st.yields_wait >= w.retries, "reschedules yield");
     test::require(st.injected == w.injected, "every injected callback seen");
     test::require(st.interp_steps >= kRounds, "the block path ran kInterp");
+    test::require(st.step_ns > 0, "normal-path time is counted (SWHD-CPU step_ms)");
     test::require(st.fibers == 3 && st.fibers_freed == 3, "fibers: A, B, B again; all freed");
 }
 
@@ -601,6 +636,139 @@ void test_parallel() {
     test::require(st.fibers == kThreads && st.fibers_freed == kThreads, "parallel: every fiber freed");
 }
 
+// A TaskWait row under the tier: at the site the thread runs the row's trampoline, which parks (reschedule with
+// pc still on it) and, on the next turn, hands back to the hook; the generated code then goes on.
+void test_task_site() {
+    sw::test_reset();
+    nwii_swhd_register(&kModule);
+    sw::test_force_on(true);
+    World w;
+    uint32_t tramp_calls = 0, parks = 0;
+    w.executor->register_hle(kTaskTramp, [&](CPUContext& cpu, GuestMemory&) {
+        if (++tramp_calls % 2 == 1) {  // idle: park (the scheduler runs others; the check runs again after)
+            ++parks;
+            return HleAction::reschedule;
+        }
+        cpu.pc = kTaskHook;  // work: back to the hooked block
+        cpu.gpr[12] = 2;
+        return HleAction::reschedule;
+    });
+    sw::register_task_site(kTaskHook, kTaskTramp);
+    CPUContext c;
+    c.pc = kTaskMain;
+    c.gpr[1] = 0x0200D000;
+    c.gpr[9] = 100;
+    bool done = false;
+    int turns = 0;
+    for (; turns < 1000 && !done; ++turns) {
+        const auto s = w.executor->run_slice(c, c.instruction_count + 200000, 0x3100);
+        done = s.category == SliceCategory::terminal;
+    }
+    std::printf("swhd_cpu_test task site: tramp=%u parks=%u r9=%u turns=%d\n", tramp_calls, parks, c.gpr[9], turns);
+    test::require(done && w.exits_atomic.load() == 1, "task site: the thread ran to its exit");
+    test::require(tramp_calls == 10 && parks == 5, "task site: the trampoline ran twice per site (park, then hand back)");
+    test::require(c.gpr[9] == 105, "task site: the generated code went on after each site (r9)");
+    test::require(c.gpr[11] == 10, "task site: the trampoline's registers reach the generated code (r11)");
+    test::require(turns >= 6, "task site: each park was a reschedule (a turn of its own)");
+    // A wait row that is busy: the generated code goes on without the trampoline (no turn given up).
+    const uint32_t before = tramp_calls;
+    c = CPUContext{};
+    c.pc = kTaskMain;
+    c.gpr[1] = 0x0200D000;
+    int enters = 0;
+    sw::register_task_site(kTaskHook, kTaskTramp, [&](const CPUContext&) { ++enters; return false; });
+    done = false;
+    for (int t = 0; t < 1000 && !done; ++t)
+        done = w.executor->run_slice(c, c.instruction_count + 200000, 0x3101).category == SliceCategory::terminal;
+    test::require(done && enters == 5 && tramp_calls == before && c.gpr[9] == 5, "task site: busy row skips the trampoline");
+    // unsited rows: the module has no sites -> the registered row is reported; with the site listed -> nothing
+    const auto count = [](const std::vector<std::string>& v, const char* what) {
+        return std::count_if(v.begin(), v.end(), [&](const std::string& x) { return x.find(what) != std::string::npos; });
+    };
+    // (the code-patch test installed two words at 02100010 / 02100020)
+    const auto none = sw::unsited_rows(&kModule);
+    test::require(count(none, "task row at 02000A10") == 1 && count(none, "code patch word at 02100010") == 1,
+                  "unsited: task row and patch word without a module site are reported");
+    static const uint32_t kSites[] = {kTaskHook, 0x02100010u, 0x02100020u};
+    NwiiSwhdModule m2 = kModule;
+    m2.sites = kSites;
+    m2.site_count = 3;
+    test::require(sw::unsited_rows(&m2).empty(), "unsited: listed sites are not reported");
+    sw::register_task_site(kTaskHook, 0);  // later tests: no row (a zero trampoline is never a site)
+}
+
+// Normal-path code (a loaded state's unfinished function) calls a module function: after it returns, LR is the
+// return address, whatever the generated code left in c->lr.
+void test_lr_after_module_call() {
+    setenv("NWIIU_SWHD_STEP", "1", 1);  // one block per step: the step ends at the callee's entry
+    sw::test_reset();
+    nwii_swhd_register(&kModule);
+    sw::test_force_on(true);
+    {
+        World w;
+        CPUContext c;
+        c.pc = kLrCode;
+        c.gpr[1] = 0x0200D000;
+        c.gpr[10] = kExit;
+        bool done = false;
+        for (int t = 0; t < 1000 && !done; ++t)
+            done = w.executor->run_slice(c, c.instruction_count + 200000, 0x3200).category == SliceCategory::terminal;
+        test::require(done && w.exits_atomic.load() == 1, "lr: the code returned into its exit");
+        test::require(c.gpr[7] == 1, "lr: the module function ran (r7)");
+        test::require(c.gpr[9] == kLrCode + 4, "lr: mflr after the module call reads the return address");
+    }
+    unsetenv("NWIIU_SWHD_STEP");
+}
+
+// Code patches under the tier: a bc on one CR bit made unconditional (or a nop) is honoured at a site hook.
+void test_code_patch_sites() {
+    test::require(sw::forced_cr(0x02B38D7C, 0x41800020, 0x48000020).value().bit == 0 &&
+                      sw::forced_cr(0x02B38D7C, 0x41800020, 0x48000020)->value == 1,
+                  "blt -> b: cr0.lt forced 1");
+    test::require(sw::forced_cr(0x1000, 0x40800020, 0x48000020)->value == 0, "bge -> b: lt forced 0");
+    test::require(sw::forced_cr(0x1000, 0x41820010, 0x60000000)->bit == 2 &&
+                      sw::forced_cr(0x1000, 0x41820010, 0x60000000)->value == 0,
+                  "beq -> nop: eq forced 0");
+    test::require(sw::forced_cr(0x1000, 0x4082FFD0, 0x4BFFFFD0)->value == 0, "bne back -> b back: eq 0");
+    test::require(sw::forced_cr(0x1000, 0x419E0010, 0x60000000)->value == 0 &&
+                      sw::forced_cr(0x1000, 0x419E0010, 0x60000000)->bit == 30,
+                  "beq cr7 -> nop: bit 30");
+    test::require(!sw::forced_cr(0x1000, 0x41800020, 0x48000024), "another target refused");
+    test::require(!sw::forced_cr(0x1000, 0x42000020, 0x48000020), "bdnz refused (CTR)");
+    test::require(!sw::forced_cr(0x1000, 0x41000020, 0x48000020), "bdnzt refused (CTR and a CR bit)");
+    test::require(sw::plausible_return(0x02CB2B44u, 0) && sw::plausible_return(0xFFFE0010u, 0) &&
+                      sw::plausible_return(0xFFFF0FF8u, 0) && sw::plausible_return(0xC0000000u, 0xC0000000u),
+                  "plausible returns: code, stop pages, sentinel");
+    test::require(!sw::plausible_return(0x3F800000u, 0) && !sw::plausible_return(0x02000002u, 0) &&
+                      !sw::plausible_return(0xFFFD0000u, 0) && !sw::plausible_return(0, 0xC0000000u),
+                  "odd returns: a float, unaligned, beside the stop pages, zero");
+    test::require(!sw::forced_cr(0x1000, 0x41880020, 0x48000020) && !sw::forced_cr(0x1000, 0x41930020, 0x48000020),
+                  "cr2 / cr4 bits refused (nonvolatile)");
+    test::require(sw::forced_cr(0x1000, 0x41940020, 0x48000020)->bit == 20, "cr5 bit accepted");
+    test::require(!sw::forced_cr(0x1000, 0x41800021, 0x48000021), "bcl refused (link)");
+    test::require(!sw::forced_cr(0x1000, 0x41800020, 0x38600000), "new word neither b nor nop refused");
+    test::require(!sw::forced_cr(0x1000, 0x48000020, 0x60000000), "old word not a bc refused");
+    // nwii_swhd_site with an installed patch: the original branch's bit is forced; other addresses untouched
+    GuestMemory mem(GmemMode::fast);
+    mem.map(0x02100000, 0x1000, {true, true, true});
+    mem.write32(0x02100010, 0x41800020u, 0);
+    mem.write32(0x02100020, 0x41820010u, 0);
+    test::require(nwii::runtime::code_patch::install(
+                      mem, nwii::runtime::code_patch::parse("swhdsite", "02100010:41800020>48000020;02100020:41820010>60000000")),
+                  "patch installed");
+    Cpu c{};
+    c.cr[0] = 0;
+    c.cr[2] = 1;
+    c.cr[5] = 7;
+    nwii_swhd_site(&c, 0x02100010);
+    test::require(c.cr[0] == 1, "site: blt made always taken (lt=1)");
+    nwii_swhd_site(&c, 0x02100020);
+    test::require(c.cr[2] == 0, "site: beq made never taken (eq=0)");
+    c.cr[0] = 0;
+    nwii_swhd_site(&c, 0x02100030);
+    test::require(c.cr[0] == 0 && c.cr[5] == 7, "site without a patch changes nothing");
+}
+
 }  // namespace
 
 int main() {
@@ -611,8 +779,11 @@ int main() {
     test_convert();
     test_threads();
     test_block_runs();
-    test_parallel();
+    if (std::getenv("SWHD_CPU_TEST_SKIP_PARALLEL") == nullptr) test_parallel();  // mutant runs: timing-dependent case
     test_word_off();
+    test_code_patch_sites();
+    test_task_site();
+    test_lr_after_module_call();
     std::printf("swhd_cpu_test: ok\n");
     return 0;
 }
