@@ -438,11 +438,12 @@ void run_until(ThreadFiber* tf, uint32_t sentinel) {
             --tf->depth;
             CPUContext& after = *tf->ctx;
             from_cpu(&tf->cpu, after);
-            after.pc = ret;
-            // LR after the callee's blr is its return address. The generated code elides LR (lr elision: c->lr
-            // is not kept), so without this the normal path that called it (a loaded state's unfinished function
-            // on shards) goes on with a stale LR and a later blr / mflr uses it (c2-w56-C: blr to 3F800000).
-            after.lr = ret;
+            // Go on where the function's blr went: c->lr (desktop builds keep it exact, PPC_SET_LR). Not the LR
+            // at entry: normal-path code also reaches module entries by a plain b, e.g. an epilogue helper
+            // (restore registers, pop the caller's frame, mtlr, blr) that returns to the caller's caller
+            // (d2-w56-C: b 02D098C0 with LR 02D011EC returned to 02D0129C; resuming at 02D011EC = blr to 3F800000).
+            after.pc = after.lr;
+            (void)ret;
             tf->recent[tf->recent_n++ % tf->recent.size()] = {2, after.pc, tf->cpu.lr, after.gpr[1]};
             continue;
         }
