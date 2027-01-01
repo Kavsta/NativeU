@@ -586,6 +586,7 @@ bool shadow_frame(CPUContext& cpu, GuestMemory& memory, Machine& machine, CafePa
                          f.device == 0 ? "none free" : f.device == shadow::Shadow::kGamePad ? "GamePad" : std::to_string(f.device).c_str(),
                          connected, panel_declined(owner) ? " (declined on the controller screen)" : "");
         }
+    }
     if (const char* tr = NWII_CACHED_GETENV("NWIIU_SHADOW_PLAYER_TRACE"); tr != nullptr) {
         const long every = std::strtol(tr, nullptr, 10);
         if (every > 0 && run.frames % static_cast<uint64_t>(every) == 0) shadow_trace(memory, sh, bub, run.frames);
