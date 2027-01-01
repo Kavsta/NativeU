@@ -1419,6 +1419,24 @@ static void test_side_more(void) {
     after(&c, &spec, 1);
     CHECK(c.carried == 0);
   }
+  // Player 1 on its head (the shadow underneath): no pushes (they carry the rider), put beside at once, never left
+  // there as carried; again no sooner than SP_WARP_UNDER frames.
+  {
+    SpState u = state;
+    u.warp_wait = 0, u.stacked = 0, u.push_dir = 0, u.carried = 0, u.place_wait = 0;
+    uint64_t w0 = u.warps, p0 = u.pushes;
+    float under_y = flt(P1 + 0x10) - 1.2f;
+    for (int i = 0; i < spec.apart_frames + 1 && u.warps == w0; i++) {
+      put_float(NEW_BODY + 0xc, flt(P1 + 0xc)), put_float(NEW_BODY + 0x10, under_y); after(&u, &spec, 1);
+    }
+    CHECK(u.warps == w0 + 1 && u.pushes == p0 && u.warp_wait == SP_WARP_UNDER);
+    // The rider lands on it again: after the spot's check it is not left as carried, and warps again after the wait.
+    for (int i = 0; i < SP_WARP_UNDER + spec.apart_frames + 30 && u.warps == w0 + 1; i++) {
+      put_float(NEW_BODY + 0xc, flt(P1 + 0xc)), put_float(NEW_BODY + 0x10, under_y); after(&u, &spec, 1);
+      CHECK(!u.carried);
+    }
+    CHECK(u.warps == w0 + 2 && u.pushes == p0);
+  }
   // Still riding after the warp: no second warp before SP_WARP_WAIT frames.
   CHECK(state.warp_wait > 0);
   warps = state.warps;
