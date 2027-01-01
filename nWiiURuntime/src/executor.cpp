@@ -2000,16 +2000,34 @@ int Executor::swhd_call_import(CPUContext& cpu, uint32_t active_thread, std::opt
     return 1;
 }
 
-int Executor::swhd_step(CPUContext& cpu, std::optional<ExecutionStop>& stop) {
-    // One block of the normal path (shards, else the interpreter): code the module has no entry for, e.g. the rest
-    // of a function a loaded state stopped in. thread 0: the SWHD hook stays out. 1 ran, 2 reschedule, 3 terminal.
-    auto slice = run_slice(cpu, cpu.instruction_count + 1, 0);
+int Executor::swhd_step(CPUContext& cpu, std::optional<ExecutionStop>& stop, uint32_t budget) {
+    // Up to `budget` instructions of the normal path (shards, else the interpreter): code the module has no entry
+    // for, e.g. the rest of a function a loaded state stopped in. It ends at a block boundary past the budget or at
+    // a stop address (a tier sentinel). thread 0: the SWHD hook stays out. 1 ran, 2 reschedule, 3 terminal.
+    auto slice = run_slice(cpu, cpu.instruction_count + (budget == 0 ? 1 : budget), 0);
     if (slice.category == SliceCategory::terminal) {
         stop = std::move(slice.terminal);
         if (!stop) stop = make_stop(StopCategory::guest_exit, "guest requested exit", cpu);
         return 3;
     }
-    return slice.category == SliceCategory::reschedule ? 2 : 1;
+    if (slice.category == SliceCategory::reschedule) return swhd_stops_.contains(cpu.pc) ? 1 : 2;
+    return 1;
+}
+
+void Executor::swhd_add_stops(uint32_t base, uint32_t count, uint32_t stride) {
+    const uint32_t page = base & ~0xFFFu;
+    const uint32_t end = (base + count * stride + 0xFFFu) & ~0xFFFu;
+    try {
+        image_.memory.map(page, end - page, MemoryPermissions{true, false, true});
+    } catch (const std::exception&) {
+        // already mapped (a second call for a neighbouring range)
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t a = base + i * stride;
+        if (!swhd_stops_.insert(a).second) continue;
+        image_.imports.emplace(a, ImportTarget{"swhd", "stop"});
+        hle_handlers_.emplace(a, [](CPUContext&, GuestMemory&) { return HleAction::reschedule; });
+    }
 }
 
 // cschain F1 (NWIIU_NATIVE_CHAIN): the next transfer after a native dispatch,

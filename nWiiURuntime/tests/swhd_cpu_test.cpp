@@ -11,6 +11,8 @@
 //              Machine::begin_callback does). Thread B spins in a call-free loop (only loop yields end its
 //              slices), is finished from outside once (Machine::finish_thread) and restarted.
 //              Every register result must equal the arithmetic (injected callbacks leave no trace); slices of both kinds must have happened.
+//   block runs a context in interpreter-only code (a loaded state mid-function) runs in multi-block steps that
+//              stop at the tier's return sentinels (the kInterp indirect call above returns to one).
 //   word off   test_force_on(false): run_slice is the block path (interpreter here).
 #undef NDEBUG
 #define NWIIU_SWHD 1
@@ -46,6 +48,7 @@ constexpr uint32_t kCb = 0x02000200;
 constexpr uint32_t kInterp = 0x02000300;  // addi r8,r8,1 ; blr (interpreter only)
 constexpr uint32_t kSpinMain = 0x02000400;
 constexpr uint32_t kSpin = 0x02000500;
+constexpr uint32_t kLoop = 0x02000600;  // mtctr r10 ; addi r8,r8,1 ; bdnz .-4 ; blr (interpreter only)
 constexpr uint32_t kLeaf = 0xC0000010;
 constexpr uint32_t kLeaf2 = 0xC0000020;
 constexpr uint32_t kExit = 0xC0000030;
@@ -215,6 +218,10 @@ struct World {
         // kInterp: addi r8,r8,1 ; blr (big-endian)
         image.memory.write32(kInterp, 0x39080001u, 0);
         image.memory.write32(kInterp + 4, 0x4E800020u, 0);
+        image.memory.write32(kLoop, 0x7D4903A6u, 0);
+        image.memory.write32(kLoop + 4, 0x39080001u, 0);
+        image.memory.write32(kLoop + 8, 0x4200FFFCu, 0);
+        image.memory.write32(kLoop + 12, 0x4E800020u, 0);
         for (uint32_t a : {kLeaf, kLeaf2, kExit, kCbRet, kInjRet})
             image.imports.emplace(a, nwii::runtime::ImportTarget{"test", "imp"});
         executor.emplace(image);
@@ -372,6 +379,31 @@ void test_threads() {
     test::require(st.fibers == 3 && st.fibers_freed == 3, "fibers: A, B, B again; all freed");
 }
 
+// A thread whose context is in code the module has no entry for (a loaded state stopped mid-function): the block
+// path runs it in steps of NWIIU_SWHD_STEP instructions (a run of blocks each), not one block per step.
+void test_block_runs() {
+    sw::test_reset();
+    nwii_swhd_register(&kModule);
+    sw::test_force_on(true);
+    World w;
+    constexpr uint32_t kN = 20000;
+    CPUContext c;
+    c.pc = kLoop;
+    c.lr = kExit;
+    c.gpr[10] = kN;
+    c.gpr[1] = 0x0200D000;
+    bool done = false;
+    for (int turn = 0; turn < 100000 && !done; ++turn) {
+        const auto s = w.executor->run_slice(c, c.instruction_count + 200000, 0x3000);
+        done = s.category == SliceCategory::terminal;
+    }
+    const auto st = sw::stats();
+    std::printf("swhd_cpu_test block runs: r8=%u steps=%llu\n", c.gpr[8], (unsigned long long)st.interp_steps);
+    test::require(done && w.exits == 1, "block runs: the thread returned into its exit");
+    test::require(c.gpr[8] == kN, "block runs: every iteration ran (r8)");
+    test::require(st.interp_steps * 20 < kN, "block runs: steps are runs of blocks (NWIIU_SWHD_STEP)");
+}
+
 }  // namespace
 
 int main() {
@@ -385,6 +417,7 @@ int main() {
     test_fiber();
     test_convert();
     test_threads();
+    test_block_runs();
     test_word_off();
     std::printf("swhd_cpu_test: ok\n");
     return 0;
