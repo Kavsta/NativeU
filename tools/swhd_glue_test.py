@@ -157,11 +157,27 @@ def main():
     check(swhd_glue.rewrite_loop_writebacks("void f_0(Cpu* __restrict c) {\n    uint32_t r3 = c->r[3];\n}\n"
                                             "void f_1(Cpu* c) { PPC_LOOP(); }\n")[1] == 0,
           "a function's locals end at its closing brace")
+    refused = False
     try:
         swhd_glue.rewrite_loop_writebacks("    uint32_t r3 = c->r[3],\n        r4 = c->r[4];\n")
-        check(False, "unknown declaration form refused")
     except SystemExit:
-        pass
+        refused = True
+    check(refused, "unknown declaration form refused")
+    two = swhd_glue.rewrite_loop_writebacks("void f_0(Cpu* __restrict c) {\n    uint32_t r3 = c->r[3];\n"
+                                            "    if (a) { PPC_LOOP(); goto L_1; } else { PPC_LOOP(); goto L_2; }\n}\n")
+    check(two[1] == 2 and two[0].count("PPC_LOOP_WB(c->r[3] = r3;);") == 2, "two back-edges on one line")
+    # the --rewrite CLI writes a copy of a code file that only needs loop write-backs
+    with tempfile.TemporaryDirectory() as d:
+        with open(os.path.join(d, "table.c"), "w") as f:
+            f.write(TABLE)
+        with open(os.path.join(d, "code_000.c"), "w") as f:
+            f.write(code)
+        r = subprocess.run([sys.executable, os.path.join(HERE, "swhd_glue.py"), "--rewrite", d, os.path.join(d, "rw")],
+                           check=True, capture_output=True, text=True)
+        rw = os.path.join(d, "rw", "code_000.c")
+        check(os.path.exists(rw) and rw in r.stdout, "--rewrite copies a loop-only file: %r" % r.stdout)
+        with open(rw) as f:
+            check(f.read().count("PPC_LOOP_WB(") == 2, "--rewrite copy has the write-backs")
     # both glue features at once (hooks + sites)
     both = swhd_glue.glue(rows, [0x02000010], [0x02B38D7C])
     check("void hook_02000010(Cpu* c) { f_02000010_orig(c); }" in both and "site_02B38D7C" in both, "hooks + sites")

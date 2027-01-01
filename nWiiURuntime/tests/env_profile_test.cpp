@@ -923,6 +923,16 @@ void test_asa_profile() {
                   "asa pop-up on X 2 s with the pointer (gyro always)");
     test::require(has(asa.vars, "NWIIU_AUDIO_DEVICE_CLOCK", "1") && has(asa.vars, "NWIIU_AUDIO_DIRECT", "1"),
                   "asa audio is device-paced with service points off the main thread (asa-audio-1231)");
+    // asa-mac-swhdcpu-0101: asa-swhd = asa + the SWHD tier on one core + RT; asa itself does not turn the tier on
+    const auto swhd = title_profile_vars("asa-swhd", path.c_str());
+    test::require(swhd.found && swhd.error.empty(), "asa-swhd profile parses");
+    test::require(has(swhd.vars, "NWIIU_SWHD_CPU", "1") && has(swhd.vars, "NWIIU_GUEST_CORES", "1") &&
+                      has(swhd.vars, "NWIIU_MAC_THREAD_RT", "rt"),
+                  "asa-swhd: tier on, one core, RT");
+    test::require(!has(asa.vars, "NWIIU_SWHD_CPU", "1") && has(asa.vars, "NWIIU_GUEST_CORES", "3"),
+                  "asa keeps the block path on three cores");
+    test::require(has(swhd.vars, "NWIIU_TEX_R16", "2") && has(swhd.vars, "NWIIU_COMPANION_NATIVE", "1"),
+                  "asa-swhd keeps the asa rows");
 }
 
 void test_yoshi_fast_profile() {
