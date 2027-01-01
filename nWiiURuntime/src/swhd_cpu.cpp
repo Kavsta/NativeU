@@ -853,15 +853,18 @@ void test_force_on(bool enabled) {
 // The runtime side of swhd/ppc.h and of the generated tables.
 using namespace nwii::runtime;
 using namespace nwii::runtime::swhd;
+// The module (swhd-game.dylib, -undefined dynamic_lookup) binds these from the exe at dlopen: keep them exported
+// through LTO / dead stripping (a PGO + ThinLTO exe dropped them: "symbol not found in flat namespace").
+#define NWII_SWHD_EXPORT __attribute__((used, visibility("default")))
 
 extern "C" {
 
-void nwii_swhd_register(const NwiiSwhdModule* module) {
+NWII_SWHD_EXPORT void nwii_swhd_register(const NwiiSwhdModule* module) {
     st().module = module;
     build_table(module->funcs, module->func_count);
 }
 
-void nwii_swhd_import(Cpu* c, uint32_t slot) {
+NWII_SWHD_EXPORT void nwii_swhd_import(Cpu* c, uint32_t slot) {
     auto* tf = static_cast<ThreadFiber*>(c->thread);
     CPUContext& ctx = *tf->ctx;
     from_cpu(c, ctx);  // the generated code wrote every live register back before the call
@@ -873,11 +876,11 @@ void nwii_swhd_import(Cpu* c, uint32_t slot) {
     c->preempt = pre;
 }
 
-NwiiSwhdFn nwii_swhd_rt_lookup(uint32_t pc) { return lookup(pc); }
+NWII_SWHD_EXPORT NwiiSwhdFn nwii_swhd_rt_lookup(uint32_t pc) { return lookup(pc); }
 
 // An indirect call / jump to something that is not a translated function entry (an import slot, an HLE stub, code
 // outside the table): run it through the dispatch loop until it returns.
-void nwii_swhd_rt_dynamic(Cpu* c) {
+NWII_SWHD_EXPORT void nwii_swhd_rt_dynamic(Cpu* c) {
     auto* tf = static_cast<ThreadFiber*>(c->thread);
     CPUContext& ctx = *tf->ctx;
     from_cpu(c, ctx);
@@ -899,11 +902,11 @@ void nwii_swhd_rt_dynamic(Cpu* c) {
     c->lr = real_lr;
 }
 
-void nwii_swhd_rt_yield(Cpu* c, int loop) { preempt_yield(c, loop != 0); }
+NWII_SWHD_EXPORT void nwii_swhd_rt_yield(Cpu* c, int loop) { preempt_yield(c, loop != 0); }
 
 // Site hooks: the installed code-patch words the tier can honour (forced_cr), built at the first site call (patches
 // install at boot, before guest code; save states, which revert / reapply them, are refused while the tier runs).
-void nwii_swhd_site(Cpu* c, uint32_t addr) {
+NWII_SWHD_EXPORT void nwii_swhd_site(Cpu* c, uint32_t addr) {
     struct Row {
         uint32_t address;
         std::optional<ForcedCr> force;
@@ -934,7 +937,7 @@ void nwii_swhd_site(Cpu* c, uint32_t addr) {
 }
 
 // kind 0 unimplemented instruction, 1 trap, 2 failed check (abort)
-void nwii_swhd_rt_fault(Cpu* c, int kind, uint32_t addr, uint32_t insn) {
+NWII_SWHD_EXPORT void nwii_swhd_rt_fault(Cpu* c, int kind, uint32_t addr, uint32_t insn) {
     auto* tf = static_cast<ThreadFiber*>(c->thread);
     std::fprintf(stderr, "SWHD-CPU %s at %08X insn %08X (thread %08X)\n",
                  kind == 0 ? "unimplemented instruction" : kind == 1 ? "guest trap" : "check failed", addr, insn,
@@ -948,17 +951,17 @@ void nwii_swhd_rt_fault(Cpu* c, int kind, uint32_t addr, uint32_t insn) {
     die(tf);
 }
 
-int nwii_swhd_rt_native_rows(void) { return st().native_rows ? 1 : 0; }
+NWII_SWHD_EXPORT int nwii_swhd_rt_native_rows(void) { return st().native_rows ? 1 : 0; }
 
-uint64_t nwii_swhd_rt_timebase(void) {
+NWII_SWHD_EXPORT uint64_t nwii_swhd_rt_timebase(void) {
     // The Espresso timebase (bus clock / 4) from host time; the OS layer's clock stays the guest's reference.
     return static_cast<uint64_t>(static_cast<double>(now_ns()) * (248625000.0 / 4.0 / 1e9));
 }
 
 // fres / frsqrte: the Espresso estimates of the interpreter and the shards (ppc_semantics_inl.h, Dolphin's tables;
 // the generated code rounds fres to single itself, as the fork's espresso_fp.c expects).
-double nwii_swhd_rt_fres(double x) { return nwii::runtime::ppc::approximate_reciprocal(x); }
-double nwii_swhd_rt_frsqrte(double x) { return nwii::runtime::ppc::approximate_rsqrt(x); }
+NWII_SWHD_EXPORT double nwii_swhd_rt_fres(double x) { return nwii::runtime::ppc::approximate_reciprocal(x); }
+NWII_SWHD_EXPORT double nwii_swhd_rt_frsqrte(double x) { return nwii::runtime::ppc::approximate_rsqrt(x); }
 
 }  // extern "C"
 #endif  // __APPLE__ && __aarch64__
