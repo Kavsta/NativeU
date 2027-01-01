@@ -84,6 +84,13 @@ inline bool plausible_return(uint32_t ret, uint32_t sentinel) {
     return ret >= 0x01000000u && ret < 0x10000000u && (ret & 3u) == 0;
 }
 
+// A normal-path step from pc to after stayed inside the same code (within 4 KiB, either way): the dispatch loop
+// keeps doubling the step (NWIIU_SWHD_STEP_MAX). A loop body's forward branches are local too, not only its
+// back-edge; a step that leaves (a far call into interpreted code, a return to a distant caller) is not.
+inline bool step_stays_local(uint32_t pc, uint32_t after) {
+    return (after >= pc ? after - pc : pc - after) < 0x1000u;
+}
+
 inline bool stop_mapping(uint32_t address, uint32_t size) {
     return size == 0x1000u && (address == kStopPageDynamic || address == kStopPagePreempt);
 }

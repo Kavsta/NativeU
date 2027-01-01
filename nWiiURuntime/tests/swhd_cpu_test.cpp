@@ -80,6 +80,7 @@ constexpr uint32_t kTaskTramp2 = 0xC0000090;
 constexpr uint32_t kNatCode = 0x02000E00;  // interpreter-only: 10 x addi r14,r14,1 | +0x28: mtlr r10 ; blr (a native hook at +0)
 constexpr uint32_t kLrFn = 0x02000B00;    // module epilogue helper: pops the caller's frame, LR from its save slot
 constexpr uint32_t kImpQ = 0x02000F00;    // (best-0101: was 0x02000D00 = yoshi-bob kTaskLoop) r29 rounds of a direct HLE import (kLeaf2: r6 += r3), then exit
+constexpr uint32_t kFwdLoop = 0x02001000;  // interpreter-only loop with forward branches: 4 blocks, 1 back-edge
 constexpr uint32_t kLrCode = 0x02000C00;  // interpreter-only: b kLrFn | +4: mflr r9 ; mtlr r10 ; blr  // an import slot whose target is interpreter-only code: addi ; blr
 
 // ---- guest functions in the generator's form ----
@@ -337,6 +338,10 @@ struct World {
         image.memory.write32(kLrCode + 8, 0x7D4803A6u, 0);  // mtlr r10
         image.memory.write32(kLrCode + 12, 0x4E800020u, 0); // blr
         image.memory.write32(kLrFn, 0x4E800020u, 0);        // (guest copy of the function: blr)
+        // kFwdLoop: mtctr r10 | addi r8,r8,1 ; andi. r0,r8,1 ; beq +8 | addi r7,r7,1 | b +4 | bdnz -0x14 | blr
+        const uint32_t fwd[] = {0x7D4903A6u, 0x39080001u, 0x71000001u, 0x41820008u,
+                                0x38E70001u, 0x48000004u, 0x4200FFECu, 0x4E800020u};
+        for (uint32_t i = 0; i < 8; ++i) image.memory.write32(kFwdLoop + 4 * i, fwd[i], 0);
         image.memory.write32(kImpCode, 0x39080001u, 0);
         image.memory.write32(kImpCode + 4, 0x4E800020u, 0);
         for (uint32_t a : {kLeaf, kLeaf2, kExit, kCbRet, kInjRet, kParImp, kParRet, kTaskTramp, kTaskTramp2})
@@ -557,6 +562,39 @@ void test_block_runs() {
         }
     }
     test::require(d_done && d.gpr[8] == 50, "import to interpreter code: 50 calls (r8)");
+}
+
+// A loaded state's call-free loop whose body has forward branches (w51's decompressor: one back-edge per 5 blocks):
+// steps that stay inside the loop keep growing. Back-edge-only growth (a8ed9b0d) fell back to one block on every
+// forward step, so the loop ran ~3 one-block steps per iteration and the loaded load finished ~1000 frames late.
+void test_block_runs_forward() {
+    unsetenv("NWIIU_SWHD_STEP");
+    unsetenv("NWIIU_SWHD_STEP_MAX");
+    sw::test_reset();
+    nwii_swhd_register(&kModule);
+    sw::test_force_on(true);
+    World w;
+    constexpr uint32_t kN = 20000;
+    CPUContext c;
+    c.pc = kFwdLoop;
+    c.lr = kExit;
+    c.gpr[10] = kN;
+    c.gpr[1] = 0x0200D000;
+    bool done = false;
+    for (int turn = 0; turn < 100000 && !done; ++turn) {
+        const auto s = w.executor->run_slice(c, c.instruction_count + 200000, 0x3002);
+        done = s.category == SliceCategory::terminal;
+    }
+    const auto st = sw::stats();
+    std::printf("swhd_cpu_test forward loop: r7=%u r8=%u steps=%llu\n", c.gpr[7], c.gpr[8],
+                (unsigned long long)st.interp_steps);
+    test::require(done && w.exits_atomic.load() == 1, "forward loop: the thread returned into its exit");
+    test::require(c.gpr[8] == kN && c.gpr[7] == kN / 2, "forward loop: every iteration and branch ran (r8, r7)");
+    test::require(st.interp_steps * 20 < kN, "forward loop: steps grow across forward branches inside the loop");
+    test::require(sw::step_stays_local(0x02BBBBA4u, 0x02BBBB04u) && sw::step_stays_local(0x02BBBB04u, 0x02BBBB0Cu) &&
+                      !sw::step_stays_local(0x02BBBB04u, 0x02C2F9A0u) && !sw::step_stays_local(0x02C2F9A0u, 0x02BBBB04u) &&
+                      !sw::step_stays_local(0x02000000u, 0x02001000u) && sw::step_stays_local(0x02000000u, 0x02000FFCu),
+                  "step_stays_local: 4 KiB either way");
 }
 
 // Parallel workers (NWIIU_SWHD_PARALLEL): 3 host threads take guest threads from one queue (a thread's next slice
@@ -982,6 +1020,7 @@ int main() {
     test_convert();
     test_threads();
     test_block_runs();
+    test_block_runs_forward();
     test_injected_spin();  // deterministic: the injected-callback path on every run
     if (std::getenv("SWHD_CPU_TEST_SKIP_PARALLEL") == nullptr) {  // mutant runs skip the timing-dependent case
         bool covered = false;

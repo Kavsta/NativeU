@@ -437,7 +437,7 @@ void run_until(ThreadFiber* tf, uint32_t sentinel) {
     const bool multi = sentinel == kNever || s.executor->swhd_is_stop(sentinel);
     const uint32_t budget = multi ? s.step_budget : 1u;
     // Adaptive: one block at a time after a module call (the next function entry runs translated), doubling up to
-    // NWIIU_SWHD_STEP_MAX while the normal path loops (each step ends on a short back-edge) (a loaded state's call-free loop runs chained, as the
+    // NWIIU_SWHD_STEP_MAX while the normal path stays local (step_stays_local) (a loaded state's call-free loop runs chained, as the
     // block path runs it: w51's loaded decompressor took 86 M one-block steps, 570-600 ms frames).
     const uint32_t cap = multi ? s.step_max : 1u;
     uint32_t cur = budget;
@@ -500,9 +500,13 @@ void run_until(ThreadFiber* tf, uint32_t sentinel) {
             continue;
         }
         // The time check every step once a step is a run of blocks (every 64 single-block steps).
-        // Grow only on a loop: the step ended on a short backward branch (a back-edge). Anything else (a call, a
-        // forward run) goes back to one block, so multi-block steps do not run past module entries.
-        if (ctx.pc <= pc && pc - ctx.pc < 0x1000u)
+        // Grow while the step stays local: it ended within 4 KiB of where it started, either way (a loop body's
+        // forward branches count too: w51's loaded decompressor at 02BBBAD8-02BBBBC0 has one back-edge per 5
+        // blocks, so back-edge-only growth never passed 2 and its load finished ~1000 frames late). A step that
+        // leaves (a call into interpreted code far away, a return to a distant caller) goes back to one block.
+        // Module entries end multi-block steps by themselves (Executor::swhd_step entry stop), so calls into the
+        // module are never run through.
+        if (step_stays_local(pc, ctx.pc))
             cur = std::min(cap, cur * 2);
         else
             cur = budget;
