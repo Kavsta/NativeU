@@ -189,12 +189,15 @@ void f_imp_main(Cpu* c) {
 
 void f_task_main(Cpu* c) {
     PPC_ENTER(kTaskMain);
-    uint32_t r9 = c->r[9];  // a local across the site (the site hands Cpu back unchanged)
+    uint32_t r9 = c->r[9];  // a local across the site
+    uint32_t seen = 0;
     for (int i = 0; i < 5; ++i) {
         nwii_swhd_site(c, kTaskHook);
         r9 += 1;
+        seen += c->r[12];  // what the trampoline left in the context reaches the generated code
     }
     c->r[9] = r9;
+    c->r[11] = seen;
     c->lr = kTaskMain + 0x40;
     imp_exit(c);
 }
@@ -632,6 +635,7 @@ void test_task_site() {
             return HleAction::reschedule;
         }
         cpu.pc = kTaskHook;  // work: back to the hooked block
+        cpu.gpr[12] = 2;
         return HleAction::reschedule;
     });
     sw::register_task_site(kTaskHook, kTaskTramp);
@@ -649,6 +653,7 @@ void test_task_site() {
     test::require(done && w.exits_atomic.load() == 1, "task site: the thread ran to its exit");
     test::require(tramp_calls == 10 && parks == 5, "task site: the trampoline ran twice per site (park, then hand back)");
     test::require(c.gpr[9] == 105, "task site: the generated code went on after each site (r9)");
+    test::require(c.gpr[11] == 10, "task site: the trampoline's registers reach the generated code (r11)");
     test::require(turns >= 6, "task site: each park was a reschedule (a turn of its own)");
     sw::register_task_site(kTaskHook, 0);  // later tests: no row (a zero trampoline is never a site)
 }
@@ -706,7 +711,7 @@ int main() {
     test_convert();
     test_threads();
     test_block_runs();
-    test_parallel();
+    if (std::getenv("SWHD_CPU_TEST_SKIP_PARALLEL") == nullptr) test_parallel();  // mutant runs: timing-dependent case
     test_word_off();
     test_code_patch_sites();
     test_task_site();
