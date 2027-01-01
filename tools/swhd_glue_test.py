@@ -97,6 +97,7 @@ def main():
     check(fc(0x1000, 0x4082FFD0, 0x4BFFFFD0) == (2, 0), "bne back -> b back: eq=0")
     check(fc(0x1000, 0x41800020, 0x48000024) is None, "other target refused")
     check(fc(0x1000, 0x42000020, 0x48000020) is None, "bdnz refused (CTR)")
+    check(fc(0x1000, 0x41000020, 0x48000020) is None, "bdnzt refused (CTR and a CR bit)")
     check(fc(0x1000, 0x41800021, 0x48000021) is None, "bcl refused (link)")
     check(fc(0x1000, 0x41800020, 0x38600000) is None, "new word not b / nop refused")
     check(fc(0x1000, 0x48000020, 0x60000000) is None, "old word not bc refused")

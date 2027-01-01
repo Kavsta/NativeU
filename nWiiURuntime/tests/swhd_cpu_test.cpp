@@ -668,6 +668,7 @@ void test_code_patch_sites() {
                   "beq cr7 -> nop: bit 30");
     test::require(!sw::forced_cr(0x1000, 0x41800020, 0x48000024), "another target refused");
     test::require(!sw::forced_cr(0x1000, 0x42000020, 0x48000020), "bdnz refused (CTR)");
+    test::require(!sw::forced_cr(0x1000, 0x41000020, 0x48000020), "bdnzt refused (CTR and a CR bit)");
     test::require(!sw::forced_cr(0x1000, 0x41800021, 0x48000021), "bcl refused (link)");
     test::require(!sw::forced_cr(0x1000, 0x41800020, 0x38600000), "new word neither b nor nop refused");
     test::require(!sw::forced_cr(0x1000, 0x48000020, 0x60000000), "old word not a bc refused");
