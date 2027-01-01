@@ -77,6 +77,13 @@ constexpr uint32_t kStopPageDynamic = 0xFFFE0000u;  // + 4 * depth: return point
 constexpr uint32_t kStopPagePreempt = 0xFFFF0000u;  // + 8 * depth (+4: a loop yield)
 constexpr uint32_t kStopMaxDepth = 512;             // sentinels up to this depth are stop addresses
 static_assert(kStopMaxDepth * 4 <= 0x1000 && 2 * kStopMaxDepth * 4 <= 0x1000, "each stop range is one page");
+// A return address the dispatch loop can go on at (diagnostics: 'SWHD-CPU odd return'): guest code, this tier's
+// two stop pages, or the slice sentinel.
+inline bool plausible_return(uint32_t ret, uint32_t sentinel) {
+    if (ret == sentinel || (ret & ~0x1FFFFu) == kStopPageDynamic) return true;
+    return ret >= 0x01000000u && ret < 0x10000000u && (ret & 3u) == 0;
+}
+
 inline bool stop_mapping(uint32_t address, uint32_t size) {
     return size == 0x1000u && (address == kStopPageDynamic || address == kStopPagePreempt);
 }

@@ -15,6 +15,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -178,6 +179,9 @@ inline void bump(std::atomic<uint64_t>& a, uint64_t n = 1) {
 struct ThreadFiber {
     uint32_t thread{};
     CPUContext* ctx{};
+    // the last module calls from the dispatch loop (function, return address, r1): printed when the thread dies
+    std::array<std::array<uint32_t, 3>, 8> recent{};
+    unsigned recent_n{};
     Cpu cpu{};
     std::unique_ptr<Fiber> fiber;
     std::atomic<bool> dead{};
@@ -297,6 +301,15 @@ inline void (*lookup(uint32_t pc))(Cpu*) {
     return s.table[(pc - s.lo) >> 2];
 }
 
+void print_recent(const ThreadFiber* tf) {
+    const unsigned n = std::min<unsigned>(tf->recent_n, static_cast<unsigned>(tf->recent.size()));
+    for (unsigned i = 0; i < n; ++i) {
+        const auto& e = tf->recent[(tf->recent_n - n + i) % tf->recent.size()];
+        std::fprintf(stderr, "SWHD-CPU recent call %u/%u: thread %08X fn %08X lr %08X r1 %08X\n", i + 1, n, tf->thread,
+                     e[0], e[1], e[2]);
+    }
+}
+
 [[noreturn]] void die(ThreadFiber* tf) {
     tf->dead = true;
     tf->outcome = 3;
@@ -407,6 +420,13 @@ void run_until(ThreadFiber* tf, uint32_t sentinel) {
         }
         if (auto* fn = lookup(pc)) {
             const uint32_t ret = ctx.lr;
+            tf->recent[tf->recent_n++ % tf->recent.size()] = {pc, ret, ctx.gpr[1]};
+            if (!plausible_return(ret, sentinel)) {
+                static std::atomic<int> told{};
+                if (told.fetch_add(1, std::memory_order_relaxed) < 4)
+                    std::fprintf(stderr, "SWHD-CPU odd return: thread %08X enters %08X with LR %08X (r1 %08X, depth %u)\n",
+                                 tf->thread, pc, ret, ctx.gpr[1], tf->depth);
+            }
             to_cpu(ctx, &tf->cpu);
             tf->cpu.pc = pc;
             bump(tf->st.calls);
@@ -429,7 +449,10 @@ void run_until(ThreadFiber* tf, uint32_t sentinel) {
         const uint64_t s0 = now_ns();
         const int r = s.executor->swhd_step(ctx, tf->stop, budget);
         bump(tf->st.step_ns, now_ns() - s0);  // normal-path time (a loaded state's unfinished functions + their callees)
-        if (r == 3) die(tf);
+        if (r == 3) {
+            print_recent(tf);
+            die(tf);
+        }
         if (r == 2) {
             bump(tf->st.yields_wait);
             yield_with(tf, 2);
