@@ -26,6 +26,7 @@ static struct {
   int down[MENU_PLAYERS], swallow[MENU_PLAYERS], chorded[MENU_PLAYERS];
   float held[MENU_PLAYERS], tap_left[MENU_PLAYERS];
   uint32_t last[MENU_PLAYERS];
+  uint32_t kept[MENU_PLAYERS];  // buttons down when the screen closed: not the game's until let go
   float hint_left;
   int hint_shown;
 } menu;
@@ -131,11 +132,13 @@ uint32_t settings_menu_poll(int player, uint32_t buttons, float seconds, int has
   if (menu.open) {
     if (player == menu.opener) drive_locked(pressed & ~(menu.swallow[player] ? menu.button : 0));
     menu.down[player] = 0, menu.held[player] = 0, menu.tap_left[player] = 0;
-    out = menu.open ? 0 : buttons & ~menu.button;  // closed just now: the closing press isn't the game's
+    if (!menu.open)  // closed just now: the closing press (B, A on Done) and all held with it stay off the game till let go
+      for (int p = 0; p < MENU_PLAYERS; p++) menu.kept[p] = p == player ? buttons : menu.last[p];
     pthread_mutex_unlock(&lock);
-    return out;
+    return 0;
   }
-  out = buttons & ~menu.button;
+  menu.kept[player] &= buttons;
+  out = buttons & ~menu.button & ~menu.kept[player];
   if (buttons & menu.button) {
     if (menu.swallow[player]) {
     } else if (!menu.down[player]) {
@@ -180,6 +183,7 @@ void settings_menu_leave(int player) {
   if (player < 0 || player >= MENU_PLAYERS) return;
   pthread_mutex_lock(&lock);
   menu.down[player] = 0, menu.held[player] = 0, menu.tap_left[player] = 0, menu.last[player] = 0, menu.swallow[player] = 0;
+  menu.kept[player] = 0;
   menu.has_gyro[player] = 0;
   if (menu.open && menu.opener == player) close_locked();
   pthread_mutex_unlock(&lock);

@@ -197,11 +197,14 @@ int main(int count, char **arguments) {
   settings_menu_filter_pad(1, &state, POLL, 1);
   // ---- closing saves; B closes, as does Done ----
   remove(gyro_path);
-  press(1, PAD_B);
+  CHECK_EQ(polls(1, PAD_B, 20, 0), 0);  // B closes, and while still held it is not the game's
   CHECK(!settings_menu_is_open());
+  polls(1, 0, 1, 0);
   GyroPrefs saved;
   CHECK(gyro_prefs_load(&saved, gyro_path));
   CHECK(!saved.players[3].on && saved.players[1].sensitivity == 1 && saved.players[1].invert_x && saved.players[1].invert_y);
+  CHECK_EQ(polls(1, PAD_B, 1, 0), PAD_B);  // a fresh B is the game's
+  polls(1, 0, 1, 0);
   CHECK_EQ(polls(1, PAD_A, 1, 0), PAD_A);  // the game's buttons again
   polls(1, 0, 1, 0);
   // Open again with nothing changed: closing writes nothing; Done on A closes.
@@ -211,8 +214,12 @@ int main(int count, char **arguments) {
   remove(gyro_path);
   press(0, PAD_UP), press(0, PAD_UP);  // Gyro -> Player -> Done
   CHECK_EQ(settings_menu_view().row, MENU_ROW_DONE);
-  press(0, PAD_A);
+  CHECK_EQ(polls(0, PAD_A, 30, 0), 0);  // A on Done closes, and the held A never reaches the game (no throw lock)
   CHECK(!settings_menu_is_open());
+  CHECK_EQ(polls(0, PAD_A | PAD_X, 1, 0), PAD_X);  // another button pressed meanwhile is the game's
+  polls(0, 0, 1, 0);
+  CHECK_EQ(polls(0, PAD_A, 1, 0), PAD_A);
+  polls(0, 0, 1, 0);
   FILE *none = fopen(gyro_path, "r");
   CHECK(!none);
   if (none) fclose(none);
