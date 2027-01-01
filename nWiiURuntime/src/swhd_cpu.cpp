@@ -9,6 +9,7 @@
 #include "runtime/ppc_semantics_inl.h"
 #include "runtime/savestate.h"
 #include "runtime/code_patch.h"
+#include "runtime/fault_table.h"
 
 #include <dlfcn.h>
 #include <sys/mman.h>
@@ -624,6 +625,10 @@ std::mutex& g_on_mutex = *new std::mutex;
 
 bool linked() { return st().module != nullptr; }
 
+bool prepare_memory(GuestMemory& memory) {
+    return fault::fault_mode() || memory.visit_bytes(0, 0, 0, fault::FaultActivate{});
+}
+
 bool active() { return g_decided.load(std::memory_order_acquire) == 1; }
 
 // Task sites (register_task_site): hook -> trampoline, filled at machine construction, read-only afterwards.
@@ -751,6 +756,16 @@ bool on(Executor& executor, GuestMemory& memory) {
                          missing, s.module->import_count, first);
     }
     *s.module->mem_base = base - 0x02000000u;
+    // The generated code reads and writes the arena directly, never marking a page touched; the runtime's checked
+    // accessors read an untouched page as zeros (memory.cpp page()). ASA: the first FSOpenFileAsync read its async
+    // data, built on a fresh page of the main stack by the generated code, as 0 ("invalid FS async callback").
+    // Fault-mode coherence (the rules of generated code with unchecked accesses) marks every mapped page touched,
+    // now and at each later map().
+    if (!prepare_memory(memory)) {
+        std::fprintf(stderr, "SWHD-CPU off: the arena cannot take unchecked accesses (external / flat memory)\n");
+        g_decided.store(0, std::memory_order_release);
+        return false;
+    }
     // Data imports: the module reads them at NativeU's slot (swhd_glue.py --rewrite). Say what each slot holds.
     if (s.module->data_imports != nullptr) {
         for (unsigned i = 0; i < s.module->data_count; ++i) {
