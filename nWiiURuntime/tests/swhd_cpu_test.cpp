@@ -583,7 +583,9 @@ void test_parallel() {
             G& t = g[i];
             if (t.last_worker >= 0 && t.last_worker != wid) moves.fetch_add(1);
             t.last_worker = wid;
-            const auto s = e.run_slice(t.ctx, t.ctx.instruction_count + 20000, t.id);
+            // 2 us slices (not 20): an idle build Mac finished most slices by a reschedule before any quantum stop, so no
+            // callback was injected (injected=0 on b1 01-01); short slices make quantum stops certain.
+            const auto s = e.run_slice(t.ctx, t.ctx.instruction_count + 2000, t.id);
             if (s.category == SliceCategory::terminal) {
                 if (!(s.terminal && s.terminal->category == StopCategory::guest_exit)) {
                     failed = true;
