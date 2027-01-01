@@ -541,7 +541,7 @@ static void relink_test(size_t total) {
   gx_recording = 1;
   seen_bytes = seen_commands = 0;
   uint8_t *made = malloc(total + 65536);
-  size_t made_bytes = 0, commands = 0, sent = 0, unlinked = 0;
+  size_t made_bytes = 0, commands = 0, sent = 0, unlinked = 0, held = 0;
   while (made_bytes < total) {
     made_bytes += make_command(made + made_bytes, 60);
     commands++;
@@ -550,6 +550,16 @@ static void relink_test(size_t total) {
       if (sent + (size_t)n > made_bytes) n = 1;
       store(made + sent, n);
       sent += (size_t)n;
+    }
+    if (next_random() % 97 == 0) {
+      // A stretch linked with reads off (the chip held): the chip's position still moves, read at re-enable.
+      hw_write(CP_CONTROL, CONTROL_LINK, 2);
+      size_t until = made_bytes;
+      for (int k = 0; k < 8; k++) until += make_command(made + until, 60), commands++;
+      while (sent < until) { int n = (int)(1u << (next_random() % 3)); if (sent + (size_t)n > until) n = 1; store(made + sent, n); sent += (size_t)n; }
+      made_bytes = until;
+      hw_write(CP_CONTROL, CONTROL_READ_ENABLE | CONTROL_LINK, 2);
+      held++;
     }
     if (next_random() % 64) continue;
     // Padded to a whole burst (as GXFlush), the CPU's position read, then unlinked (reads still on).
@@ -572,9 +582,9 @@ static void relink_test(size_t total) {
   gx_run_on_graphics(count_parsed, 0);
   size_t same = 0;
   while (same < seen_bytes && same < made_bytes && seen[same] == made[same]) same++;
-  printf("relink: %zu unlinked stretches, made %zu, read %zu, same for %zu, read %llx\n", unlinked, made_bytes, seen_bytes, same,
+  printf("relink: %zu unlinked and %zu held stretches, made %zu, read %zu, same for %zu, read %llx\n", unlinked, held, made_bytes, seen_bytes, same,
          (unsigned long long)fnv(seen, seen_bytes));
-  CHECK(unlinked > 10);
+  CHECK(unlinked > 10 && held > 2);
   CHECK_EQ(seen_bytes, made_bytes);
   CHECK(seen_bytes == made_bytes && !memcmp(seen, made, made_bytes));
   CHECK_EQ(read_pair(CP_FIFO_WRITE), hw_peek(PI_FIFO_WRITE, 4));
