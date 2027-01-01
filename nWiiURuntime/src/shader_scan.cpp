@@ -7,6 +7,7 @@
 #include "runtime/gfac.h"
 #include "runtime/gfd.h"
 #include "runtime/sharc.h"
+#include "runtime/unity_assets.h"
 #include "runtime/lz.h"
 #include "runtime/nw4f_bfsha.h"
 #include "runtime/latte_shader.h"
@@ -59,6 +60,35 @@ bool read_source(const Options& opt, const std::filesystem::path& p, std::vector
     if (!bytes) return false;
     out = std::move(*bytes);
     return true;
+}
+
+// Random access to one source file for the unity_assets reader (only the header, the object table and the
+// Shader objects of a serialized file are read, never the whole 700 MB resources.assets).
+std::optional<unity::Source> open_ranged(const Options& opt, const std::filesystem::path& p) {
+    unity::Source s;
+    if (opt.archive) {
+        const auto node = opt.archive->find(p.generic_string());
+        if (!node || node->is_dir) return std::nullopt;
+        s.size = node->size;
+        auto archive = opt.archive;
+        const auto n = *node;
+        s.read = [archive, n](uint64_t off, std::span<uint8_t> out) {
+            return archive->read(n, off, out.size(), out.data()) == out.size();
+        };
+        return s;
+    }
+    auto in = std::make_shared<std::ifstream>(p, std::ios::binary | std::ios::ate);
+    if (!*in) return std::nullopt;
+    const auto size = in->tellg();
+    if (size < 0) return std::nullopt;
+    s.size = static_cast<uint64_t>(size);
+    s.read = [in](uint64_t off, std::span<uint8_t> out) {
+        in->clear();
+        in->seekg(static_cast<std::streamoff>(off));
+        in->read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(out.size()));
+        return static_cast<bool>(*in);
+    };
+    return s;
 }
 
 // Every regular file under `dir` (relative path) of the archive, depth first, in listing order.
@@ -259,8 +289,8 @@ ProfileResult load_profile(const std::filesystem::path& file) {
 
 std::string validate_profile(const Profile& p) {
     for (const auto& c : p.containers) {
-        if (c != "nw4f_bfsha" && c != "gfd" && c != "rpx_gfd" && c != "resource_gx2" &&
-            c != "sharcfb" && c != "sarc_gfd" && c != "gfac") {
+        if (c != "nw4f_bfsha" && c != "gfd" && c != "rpx_gfd" && c != "resource_gx2" && c != "fsha_gx2" &&
+            c != "sharcfb" && c != "sarc_gfd" && c != "gfac" && c != "unity_assets") {
             return "unknown container kind '" + c + "'";
         }
     }
@@ -355,6 +385,10 @@ std::string Report::text() const {
     if (sarc_gfd_files != 0 || sarc_gfd_shaders != 0) {
         o << "sarc_gfd files=" << sarc_gfd_files << " payloads=" << sarc_gfd_payloads
           << " shaders=" << sarc_gfd_shaders << "\n";
+    }
+    if (unity_files != 0 || unity_refused != 0) {
+        o << "unity_assets files=" << unity_files << " refused=" << unity_refused << " shaders=" << unity_shaders
+          << " programs=" << unity_programs << " pipelines=" << unity_blobs << " damaged=" << unity_damaged << "\n";
     }
     if (gfac_files != 0 || gfac_failed != 0) {
         o << "gfac files=" << gfac_files << " failed=" << gfac_failed << " members=" << gfac_members
@@ -467,6 +501,7 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
     const bool want_bfsha = contains(opt.profile.containers, "nw4f_bfsha");
     const bool resources = contains(opt.profile.containers, "resource_gx2");
     const bool want_rpx = contains(opt.profile.containers, "rpx_gfd");
+    const bool want_fsha = contains(opt.profile.containers, "fsha_gx2");
     const std::vector<std::string> gfd_exts =
         opt.profile.extensions.empty() ? std::vector<std::string>{"gsh", "ptcl"} : opt.profile.extensions;
     const bool want_sharc = contains(opt.profile.containers, "sharcfb");
@@ -479,6 +514,11 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
     const std::vector<std::string> gfac_exts =
         opt.profile.gfac_extensions.empty() ? std::vector<std::string>{"gfa"} : opt.profile.gfac_extensions;
     std::vector<std::filesystem::path> gfac_files;
+    // unity_assets: every file of the roots whose header is a Unity serialized file (sniffed below, so the
+    // names do not matter: *.assets, level<N>, mainData, "unity default resources"); read ranged, never whole.
+    const bool want_unity = contains(opt.profile.containers, "unity_assets");
+    std::vector<std::filesystem::path> unity_candidates;
+    std::set<std::filesystem::path> unity_set;
     // One pass body for both sources: `path` is the real file or the archive-relative virtual one.
     const auto visit = [&](const std::filesystem::path& path) {
         const std::string name = path.filename().string();
@@ -486,6 +526,9 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
             gfd_files.push_back(path);
             return;
         }
+        if (want_unity) unity_candidates.push_back(path);
+        const bool fsha = want_fsha && (name.ends_with(".bfsha") || name.ends_with(".bfres"));
+        if (fsha && allow_raw) gfd_files.push_back(path);
         const bool lz = name.size() > 9 && name.compare(name.size() - 9, 9, ".bfsha.lz") == 0;
         const bool raw = name.size() > 6 && name.compare(name.size() - 6, 6, ".bfsha") == 0;
         if (want_bfsha && ((lz && allow_lz) || (raw && allow_raw))) files.push_back(path);
@@ -539,6 +582,21 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
             visit(it->path());
         }
     }
+    // A file another container already selected (gfd / sharcfb / sarc_gfd extensions) stays with that
+    // container: the Unity reader takes only files no other finder reads.
+    std::vector<std::string> unity_open_errors;
+    for (const auto& f : unity_candidates) {
+        if (gfd_set.count(f) != 0 || sharc_set.count(f) != 0) continue;
+        auto src = open_ranged(opt, f);
+        std::vector<uint8_t> head(20);
+        if (!src) { unity_open_errors.push_back(f.filename().string() + ": cannot open"); continue; }
+        if (src->size < head.size()) continue;
+        if (!src->read(0, head)) { unity_open_errors.push_back(f.filename().string() + ": cannot read"); continue; }
+        if (!unity::sniff(head, src->size)) continue;
+        if (unity_set.insert(f).second) gfd_files.push_back(f);
+    }
+    rep.archives_failed += unity_open_errors.size();
+    for (auto& e : unity_open_errors) rep.archive_errors.push_back(std::move(e));
     // a file named by both containers is read once and searched for both (it would dedupe away otherwise)
     for (const auto& f : sharc_set) {
         if (gfd_set.count(f) == 0) gfd_files.push_back(f);
@@ -842,17 +900,47 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
             size_t sharc_shaders = 0;
             sharc::Stats sharc_stats;
             bool gfac = false;  // a gfac member (progress counted with its archive)
+            bool unity = false;
+            unity::ScanResult unity_result;
         };
         std::vector<GfdFile> found(gfd_files.size());
         parallel_for(gfd_files.size(), opt.threads, [&](size_t i) {
             const auto& f = gfd_files[i];
             auto& g = found[i];
             g.name = f.filename().string();
+            if (unity_set.count(f) != 0) {
+                g.unity = true;
+                const auto src = open_ranged(opt, f);
+                if (!src) { g.failed = true; return; }
+                try {
+                    g.unity_result = unity::scan(*src);
+                } catch (const std::exception&) {  // allocation failure: never terminate the worker
+                    g.failed = true;
+                    return;
+                }
+                if (!g.unity_result.serialized) { g.failed = true; return; }  // the header read failed after the sniff
+                g.shaders = std::move(g.unity_result.shaders);
+                // dedupe key: the decoded pipelines (two copies of one asset file scan once)
+                std::vector<uint8_t> id;
+                for (const auto& s : g.shaders) {
+                    for (const uint32_t w : s.words) {
+                        for (int b = 24; b >= 0; b -= 8) id.push_back(static_cast<uint8_t>(w >> b));
+                    }
+                    id.insert(id.end(), s.program.begin(), s.program.end());
+                }
+                g.key = bytes_key(id);
+                return;
+            }
             std::vector<uint8_t> bytes;
             if (!read_source(opt, f, bytes)) { g.failed = true; return; }
             if (resources && (f.extension() == ".cmp" || f.extension() == ".tbn")) {
                 g.key = bytes_key(bytes);
                 g.shaders = gfd::find_resource_shaders(bytes, f.extension() == ".tbn");
+                return;
+            }
+            if (want_fsha && (f.extension() == ".bfsha" || f.extension() == ".bfres")) {
+                g.key = bytes_key(bytes);
+                g.shaders = gfd::find_fsha_struct_shaders(bytes);
                 return;
             }
             if (rpx_set.count(f) != 0) {
@@ -901,7 +989,27 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
                 rep.archive_errors.push_back(g.name + ": cannot read or decompress");
                 continue;
             }
-            if (!gfd_seen.insert(g.key).second) { ++rep.archives_duplicate; continue; }
+            if (g.unity) {
+                const auto& u = g.unity_result;
+                if (!u.error.empty()) {
+                    ++rep.unity_refused;
+                    ++rep.archives_failed;
+                    rep.archive_errors.push_back(g.name + ": " + u.error);
+                    continue;
+                }
+                ++rep.unity_files;
+                rep.unity_shaders += u.stats.shaders;
+                rep.unity_programs += u.stats.programs;
+                rep.unity_blobs += u.stats.blobs;
+                rep.unity_damaged += u.stats.bad_programs + u.stats.bad_objects;
+                if (u.stats.bad_programs + u.stats.bad_objects != 0) {
+                    rep.archive_errors.push_back(g.name + ": " + std::to_string(u.stats.bad_programs) +
+                                                 " damaged Unity shader program(s), " +
+                                                 std::to_string(u.stats.bad_objects) + " damaged Shader object(s)");
+                }
+                if (g.shaders.empty()) continue;
+                if (!gfd_seen.insert(g.key).second) { ++rep.archives_duplicate; continue; }
+            } else if (!gfd_seen.insert(g.key).second) { ++rep.archives_duplicate; continue; }
             if (g.sharc) {
                 rep.sharc_payloads += g.sharc_stats.sharcfb;
                 rep.sharc_yaz0 += g.sharc_stats.yaz0;
@@ -922,7 +1030,7 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
                 }
             }
             if (g.shaders.empty()) continue;
-            if (g.shaders.size() != g.sharc_shaders) ++rep.gfd_files;
+            if (g.shaders.size() != g.sharc_shaders && !g.unity) ++rep.gfd_files;
             std::string stem = g.name;
             for (const char* suffix : {".lz", ".gz"}) {
                 const std::string sfx = suffix;
@@ -931,7 +1039,7 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
             }
             for (size_t si = 0; si < g.shaders.size(); ++si) {
                 auto& sh = g.shaders[si];
-                if (si < g.shaders.size() - g.sharc_shaders) ++rep.gfd_shaders;
+                if (si < g.shaders.size() - g.sharc_shaders && !g.unity) ++rep.gfd_shaders;
                 (sh.pixel ? rep.ps_stages : rep.vs_stages) += 1;
                 pm4::ShaderObject obj;
                 obj.words = sh.words;

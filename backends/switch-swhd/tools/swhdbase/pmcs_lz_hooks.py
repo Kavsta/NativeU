@@ -1,12 +1,15 @@
-"""Opt-in fast loops for one verified EU generator output. Keep its PPC fallback intact."""
+"""Opt-in fast loops for verified EU generator outputs. Keep its PPC fallback intact."""
 import argparse
 import hashlib
 from pathlib import Path
 
 UNIT = 'e0ea0a07a03ca4303ed147fcdb3286821637281fcb09a227a0853178b65dc067'
 
+# The fused generator changes other functions in this unit only.
+FUSED_UNIT = "6955c25db8c6f4ec9fc7132c035752b1a806b51d682733359efd1a23005be2c8"
+
 def patch(src):
-    if hashlib.sha256(src).hexdigest() != UNIT:
+    if hashlib.sha256(src).hexdigest() not in (UNIT, FUSED_UNIT):
         raise ValueError('Unknown EU code_028.c. Regenerate or review the loader ABI.')
     text = src.decode()
     def append(orig, extra):

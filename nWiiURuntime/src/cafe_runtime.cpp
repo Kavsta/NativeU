@@ -5,10 +5,12 @@
 #include "runtime/startup_trace.h"
 #include <string_view>
 #include "runtime/cafe_runtime.h"
+#include "runtime/mac_pcore.h"
 #include "runtime/ax_trial.h"
 #include "runtime/ax_ungated.h"
 #include "runtime/import_slots.h"
 #include "runtime/audio_cost.h"
+#include "runtime/audio_mixdiag.h"
 #include "runtime/bench_counters.h"
 #include "runtime/cafe_input.h"
 #include "runtime/cafe_camera.h"
@@ -29,6 +31,7 @@
 #include <iostream>
 #include <fstream>
 #include <chrono>
+#include <mutex>
 #include <span>
 #include <stdexcept>
 #include <exception>
@@ -39,6 +42,14 @@
 #include <utility>
 #include <zlib.h>
 #include "runtime/pad_script.h"
+#include "runtime/extra_panel.h"
+#include "runtime/shadow_player.h"
+#include "runtime/player_trace.h"
+#include "runtime/shadow_bubble.h"
+#include "runtime/bump_hearts.h"
+
+#include <optional>
+#include "runtime/player_label.h"
 
 namespace nwii::runtime {
 void register_lzma920(CafeRuntime& runtime);
@@ -143,6 +154,24 @@ const PadScript& scripted_pad() {
     return script;
 }
 uint32_t scripted_pad_buttons(uint32_t swap) { return scripted_pad().buttons(swap); }
+// yoshi3p NWIIU_PAD_SCRIPT_P2 / _P3 (dev / smoke): a pad script (pad_script.h
+// format, guest swaps) for player 2 / 3. While set, that player's input is the
+// script only (a connected controller with nothing pressed between entries).
+const PadScript* player_script(int player) {
+    static const std::array<std::optional<PadScript>, 2> scripts = [] {
+        std::array<std::optional<PadScript>, 2> out;
+        const char* names[2] = {"NWIIU_PAD_SCRIPT_P2", "NWIIU_PAD_SCRIPT_P3"};
+        for (int i = 0; i < 2; ++i) {
+            const char* path = std::getenv(names[i]);  // once (static init)
+            if (path == nullptr || *path == '\0') continue;
+            out[i].emplace();
+            out[i]->load_file(path);
+            std::fprintf(stderr, "[players] %s=%s: player %d follows the script\n", names[i], path, i + 2);
+        }
+        return out;
+    }();
+    return player >= 1 && player <= 2 && scripts[player - 1] ? &*scripts[player - 1] : nullptr;
+}
 }  // namespace
 
 // nxspeed2: progress markers / captures of NWIIU_PAD_SCRIPT (runtime/pad_script.h).
@@ -193,6 +222,24 @@ constexpr bool ax_valid_device(uint32_t device, uint32_t id) {
 }
 
 using AxPlane = std::array<int32_t, kAxSamples>;
+// asa-audio-1231 NWIIU_AUDIO_MIX_TRACE=1 (runtime/audio_mixdiag.h): window energy + per-voice routes, logging only.
+bool ax_mix_trace_on() {
+    static const bool on = NWII_CACHED_GETENV("NWIIU_AUDIO_MIX_TRACE") != nullptr;
+    return on;
+}
+audiodiag::MixEnergy& ax_mix_energy() {
+    static audiodiag::MixEnergy energy;
+    return energy;
+}
+audiodiag::VoiceLog<96>& ax_voice_log() {
+    static audiodiag::VoiceLog<96> log;
+    return log;
+}
+// Mix (begin stage) and capture (final stage) may run on different guest workers: the trace state has its own lock.
+std::mutex& ax_mix_trace_mutex() {
+    static std::mutex m;
+    return m;
+}
 uint32_t ax_relative_offset(uint32_t address, uint32_t offset,
                             uint32_t reference, uint16_t format) {
     const int64_t bytes = static_cast<int64_t>(address) - reference;
@@ -222,6 +269,653 @@ void write_ax_plane(GuestMemory& memory, uint32_t address, const AxPlane& sample
 }
 
 // fable-L2 NWIIU_NX_AUDIO_OFFLOAD: types (the path itself follows finish_audio_device below)
+namespace {
+// yoshi3p NWIIU_SHADOW_PLAYERS (runtime/shadow_player.h): one shadow body per
+// process, driven from the title's GamePad read on its game thread.
+struct ShadowRun {
+    const void* owner = nullptr;
+    std::unique_ptr<shadow::Shadow> shadow;
+    bool off = false;
+    uint64_t frames = 0;
+    uint64_t load_generation = 0;
+    uint32_t body = 0;  // the shadow body of the last frame (0 = none)
+    uint32_t stage = 0;  // the stage word of the last frame (the bubble request's level)
+    uint32_t source = 0;  // the source body of the last frame (its egg / revive acts: no follow)
+    uint64_t seen = ~0ull;  // the last "why no body" logged (panelfix: one line per change)
+    uint64_t bump_cleared = 0, bump_odd = 0;  // NWIIU_BUMP_HEARTS=off counters
+    bool bump_thr_logged = false;
+};
+ShadowRun& shadow_run(const void* owner) {
+    static ShadowRun run;
+    if (run.owner != owner) run = ShadowRun{owner};
+    return run;
+}
+void shadow_dump(const GuestMemory& memory, const char* what, uint32_t obj) {
+    // NWIIU_SHADOW_PLAYER_DUMP=1: the body's first 0x9B0 bytes as words (layout study)
+    if (obj == 0) return;
+    std::fprintf(stderr, "SHADOW-DUMP %s %08X", what, obj);
+    try {
+        for (uint32_t o = 0; o < 0x9B0; o += 4) {
+            if ((o & 0x3F) == 0) std::fprintf(stderr, "\nSHADOW-DUMP %s +%03X", what, o);
+            std::fprintf(stderr, " %08X", memory.read32(obj + o, 0));
+        }
+    } catch (const GuestFault&) {
+        std::fprintf(stderr, " <unreadable>");
+    }
+    std::fprintf(stderr, "\n");
+}
+// yoshi3p lane B NWIIU_SHADOW_BUBBLE_SPEC (runtime/shadow_bubble.h): the shadow
+// body goes into the game's own bubble when it stays off screen; the leash
+// holds while the body is in the game's bubble / death / revive acts.
+struct BubbleRun {
+    const void* owner = nullptr;
+    std::unique_ptr<sbubble::Bubble> bubble;
+    bool off = false;
+    uint32_t last_act = 0xFFFFFFFFu;
+    sbubble::Screen last_screen = sbubble::Screen::unknown;
+};
+BubbleRun& bubble_run(const void* owner) {
+    static BubbleRun run;
+    if (run.owner != owner) run = BubbleRun{owner};
+    return run;
+}
+sbubble::Bubble* bubble_for(BubbleRun& run, const GuestMemory& memory) {
+    if (run.off) return nullptr;
+    if (!run.bubble) {
+        const char* text = NWII_CACHED_GETENV("NWIIU_SHADOW_BUBBLE_SPEC");
+        if (text == nullptr || *text == '\0' || !sbubble::enabled_in(NWII_CACHED_GETENV("NWIIU_SHADOW_BUBBLE"))) {
+            run.off = true;  // no spec for this title, or switched off: leash only
+            return nullptr;
+        }
+        try {
+            run.bubble = std::make_unique<sbubble::Bubble>(sbubble::parse_spec(text));
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "SBUBBLE off: %s\n", e.what());
+            run.off = true;
+            return nullptr;
+        }
+        const sbubble::Spec& sp = run.bubble->spec();
+        std::fprintf(stderr, "SBUBBLE on: the extra body is bubbled after %u frames off screen (the camera's %u clip planes, margin %u), "
+                             "leash fallback after %u more\n", sp.out, sp.nplanes, sp.margin, sp.grace);
+        (void)memory;
+    }
+    return run.bubble.get();
+}
+// NWIIU_SHADOW_STRACE=N (dev): every N frames one line per player body:
+// number, position, act, time in act (needs the bubble spec for the act path).
+void shadow_trace(const GuestMemory& memory, const shadow::Shadow& sh, const sbubble::Bubble* bub, uint64_t frame) {
+    const shadow::Spec& sp = sh.spec();
+    auto f32 = [](uint32_t w) { float v; std::memcpy(&v, &w, sizeof v); return v; };
+    try {
+        const uint32_t mgr = memory.read32(sp.objmgr, 0);
+        if (mgr == 0) return;
+        const uint32_t list = memory.read32(mgr + sp.list, 0);
+        if (list == 0) return;
+        const uint32_t sentinel = memory.read32(list + 8, 0);
+        if (sentinel == 0) return;
+        uint32_t node = memory.read32(sentinel, 0);
+        for (int guard = 0; node != sentinel && node != 0 && guard < shadow::Shadow::kMaxNodes; ++guard) {
+            const uint32_t obj = memory.read32(node + 8, 0);
+            node = memory.read32(node, 0);
+            if (obj == 0 || memory.read32(obj + 0xC, 0) != 1) continue;
+            uint32_t act = 0xFFFFFFFFu, t = 0;
+            int scr = -1;
+            if (bub != nullptr) {
+                const uint32_t ctrl = bub->act_ctrl(memory, obj);
+                if (ctrl != 0) {
+                    act = memory.read32(ctrl + bub->spec().act, 0);
+                    t = memory.read32(ctrl + bub->spec().act + 0x18, 0);
+                }
+                const sbubble::Screen s = bub->screen(memory, obj);
+                scr = s == sbubble::Screen::on ? 1 : s == sbubble::Screen::off ? 0 : -1;
+            }
+            std::fprintf(stderr, "STRACE f=%llu obj=%08X n=%u x=%.2f y=%.2f z=%.2f act=%X t=%u on=%d dev=%u\n",
+                         static_cast<unsigned long long>(frame), obj, memory.read32(obj + sp.number, 0),
+                         f32(memory.read32(obj + sp.pos, 0)), f32(memory.read32(obj + sp.pos + 4, 0)),
+                         f32(memory.read32(obj + sp.pos + 8, 0)), act, t, scr, memory.read32(obj + sp.device, 0));
+        }
+        if (bub != nullptr && frame % 300 == 0) {  // the camera's clip planes (layout check)
+            const sbubble::Spec& bs = bub->spec();
+            const uint32_t stage = memory.read32(bs.view, 0);
+            const uint32_t holder = stage != 0 ? memory.read32(stage + bs.view1, 0) : 0;
+            const uint32_t camera = holder != 0 ? memory.read32(holder + bs.view2, 0) : 0;
+            if (camera != 0) {
+                std::fprintf(stderr, "STRACE-PLANES f=%llu camera=%08X", static_cast<unsigned long long>(frame), camera);
+                for (uint32_t o = 0; o < 16 * bs.nplanes; o += 4)
+                    std::fprintf(stderr, " %g", f32(memory.read32(camera + bs.planes + o, 0)));
+                std::fprintf(stderr, "\n");
+            }
+        }
+    } catch (const GuestFault&) {
+    }
+}
+// yoshi3p-ui NWIIU_EXTRA_PANEL_SPEC (runtime/extra_panel.h): the third panel
+// of the title's two-panel controller screen, same thread and call pattern.
+struct PanelRun {
+    const void* owner = nullptr;
+    std::unique_ptr<xpanel::Panel> panel;
+    bool off = false;
+    uint64_t frames = 0;
+    uint64_t load_generation = 0;
+    uint64_t refused = 0;      // the last refusal logged (panelfix)
+    uint32_t last_screen = 0;  // the screen of the last frame (panelfix: found / gone lines)
+};
+PanelRun& panel_run(const void* owner) {
+    static PanelRun run;
+    if (run.owner != owner) run = PanelRun{owner};
+    return run;
+}
+// The player turned the third panel down on the last controller screen.
+bool panel_declined(const void* owner) {
+    const PanelRun& run = panel_run(owner);
+    return run.panel && run.panel->decision() == xpanel::Decision::declined;
+}
+bool panel_joined_gamepad(const void* owner) {
+    const PanelRun& run = panel_run(owner);
+    return run.panel && run.panel->joined_gamepad();
+}
+uint32_t panel_joined_device(const void* owner) {
+    const PanelRun& run = panel_run(owner);
+    return run.panel ? run.panel->joined_device() : 0;
+}
+// Once per GamePad read (channel 0). true = a guest call was set up.
+bool panel_frame(CPUContext& cpu, GuestMemory& memory, Machine& machine, CafePadscore& padscore,
+                 const void* owner, uint32_t gamepad_held) {
+    PanelRun& run = panel_run(owner);
+    if (run.off) return false;
+    if (shadow_run(owner).off) return false;  // no third body (spec, game version): no third panel on offer
+    if (!run.panel) {
+        const char* text = NWII_CACHED_GETENV("NWIIU_EXTRA_PANEL_SPEC");
+        if (text == nullptr || *text == '\0' || !xpanel::enabled_in(NWII_CACHED_GETENV("NWIIU_EXTRA_PANEL"))) {
+            run.off = true;  // no spec for this title, or switched off: the game's own screen
+            return false;
+        }
+        try {
+            run.panel = std::make_unique<xpanel::Panel>(xpanel::parse_spec(text));
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "PANEL3 off: %s\n", e.what());
+            run.off = true;
+            return false;
+        }
+        if (!run.panel->check_version(memory)) {
+            std::fprintf(stderr, "PANEL3 off: the guest word at %08X is not expect=%08X (other game version?)\n",
+                         run.panel->spec().ctor + run.panel->spec().expect_at, run.panel->spec().expect);
+            run.panel.reset();
+            run.off = true;
+            return false;
+        }
+        std::fprintf(stderr, "PANEL3 on: a third panel on the %s screen while two extra controllers are connected\n",
+                     run.panel->spec().screen.c_str());
+    }
+    xpanel::Panel& panel = *run.panel;
+    if (padscore.load_generation() != run.load_generation) {  // a savestate load: another guest world
+        run.load_generation = padscore.load_generation();
+        panel.reset();
+    }
+    uint32_t connected = 0;
+    for (uint32_t c = 0; c < 4; ++c) {
+        if (padscore.player_connected(c)) connected |= 1u << c;
+    }
+    const xpanel::Decision before = panel.decision();
+    panel.gamepad_buttons(gamepad_held, vpad_button::a);
+    const xpanel::Panel::Frame f = panel.on_frame(memory, connected);
+    {   // yoshi3p-panelfix: the screen is up and no third panel is on offer: why, once per change (no LOG needed)
+        const bool refused = *f.why != '\0';  // a guest fault is reported without a screen too
+        const uint64_t key = refused ? (uint64_t(reinterpret_cast<uintptr_t>(f.why)) ^ (uint64_t(f.mode) << 48) ^
+                                        (uint64_t(f.state) << 40) ^ (uint64_t(connected) << 36) ^ f.screen)
+                                     : 0;
+        if (key != run.refused) {
+            run.refused = key;
+            if (refused)
+                std::fprintf(stderr, "PANEL3 refused: %s (screen=%08X mode=%X state=%X panels=%08X,%08X third=%08X kpad=%X creates=%llu)\n",
+                             f.why, f.screen, f.mode, f.state, f.p0, f.p1, f.third, connected,
+                             static_cast<unsigned long long>(panel.creates()));
+        }
+        if (f.screen != run.last_screen) {
+            run.last_screen = f.screen;
+            std::fprintf(stderr, "PANEL3 screen %s: %08X kpad=%X\n", f.screen != 0 ? "found" : "gone", f.screen, connected);
+        }
+    }
+    const bool log = NWII_CACHED_GETENV("NWIIU_EXTRA_PANEL_LOG") != nullptr;
+    ++run.frames;
+    if (panel.decision() != before)
+        std::fprintf(stderr, "PANEL3 closed: player 3 %s\n",
+                     panel.decision() == xpanel::Decision::joined     ? "joined"
+                     : panel.decision() == xpanel::Decision::declined ? "declined"
+                                                                      : "was not asked");
+    if (log && f.screen != 0 && run.frames % 60 == 0)
+        std::fprintf(stderr, "PANEL3 frame=%llu screen=%08X mode=%X state=%X panels=%08X,%08X third=%08X kpad=%X claim=%X/%X/%X dev=%u/%u/%u creates=%llu destroys=%llu claims=%llu tints=%llu fits=%llu\n",
+                     static_cast<unsigned long long>(run.frames), f.screen, f.mode, f.state, f.p0, f.p1, f.third, connected,
+                     f.claims[0], f.claims[1], f.claims[2], f.devs[0], f.devs[1], f.devs[2],
+                     static_cast<unsigned long long>(panel.creates()), static_cast<unsigned long long>(panel.destroys()),
+                     static_cast<unsigned long long>(panel.claims()), static_cast<unsigned long long>(panel.tints()),
+                     static_cast<unsigned long long>(panel.fits()));
+    if (f.fn == 0) return false;
+    const bool quiet = std::strcmp(f.what, "press") == 0;  // every frame while the panel is free
+    if (log || !quiet)
+        std::fprintf(stderr, "PANEL3 %s: %08X(%08X, %08X, %08X, %08X)\n", f.what, f.fn, f.a0, f.a1, f.a2, f.a3);
+    try {
+        machine.call_guest_function(
+            cpu, f.fn, f.a0, f.a1,
+            [&memory, owner, log, quiet](CPUContext&, uint32_t result) {
+                PanelRun& r = panel_run(owner);
+                if (!r.panel) return;
+                r.panel->after_call(memory, result);
+                if (log || !quiet) std::fprintf(stderr, "PANEL3 -> %08X (third=%08X)\n", result, r.panel->third());
+            },
+            f.a2);
+    } catch (const GuestFault&) {
+        panel.call_failed();
+        std::fprintf(stderr, "PANEL3 %s: %08X is not guest code, no call\n", f.what, f.fn);
+        return false;
+    }
+    cpu.gpr[6] = f.a3;
+    return true;
+}
+// laneC: the shadow's intro steps as one chain of guest calls in this game
+// frame (each call's completion starts the next). true = a call was set up.
+bool shadow_intro_chain(CPUContext& cpu, GuestMemory& memory, Machine& machine, const void* owner, uint32_t ret) {
+    ShadowRun& r = shadow_run(owner);
+    if (!r.shadow) return false;
+    const shadow::Shadow::Call c = r.shadow->intro_next(memory, ret);
+    const bool log = NWII_CACHED_GETENV("NWIIU_SHADOW_PLAYER_LOG") != nullptr;
+    if (c.fn == 0) {
+        std::fprintf(stderr, "SHADOW intro done: intros=%llu faults=%llu\n",
+                     static_cast<unsigned long long>(r.shadow->intros()),
+                     static_cast<unsigned long long>(r.shadow->intro_faults()));
+        return false;
+    }
+    if (log) std::fprintf(stderr, "SHADOW intro step %u: %08X(%08X, %08X) ret=%08X\n", c.step, c.fn, c.a0, c.a1, ret);
+    try {
+        machine.call_guest_function(cpu, c.fn, c.a0, c.a1, [&memory, &machine, owner](CPUContext& cpu2, uint32_t res) {
+            shadow_intro_chain(cpu2, memory, machine, owner, res);
+        });
+    } catch (const GuestFault&) {
+        r.shadow->intro_failed();
+        std::fprintf(stderr, "SHADOW intro step %u: %08X is not guest code, steps dropped\n", c.step, c.fn);
+        return false;
+    }
+    return true;
+}
+// Once per GamePad read (channel 0). true = a guest SpawnPlayer call was set
+// up on this thread: the handler returns reschedule and the read's own result
+// (r3, the status buffer) is restored when the call returns.
+bool shadow_frame(CPUContext& cpu, GuestMemory& memory, Machine& machine, CafePadscore& padscore,
+                  const void* owner, uint32_t swap_now, uint32_t gamepad_held) {
+    ShadowRun& run = shadow_run(owner);
+    if (run.off) return false;
+    if (!run.shadow) {
+        const char* text = NWII_CACHED_GETENV("NWIIU_SHADOW_PLAYER_SPEC");
+        try {
+            if (text == nullptr || *text == '\0') throw std::runtime_error("NWIIU_SHADOW_PLAYER_SPEC is not set (title profile)");
+            run.shadow = std::make_unique<shadow::Shadow>(shadow::parse_spec(text));
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "SHADOW off: %s\n", e.what());
+            if (bhearts::suppress_in(NWII_CACHED_GETENV("NWIIU_BUMP_HEARTS"))) std::fprintf(stderr, "BUMP-HEARTS ignored: shadow off\n");
+            run.off = true;
+            return false;
+        }
+        if (!run.shadow->check_version(memory)) {
+            std::fprintf(stderr, "SHADOW off: the guest word at %08X is not expect=%08X (other game version?)\n",
+                         run.shadow->spec().spawn + run.shadow->spec().expect_at, run.shadow->spec().expect);
+            if (bhearts::suppress_in(NWII_CACHED_GETENV("NWIIU_BUMP_HEARTS"))) std::fprintf(stderr, "BUMP-HEARTS ignored: shadow off\n");
+            run.off = true;
+            return false;
+        }
+        const auto& sp = run.shadow->spec();
+        std::fprintf(stderr, "SHADOW on: an extra body with number %u, KPAD channel %u (controller id %u), spawn %08X%s\n",
+                     sp.source, sp.channel, sp.channel + 1, sp.spawn, sp.partner != 0 ? ", partner = player 1" : "");
+    }
+    shadow::Shadow& sh = *run.shadow;
+    if (padscore.load_generation() != run.load_generation) {  // a savestate load: another guest world
+        run.load_generation = padscore.load_generation();
+        sh.reset();
+        run.body = 0;  // the old world's body: the bubble step must not read it
+        run.source = 0;
+        if (auto& b = bubble_run(owner).bubble) b->reset();
+    }
+    uint32_t connected = 0;
+    for (uint32_t c = 0; c < 4; ++c) {
+        if (padscore.player_connected(c)) connected |= 1u << c;
+    }
+    if (panel_declined(owner)) connected = 0;  // player 3 said no on the controller screen: no body
+    sh.set_preferred(panel_joined_device(owner));  // the controller that confirmed the third panel
+    BubbleRun& br = bubble_run(owner);
+    sbubble::Bubble* bub = bubble_for(br, memory);
+    sbubble::Bubble::Frame bf;
+    const uint32_t prev_body = run.body;
+    const uint32_t prev_stage = run.stage;
+    if (bub != nullptr) {
+        bf = bub->step(memory, prev_body, sh.settling());  // the shadow body of the last frame
+        sh.set_hold_leash(bf.hold_leash);
+        sh.set_in_egg(bub->calm_act(bf.act));
+        // reviewfix 01-01: a respawn is no door (needs the bubble spec for the act path; bubble off = not covered)
+        sh.set_source_in_egg(bub->calm_body(memory, run.source));
+        if (run.body != 0 && (bf.act != br.last_act || bf.screen != br.last_screen)) {
+            if (NWII_CACHED_GETENV("NWIIU_SHADOW_PLAYER_LOG") != nullptr || bf.act != br.last_act)
+                std::fprintf(stderr, "SBUBBLE frame=%llu body=%08X act=%X screen=%s count=%u hold=%d\n",
+                             static_cast<unsigned long long>(run.frames), run.body, bf.act,
+                             bf.screen == sbubble::Screen::on ? "on" : bf.screen == sbubble::Screen::off ? "off" : "?",
+                             bf.count, bf.hold_leash ? 1 : 0);
+            br.last_act = bf.act;
+            br.last_screen = bf.screen;
+        }
+    }
+    sh.gamepad_buttons(gamepad_held & 0xFFFFu);  // (buttons only: no stick-emulation bits) reviewfix 01-01: an idle GamePad is no player 3 (spec gamepad=1)
+    if (panel_joined_gamepad(owner)) sh.gamepad_joined();
+    const shadow::Shadow::Frame f = sh.on_frame(memory, connected);
+    run.body = f.bodies.shadow;
+    run.source = f.bodies.source;
+    {   // yoshi3p-panelfix: why there is no third body, once per change (the USER log has no SHADOW_PLAYER_LOG)
+        uint32_t p1dev = 0xFF, p2dev = f.bodies.source != 0 ? f.bodies.source_device & 0xFF : 0xFF;
+        try {
+            if (f.bodies.first != 0) p1dev = sh.body_device(memory, f.bodies.first) & 0xFF;
+        } catch (const GuestFault&) {
+        }
+        const uint64_t seen = (uint64_t(f.bodies.shadow != 0) << 40) | (uint64_t(f.device & 0x1FF) << 24) |
+                              (uint64_t(p1dev) << 16) | (uint64_t(p2dev) << 8) | (connected & 0xF) |
+                              (uint64_t(panel_declined(owner)) << 4);
+        if (seen != run.seen && (f.bodies.first != 0 || f.bodies.shadow != 0)) {
+            run.seen = seen;
+            std::fprintf(stderr, "SHADOW state: players=%u p1 id=%d p2 id=%d shadow=%s controller=%s kpad=%X%s\n",
+                         f.bodies.players, p1dev == 0xFF ? -1 : int(p1dev), p2dev == 0xFF ? -1 : int(p2dev),
+                         f.bodies.shadow != 0 ? "in play" : "none",
+                         f.device == 0 ? "none free" : f.device == shadow::Shadow::kGamePad ? "GamePad" : std::to_string(f.device).c_str(),
+                         connected, panel_declined(owner) ? " (declined on the controller screen)" : "");
+        }
+    }
+    // (reviewfix 01-01: its own word; NWIIU_SHADOW_PLAYER_TRACE is the PTRACE word below)
+    if (static const uint32_t every = ptrace::interval_in(NWII_CACHED_GETENV("NWIIU_SHADOW_STRACE"));
+        every != 0 && run.frames % every == 0)
+        shadow_trace(memory, sh, bub, run.frames);
+    uint32_t stage_now = 0;
+    try {
+        stage_now = memory.read32(sh.spec().stage, 0);
+    } catch (const GuestFault&) {
+    }
+    // the request was made for last frame's body: issue it only when this
+    // frame's scan still has that body in the same level and the shadow
+    // module has no call of its own; otherwise ask again next frame
+    run.stage = stage_now;
+    const bool same_body = shadow::same_shadow_body(prev_body, prev_stage, f.bodies.shadow, stage_now);
+    const bool bubble_ok = shadow::bubble_may_call(f, same_body, sh.held());
+    if (bf.call_fn != 0 && !bubble_ok) bub->not_taken();
+    if (bubble_ok && bf.call_fn != 0 && bf.call_a0 != 0) {
+        std::fprintf(stderr, "SBUBBLE bubble: %08X(%08X, %u) body=%08X after %u frames off screen (bubble #%llu)\n",
+                     bf.call_fn, bf.call_a0, bf.call_a1, run.body, bf.count,
+                     static_cast<unsigned long long>(bub->bubbles()));
+        ++run.frames;
+        try {
+            machine.call_guest_function(cpu, bf.call_fn, bf.call_a0, bf.call_a1, [](CPUContext&, uint32_t) {});
+        } catch (const GuestFault&) {
+            std::fprintf(stderr, "SBUBBLE bubble: %08X is not guest code, no call\n", bf.call_fn);
+            return false;
+        }
+        return true;
+    }
+    const bool log = NWII_CACHED_GETENV("NWIIU_SHADOW_PLAYER_LOG") != nullptr;
+    const bool dump = NWII_CACHED_GETENV("NWIIU_SHADOW_PLAYER_DUMP") != nullptr;
+    ++run.frames;
+    if (log && run.frames % 300 == 0) {
+        std::fprintf(stderr, "SHADOW frame=%llu players=%u p1=%08X source=%08X (dev %u) shadow=%08X (dev %u) kpad=%X spawns=%llu "
+                             "device_fixes=%llu partner_sets=%llu\n",
+                     static_cast<unsigned long long>(run.frames), f.bodies.players, f.bodies.first, f.bodies.source,
+                     f.bodies.source_device, f.bodies.shadow, shadow::Shadow::device_id(f.device), connected,
+                     static_cast<unsigned long long>(sh.spawns()), static_cast<unsigned long long>(sh.device_fixes()),
+                     static_cast<unsigned long long>(sh.partner_sets()));
+    }
+    // yoshi3p-laneA NWIIU_BUMP_HEARTS=off (runtime/bump_hearts.h): no idle/bump heart ring; damage rings unchanged
+    if (static const bool bump_off = bhearts::suppress_in(NWII_CACHED_GETENV("NWIIU_BUMP_HEARTS")); bump_off) {
+        static const std::optional<bhearts::Spec> bspec = []() -> std::optional<bhearts::Spec> {
+            try {
+                const char* t = NWII_CACHED_GETENV("NWIIU_BUMP_HEARTS_SPEC");
+                if (t == nullptr || *t == '\0') throw std::runtime_error("NWIIU_BUMP_HEARTS_SPEC is not set (title launcher)");
+                const bhearts::Spec sp = bhearts::parse_spec(t);
+                std::fprintf(stderr, "BUMP-HEARTS off: idle counter display+%X (display = body+%X) cleared every frame\n",
+                             sp.counter, sp.ctrl);
+                return sp;
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "BUMP-HEARTS stock: %s\n", e.what());
+                return std::nullopt;
+            }
+        }();
+        if (bspec) {
+            const uint32_t bodies[3] = {f.bodies.first, f.bodies.source, f.bodies.shadow};
+            const bhearts::Result r = bhearts::clear_idle(memory, bodies, *bspec);
+            run.bump_cleared += r.cleared;
+            run.bump_odd += r.odd;
+            if (!run.bump_thr_logged && !bspec->thresholds.empty() && f.bodies.first != 0 && run.bump_cleared != 0) {
+                run.bump_thr_logged = true;  // the thresholds are set at run time: log them once players exist
+                std::fprintf(stderr, "BUMP-HEARTS thresholds %s\n", bhearts::thresholds_text(memory, *bspec).c_str());
+            }
+            if (log && run.frames % 300 == 0)
+                std::fprintf(stderr, "BUMP-HEARTS frame=%llu cleared=%llu odd=%llu\n", static_cast<unsigned long long>(run.frames),
+                             static_cast<unsigned long long>(run.bump_cleared), static_cast<unsigned long long>(run.bump_odd));
+        }
+    }
+    // yoshi3p-laneA NWIIU_SHADOW_PLAYER_TRACE (runtime/player_trace.h): each player's fields every N frames
+    if (static const uint32_t every = ptrace::interval_in(NWII_CACHED_GETENV("NWIIU_SHADOW_PLAYER_TRACE"));
+        every != 0 && run.frames % every == 0) {
+        static const std::vector<ptrace::Path> paths = [] {
+            try {
+                const char* w = NWII_CACHED_GETENV("NWIIU_SHADOW_PLAYER_TRACE_WORDS");
+                auto v = ptrace::parse_paths(w != nullptr ? w : "");
+                if (v.empty()) std::fprintf(stderr, "PTRACE off: no paths\n");
+                return v;
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "PTRACE off: %s\n", e.what());
+                return std::vector<ptrace::Path>{};
+            }
+        }();
+        if (!paths.empty()) {
+            const uint32_t bodies[3] = {f.bodies.first, f.bodies.source, f.bodies.shadow};
+            std::fprintf(stderr, "PTRACE frame=%llu swap=%u %s\n", static_cast<unsigned long long>(run.frames),
+                         swap_now, ptrace::format_bodies(memory, bodies, paths).c_str());
+        }
+    }
+    if (dump && run.frames % 600 == 0 && f.bodies.shadow != 0) {
+        shadow_dump(memory, "first", f.bodies.first);
+        shadow_dump(memory, "source", f.bodies.source);
+        shadow_dump(memory, "shadow", f.bodies.shadow);
+    }
+    // laneC NWIIU_SHADOW_PLAYER_POS=N: every N game frames each body's x, y (player positions over time)
+    if (const char* pv = NWII_CACHED_GETENV("NWIIU_SHADOW_PLAYER_POS"); pv != nullptr && f.bodies.source != 0) {
+        const long every = std::strtol(pv, nullptr, 10);
+        if (every > 0 && run.frames % static_cast<uint64_t>(every) == 0) {
+            const uint32_t pos = sh.spec().pos;
+            auto xy = [&](uint32_t b, float& x, float& y) {
+                x = y = 0.0f;
+                if (b == 0) return;
+                try {
+                    const uint32_t wx = memory.read32(b + pos, 0), wy = memory.read32(b + pos + 4, 0);
+                    std::memcpy(&x, &wx, 4);
+                    std::memcpy(&y, &wy, 4);
+                } catch (const GuestFault&) {
+                }
+            };
+            float x1, y1, x2, y2, x3, y3;
+            unsigned held = 0;  // the source's held byte (spec lock), 0 = none
+            try {
+                if (sh.spec().lock != 0) held = memory.read8(f.bodies.source + sh.spec().lock, 0);
+            } catch (const GuestFault&) {
+            }
+            xy(f.bodies.first, x1, y1);
+            xy(f.bodies.source, x2, y2);
+            xy(f.bodies.shadow, x3, y3);
+            std::fprintf(stderr, "SHADOW-POS frame=%llu p1=%.2f,%.2f p2=%.2f,%.2f p3=%.2f,%.2f players=%u fresh=%llu intros=%llu fallbacks=%llu follows=%llu held=%u locks=%llu mirrors=%llu\n",
+                         static_cast<unsigned long long>(run.frames), x1, y1, x2, y2, x3, y3, f.bodies.players,
+                         static_cast<unsigned long long>(sh.fresh_starts()), static_cast<unsigned long long>(sh.intros()),
+                         static_cast<unsigned long long>(sh.fallbacks()), static_cast<unsigned long long>(sh.follows()),
+                         held,
+                         static_cast<unsigned long long>(sh.lock_syncs()), static_cast<unsigned long long>(sh.mirrors()));
+        }
+    }
+    if (f.intro) {
+        std::fprintf(stderr, "SHADOW level start: intro steps on the kept shadow %08X (starts=%llu)\n", f.bodies.shadow,
+                     static_cast<unsigned long long>(sh.fresh_starts()));
+        return shadow_intro_chain(cpu, memory, machine, owner, 0);
+    }
+    if (f.call_fn != 0) {
+        const bool mirror = std::strcmp(f.call_what, "mirror") == 0;  // each frame of a held demo: the first one only
+        if (log || (mirror ? sh.mirrors() == 1 : (std::strcmp(f.call_what, "place") != 0 || sh.teleports() == 0)))
+            std::fprintf(stderr, "SHADOW %s: %08X(%08X, %08X) teleports=%llu\n", f.call_what, f.call_fn, f.call_a0,
+                         f.call_a1, static_cast<unsigned long long>(sh.teleports()));
+        try {
+            machine.call_guest_function(cpu, f.call_fn, f.call_a0, f.call_a1, [](CPUContext&, uint32_t) {});
+        } catch (const GuestFault&) {
+            std::fprintf(stderr, "SHADOW %s: %08X is not guest code, no call\n", f.call_what, f.call_fn);
+            return false;
+        }
+        return true;
+    }
+    if (!f.spawn) return false;
+    const uint32_t stage = f.stage;
+    if (sh.spec().join != 0) {
+        if (!sh.prepare_join(memory, stage, f.bodies)) {
+            std::fprintf(stderr, "SHADOW join: guest state unreadable, no call\n");
+            return false;
+        }
+        std::fprintf(stderr, "SHADOW join: join(stage=%08X, controller id %u) next to %08X\n", stage, shadow::Shadow::device_id(f.device),
+                     f.bodies.source);
+        try {
+        machine.call_guest_function(cpu, sh.spec().join, stage, shadow::Shadow::device_id(f.device),
+            [&memory, owner, dump, source = f.bodies.source](CPUContext&, uint32_t) {
+                ShadowRun& r = shadow_run(owner);
+                if (!r.shadow) return;
+                const uint32_t body = r.shadow->finish_join(memory);
+                std::fprintf(stderr, "SHADOW joined body=%08X %s (spawn #%llu)\n", body, body != 0 ? "ok" : "FAILED",
+                             static_cast<unsigned long long>(r.shadow->spawns()));
+                if (dump && body != 0) {
+                    shadow_dump(memory, "source@spawn", source);
+                    shadow_dump(memory, "shadow@spawn", body);
+                }
+            },
+            0u);
+        } catch (const GuestFault&) {
+            sh.call_failed(memory);  // puts the number, count and slot back
+            std::fprintf(stderr, "SHADOW join: %08X is not guest code, no call\n", sh.spec().join);
+            return false;
+        }
+        cpu.gpr[6] = 0;
+        cpu.gpr[7] = 0;
+        return true;
+    }
+    std::fprintf(stderr, "SHADOW spawn: SpawnPlayer(stage=%08X, %u) next to %08X, controller id %u\n", stage,
+                 sh.spec().source, f.bodies.source, shadow::Shadow::device_id(f.device));
+    try {
+    machine.call_guest_function(cpu, sh.spec().spawn, stage, sh.spec().source,
+        [&memory, &machine, owner, stage, dump, source = f.bodies.source](CPUContext& cpu2, uint32_t player) {
+            ShadowRun& r = shadow_run(owner);
+            if (!r.shadow) return;
+            const bool ok = r.shadow->after_spawn(memory, stage, player);
+            std::fprintf(stderr, "SHADOW spawned body=%08X %s (spawn #%llu)%s\n", player, ok ? "ok" : "FAILED",
+                         static_cast<unsigned long long>(r.shadow->spawns()),
+                         ok && r.shadow->intro_pending() ? " at the level start: intro steps" : "");
+            if (dump && ok) {
+                shadow_dump(memory, "source@spawn", source);
+                shadow_dump(memory, "shadow@spawn", player);
+            }
+            if (ok && r.shadow->intro_pending()) shadow_intro_chain(cpu2, memory, machine, owner, 0);
+        });
+    } catch (const GuestFault&) {
+        sh.call_failed(memory);
+        std::fprintf(stderr, "SHADOW spawn: %08X is not guest code, no call\n", sh.spec().spawn);
+        return false;
+    }
+    return true;
+}
+// yoshi3p-p3label NWIIU_PLAYER_LABEL_SPEC (runtime/player_label.h): the extra player's "P3" marker and
+// cursor tag, built from the game's "P2" shape at run time. Same thread and call pattern as the panel.
+struct LabelRun {
+    const void* owner = nullptr;
+    std::unique_ptr<plabel::Label> label;
+    bool off = false;
+    uint64_t frames = 0;
+    uint64_t load_generation = 0;
+};
+LabelRun& label_run(const void* owner) {
+    static LabelRun run;
+    if (run.owner != owner) run = LabelRun{owner};
+    return run;
+}
+bool label_frame(CPUContext& cpu, GuestMemory& memory, Machine& machine, CafePadscore& padscore,
+                 const void* owner) {
+    LabelRun& run = label_run(owner);
+    if (run.off) return false;
+    ShadowRun& sr = shadow_run(owner);
+    if (sr.off || !sr.shadow) return false;
+    if (!run.label) {
+        const char* text = NWII_CACHED_GETENV("NWIIU_PLAYER_LABEL_SPEC");
+        if (text == nullptr || *text == '\0' || !plabel::enabled_in(NWII_CACHED_GETENV("NWIIU_PLAYER_LABEL"))) {
+            run.off = true;  // no spec for this title, or switched off: the game's own labels
+            return false;
+        }
+        try {
+            run.label = std::make_unique<plabel::Label>(plabel::parse_spec(text));
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "LABEL3 off: %s\n", e.what());
+            run.off = true;
+            return false;
+        }
+        const plabel::Spec& sp = run.label->spec();
+        if (!run.label->check_version(memory)) {
+            std::fprintf(stderr, "LABEL3 off: the guest word at %08X is not expect=%08X (other game version?)\n",
+                         sp.rebuild + sp.expect_at, sp.expect);
+            run.label.reset();
+            run.off = true;
+            return false;
+        }
+        try {
+            memory.validate_range(sp.region, sp.region_size, 0, MemoryAccess::write);
+        } catch (const GuestFault&) {
+            try {
+                memory.map(sp.region, sp.region_size, {true, true, false});
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "LABEL3 off: region %08X+%X: %s\n", sp.region, sp.region_size, e.what());
+                run.label.reset();
+                run.off = true;
+                return false;
+            }
+        }
+        std::fprintf(stderr, "LABEL3 on: the extra player's number shape built in %08X+%X\n", sp.region, sp.region_size);
+    }
+    plabel::Label& label = *run.label;
+    if (padscore.load_generation() != run.load_generation) {  // a savestate load: another guest world
+        run.load_generation = padscore.load_generation();
+        run.label = std::make_unique<plabel::Label>(label.spec());
+        return false;
+    }
+    const PanelRun& pr = panel_run(owner);
+    const uint32_t body = sr.body;
+    const uint32_t third = pr.panel ? pr.panel->third() : 0;
+    std::vector<uint32_t> models;
+    try {
+        models.push_back(label.label_model(memory, body));
+        models.push_back(third != 0 ? label.tag_model(memory, memory.read32(third + pr.panel->spec().p_cursor, 0)) : 0);
+    } catch (const GuestFault&) {
+        return false;
+    }
+    const plabel::Label::Frame f = label.on_frame(memory, models);
+    const bool log = NWII_CACHED_GETENV("NWIIU_PLAYER_LABEL_LOG") != nullptr;
+    ++run.frames;
+    if (log && run.frames % 300 == 0)
+        std::fprintf(stderr, "LABEL3 frame=%llu body=%08X model=%08X third=%08X tag=%08X built=%u swaps=%llu rebuilds=%llu faults=%llu\n",
+                     static_cast<unsigned long long>(run.frames), body, models[0], third, models[1], label.built_count(),
+                     static_cast<unsigned long long>(label.swaps()), static_cast<unsigned long long>(label.rebuilds()),
+                     static_cast<unsigned long long>(label.faults()));
+    if (f.call_fn == 0) return false;
+    std::fprintf(stderr, "LABEL3 %s: %08X(%08X, %08X) shape=%08X\n", f.what, f.call_fn, f.call_a0, f.call_a1, f.shape);
+    try {
+        machine.call_guest_function(cpu, f.call_fn, f.call_a0, f.call_a1, [](CPUContext&, uint32_t) {});
+    } catch (const GuestFault&) {
+        std::fprintf(stderr, "LABEL3 %s: %08X is not guest code, no call\n", f.what, f.call_fn);
+        run.off = true;
+        return false;
+    }
+    return true;
+}
+} // namespace
+
 namespace {
 constexpr uint32_t kAxPlanes = 56;  // TV 4 buses x 6 channels, DRC 2 x 4 buses x 4 channels
 constexpr uint32_t ax_plane_id(uint32_t slot, uint32_t bus, uint32_t channel) {
@@ -305,6 +999,11 @@ void CafeRuntime::set_vpad_input(VpadInput input) {
     vpad_latch_.publish(vpad_input_);
 }
 
+void CafeRuntime::set_player_inputs(const std::array<std::optional<VpadInput>, 3>& players) {
+    std::lock_guard lock(player_inputs_mutex_);
+    player_inputs_ = players;
+}
+
 void CafeRuntime::set_vpad_buttons(uint32_t buttons) {
     std::lock_guard lock(vpad_input_mutex_);
     vpad_input_.buttons = buttons;
@@ -320,6 +1019,139 @@ VpadInput CafeRuntime::host_pad_sample() const {
 // nu-pad: the console fills the stick-emulation hold bits from the stick; the
 // title may read them instead of the analog value. Also the opt-in GamePad
 // d-pad mirror (NWIIU_STICK_DPAD=gamepad). Called once per VPADRead (guest thread).
+namespace {
+// asa-look NWIIU_PAD_POPUP + input-lib2 NWIIU_PAD_POINTER / NWIIU_PAD_HOTSPOTS / NWIIU_PAD_TOUCH_MARK, read once
+// (padkit::parse_words: each word is off when not understood; the pointer needs the pop-up word).
+struct PadPopupWord {
+    padkit::Words words;
+    char name[16]{};
+};
+const PadPopupWord& pad_popup_word() {
+    static const PadPopupWord word = [] {
+        PadPopupWord w;
+        const char* v = NWII_CACHED_GETENV("NWIIU_PAD_POPUP");
+        const char* p = NWII_CACHED_GETENV("NWIIU_PAD_POINTER");
+        const unsigned bad = padkit::parse_words(v, p, w.words, NWII_CACHED_GETENV("NWIIU_PAD_HOTSPOTS"),
+                                                 NWII_CACHED_GETENV("NWIIU_PAD_TOUCH_MARK"));
+        if (w.words.popup.mask) {
+            for (size_t n = 0; v[n] && v[n] != ':' && n + 1 < sizeof w.name; ++n) w.name[n] = v[n];
+            std::fprintf(stderr, "PAD-POPUP hold %s %llu ms toggles the GamePad panel\n", w.name,
+                         static_cast<unsigned long long>(w.words.popup.hold_ns / 1000000ull));
+        } else if (bad & 1) {
+            std::fprintf(stderr, "PAD-POPUP word \"%s\" not understood (<button>[:<300..10000 ms>]): off\n", v);
+        }
+        if (bad & ~1u) {
+            std::fprintf(stderr, "PAD-POINTER words: bad value(s), mask %u (2 pointer, 4 hotspots, 8 the pop-up's own "
+                                 "button): the pointer is off where it says so\n", bad & ~1u);
+        }
+        if (w.words.pointer.enabled) {
+            std::fprintf(stderr, "PAD-POINTER on: stick / D-pad / mouse%s, A = touch, B = back, %d hotspot(s)\n",
+                         w.words.pointer.policy == padkit::screen::Policy::off ? "" : " / gyro on a big screen",
+                         w.words.hotspot_count);
+        }
+        return w;
+    }();
+    return word;
+}
+uint64_t steady_now_ns() {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+} // namespace
+
+uint64_t CafeRuntime::pad_popup_hold_ms() const { return pad_popup_word().words.popup.hold_ns / 1000000ull; }
+
+const char* CafeRuntime::pad_popup_button() const {
+    const auto& w = pad_popup_word();
+    return w.words.popup.mask ? w.name : nullptr;
+}
+
+bool CafeRuntime::pad_pointer_enabled() const { return pad_popup_word().words.pointer.enabled; }
+
+uint32_t CafeRuntime::apply_pad_popup(uint32_t held, uint64_t now_ns) {
+    const auto& w = pad_popup_word();
+    if (!w.words.popup.mask) return held;
+    std::lock_guard lock(pad_popup_mutex_);
+    // 0 = now, read under the lock (several guest cores call VPADRead: a clock read before the lock could be older
+    // than the hold's start; pad_popup.h also refuses that); tests pass their own times
+    if (now_ns == 0) now_ns = steady_now_ns();
+    if (pad_session_.words.popup.mask != w.words.popup.mask) pad_session_.words = w.words;
+    bool toggled = false;
+    float progress = 0;
+    // (input-lib2) padkit's hold: with a panel and no menu it is padpopup::Hold exactly (padkit_test session 2)
+    const uint32_t out = pad_session_.hold_button(now_ns, held, true, false, toggled, progress);
+    if (toggled) {
+        pad_popup_toggles_.fetch_add(1, std::memory_order_release);
+        std::fprintf(stderr, "PAD-POPUP toggle swap=%llu\n",
+                     static_cast<unsigned long long>(gx2_.state().swap_count));
+    }
+    pad_popup_progress_.store(progress, std::memory_order_relaxed);
+    return out;
+}
+
+void CafeRuntime::apply_pad_pointer(PadPointerIo& io, uint64_t now_ns) {
+    const auto& w = pad_popup_word();
+    if (!w.words.pointer.enabled) {
+        io.buttons = apply_pad_popup(io.buttons, now_ns);
+        return;
+    }
+    std::lock_guard lock(pad_popup_mutex_);
+    if (now_ns == 0) now_ns = steady_now_ns();
+    if (pad_session_.words.popup.mask != w.words.popup.mask) pad_session_.words = w.words;
+    padkit::In in;
+    in.now = now_ns;
+    in.buttons = io.buttons;
+    in.sx = io.rx, in.sy = io.ry;
+    in.host.mouse = true;  // the Mac: a window, a mouse / trackpad, no touch screen
+    in.host.fullscreen = pad_fullscreen_.load(std::memory_order_relaxed);
+    in.popped = pad_popped_.load(std::memory_order_acquire);
+    in.panel = io.panel;
+    in.gyro = pointer_gyro_live_.load(std::memory_order_acquire);
+    in.yaw = pointer_gyro_yaw_.load(std::memory_order_relaxed);
+    in.pitch = pointer_gyro_pitch_.load(std::memory_order_relaxed);
+    padkit::pointer::from_vpad_raw(io.touch_x, io.touch_y, in.direct.u, in.direct.v);
+    in.direct.down = io.touch_down;
+    const padkit::Out o = pad_session_.poll(in);
+    io.buttons = o.buttons;
+    if (o.stick_taken) io.rx = io.ry = 0.0f;
+    // the touch the guest gets: the mouse's own raw values while the touch is the mouse's (no rounding); the cursor's
+    // click at the cursor; when the click lets go, up at the place the guest last saw it; a mouse press the arbiter
+    // drops (the cursor holds the panel) is no touch
+    if (o.touch.down && o.from_cursor) {
+        padkit::pointer::to_vpad_raw(o.touch.u, o.touch.v, io.touch_x, io.touch_y);
+        pad_cursor_x_ = io.touch_x, pad_cursor_y_ = io.touch_y;
+    } else if (!o.touch.down && pad_cursor_was_down_) {
+        io.touch_x = pad_cursor_x_, io.touch_y = pad_cursor_y_;
+    }
+    io.touch_down = o.touch.down;
+    pad_cursor_was_down_ = o.touch.down && o.from_cursor;
+    if (o.toggled) {
+        pad_popup_toggles_.fetch_add(1, std::memory_order_release);
+        std::fprintf(stderr, "PAD-POPUP toggle swap=%llu%s\n",
+                     static_cast<unsigned long long>(gx2_.state().swap_count), o.progress > 0 ? "" : " (pointer)");
+    }
+    pad_popup_progress_.store(o.progress, std::memory_order_relaxed);
+    pad_view_cursor_.store(o.cursor, std::memory_order_relaxed);
+    pad_view_[0].store(o.cu, std::memory_order_relaxed), pad_view_[1].store(o.cv, std::memory_order_relaxed);
+    pad_view_[2].store(o.mark_alpha, std::memory_order_relaxed);
+    pad_view_[3].store(o.mark_u, std::memory_order_relaxed), pad_view_[4].store(o.mark_v, std::memory_order_relaxed);
+    if (o.touch_edge && w.words.touch_mark) {
+        char line[160];
+        padkit::marker::touch_log(line, sizeof line, pad_session_.mark.downs, o.from_cursor ? "pointer" : "mouse", -1.0f,
+                                  -1.0f, 0, 0, o.touch.u, o.touch.v);
+        std::fprintf(stderr, "%s swap=%llu\n", line, static_cast<unsigned long long>(gx2_.state().swap_count));
+    }
+}
+
+CafeRuntime::PadPointerView CafeRuntime::pad_pointer_view() const {
+    PadPointerView v;
+    v.cursor = pad_view_cursor_.load(std::memory_order_relaxed);
+    v.u = pad_view_[0].load(std::memory_order_relaxed), v.v = pad_view_[1].load(std::memory_order_relaxed);
+    v.mark_alpha = pad_view_[2].load(std::memory_order_relaxed);
+    v.mark_u = pad_view_[3].load(std::memory_order_relaxed), v.mark_v = pad_view_[4].load(std::memory_order_relaxed);
+    return v;
+}
+
 uint32_t CafeRuntime::stick_hold_bits(float lx, float ly, float rx, float ry) {
     uint32_t bits = 0;
     if (stick_emulation_) {
@@ -425,6 +1257,8 @@ kpad_pro::Input CafeRuntime::kpad_pro_input() {
 
 CafeRuntime::CafeRuntime(ExecutionImage& image)
     : image_(image), proc_ui_(image), gx2_(image) {
+    // macyoshi2p NWIIU_PCORE: P-core QoS for the game-critical threads; this (SDL main / present) thread now (before the AX offload thread starts).
+    if (macpcore::install_from_env()) macpcore::apply_self(threadrole::Role::render);
     // nu-pad: NWIIU_STICK_DPAD (opt-in d-pad from the stick per controller
     // type), NWIIU_STICK_EMU=0 (turn the stick-emulation hold bits off).
     stick_modes_ = stick_dpad::parse_modes(NWII_CACHED_GETENV("NWIIU_STICK_DPAD"));
@@ -473,7 +1307,24 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                 machine_->queue_callback_args(function, channel, reason);
             }
         },
-        [this] { return machine_ != nullptr ? machine_->current_time_ticks() : uint64_t{0}; }});
+        [this] { return machine_ != nullptr ? machine_->current_time_ticks() : uint64_t{0}; },
+        // macyoshi2p NWIIU_PLAYERS: player p (1..3) from the host's per-frame sample.
+        [this](int player, kpad_pro::Input& out) {
+            std::lock_guard lock(player_inputs_mutex_);
+            if (player < 1 || player > 3 || !player_inputs_[player - 1]) return false;
+            const VpadInput& in = *player_inputs_[player - 1];
+            out.vpad_buttons = in.buttons;
+            out.lx = in.sticks[0];
+            out.ly = in.sticks[1];
+            out.rx = in.sticks[2];
+            out.ry = in.sticks[3];
+            if (const PadScript* script = player_script(player)) {
+                const uint32_t mask = script->mask(gx2_.state().swap_count);
+                out.vpad_buttons = mask & ~PadScript::kStickBits;
+                PadScript::sticks(mask, out.lx, out.ly, out.rx, out.ry);
+            }
+            return true;
+        }});
     act_.register_handlers(*this);
     gx2_.register_handlers(*this);
     register_offline_camera(*this);
@@ -829,6 +1680,38 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
             const auto current = region(12);
             cpu.gpr[3] = current < 8 && current == region(8) &&
                 (!memory.read16(offsets + 2, cpu.pc) || current == region(4));
+            return HleAction::return_to_lr;
+        });
+    // asa (Unity's FMOD-less AX path): running query, seek, voice cap (Cemu ax_voice).
+    register_handler(
+        "snd_core", "AXIsVoiceRunning",
+        [this](CPUContext& cpu, GuestMemory&) {
+            // A freed (unacquired) voice in the pool is simply not running (Cemu reads its state).
+            const uint32_t address = cpu.gpr[3];
+            const bool in_pool = address >= kAxVoiceBase &&
+                                 address < kAxVoiceBase + ax_voices_.size() * kAxVoiceSize &&
+                                 (address - kAxVoiceBase) % kAxVoiceSize == 0;
+            if (in_pool && !ax_voices_[(address - kAxVoiceBase) / kAxVoiceSize].acquired) {
+                cpu.gpr[3] = 0;
+                return HleAction::return_to_lr;
+            }
+            cpu.gpr[3] = ax_voice(address).playing ? 1 : 0;
+            return HleAction::return_to_lr;
+        });
+    register_handler(
+        "snd_core", "AXSetVoiceCurrentOffset",
+        [this](CPUContext& cpu, GuestMemory& memory) {
+            auto& voice = ax_voice(cpu.gpr[3]);
+            trace_audio_voice("current", cpu, voice);
+            voice.current_offset = cpu.gpr[4];
+            voice.sample_data = voice.data;
+            memory.write32(cpu.gpr[3] + 0x40, cpu.gpr[4], cpu.pc);
+            return HleAction::return_to_lr;
+        });
+    register_handler(
+        "snd_core", "AXSetMaxVoices",
+        [](CPUContext& cpu, GuestMemory&) {
+            cpu.gpr[3] = 0;  // the voice pool is fixed; any cap the title asks for fits it
             return HleAction::return_to_lr;
         });
     register_handler(
@@ -1416,6 +2299,7 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                         // NWIIU_PAD_SCRIPT adds scripted presses by swap.
                         const uint32_t input_swap = gx2_.state().swap_count;
                         padscore_.kpad_pro_tick();  // NWIIU_KPAD_PRO reconnect on a button
+                        padscore_.players_tick();  // macyoshi2p NWIIU_PLAYERS connect callbacks
                         // tphdgfx NWIIU_KPAD_PRO=1: the host pad and the pad
                         // script drive the Pro Controller (KPAD channel 0); once
                         // the game reads it (it polls KPAD only from its
@@ -1459,6 +2343,54 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                                 pro_only ? 0u : press_stretch_.apply(host.buttons, downs, min_reads);
                         }
                         uint32_t held = host_buttons | scripted;
+                        // asa-look: the GamePad panel pop-up's held button (NWIIU_PAD_POPUP; off: unchanged). With the
+                        // pointer word (input-lib2) the hold and the pointer run together below, once the sticks
+                        // and the touch are known.
+                        const bool pointer_word = pad_pointer_enabled();
+                        if (!pointer_word) held = apply_pad_popup(held, 0);  // 0: the clock read under the lock
+                        // (input-lib2: the touch is chosen before the sticks, so the pointer sees it; unchanged)
+                        const bool pointer_sample = !script_only && next_vpad_touch();
+                        if (pointer_sample) {
+                            if (vpad_touch_.arrival_us != 0) {
+                                const auto read_us = std::chrono::duration_cast<
+                                    std::chrono::microseconds>(
+                                    std::chrono::steady_clock::now().time_since_epoch()).count();
+                                std::fprintf(stderr, "DRC-TOUCH-READ swap=%u down=%u motion=%u "
+                                                     "raw=%u,%u arrival_us=%llu read_us=%lld\n",
+                                             input_swap, unsigned(vpad_touch_.down),
+                                             unsigned(vpad_touch_.motion), unsigned(vpad_touch_.x),
+                                             unsigned(vpad_touch_.y),
+                                             static_cast<unsigned long long>(vpad_touch_.arrival_us),
+                                             static_cast<long long>(read_us));
+                            }
+                        }
+                        // Preserve every captured mouse press, motion and release.
+                        // Use hardware touch when the pointer is idle.
+                        VpadTouch touch;
+                        if (!script_only) {
+                            if (pointer_sample || vpad_touch_.down) {
+                                touch = vpad_touch_;
+                                vpad_dsu_touch_ = {};
+                            } else if (host.touch.down) {
+                                vpad_dsu_touch_ = host.touch;
+                                touch = {host.touch.x, host.touch.y, true};
+                            } else if (vpad_dsu_touch_.down) {
+                                // Release at the last hardware position, including on disconnect.
+                                touch = {vpad_dsu_touch_.x, vpad_dsu_touch_.y, false};
+                                vpad_dsu_touch_ = {};
+                            } else {
+                                touch = vpad_touch_;
+                            }
+                        }
+                        // wwhd3: scripted GamePad touch (pad script TOUCH:x:y) wins
+                        // while held (also under NWIIU_PAD_SCRIPT_ONLY); released
+                        // (down=0) once its frames end.
+                        if (float tx = 0.f, ty = 0.f;
+                            scripted_pad().touch_point(input_swap, tx, ty)) {
+                            uint16_t rx = 0, ry = 0;
+                            PadScript::touch_raw(tx, ty, rx, ry);
+                            touch = VpadTouch{rx, ry, true, false, 0};
+                        }
                         {
                             // VPADStatus lStick +0x0C/+0x10, rStick +0x14/+0x18 (floats)
                             float lx = host.sticks[0];
@@ -1479,6 +2411,16 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                             scripted_pad().left_stick(gx2_.state().swap_count, lx, ly);
                             if (pro_only) {
                                 lx = ly = rx = ry = 0.0f;
+                            }
+                            if (pointer_word) {
+                                // input-lib2: the pop-up's hold + the pointer (cursor, A = touch, B = back) in one
+                                // poll; the touch the guest gets comes back in `touch`
+                                PadPointerIo io;
+                                io.buttons = held, io.rx = rx, io.ry = ry, io.panel = !pro_only;
+                                io.touch_x = touch.x, io.touch_y = touch.y, io.touch_down = touch.down;
+                                apply_pad_pointer(io, 0);
+                                held = io.buttons, rx = io.rx, ry = io.ry;
+                                touch.x = io.touch_x, touch.y = io.touch_y, touch.down = io.touch_down;
                             }
                             // nu-pad: stick-emulation hold bits (+ opt-in d-pad) from the
                             // final stick values (host pad, fast pad, script, keyboard).
@@ -1529,21 +2471,6 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                                        held & ~vpad_last_buttons_, cpu.pc);
                         memory.write32(cpu.gpr[4] + 8,
                                        vpad_last_buttons_ & ~held, cpu.pc);
-                        const bool pointer_sample = !script_only && next_vpad_touch();
-                        if (pointer_sample) {
-                            if (vpad_touch_.arrival_us != 0) {
-                                const auto read_us = std::chrono::duration_cast<
-                                    std::chrono::microseconds>(
-                                    std::chrono::steady_clock::now().time_since_epoch()).count();
-                                std::fprintf(stderr, "DRC-TOUCH-READ swap=%u down=%u motion=%u "
-                                                     "raw=%u,%u arrival_us=%llu read_us=%lld\n",
-                                             input_swap, unsigned(vpad_touch_.down),
-                                             unsigned(vpad_touch_.motion), unsigned(vpad_touch_.x),
-                                             unsigned(vpad_touch_.y),
-                                             static_cast<unsigned long long>(vpad_touch_.arrival_us),
-                                             static_cast<long long>(read_us));
-                            }
-                        }
                         auto direction = padscore_.vpad_direction_for_read(channel);
                         PadScript::Motion motion;
                         if (script_only && !pro_only && scripted_pad().motion(input_swap, motion)) {
@@ -1563,33 +2490,6 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                             std::memcpy(&gyro, &host.gyro[i], sizeof(gyro));
                             memory.write32(cpu.gpr[4] + 0x1C + 4 * i, acceleration, cpu.pc);
                             memory.write32(cpu.gpr[4] + 0x38 + 4 * i, gyro, cpu.pc);
-                        }
-                        // Preserve every captured mouse press, motion and release.
-                        // Use hardware touch when the pointer is idle.
-                        VpadTouch touch;
-                        if (!script_only) {
-                            if (pointer_sample || vpad_touch_.down) {
-                                touch = vpad_touch_;
-                                vpad_dsu_touch_ = {};
-                            } else if (host.touch.down) {
-                                vpad_dsu_touch_ = host.touch;
-                                touch = {host.touch.x, host.touch.y, true};
-                            } else if (vpad_dsu_touch_.down) {
-                                // Release at the last hardware position, including on disconnect.
-                                touch = {vpad_dsu_touch_.x, vpad_dsu_touch_.y, false};
-                                vpad_dsu_touch_ = {};
-                            } else {
-                                touch = vpad_touch_;
-                            }
-                        }
-                        // wwhd3: scripted GamePad touch (pad script TOUCH:x:y) wins
-                        // while held (also under NWIIU_PAD_SCRIPT_ONLY); released
-                        // (down=0) once its frames end.
-                        if (float tx = 0.f, ty = 0.f;
-                            scripted_pad().touch_point(input_swap, tx, ty)) {
-                            uint16_t rx = 0, ry = 0;
-                            PadScript::touch_raw(tx, ty, rx, ry);
-                            touch = VpadTouch{rx, ry, true, false, 0};
                         }
                         // The normal and two filtered slots share one sample.
                         for (const uint32_t offset : {0x52u, 0x5Au, 0x62u}) {
@@ -1651,6 +2551,11 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                              "connected=%u samples=%u error=%08X\n",
                              cpu.lr, channel, host.buttons,
                              unsigned(channel == 0), samples, error);
+            }
+            if (channel == 0 && machine_ != nullptr && shadow::enabled_in(NWII_CACHED_GETENV("NWIIU_SHADOW_PLAYERS"))) {
+                if (panel_frame(cpu, memory, *machine_, padscore_, this, vpad_last_buttons_)) return HleAction::reschedule;
+                if (shadow_frame(cpu, memory, *machine_, padscore_, this, gx2_.state().swap_count, vpad_last_buttons_)) return HleAction::reschedule;
+                if (label_frame(cpu, memory, *machine_, padscore_, this)) return HleAction::reschedule;
             }
             return HleAction::return_to_lr;
         });
@@ -1788,6 +2693,32 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                 return HleAction::return_to_lr;
             });
     }
+    // asa: VPADGetTPCalibratedPointEx(chan, resolution, out, in): as VPADGetTPCalibratedPoint, scaled to
+    // the requested resolution (0 = 1920x1080, 1 = 1280x720, 2 = 854x480; others 1280x720) with the
+    // same raw-space convention as the GamePad display (raw 0..4095, y up).
+    register_handler(
+        "vpad", "VPADGetTPCalibratedPointEx",
+        [](CPUContext& cpu, GuestMemory& memory) {
+            const uint32_t output = cpu.gpr[5];
+            const uint32_t input = cpu.gpr[6];
+            const auto [width, height] = cpu.gpr[4] == 0 ? std::pair{1920.0f, 1080.0f}
+                                       : cpu.gpr[4] == 2 ? std::pair{854.0f, 480.0f}
+                                                         : std::pair{1280.0f, 720.0f};
+            memory.validate_range(output, 8, cpu.pc, MemoryAccess::write);
+            memory.validate_range(input, 8, cpu.pc, MemoryAccess::read);
+            const uint16_t x = memory.read16(input, cpu.pc);
+            const uint16_t y = memory.read16(input + 2, cpu.pc);
+            const uint16_t touched = memory.read16(input + 4, cpu.pc);
+            const uint16_t validity = memory.read16(input + 6, cpu.pc);
+            const auto clamp = [](float v, float dim) {
+                return static_cast<uint16_t>(std::clamp(v, 0.0f, dim - 1.0f));
+            };
+            memory.write16(output, clamp(static_cast<float>(x) * (width / 4096.0f), width), cpu.pc);
+            memory.write16(output + 2, clamp((4096.0f - y) * (height / 4096.0f), height), cpu.pc);
+            memory.write16(output + 4, touched, cpu.pc);
+            memory.write16(output + 6, validity, cpu.pc);
+            return HleAction::return_to_lr;
+        });
     register_handler(
         "vpad", "VPADGetTPCalibratedPoint",
         [](CPUContext& cpu, GuestMemory& memory) {
@@ -1883,13 +2814,12 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
     // Each returns the "nothing here / not available" answer and never
     // touches guest memory beyond the documented out-parameter.
     for (const char* symbol :
-         {"VPADBASEGetHeadphoneStatus", "WPADGetBatteryLevel",
+         {"VPADBASEGetHeadphoneStatus",
           "SYSLaunchAccount", "SYSLaunchSettings",
           "GetPrincipalId__Q2_2nn3actFv"}) {
         const char* module =
             std::string_view(symbol) == "VPADBASEGetHeadphoneStatus"
                 ? "vpadbase"
-            : std::string_view(symbol) == "WPADGetBatteryLevel" ? "padscore"
             : std::string_view(symbol).starts_with("SYSLaunch") ? "sysapp"
                                                                 : "nn_act";
         register_handler(module, symbol,
@@ -1898,6 +2828,13 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                              return HleAction::return_to_lr;
                          });
     }
+    // WPADGetBatteryLevel(chan): 0 (empty) as before, 4 (full) for a connected
+    // NWIIU_PLAYERS player 2-4 (macyoshi2p review).
+    register_handler("padscore", "WPADGetBatteryLevel",
+                     [this](CPUContext& cpu, GuestMemory&) {
+                         cpu.gpr[3] = padscore_.player_connected(cpu.gpr[3]) ? 4u : 0u;
+                         return HleAction::return_to_lr;
+                     });
     register_handler("padscore", "WPADControlMotor",
                      [](CPUContext&, GuestMemory&) {
                          return HleAction::return_to_lr;
@@ -1908,8 +2845,9 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
     register_handler(
         "padscore", "WPADProbe",
         [this](CPUContext& cpu, GuestMemory& memory) {
-            if (cpu.gpr[3] == 0 && kpad_pro_mode() != kpad_pro::Mode::off &&
-                !padscore_.state().kpad_pro_disconnected) {
+            if ((cpu.gpr[3] == 0 && kpad_pro_mode() != kpad_pro::Mode::off &&
+                 !padscore_.state().kpad_pro_disconnected) ||
+                padscore_.player_connected(cpu.gpr[3])) {  // macyoshi2p players 2-4
                 if (cpu.gpr[4] != 0) {
                     memory.write32(cpu.gpr[4], kpad_pro::kDeviceUrcc, cpu.pc);
                 }
@@ -2036,8 +2974,9 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
         "padscore", "WPADGetInfoAsync",
         [this](CPUContext& cpu, GuestMemory& memory) {
             const uint32_t channel = cpu.gpr[3];
-            if (channel != 0 || kpad_pro_mode() == kpad_pro::Mode::off ||
-                padscore_.state().kpad_pro_disconnected) {
+            const bool player = padscore_.player_connected(channel);  // macyoshi2p players 2-4
+            if (!player && (channel != 0 || kpad_pro_mode() == kpad_pro::Mode::off ||
+                            padscore_.state().kpad_pro_disconnected)) {
                 cpu.gpr[3] = 0xFFFFFFFFu;  // WPAD_ERR_NO_CONTROLLER
                 return HleAction::return_to_lr;
             }
@@ -2046,7 +2985,8 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                 for (uint32_t offset = 0; offset < 0x18; offset += 4) {
                     memory.write32(cpu.gpr[4] + offset, 0, cpu.pc);
                 }
-                memory.write8(cpu.gpr[4] + 0x0D, 4, cpu.pc);  // batteryLevel FULL
+                // WPADInfo: 5 BOOLs (0x00-0x13), batteryLevel at 0x14 (review 12-30: was 0x0D = lowBattery)
+                memory.write8(cpu.gpr[4] + 0x14, 4, cpu.pc);  // batteryLevel FULL
             }
             if (cpu.gpr[5] != 0 && machine_ != nullptr) {
                 machine_->queue_callback_args(cpu.gpr[5], channel, 0);
@@ -2203,6 +3143,177 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                              return HleAction::return_to_lr;
                          });
     }
+    register_offline_social_extras();
+}
+
+// pushmo 12-31: the rest of the offline SpotPass (nn_boss), Miiverse (nn_olv)
+// and account / network surface Pushmo World imports. Same rules as above:
+// constructors and destructors leave r3 (= this) alone; setters and accessors
+// answer 0 / nothing; anything that would talk to a server fails, after
+// clearing its documented count out-parameter; no data ever exists.
+void CafeRuntime::register_offline_social_extras() {
+    const auto zero = [](CPUContext& cpu, GuestMemory&) {
+        cpu.gpr[3] = 0;
+        return HleAction::return_to_lr;
+    };
+    const auto keep_this = [](CPUContext&, GuestMemory&) { return HleAction::return_to_lr; };
+    for (const char* symbol :
+         {"__ct__Q3_2nn4boss15NbdlTaskSettingFv", "__dt__Q3_2nn4boss15NbdlTaskSettingFv",
+          "__ct__Q3_2nn4boss5TitleFUiQ3_2nn4boss7TitleID", "__dt__Q3_2nn4boss5TitleFv",
+          "__ct__Q3_2nn4boss6NsDataFRCQ3_2nn4boss7StoragePCc", "__dt__Q3_2nn4boss6NsDataFv",
+          "__ct__Q3_2nn4boss7StorageFv", "__dt__Q3_2nn4boss7StorageFv",
+          "__opPCc__Q3_2nn4boss8DataNameCFv"}) {
+        register_handler("nn_boss", symbol, keep_this);
+    }
+    // DataName is a 32-byte string and operator const char* returns this: an
+    // untouched object would be read as an unterminated string.
+    register_handler("nn_boss", "__ct__Q3_2nn4boss8DataNameFv",
+                     [](CPUContext& cpu, GuestMemory& memory) {
+                         for (uint32_t i = 0; i < 32; i += 4) memory.write32(cpu.gpr[3] + i, 0, cpu.pc);
+                         return HleAction::return_to_lr;
+                     });
+    // TitleID(u64): this in r3, the id in the r5:r6 pair; kept in the object.
+    register_handler("nn_boss", "__ct__Q3_2nn4boss7TitleIDFUL",
+                     [](CPUContext& cpu, GuestMemory& memory) {
+                         memory.write32(cpu.gpr[3], cpu.gpr[5], cpu.pc);
+                         memory.write32(cpu.gpr[3] + 4, cpu.gpr[6], cpu.pc);
+                         return HleAction::return_to_lr;
+                     });
+    for (const char* symbol :
+         {"Cancel__Q3_2nn4boss4TaskFQ3_2nn4boss10CancelMode",
+          "ErrorCode__Q3_2nn4boss10TaskResultCFv", "Finalize__Q3_2nn4boss4TaskFv",
+          "Finalize__Q3_2nn4boss6NsDataFv", "GetErrorCode__Q2_2nn4bossFQ2_2nn6Result",
+          "GetReadFlag__Q3_2nn4boss6NsDataCFv",
+          "Initialize__Q3_2nn4boss15NbdlTaskSettingFPCcLT1",
+          "Initialize__Q3_2nn4boss7StorageFPCcUiQ3_2nn4boss11StorageKind",
+          "RestoreLifeTime__Q3_2nn4boss4TaskFv",
+          "SetHttpTimeout__Q3_2nn4boss14NetTaskSettingFUi",
+          "SetReadFlag__Q3_2nn4boss6NsDataFb"}) {
+        register_handler("nn_boss", symbol, zero);
+    }
+    // Task::Wait(timeout, state): nothing runs, so the wait is over at once (TRUE).
+    register_handler("nn_boss", "Wait__Q3_2nn4boss4TaskFUiQ3_2nn4boss13TaskWaitState",
+                     [](CPUContext& cpu, GuestMemory&) {
+                         cpu.gpr[3] = 1;
+                         return HleAction::return_to_lr;
+                     });
+    // Storage::Get(Unread)DataList(this, DataName*, max, u32* count, offset): no data.
+    for (const char* symbol :
+         {"GetDataList__Q3_2nn4boss7StorageCFPQ3_2nn4boss8DataNameUiPUiT2",
+          "GetUnreadDataList__Q3_2nn4boss7StorageCFPQ3_2nn4boss8DataNameUiPUiT2"}) {
+        register_handler("nn_boss", symbol, [](CPUContext& cpu, GuestMemory& memory) {
+            if (cpu.gpr[6] != 0) memory.write32(cpu.gpr[6], 0, cpu.pc);
+            cpu.gpr[3] = 0;
+            return HleAction::return_to_lr;
+        });
+    }
+    // NsData::Read(this, s64* read, void* buffer, size): nothing to read.
+    register_handler("nn_boss", "Read__Q3_2nn4boss6NsDataFPLPvUi",
+                     [](CPUContext& cpu, GuestMemory& memory) {
+                         if (cpu.gpr[4] != 0) {
+                             memory.write32(cpu.gpr[4], 0, cpu.pc);
+                             memory.write32(cpu.gpr[4] + 4, 0, cpu.pc);
+                         }
+                         cpu.gpr[3] = 0xA0A0F400u;  // any failed nn::Result (top bit): no such data
+                         return HleAction::return_to_lr;
+                     });
+
+    for (const char* symbol :
+         {"__ct__Q3_2nn3olv21DownloadedCommentDataFv",
+          "__ct__Q3_2nn3olv23DownloadedCommunityDataFv",
+          "__ct__Q3_2nn3olv28DownloadCommentDataListParamFv",
+          "__ct__Q3_2nn3olv30DownloadCommunityDataListParamFv",
+          "__ct__Q3_2nn3olv31UploadCommentDataByPostAppParamFv",
+          "__ct__Q3_2nn3olv19UploadPostDataParamFv",
+          "__ct__Q3_2nn3olv22UploadCommentDataParamFv",
+          "__ct__Q3_2nn3olv19UploadedCommentDataFv"}) {
+        register_handler("nn_olv", symbol, keep_this);
+    }
+    for (const char* symbol :
+         {"AddStampData__Q3_2nn3olv28UploadPostDataByPostAppParamFPCUcUi",
+          "GetCommentId__Q3_2nn3olv21DownloadedCommentDataCFv",
+          "GetCommunityId__Q3_2nn3olv23DownloadedCommunityDataCFv",
+          "GetFeeling__Q3_2nn3olv18DownloadedDataBaseCFv",
+          "GetPostId__Q3_2nn3olv18DownloadedPostDataCFv",
+          "SetBodyMemo__Q3_2nn3olv15UploadParamBaseFPCUcUi",
+          "SetBodyTextMaxLength__Q3_2nn3olv31UploadCommentDataByPostAppParamFUi",
+          "SetBodyText__Q3_2nn3olv15UploadParamBaseFPCw",
+          "SetCommentDataMaxNum__Q3_2nn3olv28DownloadCommentDataListParamFUi",
+          "SetCommentId__Q3_2nn3olv28DownloadCommentDataListParamFPCc",
+          "SetCommunityDataMaxNum__Q3_2nn3olv30DownloadCommunityDataListParamFUi",
+          "SetCommunityId__Q3_2nn3olv19StartPortalAppParamFUi",
+          "SetCommunityId__Q3_2nn3olv19UploadPostDataParamFUi",
+          "SetCommunityId__Q3_2nn3olv25DownloadPostDataListParamFUi",
+          "SetCommunityId__Q3_2nn3olv30DownloadCommunityDataListParamFUi",
+          "SetFeeling__Q3_2nn3olv15UploadParamBaseFQ3_2nn3olv7Feeling",
+          "SetFlags__Q3_2nn3olv19UploadPostDataParamFUi",
+          "SetFlags__Q3_2nn3olv22UploadCommentDataParamFUi",
+          "SetFlags__Q3_2nn3olv28DownloadCommentDataListParamFUi",
+          "SetFlags__Q3_2nn3olv28UploadEmpathyToPostDataParamFUi",
+          "SetFlags__Q3_2nn3olv30DownloadCommunityDataListParamFUi",
+          "SetFlags__Q3_2nn3olv31UploadCommentDataByPostAppParamFUi",
+          "SetLanguageId__Q3_2nn3olv28DownloadCommentDataListParamFUc",
+          "SetPostDate__Q3_2nn3olv25DownloadPostDataListParamFL",
+          "SetPostDate__Q3_2nn3olv28DownloadCommentDataListParamFL",
+          "SetPostId__Q3_2nn3olv22UploadCommentDataParamFPCc",
+          "SetPostId__Q3_2nn3olv25DownloadPostDataListParamFPCcUi",
+          "SetPostId__Q3_2nn3olv28DownloadCommentDataListParamFPCc",
+          "SetSearchPid__Q3_2nn3olv25DownloadPostDataListParamFUi",
+          "SetTopicTag__Q3_2nn3olv19StartPortalAppParamFPCw",
+          "SetFlags__Q3_2nn3olv19StartPortalAppParamFUi"}) {
+        register_handler("nn_olv", symbol, zero);
+    }
+    // Accessors with out-parameters: empty them, then fail.
+    // GetAppData(this, u8* buffer, u32* size, max); GetTitleText(this, wchar* out, length).
+    register_handler("nn_olv", "GetAppData__Q3_2nn3olv23DownloadedCommunityDataCFPUcPUiUi",
+                     [](CPUContext& cpu, GuestMemory& memory) {
+                         if (cpu.gpr[5] != 0) memory.write32(cpu.gpr[5], 0, cpu.pc);
+                         cpu.gpr[3] = 0xA1103000u;
+                         return HleAction::return_to_lr;
+                     });
+    register_handler("nn_olv", "GetTitleText__Q3_2nn3olv23DownloadedCommunityDataCFPwUi",
+                     [](CPUContext& cpu, GuestMemory& memory) {
+                         if (cpu.gpr[4] != 0 && cpu.gpr[5] != 0) memory.write16(cpu.gpr[4], 0, cpu.pc);
+                         cpu.gpr[3] = 0xA1103000u;
+                         return HleAction::return_to_lr;
+                     });
+    // Server lists: (data*, u32* count, max, param*): zero entries, then fail.
+    for (const char* symbol :
+         {"DownloadCommentDataList__Q2_2nn3olvFPQ3_2nn3olv21DownloadedCommentDataPUiUiPCQ3_2nn3olv28DownloadCommentDataListParam",
+          "DownloadCommunityDataList__Q2_2nn3olvFPQ3_2nn3olv23DownloadedCommunityDataPUiUiPCQ3_2nn3olv30DownloadCommunityDataListParam"}) {
+        register_handler("nn_olv", symbol, [](CPUContext& cpu, GuestMemory& memory) {
+            if (cpu.gpr[4] != 0) memory.write32(cpu.gpr[4], 0, cpu.pc);
+            cpu.gpr[3] = 0xA1103000u;
+            return HleAction::return_to_lr;
+        });
+    }
+    for (const char* symbol :
+         {"UploadCommentDataByPostApp__Q2_2nn3olvFPCQ3_2nn3olv31UploadCommentDataByPostAppParam",
+          "UploadCommentData__Q2_2nn3olvFPQ3_2nn3olv19UploadedCommentDataPCQ3_2nn3olv22UploadCommentDataParam",
+          "UploadPostData__Q2_2nn3olvFPQ3_2nn3olv16UploadedPostDataPCQ3_2nn3olv19UploadPostDataParam"}) {
+        register_handler("nn_olv", symbol, [](CPUContext& cpu, GuestMemory&) {
+            cpu.gpr[3] = 0xA1103000u;
+            return HleAction::return_to_lr;
+        });
+    }
+    // nn_act::GetDeviceHash(u64*): no console identity here (0); GetErrorCode -> 0.
+    register_handler("nn_act", "GetDeviceHash__Q2_2nn3actFPUL",
+                     [](CPUContext& cpu, GuestMemory& memory) {
+                         if (cpu.gpr[3] != 0) {
+                             memory.write32(cpu.gpr[3], 0, cpu.pc);
+                             memory.write32(cpu.gpr[3] + 4, 0, cpu.pc);
+                         }
+                         cpu.gpr[3] = 0;
+                         return HleAction::return_to_lr;
+                     });
+    register_handler("nn_act", "GetErrorCode__Q2_2nn3actFRCQ2_2nn6Result", zero);
+    // nn_ac::GetAssignedAddress(u32*): offline, no address (0) and a failure result.
+    register_handler("nn_ac", "GetAssignedAddress__Q2_2nn2acFPUl",
+                     [](CPUContext& cpu, GuestMemory& memory) {
+                         if (cpu.gpr[3] != 0) memory.write32(cpu.gpr[3], 0, cpu.pc);
+                         cpu.gpr[3] = 0xA0A0F400u;
+                         return HleAction::return_to_lr;
+                     });
 }
 
 CafeRuntime::AxVoice& CafeRuntime::ax_voice(uint32_t address) {
@@ -2372,6 +3483,10 @@ void CafeRuntime::mix_audio_frame() {
     for (uint32_t index = 0; index < ax_voices_.size(); ++index) {
         auto& voice = ax_voices_[index];
         if (!voice.acquired || !voice.playing) {
+            if (ax_mix_trace_on()) {
+                const std::lock_guard lock(ax_mix_trace_mutex());
+                ax_voice_log().forget(index);  // a new sound in this slot prints its route again
+            }
             continue;
         }
         if (audio_capture_ && audio_capture_->active) {
@@ -2381,6 +3496,21 @@ void CafeRuntime::mix_audio_frame() {
         }
         ++active_voices;
         ++playing_voices;
+        if (ax_mix_trace_on()) {
+            const std::lock_guard lock(ax_mix_trace_mutex());
+            audiodiag::VoiceRoute route;
+            route.volume = voice.volume;
+            for (uint32_t ch = 0; ch < 6; ++ch) {
+                route.tv[ch] = voice.mix[0][0][ch].volume[0];
+                for (uint32_t bus = 1; bus < 4; ++bus) route.aux[bus - 1] += voice.mix[0][0][ch].volume[bus];
+            }
+            for (uint32_t ch = 0; ch < 4; ++ch) route.drc[ch] = voice.mix[1][0][ch].volume[0];
+            if (ax_voice_log().changed(index, route)) {
+                const uint32_t rate = static_cast<uint32_t>(static_cast<uint64_t>(audio_renderer_samples_) * 1000 / 3 *
+                                                            voice.ratio / 0x10000);
+                std::fprintf(stderr, "%s\n", audiodiag::voice_line(index, voice.format, rate, route).c_str());
+            }
+        }
         voices_with_data += voice.sample_data != 0;
         voices_with_volume += voice.volume != 0;
         voices_with_route += voice.mix[0][0][0].volume[0] != 0 || voice.mix[0][0][1].volume[0] != 0;
@@ -2449,6 +3579,23 @@ void CafeRuntime::mix_audio_frame() {
         const uint32_t address = kAxVoiceBase + index * kAxVoiceSize;
         image_.memory.write32(address + 4, voice.playing, 0);
         image_.memory.write32(address + 0x40, ax_relative_offset(voice.sample_data, voice.current_offset, voice.data, voice.format), 0);
+    }
+    if (ax_mix_trace_on()) {
+        const std::lock_guard lock(ax_mix_trace_mutex());
+        auto& energy = ax_mix_energy();
+        for (uint32_t i = 0; i < audio_renderer_samples_; ++i) {
+            for (uint32_t ch = 0; ch < 6; ++ch) energy.add(audiodiag::MixEnergy::kTv + ch, double(buses[0][0][ch][i]));
+            for (uint32_t ch = 0; ch < 4; ++ch) {
+                energy.add(audiodiag::MixEnergy::kDrc0 + ch, double(buses[1][0][ch][i]));
+                energy.add(audiodiag::MixEnergy::kDrc1 + ch, double(buses[2][0][ch][i]));
+            }
+            for (uint32_t bus = 1; bus < 4; ++bus) {
+                double sum = 0;
+                for (uint32_t ch = 0; ch < 6; ++ch) sum += double(buses[0][bus][ch][i]);
+                energy.add(audiodiag::MixEnergy::kAux + bus - 1, sum);
+            }
+        }
+        energy.samples += audio_renderer_samples_;
     }
     uint32_t nonzero = 0;
     int64_t peak = 0;
@@ -3272,8 +4419,44 @@ void CafeRuntime::capture_audio_frame(uint32_t data) {
         } else {
             ++audio_count_;
         }
+        // asa-audio-1231: AX production gaps for the AUDIO-OUT line; host output energy for AX-MIX.
+        static const bool stats_on = NWII_CACHED_GETENV("NWIIU_AUDIO_STATS") != nullptr;
+        if (stats_on) {
+            audiodiag::ax_gap().record(static_cast<int64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count()));
+        }
+        if (ax_mix_trace_on()) {
+            const std::lock_guard lock(ax_mix_trace_mutex());
+            static const bool offload_note = [this] {  // the offload mixer has no trace hooks: say so once
+                if (ax_off_) std::fprintf(stderr, "AX-MIX note: NWIIU_AUDIO_OFFLOAD is on, mix columns stay -99 "
+                                                  "(only out_db is measured)\n");
+                return true;
+            }();
+            (void)offload_note;
+            auto& energy = ax_mix_energy();
+            const auto& out = audio_frames_[(audio_write_ + audio_frames_.size() - 1) % audio_frames_.size()];
+            for (uint32_t index = 0; index < kAxSamples; ++index) {
+                energy.add(audiodiag::MixEnergy::kOut, out[index * 2]);
+                energy.add(audiodiag::MixEnergy::kOut + 1, out[index * 2 + 1]);
+            }
+            energy.out_samples += kAxSamples;
+            if (++energy.frames >= 333) {
+                std::fprintf(stderr, "%s\n", energy.line().c_str());
+                energy = {};
+            }
+        }
     }
 
+    if (device == 1 && ax_mix_trace_on()) {  // DRC0 final mix as the game left it (GamePad speaker; not played)
+        const std::lock_guard lock(ax_mix_trace_mutex());
+        auto& energy = ax_mix_energy();
+        const uint32_t count = std::min<uint32_t>(image_.memory.read16(data + 6, 0), kAxSamples);
+        for (uint32_t ch = 0; ch < 2; ++ch) {
+            const auto plane = read_ax_plane(image_.memory, data + kAxSamplesOffset + ch * kAxSampleStride, audio_bulk_);
+            for (uint32_t i = 0; i < count; ++i) energy.add(audiodiag::MixEnergy::kDrcFinal + ch, plane[i]);
+        }
+        energy.drcf_samples += count;
+    }
     if (ax_off_) {
         ax_offload_clear(device);
         return;
@@ -3533,6 +4716,12 @@ void CafeRuntime::register_imports(
             }
         }
 
+        // An import the executor already serves (the SWHD tier's stop addresses, registered at executor construction
+        // with NWIIU_SWHD_CPU=1): not missing, and a bring-up stub there would collide (ASA: "HLE address already
+        // registered" at boot with NWIIU_STUB_MISSING_HLE=1 in its profile).
+        if (executor.has_hle(address)) {
+            continue;
+        }
         ++missing_count;
         std::cout << "MISSING HLE: " << target.module << "::"
                   << target.symbol << " at 0x" << std::hex << address

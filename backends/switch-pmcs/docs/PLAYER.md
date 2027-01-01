@@ -2,11 +2,11 @@
 
 Use this experimental Switch 1 build for manual play with your own EU v0 game. It has a dedicated save folder, physical GamePad input and a separate log. The lab still handles automated performance tests.
 
-**Validation so far** — The new player completed the opening film, the Port Prisma arrival and a separate saved route to the fountain in Ryujinx. It followed both title-screen display changes. Physical testing used the instrumented lab with GamePad mode already selected. Touch controls in the first battle, dock transitions and long-term save progression still need a player test on hardware. [Fountain measurements](FOUNTAIN.md) explain the current slowdown.
+**Earlier player validation** — The previous player completed the opening film, the Port Prisma arrival and a separate saved route to the fountain in Ryujinx. It followed both title-screen display changes. Physical testing used the instrumented lab with GamePad mode already selected. Touch controls in the first battle, dock transitions and long-term save progression still need a player test on hardware. [Fountain measurements](FOUNTAIN.md) explain the current slowdown.
 
 ## Build the player
 
-Add `--fountain` to the preparation command to include the verified vertex packet fix, guarded frame pacing and the targeted paint mask workaround. See [source pins and tests](FOUNTAIN-RETEST.md).
+The command below includes `--fountain` for the verified vertex packet fix, guarded frame pacing and the targeted paint mask workaround. See [source pins and tests](FOUNTAIN-RETEST.md).
 
 Use the [standard dependencies and EU inputs](BUILDING-switch-pmcs.md#inputs). Start at the NativeU root. Choose a new source directory outside the repo. Keep the default lab in its own build directory.
 
@@ -14,7 +14,7 @@ Use the [standard dependencies and EU inputs](BUILDING-switch-pmcs.md#inputs). S
 set -eu
 export NATIVEU_ROOT="$PWD"
 export PMCS_SOURCE="$HOME/nativeu-pmcs-player"
-python3 backends/switch-pmcs/prepare.py "$PMCS_SOURCE" --variant player
+python3 backends/switch-pmcs/prepare.py "$PMCS_SOURCE" --variant player --fountain
 cd "$PMCS_SOURCE"
 python3 tools/recomp/recomp.py --title pmcs "$EU_ROOT/code/main.rpx" build/gen
 python3 tools/swhdbase/pmcs_lz_hooks.py build/gen/code_028.c
@@ -29,7 +29,7 @@ cmake -S . -B build/switch -G Ninja \
 cmake --build build/switch --target scbl_nro --parallel 5
 ~~~
 
-The prepared source tree ID is `e0269a7695dd1384e8a88e146bd826b7b15b7934`. The variant supplies the player sources. The CMake option enables the player in this build. Keep both settings. You can supply your own 256×256 JPEG through `SCBL_ICON`.
+The prepared player tree with fixes is `106cfc50c3277f8e5cadc0a5423e42bf94c1fa37`. Omitting `--fountain` gives the separate control tree `8fb88f0611eb02bf062559515deebb535bab9e70`. The variant supplies the player sources. The CMake option enables the player in this build. Keep both settings. You can supply your own 256×256 JPEG through `SCBL_ICON`.
 
 ## Use a private installation
 
@@ -46,6 +46,19 @@ The player reads `sdmc:/switch/pmcs-eu/env.txt` at launch. Set `NATIVEU_FPS=1` f
 
 New builds accept the NativeU names in the supplied examples and the original keys. The last assignment wins. Developer launch overrides use the same names and take precedence over the file. When using an older executable, keep its existing settings and change `WWHD_FPS` to enable its counter. The [key mapping](../../switch-swhd/runtime/src/yexp/nativeu_settings.h) lists equivalent names.
 
+### Additional runtime settings
+
+Use `NATIVEU_GPU_MHZ=307.2` or `NATIVEU_GPU_MHZ=384` for the paired handheld comparison. Omit the key to leave clock selection to the system. The runtime checks for a supported step, holds it while running and requests the original rate on exit. Verify readback in the lab log. An external clock manager can override the request. Keep `NATIVEU_NO_PCV` unset on hardware. The presence of this key disables the clock service even if the value is zero.
+
+The short names include `NATIVEU_HUD_LOAD`, `NATIVEU_PAD_POPUP`, `NATIVEU_PAD_POINTER`, `NATIVEU_VPAD_TOUCH` and `NATIVEU_EXPORT_SHADERS`. Export still requires a developer build. For options without a short name, use the appropriate prefix below and retain the suffix. Existing settings continue to work.
+
+| NativeU prefix | Original runtime prefix | Example |
+|---|---|---|
+| `NATIVEU_ENGINE_` | `WWHD_` | `NATIVEU_ENGINE_FPS` |
+| `NATIVEU_RUNTIME_` | `YEXP_` | `NATIVEU_RUNTIME_CORE3` |
+| `NATIVEU_PLATFORM_` | `SCBL_` | `NATIVEU_PLATFORM_STATS` |
+| `NATIVEU_TITLE_` | `PMCS_` | `NATIVEU_TITLE_TV` |
+
 ## Which screen should I see?
 
 When the game uses a companion screen, the GamePad receives a small 854×480 menu and the TV holds the scene. In single-screen mode the game routes its full 1280×720 picture to the GamePad. The Switch can be physically handheld in either case. Selecting the wrong feed can show a prompt or an apparently broken screen.
@@ -57,6 +70,8 @@ On first boot in the dedicated save directory, the player creates a missing EU d
 | Change the game's own display mode | Wait for the Press A title to settle, then tap **Minus**. |
 | Manually switch the picture shown on the Switch | Hold **ZL + ZR**, tap **Minus**, then release all three. Your manual selection lasts until the game changes screen roles. |
 | Send touch input | Touch the visible GamePad picture in handheld mode. The TV picture does not receive touch. |
+| Show or hide the companion panel over the TV picture | Hold the right stick click for two seconds. The default is `NATIVEU_PAD_POPUP=StickR:2000`. |
+| Use the panel when docked | Move the cursor with the right stick or D-pad. Hold A to drag, release A to lift and press B to dismiss. The default is `NATIVEU_PAD_POINTER=auto`. |
 | Request exit | Once saving finishes, hold **Plus and Minus** together for two seconds. |
 
 For troubleshooting, `NATIVEU_SINGLE_SCREEN=0` disables first-boot preference creation. `NATIVEU_FOLLOW_SCREEN=0` disables automatic display selection. `NATIVEU_TV=1` selects the initial view before fresh display information arrives. None of these switches deletes a saved preference.

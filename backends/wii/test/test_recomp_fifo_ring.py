@@ -116,6 +116,17 @@ class FifoRing(unittest.TestCase):
                 if "linear" in mode and "inline" not in mode:
                     self.assertEqual(counts[mode], counts[mode.replace(", linear", "").replace(", block 64", "")], mode)
 
+    def test_bytes_written_unlinked_never_reach_the_chip(self):
+        """boomblox-fifo-0101: unlinked bytes, then linked again with the CPU's position put back over them."""
+        for inline_appends in (False, True):
+            program = self.build(HERE / "c/test_fifo_ring.c", *(["-DWII_RECOMP_PIPE_INLINE"] if inline_appends else []))
+            digests = set()
+            for mode, env in MODES.items():
+                with self.subTest(mode=mode, inline_appends=inline_appends):
+                    out = self.run_program(program, "relink", str(2 << 20), env=env)
+                    digests.add(re.search(r"relink: .*", out).group(0))
+            self.assertEqual(len(digests), 1, digests)
+
     def test_the_linear_words(self):
         """WII_RECOMP_PIPE_LINEAR=1 needs the fast path; the block is whole bursts, 64 B to 1 MiB, else 4096."""
         program = self.build(HERE / "c/test_fifo_ring.c", "-DWII_RECOMP_PIPE_INLINE")

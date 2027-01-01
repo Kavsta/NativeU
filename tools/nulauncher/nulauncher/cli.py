@@ -57,6 +57,8 @@ def parser():
     s = sub.add_parser("run", help="print how to launch what was built (nu does not launch yet)")
     s.add_argument("title")
     s.add_argument("--target", required=True, choices=("mac",))
+    s.add_argument("--players", type=int, choices=(1, 2, 3), default=2,
+                   help="3 turns on the title's 3-player mod (off by default)")
     s.add_argument("--events", action="store_true")
     s = sub.add_parser("status", help="last result, artefacts, what a rebuild would redo")
     s.add_argument("title")
@@ -400,6 +402,11 @@ def cmd_run(args, emitter):
     if not app.is_dir() or tree_digest(app) != built[0]["sha256"]:
         raise NuError(NOT_BUILT, f"{app} is missing or changed since it was built; build again")
     command = shlex.join(launch_argv(app))
+    if getattr(args, "players", 2) == 3:
+        words = title.targets[args.target].players3
+        if not words:
+            raise NuError(USAGE, f"{title.name} has no 3-player mod")
+        command = shlex.join(["env", *(f"{k}={v}" for k, v in words)] + launch_argv(app))
     emitter.emit("note", msg="Not launched: nu does not start the player yet")
     emitter.emit("result", code=OK, artefacts=built, known=result.get("known"), next=command)
     return OK

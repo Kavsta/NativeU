@@ -25,7 +25,7 @@ add_library(nwiiu_runtime STATIC ${lzma920_sources} src/cafe_lzma.cpp src/memory
                                   src/gx2_runtime.cpp src/gx2r_resources.cpp src/h264_runtime.cpp
                                   src/latte_surface.cpp src/latte_shader.cpp
                                   src/cafe_coreinit.cpp src/cafe_coreinit_extra.cpp src/cafe_coreinit_mp.cpp
-                                  src/cafe_libs.cpp src/dynamic_rpl.cpp
+                                  src/cafe_libs.cpp src/companion_blocks.cpp src/cafe_tls.cpp src/cafe_vmem.cpp src/dynamic_rpl.cpp
                                   src/cafe_nfp.cpp src/cafe_zlib.cpp src/cafe_misc.cpp
                                   src/cafe_filesystem.cpp src/save_journal.cpp src/cafe_olv.cpp
                                   src/cafe_padscore.cpp src/cafe_swkbd.cpp src/cafe_act.cpp
@@ -34,12 +34,12 @@ add_library(nwiiu_runtime STATIC ${lzma920_sources} src/cafe_lzma.cpp src/memory
                                   src/patch_guard.cpp src/block_chain.cpp src/pinned_args.cpp src/fault_access.cpp src/flightrec.cpp
                                   src/shader_cache.cpp src/zcache.cpp src/nxpak.cpp src/content_pack.cpp src/pipeline_list.cpp src/lz.cpp
                                   src/shader_optimizer.cpp
-                                  src/pm4_shader.cpp src/nw4f_bfsha.cpp src/gfac.cpp src/gfd.cpp src/sharc.cpp
-                                  src/shader_scan.cpp src/msl_convert.cpp src/msl_shgen.cpp src/title_config.cpp src/first_launch.cpp src/pretranslate.cpp
+                                  src/pm4_shader.cpp src/nw4f_bfsha.cpp src/gfac.cpp src/gfd.cpp src/sharc.cpp src/unity_assets.cpp
+                                  src/shader_scan.cpp src/msl_convert.cpp src/msl_shgen.cpp src/title_config.cpp src/first_launch.cpp src/gs_prep.cpp src/gs_rows.cpp src/pretranslate.cpp
                                   src/cemu_entries.cpp
                                   src/metalfx_upscale.cpp src/card_text.cpp
                                   src/gpu_time_metal.cpp src/mtl_draw_direct_metal.cpp src/so_cpu.cpp src/latte_so_gather.cpp src/draw_cull.cpp
-                                  src/feat_registry.cpp)
+                                  src/feat_registry.cpp src/swhd_cpu.cpp)
 # socpu: stream-out kernels on the CPU must round like the kernel text says, on
 # every host (Mac and Switch): no FMA contraction, no fast-math.
 set_source_files_properties(src/so_cpu.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-fno-fast-math")
@@ -87,12 +87,13 @@ if(NWIIU_ENABLE_SHADER_OPTIMIZER)
     endif()
 endif()
 if(APPLE)
-    target_sources(nwiiu_runtime PRIVATE src/mac_menu_controls.cpp src/mac_play_activity.cpp)
+    target_sources(nwiiu_runtime PRIVATE src/mac_menu_controls.cpp src/mac_play_activity.cpp src/mac_audio_route.cpp)
     set_source_files_properties(src/mac_menu_controls.cpp src/mac_play_activity.cpp PROPERTIES
         COMPILE_OPTIONS "-x;objective-c++;-fobjc-arc")
     target_link_libraries(nwiiu_runtime PUBLIC "-framework AppKit")
     target_link_libraries(nwiiu_runtime PUBLIC "-framework VideoToolbox" "-framework CoreMedia" "-framework CoreVideo" "-framework CoreFoundation"
-                                               "-framework CoreText" "-framework CoreGraphics")
+                                               "-framework CoreText" "-framework CoreGraphics"
+                                               "-framework CoreAudio")  # macyoshi-tvaudio: mac_audio_route.cpp
     # pmload: MetalFX spatial scaler (Objective-C++ in a .cpp, see metalfx_upscale.h)
     set_source_files_properties(src/metalfx_upscale.cpp PROPERTIES
         COMPILE_OPTIONS "-x;objective-c++;-fobjc-arc")
@@ -396,10 +397,36 @@ add_executable(cheats_test tests/cheats_test.cpp)
 target_link_libraries(cheats_test PRIVATE nwiiu_runtime)
 target_include_directories(cheats_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME cheats_test COMMAND cheats_test)
+add_executable(shadow_player_test tests/shadow_player_test.cpp)
+target_link_libraries(shadow_player_test PRIVATE nwiiu_runtime)
+target_include_directories(shadow_player_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME shadow_player_test COMMAND shadow_player_test)
+add_executable(shadow_bubble_test tests/shadow_bubble_test.cpp)
+target_link_libraries(shadow_bubble_test PRIVATE nwiiu_runtime)
+target_include_directories(shadow_bubble_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME shadow_bubble_test COMMAND shadow_bubble_test)
+add_executable(extra_panel_test tests/extra_panel_test.cpp)
+target_link_libraries(extra_panel_test PRIVATE nwiiu_runtime)
+target_include_directories(extra_panel_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME extra_panel_test COMMAND extra_panel_test)
+add_executable(player_label_test tests/player_label_test.cpp)
+target_link_libraries(player_label_test PRIVATE nwiiu_runtime)
+target_include_directories(player_label_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME player_label_test COMMAND player_label_test)
+
+add_executable(player_trace_test tests/player_trace_test.cpp)
+target_link_libraries(player_trace_test PRIVATE nwiiu_runtime)
+target_include_directories(player_trace_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME player_trace_test COMMAND player_trace_test)
+add_executable(bump_hearts_test tests/bump_hearts_test.cpp)
+target_link_libraries(bump_hearts_test PRIVATE nwiiu_runtime)
+target_include_directories(bump_hearts_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME bump_hearts_test COMMAND bump_hearts_test)
 # map60: runtime guest code patches (NWIIU_CODE_PATCH_<NAME>, patch guard + interpreter).
 add_executable(code_patch_test tests/code_patch_test.cpp)
 target_link_libraries(code_patch_test PRIVATE nwiiu_runtime)
 target_include_directories(code_patch_test PRIVATE ../nWiiUAnalyzer/tests)
+target_compile_definitions(code_patch_test PRIVATE NWIIU_REPO_CONFIGS="${CMAKE_CURRENT_SOURCE_DIR}/../configs")
 add_test(NAME code_patch_test COMMAND code_patch_test)
 
 add_executable(patch_guard_test tests/patch_guard_test.cpp)
@@ -474,6 +501,14 @@ target_link_libraries(reservation_test PRIVATE nwiiu_runtime)
 target_include_directories(reservation_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME reservation_test COMMAND reservation_test)
 
+add_executable(cafe_vmem_test tests/cafe_vmem_test.cpp)
+target_link_libraries(cafe_vmem_test PRIVATE nwiiu_runtime)
+target_include_directories(cafe_vmem_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME cafe_vmem_test COMMAND cafe_vmem_test)
+add_executable(cafe_tls_test tests/cafe_tls_test.cpp)
+target_link_libraries(cafe_tls_test PRIVATE nwiiu_runtime)
+target_include_directories(cafe_tls_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME cafe_tls_test COMMAND cafe_tls_test)
 add_executable(execution_image_test tests/execution_image_test.cpp)
 target_link_libraries(execution_image_test PRIVATE nwiiu_runtime)
 target_include_directories(execution_image_test PRIVATE ../nWiiUAnalyzer/tests)
@@ -483,6 +518,12 @@ add_executable(executor_test tests/executor_test.cpp)
 target_link_libraries(executor_test PRIVATE nwiiu_runtime)
 target_include_directories(executor_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME executor_test COMMAND executor_test)
+
+# asa-unityperf: NWIIU_INTERP_CHAIN rules (runtime/interp_chain.h)
+add_executable(interp_chain_test tests/interp_chain_test.cpp)
+target_link_libraries(interp_chain_test PRIVATE nwiiu_runtime)
+target_include_directories(interp_chain_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME interp_chain_test COMMAND interp_chain_test)
 
 # buildsplit: runtime/shard_abi.h (what generated shards register through) behaves like the Executor members
 add_executable(shard_abi_test tests/shard_abi_test.cpp)
@@ -639,6 +680,13 @@ add_test(NAME swap_pacer_test COMMAND swap_pacer_test)
 add_executable(audio_out_test tests/audio_out_test.cpp)
 target_include_directories(audio_out_test PRIVATE include ../nWiiUAnalyzer/tests)
 add_test(NAME audio_out_test COMMAND audio_out_test)
+add_executable(audio_route_test tests/audio_route_test.cpp)
+target_link_libraries(audio_route_test PRIVATE nwiiu_runtime)
+target_include_directories(audio_route_test PRIVATE include ../nWiiUAnalyzer/tests)
+add_test(NAME audio_route_test COMMAND audio_route_test)
+add_executable(audio_mixdiag_test tests/audio_mixdiag_test.cpp)
+target_include_directories(audio_mixdiag_test PRIVATE include ../nWiiUAnalyzer/tests)
+add_test(NAME audio_mixdiag_test COMMAND audio_mixdiag_test)
 add_executable(ax_trial_test tests/ax_trial_test.cpp)
 target_include_directories(ax_trial_test PRIVATE include ../nWiiUAnalyzer/tests)
 add_test(NAME ax_trial_test COMMAND ax_trial_test)
@@ -1019,6 +1067,14 @@ add_executable(gx2_format_test tests/gx2_format_test.cpp)
 target_link_libraries(gx2_format_test PRIVATE nwiiu_runtime)
 target_include_directories(gx2_format_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME gx2_format_test COMMAND gx2_format_test)
+add_executable(render_guard_test tests/render_guard_test.cpp)  # asa-popup-1231
+target_link_libraries(render_guard_test PRIVATE nwiiu_runtime)
+target_include_directories(render_guard_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME render_guard_test COMMAND render_guard_test)
+add_executable(gx2_null_color_test tests/gx2_null_color_test.cpp)  # asa-mac-popup2-1231
+target_link_libraries(gx2_null_color_test PRIVATE nwiiu_runtime)
+target_include_directories(gx2_null_color_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME gx2_null_color_test COMMAND gx2_null_color_test)
 add_executable(gx2_mrt_test tests/gx2_mrt_test.cpp)
 target_link_libraries(gx2_mrt_test PRIVATE nwiiu_runtime)
 target_include_directories(gx2_mrt_test PRIVATE ../nWiiUAnalyzer/tests)
@@ -1088,6 +1144,10 @@ add_executable(tphd_hle_test tests/tphd_hle_test.cpp)
 target_link_libraries(tphd_hle_test PRIVATE nwiiu_runtime)
 target_include_directories(tphd_hle_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME tphd_hle_test COMMAND tphd_hle_test)
+add_executable(pushmo_hle_test tests/pushmo_hle_test.cpp)
+target_link_libraries(pushmo_hle_test PRIVATE nwiiu_runtime)
+target_include_directories(pushmo_hle_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME pushmo_hle_test COMMAND pushmo_hle_test)
 add_executable(nfp_hle_test tests/nfp_hle_test.cpp)
 target_link_libraries(nfp_hle_test PRIVATE nwiiu_runtime)
 target_include_directories(nfp_hle_test PRIVATE ../nWiiUAnalyzer/tests)
@@ -1184,6 +1244,15 @@ add_executable(kpad_pro_test tests/kpad_pro_test.cpp)
 target_link_libraries(kpad_pro_test PRIVATE nwiiu_runtime)
 target_include_directories(kpad_pro_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME kpad_pro_test COMMAND kpad_pro_test)
+# macyoshi2p NWIIU_PLAYERS: Mac 2-4 players (slot rules, fake SDL glue, guest KPAD channels)
+add_executable(mac_players_test tests/mac_players_test.cpp)
+target_link_libraries(mac_players_test PRIVATE nwiiu_runtime)
+target_include_directories(mac_players_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME mac_players_test COMMAND mac_players_test)
+add_executable(mac_pcore_test tests/mac_pcore_test.cpp)
+target_link_libraries(mac_pcore_test PRIVATE nwiiu_runtime)
+target_include_directories(mac_pcore_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME mac_pcore_test COMMAND mac_pcore_test)
 
 # tphdgfx NWIIU_CONTEXT_REGS: GX2 context-state register shadowing (gate via the test override)
 add_executable(gx2_context_regs_test tests/gx2_context_regs_test.cpp)
@@ -1250,6 +1319,10 @@ add_test(NAME gx2_pm4_resource_test COMMAND gx2_pm4_resource_test)
 add_executable(gfac_test tests/gfac_test.cpp)
 target_link_libraries(gfac_test PRIVATE nwiiu_runtime)
 add_test(NAME gfac_test COMMAND gfac_test)
+
+add_executable(unity_assets_test tests/unity_assets_test.cpp)
+target_link_libraries(unity_assets_test PRIVATE nwiiu_runtime)
+add_test(NAME unity_assets_test COMMAND unity_assets_test)
 
 add_executable(lz_test tests/lz_test.cpp)
 target_link_libraries(lz_test PRIVATE nwiiu_runtime)
@@ -1376,6 +1449,9 @@ if(TARGET SDL3::SDL3)
     target_include_directories(sdl_input_e2e_test PRIVATE ../nWiiUAnalyzer/tests)
     add_test(NAME sdl_input_e2e_test COMMAND sdl_input_e2e_test)
     set_tests_properties(sdl_input_e2e_test PROPERTIES SKIP_RETURN_CODE 77)
+    # input-lib2: the same cases with NWIIU_PAD_POINTER=on (the pointer's VPADRead path) + the pointer case
+    add_test(NAME sdl_input_e2e_pointer COMMAND sdl_input_e2e_test)
+    set_tests_properties(sdl_input_e2e_pointer PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "NWIIU_E2E_POINTER=1")
 
     # nu-pad: stick emulation bits through VPADRead, SDL virtual pad -> pad thread -> guest
     add_executable(pad_stick_e2e_test tests/pad_stick_e2e_test.cpp)
@@ -1421,6 +1497,11 @@ if(TARGET SDL3::SDL3)
     add_test(NAME rt_snapshot_render_test COMMAND rt_snapshot_render_test)
     set_tests_properties(rt_snapshot_render_test PROPERTIES SKIP_RETURN_CODE 77
         ENVIRONMENT "NWIIU_GPU_BATCH=2;NWIIU_BATCH_FLUSH=8")
+    add_executable(gs_kernel_render_test tests/gs_kernel_render_test.cpp)
+    target_link_libraries(gs_kernel_render_test PRIVATE nwiiu_runtime SDL3::SDL3)
+    target_include_directories(gs_kernel_render_test PRIVATE ../nWiiUAnalyzer/tests)
+    add_test(NAME gs_kernel_render_test COMMAND gs_kernel_render_test)
+    set_tests_properties(gs_kernel_render_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
     add_executable(resident_geometry_render_test tests/resident_geometry_render_test.cpp)
     target_link_libraries(resident_geometry_render_test PRIVATE nwiiu_runtime SDL3::SDL3)
     target_include_directories(resident_geometry_render_test PRIVATE ../nWiiUAnalyzer/tests)
@@ -1458,6 +1539,9 @@ add_executable(nwiiu_cache_pack tools/cache_pack.cpp)
 target_link_libraries(nwiiu_cache_pack PRIVATE nwiiu_runtime)
 add_executable(nwiiu_pipeline_merge tools/pipeline_merge.cpp)
 target_link_libraries(nwiiu_pipeline_merge PRIVATE nwiiu_runtime)
+# macyoshi-gs4: GS rows derived offline from model + shader files (runtime/gs_rows.h)
+add_executable(nwiiu_gs_rows tools/gs_rows.cpp)
+target_link_libraries(nwiiu_gs_rows PRIVATE nwiiu_runtime)
 
 add_executable(cafe_swkbd_test tests/cafe_swkbd_test.cpp)
 target_link_libraries(cafe_swkbd_test PRIVATE nwiiu_runtime)
@@ -1541,6 +1625,17 @@ target_include_directories(mem_budget_test PRIVATE include)
 add_test(NAME mem_budget_test COMMAND mem_budget_test)
 
 # nu-pad: stick -> four directions, and the lock-free pad thread / latch
+# asa-look: NWIIU_PAD_POPUP hold toggle + pop-up rectangle (pad_popup.h; same file as the SWHD fork's test)
+add_executable(pad_popup_test tests/pad_popup_test.cpp)
+target_include_directories(pad_popup_test PRIVATE include)
+add_test(NAME pad_popup_test COMMAND pad_popup_test)
+# input-lib: padkit, the shared input library (include/runtime/padkit; the same files as the SWHD fork's
+# runtime/src/platform/padkit): unit + property / fuzz tests and the golden input replays both platforms share.
+# include/runtime/padkit/tests/run.sh --mutate is the mutation check (not a ctest: minutes).
+add_executable(padkit_test include/runtime/padkit/tests/padkit_test.cpp)
+add_test(NAME padkit_test COMMAND padkit_test)
+add_executable(padkit_replay_test include/runtime/padkit/tests/padkit_replay_test.cpp)
+add_test(NAME padkit_replay_test COMMAND padkit_replay_test ${CMAKE_CURRENT_SOURCE_DIR}/include/runtime/padkit/tests/replays)
 add_executable(stick_dpad_test tests/stick_dpad_test.cpp)
 target_include_directories(stick_dpad_test PRIVATE include ../nWiiUAnalyzer/tests)
 target_link_libraries(stick_dpad_test PRIVATE ZLIB::ZLIB)
@@ -1711,6 +1806,10 @@ target_link_libraries(draw_cull_test PRIVATE nwiiu_runtime)
 target_include_directories(draw_cull_test PRIVATE ../nWiiUAnalyzer/tests)
 set_source_files_properties(tests/draw_cull_test.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-fno-fast-math")
 add_test(NAME draw_cull_test COMMAND draw_cull_test)
+add_executable(so_land_test tests/so_land_test.cpp)
+target_link_libraries(so_land_test PRIVATE nwiiu_runtime)
+target_include_directories(so_land_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME so_land_test COMMAND so_land_test)
 add_executable(so_cpu_test tests/so_cpu_test.cpp)
 target_link_libraries(so_cpu_test PRIVATE nwiiu_runtime)
 target_include_directories(so_cpu_test PRIVATE ../nWiiUAnalyzer/tests)
@@ -1721,6 +1820,20 @@ target_link_libraries(so_spec_test PRIVATE nwiiu_runtime)
 target_include_directories(so_spec_test PRIVATE ../nWiiUAnalyzer/tests)
 set_source_files_properties(tests/so_spec_test.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-fno-fast-math")
 add_test(NAME so_spec_test COMMAND so_spec_test)
+add_executable(gx2_gs_emu_test tests/gx2_gs_emu_test.cpp)
+target_link_libraries(gx2_gs_emu_test PRIVATE nwiiu_runtime)
+target_include_directories(gx2_gs_emu_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME gx2_gs_emu_test COMMAND gx2_gs_emu_test)
+# macyoshi-gs2: GS emulation shaders prepared behind the start card (runtime/gs_prep.h)
+add_executable(gs_prep_test tests/gs_prep_test.cpp)
+target_link_libraries(gs_prep_test PRIVATE nwiiu_runtime)
+target_include_directories(gs_prep_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME gs_prep_test COMMAND gs_prep_test)
+# macyoshi-gs4: GS rows derived offline from model + shader files (runtime/gs_rows.h)
+add_executable(gs_rows_test tests/gs_rows_test.cpp)
+target_link_libraries(gs_rows_test PRIVATE nwiiu_runtime)
+target_include_directories(gs_rows_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME gs_rows_test COMMAND gs_rows_test)
 add_executable(so_gpu_test tests/so_gpu_test.cpp)
 target_link_libraries(so_gpu_test PRIVATE nwiiu_runtime)
 target_include_directories(so_gpu_test PRIVATE ../nWiiUAnalyzer/tests)
@@ -1812,6 +1925,14 @@ foreach(t thread_cpu_test block_census_test)
     add_test(NAME ${t} COMMAND ${t})
     set_tests_properties(${t} PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
 endforeach()
+# macyoshi-recompimpl: "exits:" line (runtime/exit_causes_line.h), header only
+add_executable(exit_causes_line_test tests/exit_causes_line_test.cpp)
+target_include_directories(exit_causes_line_test PRIVATE include)
+add_test(NAME exit_causes_line_test COMMAND exit_causes_line_test)
+# macyoshi-recompimpl: code patches keep the --fast-guard chain bound (runtime/code_patch_cover.h)
+add_executable(code_patch_cover_test tests/code_patch_cover_test.cpp)
+target_link_libraries(code_patch_cover_test PRIVATE nwiiu_runtime)
+add_test(NAME code_patch_cover_test COMMAND code_patch_cover_test)
 # fable-L4: census v2 tables (hold time per thread + import), header only
 add_executable(gate_census_test tests/gate_census_test.cpp)
 target_include_directories(gate_census_test PRIVATE include)
@@ -1878,6 +1999,7 @@ add_test(NAME rdv_direct_rdv3_test COMMAND rdv_direct_test rdv3)
 add_test(NAME rdv_direct_save_test COMMAND rdv_direct_test save)
 add_test(NAME rdv_direct_stress_test COMMAND rdv_direct_test stress)
 add_test(NAME rdv_direct_native_test COMMAND rdv_direct_test native)  # yoshirdv: the rig freeze shape
+add_test(NAME rdv_direct_ctx_test COMMAND rdv_direct_test ctx)  # asa-gcctx: OSContext after a hand-off
 if(NWIIU_TSAN)
     set_tests_properties(rdv_direct_order_test rdv_direct_rdv3_test rdv_direct_save_test rdv_direct_stress_test
                          rdv_direct_native_test
@@ -2062,6 +2184,7 @@ if(TARGET SDL3::SDL3)
     target_include_directories(renderer_fake_gpu_test PRIVATE ../nWiiUAnalyzer/tests)
     add_test(NAME renderer_fake_gpu_test COMMAND renderer_fake_gpu_test)
     add_test(NAME renderer_fake_gpu_s2_test COMMAND renderer_fake_gpu_test s2)  # nxresolves2 NWIIU_NX_RESOLVE_S2
+    add_test(NAME renderer_fake_gpu_badcb_test COMMAND renderer_fake_gpu_test badcb)  # asa-popup-1231
     set_tests_properties(renderer_fake_gpu_s2_test PROPERTIES TIMEOUT 900)
     if(NWIIU_TSAN)  # nxresolve1: the resolve helper under TSan, and its negative control
         add_test(NAME renderer_fake_gpu_resolve_tsan_test COMMAND renderer_fake_gpu_test tsan_resolve)
@@ -2086,7 +2209,7 @@ if(TARGET SDL3::SDL3)
     # A developer shell may set up real-title captures or automatic input. The
     # renderer fixtures schedule their own inputs, writes and draw counts.
     if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.22")
-        set_tests_properties(renderer_fake_gpu_test renderer_fake_gpu_s2_test renderer_fake_gpu_acensus_test
+        set_tests_properties(renderer_fake_gpu_test renderer_fake_gpu_s2_test renderer_fake_gpu_badcb_test renderer_fake_gpu_acensus_test
             PROPERTIES ENVIRONMENT_MODIFICATION
             "NWIIU_AUTO_A=unset:;NWIIU_AUTO_START=unset:;NWIIU_FRAME_DUMP_INTERVAL=unset:;NWIIU_GPU_DRAW_TRACE=unset:;NWIIU_SHADER_DUMP=unset:;NWIIU_SHADER_TRACE=unset:")
     endif()
@@ -2097,6 +2220,17 @@ add_executable(exit_fast_test tests/exit_fast_test.cpp)
 target_link_libraries(exit_fast_test PRIVATE nwiiu_runtime)
 target_include_directories(exit_fast_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME exit_fast_unit_test COMMAND exit_fast_test unit)
+# asa-gcctx: a thread that stops running has its registers in its guest OSContext (Mono's GC reads them)
+add_executable(os_context_publish_test tests/os_context_publish_test.cpp)
+target_link_libraries(os_context_publish_test PRIVATE nwiiu_runtime)
+target_include_directories(os_context_publish_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME os_context_publish_unit_test COMMAND os_context_publish_test unit)
+add_test(NAME os_context_publish_suspend_coop_test COMMAND os_context_publish_test suspend 1)
+add_test(NAME os_context_publish_suspend_cores3_test COMMAND os_context_publish_test suspend 3)
+add_test(NAME os_context_publish_quantum_coop_test COMMAND os_context_publish_test quantum 1)
+add_test(NAME os_context_publish_quantum_cores3_test COMMAND os_context_publish_test quantum 3)
+add_test(NAME os_context_publish_callback_coop_test COMMAND os_context_publish_test callback 1)
+add_test(NAME os_context_publish_callback_cores3_test COMMAND os_context_publish_test callback 3)
 # nxreview24: guest-context restores keep the live dispatch's import_tls / import_direct
 add_executable(restore_host_fields_test tests/restore_host_fields_test.cpp)
 target_link_libraries(restore_host_fields_test PRIVATE nwiiu_runtime)
@@ -2336,6 +2470,11 @@ add_executable(prewarm_skip_test tests/prewarm_skip_test.cpp)
 target_link_libraries(prewarm_skip_test PRIVATE nwiiu_runtime)
 add_test(NAME prewarm_skip_test COMMAND prewarm_skip_test)
 
+# macyoshi-prewarm-start: NWIIU_PREWARM_FULL decision + marker (header only).
+add_executable(prewarm_full_test tests/prewarm_full_test.cpp)
+target_include_directories(prewarm_full_test PRIVATE ${PROJECT_SOURCE_DIR}/nWiiURuntime/include)
+add_test(NAME prewarm_full_test COMMAND prewarm_full_test)
+
 # NativeU host checks shared with the Switch tools.
 add_executable(uniform_range_test tests/uniform_range_test.cpp)
 target_include_directories(uniform_range_test PRIVATE ${PROJECT_SOURCE_DIR}/nWiiURuntime/include)
@@ -2346,4 +2485,23 @@ find_package(Python3 COMPONENTS Interpreter QUIET)
 if(UNIX AND Python3_Interpreter_FOUND AND TARGET nx_dksh_build)
     add_test(NAME nx_dksh_input_test COMMAND "${Python3_EXECUTABLE}" -I -B
              ${PROJECT_SOURCE_DIR}/platform/switch/tests/nx_dksh_input_test.py $<TARGET_FILE:nx_dksh_build>)
+endif()
+
+# macyoshi-swhdcpu: the SWHD CPU tier (fibers, conversion, dispatch loop) on synthetic generator-form code.
+# swhd/swhd_rt.c is the module side (in the real module it is built by tools/swhd_lib.sh with the game code).
+if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")  # the tier is macOS arm64 only
+    enable_language(C)
+    add_executable(swhd_cpu_test tests/swhd_cpu_test.cpp swhd/swhd_rt.c)
+    set_source_files_properties(swhd/swhd_rt.c PROPERTIES COMPILE_DEFINITIONS NWIIU_SWHD=1)
+    target_include_directories(swhd_cpu_test PRIVATE swhd)
+    target_link_libraries(swhd_cpu_test PRIVATE nwiiu_runtime)
+    target_include_directories(swhd_cpu_test PRIVATE ../nWiiUAnalyzer/tests)
+    add_test(NAME swhd_cpu_test COMMAND swhd_cpu_test)
+endif()
+# pmcs-mac-swhdcpu: NWIIU_DCFLUSH_HASH helper (diagnostic, default off)
+add_executable(dcflush_hash_test tests/dcflush_hash_test.cpp)
+target_include_directories(dcflush_hash_test PRIVATE include)
+add_test(NAME dcflush_hash_test COMMAND dcflush_hash_test)
+if(Python3_Interpreter_FOUND)
+    add_test(NAME swhd_glue_test COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/swhd_glue_test.py")
 endif()

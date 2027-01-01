@@ -15,6 +15,7 @@
 #include "Cafe/HW/Latte/ISA/LatteReg.h"
 #include "dk_shcap.h"
 #include "dk_surfaces.h"
+#include "latte_exact.h"  // (stubaudit) YEXP_LATTE_EXACT, YEXP_ANISO_GAME
 #include "runtime.h"
 #include "surf_internal.h"
 
@@ -35,12 +36,14 @@ DescriptorStats g_stats;
 // ---- samplers: GX2 sampler words (+ compare, integer) -> slot
 struct SamplerKey {
     uint32_t w0, w1, w2, flags;
+    uint32_t border[4];  // (stubaudit) the register border colour (YEXP_LATTE_EXACT, type 3), else zeros
     bool operator==(const SamplerKey& o) const { return !memcmp(this, &o, sizeof o); }
 };
 struct SamplerKeyHash {
     size_t operator()(const SamplerKey& k) const {
         uint64_t a = (uint64_t(k.w0) << 32 | k.w1) * 0x9E3779B97F4A7C15ull, b = (uint64_t(k.w2) << 32 | k.flags);
-        return size_t(a ^ (b * 0xFF51AFD7ED558CCDull) ^ (a >> 29));
+        const uint64_t c = (uint64_t(k.border[0]) << 32 | k.border[1]) ^ ((uint64_t(k.border[2]) << 32 | k.border[3]) * 0xC2B2AE3D27D4EB4Full);
+        return size_t(a ^ (b * 0xFF51AFD7ED558CCDull) ^ (a >> 29) ^ (c * 0x165667B19E3779F9ull));
     }
 };
 struct SamplerSlot {
@@ -69,22 +72,24 @@ uint64_t recording() { return R.frame + 1; }
 // no frame in flight still reads what frame `f` used: it ended and the GPU finished it
 bool frame_retired(uint64_t f) { return f <= R.frame && frame_done(f); }
 
-// GX2 sampler words -> DkSampler (gfx/gl/draw.cpp sampler(), with gfx/vulkan's 16x anisotropy option)
-DkSampler make_sampler(const uint32_t* words, bool compare, bool integer, int aniso) {
+static_assert(DkWrapMode_Repeat == latte_exact::kRepeat && DkWrapMode_MirroredRepeat == latte_exact::kMirroredRepeat &&
+                  DkWrapMode_ClampToEdge == latte_exact::kClampToEdge && DkWrapMode_ClampToBorder == latte_exact::kClampToBorder &&
+                  DkWrapMode_Clamp == latte_exact::kClamp && DkWrapMode_MirrorClampToEdge == latte_exact::kMirrorClampToEdge &&
+                  DkWrapMode_MirrorClampToBorder == latte_exact::kMirrorClampToBorder &&
+                  DkWrapMode_MirrorClamp == latte_exact::kMirrorClamp,
+              "latte_exact.h wrap values = deko3d's");
+
+// GX2 sampler words -> DkSampler (gfx/gl/draw.cpp sampler(), with gfx/vulkan's 16x anisotropy option). (stubaudit)
+// borderRegs: the four TD_*_SAMPLER<n>_BORDER words of a REGISTER-border sampler under YEXP_LATTE_EXACT, else null
+DkSampler make_sampler(const uint32_t* words, bool compare, bool integer, int aniso, const uint32_t* borderRegs) {
     Latte::LATTE_SQ_TEX_SAMPLER_WORD0_0 w;
     Latte::LATTE_SQ_TEX_SAMPLER_WORD1_0 w1;
     memcpy(static_cast<void*>(&w), words, 4);
     memcpy(static_cast<void*>(&w1), words + 1, 4);
     auto linear = [](uint32_t v) { return !(v == 0 || v == 4); };  // POINT and ANISO_POINT are nearest
-    auto wrap = [](uint32_t v) {
-        switch (v) {
-        case 0: return DkWrapMode_Repeat;
-        case 1: return DkWrapMode_MirroredRepeat;
-        case 2: return DkWrapMode_ClampToEdge;
-        case 3: case 5: case 7: return DkWrapMode_MirrorClampToEdge;
-        default: return DkWrapMode_ClampToBorder;
-        }
-    };
+    // (stubaudit) YEXP_LATTE_EXACT: every Latte clamp mode as the Maxwell mode of the same name; else gfx/gl's table
+    const bool exact = latte_exact::exact_on();
+    auto wrap = [exact](uint32_t v) { return DkWrapMode(latte_exact::wrap(v, exact)); };
     DkSampler s;
     dkSamplerDefaults(&s);
     const bool mag = !integer && linear(uint32_t(w.get_XY_MAG_FILTER()));
@@ -105,11 +110,15 @@ DkSampler make_sampler(const uint32_t* words, bool compare, bool integer, int an
     s.lodClampMax = std::max(minLod, maxLod);
     // 16x anisotropy (gfx/vulkan's condition): mipmapped, linear minification, no depth compare; GL applies
     // none, and neither does this renderer when the option is off (Latte's MAX_ANISO_RATIO is ignored, as GL)
+    // (stubaudit) YEXP_ANISO_GAME: the sampler's own MAX_ANISO_RATIO (Cemu: 1 << ratio) when it asks for more
+    aniso = latte_exact::aniso_level(aniso, words[0], latte_exact::aniso_game_on());
     if (aniso > 1 && !integer && mip != 0 && min && !compare && uint32_t(w.get_DEPTH_COMPARE_FUNCTION()) == 0)
         s.maxAnisotropy = float(aniso);
     const uint32_t border = uint32_t(w.get_BORDER_COLOR_TYPE());
     static const float colors[3][4] = {{0, 0, 0, 0}, {0, 0, 0, 1}, {1, 1, 1, 1}};
     for (int i = 0; i < 4; i++) s.borderColor[i].value_f = colors[border < 3 ? border : 0][i];
+    if (borderRegs && border == latte_exact::kBorderRegister)  // (stubaudit) Cemu's custom border colour (float bits)
+        for (int i = 0; i < 4; i++) s.borderColor[i].value_ui = borderRegs[i];
     if (compare) {
         s.compareEnable = true;
         s.compareOp = DkCompareOp(DkCompareOp_Never + uint32_t(w.get_DEPTH_COMPARE_FUNCTION()));
@@ -150,9 +159,10 @@ void image_descriptor_free_later(uint32_t id) {
     g_imagesUsed--;
 }
 
-uint32_t sampler_id(const uint32_t* samplerWords, bool compare, bool integer) {
-    const SamplerKey key{samplerWords[0], samplerWords[1], samplerWords[2],
-                         uint32_t(compare) | uint32_t(integer) << 1 | uint32_t(g_anisoFrame) << 2};
+uint32_t sampler_id(const uint32_t* samplerWords, bool compare, bool integer, const uint32_t* border) {
+    SamplerKey key{samplerWords[0], samplerWords[1], samplerWords[2],
+                   uint32_t(compare) | uint32_t(integer) << 1 | uint32_t(g_anisoFrame) << 2, {0, 0, 0, 0}};
+    if (border) memcpy(key.border, border, sizeof key.border);
     if (auto it = g_samplers.find(key); it != g_samplers.end()) {
         g_samplerSlots[it->second].lastFrame = recording();
         g_stats.samplerHits++;
@@ -193,7 +203,7 @@ uint32_t sampler_id(const uint32_t* samplerWords, bool compare, bool integer) {
     slot.lastFrame = recording();
     slot.used = true;
     g_samplers.emplace(key, id);
-    const DkSampler s = make_sampler(samplerWords, compare, integer, g_anisoFrame);
+    const DkSampler s = make_sampler(samplerWords, compare, integer, g_anisoFrame, border);
     DkSamplerDescriptor d;
     dkSamplerDescriptorInitialize(&d, &s);
     shcap_note_descriptor(true, id, &d);  // (yexpshbench)

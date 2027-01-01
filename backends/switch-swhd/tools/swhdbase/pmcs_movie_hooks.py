@@ -5,8 +5,11 @@ import sys
 
 UNIT = "511122c28af08fbc014b342fdc146232f6237978915f49aa68660b440c776569"
 
+# The fused generator changes other functions in this unit only.
+FUSED_UNIT = "18fccdab0c0718e2a1774ee2a0727e77e138ac67e8f71d15aab5ac09af78a23c"
+
 def patch(src):
-    if hashlib.sha256(src).hexdigest() != UNIT:
+    if hashlib.sha256(src).hexdigest() not in (UNIT, FUSED_UNIT):
         raise ValueError("Unknown code_009.c. Check the EU asset manager layout.")
     text = src.decode()
     def before(marker, call):

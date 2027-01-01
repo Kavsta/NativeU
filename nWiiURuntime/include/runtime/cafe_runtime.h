@@ -10,11 +10,14 @@
 #include "runtime/cafe_act.h"
 #include "runtime/gx2_runtime.h"
 #include "runtime/pad_latch.h"
+#include "runtime/pad_popup.h"
+#include "runtime/padkit/padkit.h"
 #include "runtime/stick_dpad.h"
 #include "runtime/vpad_input.h"
 #include "runtime/ax_offload.h"
 
 #include <array>
+#include <optional>
 #include <exception>
 #include <atomic>
 #include <string_view>
@@ -160,6 +163,9 @@ public:
     void set_vpad_input(VpadInput input);
     void set_vpad_buttons(uint32_t buttons);
     void set_vpad_sticks(float lx, float ly, float rx = 0, float ry = 0);
+    // macyoshi2p NWIIU_PLAYERS: players 2-4 (index 0..2), set by the host once
+    // per frame; nullopt = no controller for that player.
+    void set_player_inputs(const std::array<std::optional<VpadInput>, 3>& players);
     // nu-pad fast path: a second, independently published pad sample (the pad
     // poll thread). VPADRead / KPAD read merge it with the main-thread sample
     // at read time, lock-free. nullptr = off (the main sample only).
@@ -168,6 +174,46 @@ public:
     void set_fast_pad_down_counts(std::atomic<uint8_t>* counts) { fast_pad_down_counts_ = counts; }
     // The host pad as the guest sees it now (main sample merged with the fast one).
     VpadInput host_pad_sample() const;
+    // asa-look NWIIU_PAD_POPUP=<Wii U button>[:<ms>] (a title profile row; ASA X:2000): a hold of that GamePad button
+    // toggles the GamePad panel pop-up (the renderer polls pad_popup_toggles()); the game gets the button only as a
+    // short press after its release (pad_popup.h). Applied to the buttons VPADRead reports (host pad + pad script).
+    uint32_t apply_pad_popup(uint32_t held, uint64_t now_ns);  // now_ns 0 = steady clock now
+    uint64_t pad_popup_hold_ms() const;
+    uint64_t pad_popup_toggles() const { return pad_popup_toggles_.load(std::memory_order_acquire); }
+    float pad_popup_progress() const { return pad_popup_progress_.load(std::memory_order_relaxed); }
+    // The word's button name ("X"), nullptr when off.
+    const char* pad_popup_button() const;
+    // input-lib2 NWIIU_PAD_POINTER=<auto|on|nogyro|off>[,key=value]... (padkit/pointer.h; needs NWIIU_PAD_POPUP):
+    // while the panel is popped up, a cursor on it (right stick, D-pad, the controller's gyro on a big screen, the
+    // mouse); A = a touch where it is (hold = drag), B = back. NWIIU_PAD_HOTSPOTS, NWIIU_PAD_TOUCH_MARK (dot + the
+    // "PAD-TOUCH" log line). Off (unset): VPADRead is exactly the pop-up word's.
+    bool pad_pointer_enabled() const;
+    // The renderer's side (render thread, every frame): the panel is popped up now; the window fills its display.
+    void set_pad_panel_state(bool popped, bool fullscreen) {
+        pad_popped_.store(popped, std::memory_order_release);
+        pad_fullscreen_.store(fullscreen, std::memory_order_relaxed);
+    }
+    // The controller's gyro as the pointer takes it (padkit::pointer::sdl_turn: turns/s, right / down); live = the
+    // controller has a gyro and reported it this frame. Render thread.
+    void set_pointer_gyro(float yaw, float pitch, bool live) {
+        pointer_gyro_yaw_.store(yaw, std::memory_order_relaxed);
+        pointer_gyro_pitch_.store(pitch, std::memory_order_relaxed);
+        pointer_gyro_live_.store(live, std::memory_order_release);
+    }
+    // What the renderer draws over the popped panel: the cursor and the dot where the guest got its last touch.
+    struct PadPointerView { bool cursor = false; float u = 0.5f, v = 0.5f, mark_alpha = 0, mark_u = 0, mark_v = 0; };
+    PadPointerView pad_pointer_view() const;
+    // One VPADRead's pop-up + pointer (one lock: several guest cores read). In: the buttons after the host pad and the
+    // script, the right stick, the touch the glue has (raw VPAD values). Out: the buttons, the stick taken or not,
+    // the touch the guest gets. now_ns 0 = steady clock now; tests pass their own times.
+    struct PadPointerIo {
+        uint32_t buttons = 0;
+        float rx = 0, ry = 0;
+        uint16_t touch_x = 0, touch_y = 0;
+        bool touch_down = false;
+        bool panel = true;       // a GamePad picture that can pop up (false: Pro Controller only)
+    };
+    void apply_pad_pointer(PadPointerIo& io, uint64_t now_ns);
     // nu-pad: stick -> hold bits for one VPADRead (VPAD_STICK_{L,R}_EMULATION_*
     // always; the d-pad bits when NWIIU_STICK_DPAD names the GamePad).
     uint32_t stick_hold_bits(float lx, float ly, float rx, float ry);
@@ -301,6 +347,8 @@ private:
     // Writers (SDL main thread, tests) serialise on the mutex and publish the
     // shadow into the latch; guest reads are lock-free (SeqLatch).
     std::mutex vpad_input_mutex_;
+    std::mutex player_inputs_mutex_;  // macyoshi2p: main thread vs guest KPAD reads
+    std::array<std::optional<VpadInput>, 3> player_inputs_{};
     VpadInput vpad_input_{};
     SeqLatch<VpadInput> vpad_latch_;
     const SeqLatch<VpadInput>* fast_pad_{};
@@ -308,6 +356,17 @@ private:
     std::atomic<uint8_t>* fast_pad_down_counts_{};  // nxlatch: pad-thread press counts per button
     FrameLatch frame_latch_;                   // nxlatch: NWIIU_PAD_LATCH_FRAMES (guest thread)
     PressStretch press_stretch_;               // nxinput: NWIIU_PAD_MIN_READS (guest thread)
+    std::mutex pad_popup_mutex_;               // asa-look: VPADRead may run on several guest cores
+    padkit::Session pad_session_;              // input-lib2: the pop-up's hold (+ pointer) under pad_popup_mutex_
+    std::atomic<bool> pad_popped_{false}, pad_fullscreen_{false};
+    std::atomic<float> pointer_gyro_yaw_{0.0f}, pointer_gyro_pitch_{0.0f};
+    std::atomic<bool> pointer_gyro_live_{false};
+    std::atomic<bool> pad_view_cursor_{false};
+    bool pad_cursor_was_down_{false};          // (under pad_popup_mutex_) the cursor's click was the guest's touch
+    uint16_t pad_cursor_x_{}, pad_cursor_y_{};  // ... at these raw values
+    std::atomic<float> pad_view_[5] = {0.5f, 0.5f, 0.0f, 0.0f, 0.0f};  // cursor u, v; dot alpha, u, v
+    std::atomic<uint64_t> pad_popup_toggles_{0};
+    std::atomic<float> pad_popup_progress_{0.0f};
     stick_dpad::Pair stick_state_;
     stick_dpad::State kpad_pro_dpad_state_;
     stick_dpad::Modes stick_modes_;
@@ -336,6 +395,8 @@ private:
     bool next_vpad_touch();
     // tphdgfx NWIIU_KPAD_PRO: host pad + pad script input for the Pro Controller.
     kpad_pro::Input kpad_pro_input();
+    // pushmo 12-31: offline nn_boss / nn_olv / nn_act / nn_ac extras (constructor helper).
+    void register_offline_social_extras();
     CafeProcUi proc_ui_;
     CafePadscore padscore_;
     CafeAct act_;

@@ -650,6 +650,113 @@ void S2_card_progress_monotonic() {
           "S2 then the build phase card");
 }
 
+// macyoshi-livecomp: box A translated a pair that never became a pipeline record (a stream-out / skipped draw),
+// so its list cannot carry it. The harvest emits it into the translate-only sidecar; box B's first launch scans,
+// the prewarm resolves the pair exactly through the catalog (no pipeline built) and the draw's translate then hits
+// both stages. Without the sidecar the same draw translates live.
+void S9_translate_only_sidecar() {
+    test::TempDir tmp;
+    make_title(tmp.path());
+    unsetenv("NWIIU_PREWARM_TRANSLATE_ONLY");
+    const auto fetch = fx::fetch_program({{.semantic = 0, .format = 30}});
+    const auto box_a = tmp.path() / "a";
+    const auto piped = blob(2, fetch, 1);   // drawn: has a pipeline record
+    const auto lonely = blob(1, fetch, 0);  // translated, never a pipeline record
+    shcache::ShaderDiskCache disk_a(box_a);
+    const auto key_p = shcache::content_key(piped.input(), "st");
+    const auto key_t = shcache::content_key(lonely.input(), "st");
+    check(disk_a.store_source(key_p, piped) && disk_a.store_source(key_t, lonely), "S9 box A src blobs");
+    shcache::PipelineRecord rec;
+    rec.key = key_p;
+    rec.pipeline_hash = 0xABCDull;
+    rec.blend_word = 0x80000000u;
+    rec.streams = {{0, 30, 8}};
+    check(plist::fill_ids(box_a, rec), "S9 record ids");
+    const auto scan_a = plist::translate_only_from_cache({box_a}, {rec});
+    check(scan_a.blobs == 2 && scan_a.covered == 1 && scan_a.no_ids == 0 && scan_a.records.size() == 1 &&
+              scan_a.records[0].key == key_t && scan_a.records[0].ps_cube == 0,
+          "S9 the harvest emits the pair no record builds, not the drawn one");
+    {  // a second dir holding the same pair adds nothing; a legacy blob (no cube) is counted, not emitted
+        const auto box_a2 = tmp.path() / "a2";
+        shcache::ShaderDiskCache d2(box_a2);
+        auto legacy = lonely;
+        legacy.has_cube = false;
+        d2.store_source(key_t, lonely);
+        d2.store_source(shcache::content_key(legacy.input(), "old"), legacy);
+        const auto two = plist::translate_only_from_cache({box_a, box_a2}, {rec});
+        check(two.blobs == 4 && two.records.size() == 1 && two.covered == 2 && two.no_ids == 1,
+              "S9 one record per pair across dirs; an id-less legacy blob is not emitted");
+    }
+    const auto list = tmp.path() / "t.nwpl";
+    const auto sigs = tmp.path() / "t.nwsg";
+    check(plist::write_list(list, {rec}, {}), "S9 list written");
+    check(plist::write_signatures(sigs, plist::signatures_from_cache(box_a)), "S9 signatures written");
+    const auto marker_without = firstlaunch::marker("st", list, sigs);
+    check(plist::write_translate_only(plist::translate_only_path(list), scan_a.records), "S9 sidecar written");
+    const auto marker_with = firstlaunch::marker("st", list, sigs);
+    check(marker_with != marker_without && marker_with.find(" tr=") != std::string::npos &&
+              marker_with.back() == '\n',
+          "S9 a sidecar is part of the scan marker (a new one rescans: the catalog resolves it)");
+    setenv("NWIIU_PREWARM_TRANSLATE_ONLY", "0", 1);
+    check(firstlaunch::marker("st", list, sigs) == marker_without, "S9 sidecar off: the marker is the old one");
+    const auto other_tr = tmp.path() / "other.nwtr";
+    check(plist::write_translate_only(other_tr, scan_a.records), "S9 override file");
+    setenv("NWIIU_PREWARM_TRANSLATE_ONLY", other_tr.c_str(), 1);
+    check(firstlaunch::marker("st", list, sigs) == marker_with, "S9 the marker follows the file the prewarm reads");
+    unsetenv("NWIIU_PREWARM_TRANSLATE_ONLY");
+
+    const auto first_launch = [&](const std::filesystem::path& box, bool sidecar_on) {
+        if (!sidecar_on) setenv("NWIIU_PREWARM_TRANSLATE_ONLY", "0", 1);
+        firstlaunch::Request req;
+        req.title_root = tmp.path();
+        req.cache_dir = box;
+        req.list = list;
+        req.sigs = sigs;
+        req.profile = profile();
+        req.stamp = "st";
+        req.threads = 2;
+        const auto out = firstlaunch::run(req);
+        check(out.ran && out.catalog != nullptr, "S9 first launch scanned");
+        setenv("NWIIU_PREWARM_LIST", list.c_str(), 1);
+        shcache::ShaderCache cache(box, "st");
+        cache.set_ps_catalog(out.catalog);
+        std::vector<uint64_t> built;
+        const auto res = cache.prewarm([&](const shcache::PipelineRecord& r, const LatteTranslation&) {
+            built.push_back(r.pipeline_hash);
+            return true;
+        }, 1);
+        check(built.size() == 1 && built[0] == 0xABCDull, "S9 only the list's pipeline is built");
+        unsetenv("NWIIU_PREWARM_LIST");
+        unsetenv("NWIIU_PREWARM_TRANSLATE_ONLY");
+        return res;
+    };
+    const auto box_b = tmp.path() / "b";
+    const auto res_b = first_launch(box_b, true);
+    check(res_b.translate_only == 1 && res_b.translate_only_ready == 1 && res_b.ps_exact == 2 && res_b.skipped == 0,
+          "S9 the translate-only pair is resolved exactly on a fresh cache");
+    {
+        shcache::ShaderCache cache(box_b, "st");
+        const auto before = progress::read();
+        const auto t = cache.translate(lonely.input());
+        check(progress::read().live_translate == before.live_translate,
+              "S9 the draw finds both stages (no live translate)");
+        shcache::ShaderCache direct(tmp.path() / "x", "st");
+        const auto want = direct.translate(lonely.input());
+        check(t.vertex_spirv == want.vertex_spirv && t.fragment_spirv == want.fragment_spirv,
+              "S9 the prewarmed stages equal a live translation");
+    }
+    const auto box_c = tmp.path() / "c";
+    const auto res_c = first_launch(box_c, false);
+    check(res_c.translate_only == 0, "S9 sidecar off: list only");
+    {
+        shcache::ShaderCache cache(box_c, "st");
+        const auto before = progress::read();
+        cache.translate(lonely.input());
+        check(progress::read().live_translate == before.live_translate + 1,
+              "S9 without the sidecar the same draw translates live");
+    }
+}
+
 }  // namespace
 
 // Test both EU catalogs. The priority sidecar belongs only to the extended list.
@@ -709,10 +816,10 @@ void S7_yoshi_shipped_list_consistent() {
     std::vector<shcache::PipelineRecord> list;
     plist::ListInfo info;
     check(plist::read_list(dir / "yoshi-eu-v16.nwpl", list, &info).empty() && !list.empty() &&
-              info.count == list.size() && list.size() == 2995,
-          "S7 yoshi list reads with this build's key/list version (2995 records)");
+              info.count == list.size() && list.size() == 14275,
+          "S7 yoshi list reads with this build's key/list version (14275 records: the installed 01-01 list + 11 state-load pairs)");
     bool ids = true;
-    size_t no_raster = 0;  // raster_key 0 = "no raster word" (shader_cache.h): 8 state-load records (macbest2)
+    size_t no_raster = 0;  // raster_key 0 = "no raster word" (shader_cache.h): 12 state-load records (macbest2 + later harvests)
     std::set<uint64_t> identities;
     for (const auto& r : list) {
         ids &= (r.vs_id.lo | r.vs_id.hi) != 0 && (r.ps_id.lo | r.ps_id.hi) != 0 &&
@@ -720,12 +827,35 @@ void S7_yoshi_shipped_list_consistent() {
         no_raster += r.raster_key == 0;
         identities.insert(plist::record_identity(r));
     }
-    check(ids && no_raster == 8, "S7 every yoshi record carries vs/ps ids and ps_full; 8 without a raster word");
+    check(ids && no_raster == 12, "S7 every yoshi record carries vs/ps ids and ps_full; 12 without a raster word");
     check(identities.size() == list.size(), "S7 no two yoshi records share a merge identity");
+    // yoshi-prewarm-pairs 01-01: pipelines the state-load spots (W5-6, motorbike s27800, 1-4 boss s6852) built in game
+    // under the full start prewarm because no harvest had seen them (the census's 18-119 async came from the
+    // NWIIU_PREWARM_FULL=0 dev word: its background tail was still running while the loaded scene drew). Carried from
+    // the runs' cache (tools/yoshi_carry.sh); each must stay listed (pipeline hash, blend word, raster word).
+    struct Want { uint64_t hash; uint32_t blend; uint64_t raster; };
+    constexpr Want kStateLoad[] = {
+        {0x512660e26f1a2208ull, 0x00000000u, 0x8000ff010038039bull}, {0x8d00b10fa9a0c421ull, 0x81040104u, 0x8000ff3c0038039bull},
+        {0x27efd5f708894a2dull, 0x00000000u, 0x8000ff3d0038039full}, {0xe5ecbd1b4ac16f57ull, 0x00000000u, 0x8000ff000038039full},
+        {0x676e26df84c00d5cull, 0xa0010504u, 0x8000ff3d0038039bull}, {0x8851a07a3d8da893ull, 0x00000000u, 0x8000ff3d0038039full},
+        {0xa52df8f560431d95ull, 0xa0010504u, 0x8000ff3d0038039bull}, {0x37ec1b96fbc23ac1ull, 0x00000000u, 0x8000ff010038039full},
+        {0x61f426115d0631c7ull, 0x00000000u, 0x8000ff000038039full}, {0x66ab5a20ee601fe3ull, 0x00000000u, 0x8000ff010038039full},
+        {0x336bb00890b6e3ffull, 0xa0010504u, 0x8000ff3d0038039bull},
+    };
+    size_t state_load_found = 0;
+    for (const auto& w : kStateLoad) {
+        for (const auto& r : list) {
+            if (r.pipeline_hash == w.hash && r.blend_word == w.blend && r.raster_key == w.raster) {
+                ++state_load_found;
+                break;
+            }
+        }
+    }
+    check(state_load_found == std::size(kStateLoad), "S7 the 11 state-load pipelines (W5-6 / motorbike / 1-4 boss) are listed");
     check(plist::merge_canonical({}, {list}) == list, "S7 the yoshi list is in the merge tool's canonical form");
     std::vector<plist::SigRecord> sigs;
-    check(plist::read_signatures(dir / "yoshi-eu-v16.nwsg", sigs).empty() && sigs.size() == 366,
-          "S7 yoshi signature file parses (366)");
+    check(plist::read_signatures(dir / "yoshi-eu-v16.nwsg", sigs).empty() && sigs.size() == 731,
+          "S7 yoshi signature file parses (731)");
     check(plist::serialize_signatures(plist::canonical_signatures(sigs)) == plist::serialize_signatures(sigs),
           "S7 yoshi signature file is canonical");
     plist::PriorityTags tags;
@@ -778,6 +908,7 @@ int main() {
     S4_interrupted_first_launch_rescans();
     S2_card_progress_monotonic();
     S3_staged_pair_key();
+    S9_translate_only_sidecar();  // synthetic: before the checks of shipped repo files
     S5_shipped_prewarm_data_consistent();
     S7_yoshi_shipped_list_consistent();
     S8_list_beside_toml_fallback();

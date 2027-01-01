@@ -6,11 +6,11 @@
 // 0 live compiles (so-off 45.0, SO_AOT=1 alone 50.6). 09-best ALSO had YEXP_SO_REUSE=1, which is not a default here, so
 // this exact default set is first measured by q-p6 (02-04 plain, 05 = + SO_REUSE). yexp_main.cpp calls apply_boot()
 // after the env file and --set=: the Yoshi table, then the core-3 table, then the common table, each only for unset
-// words, so a key in two tables takes the earlier one's value (WWHD_DYNAMIC_RES: 0.6 here, 0 in the common table).
+// words, so a key in two tables takes the earlier one's value (WWHD_DYNAMIC_RES: 0.55 here, 0 in the common table).
 // Every word still turns off with =0 in the env (the readers below; tools/swhdbase/test_word_defaults.cpp checks each).
 // Left out on purpose:
 //   YEXP_SO_REUSE  never measured alone on HW; neutral on package 4 (q-cpu "so" arms) -> stays off unless set
-//   YEXP_DYNRES_STEADY only together with its floor WWHD_DYNAMIC_RES=0.6 (the 09-best pair)
+//   YEXP_DYNRES_STEADY only together with its floor WWHD_DYNAMIC_RES (0.6 in the 09-best pair; 0.55 since 12-31)
 // The async copy pair (kYoshiP6Core3) is a default only when core 3 is usable after the words above (the launch gives
 // core 3 AND YEXP_CORE3 is on): without it (a plain hbmenu launch, or YEXP_CORE3=0) a copy thread would land on core 2
 // beside the render thread at the same priority, where it gained nothing before; then the copy stays off unless asked.
@@ -43,7 +43,7 @@ inline constexpr Default kYoshiP6[] = {
     {"YEXP_RDV_FAST", "1"},            // rendezvous without the lock hand-off (main spins <= 100 us)
     {"YEXP_MP_QUIET", "1"},            // MP task queues notify only waiters, after the unlock
     {"YEXP_SO_AOT", "1"},              // compiled-ahead stream-out kernels (the package must link them: so_aot_kernels)
-    {"WWHD_DYNAMIC_RES", "0.6"},       // dynamic resolution on, floor 0.6
+    {"WWHD_DYNAMIC_RES", "0.55"},      // dynamic resolution on, floor 0.55 (12-31: HW 1-1 56.3 -> 58.0-58.6 fps, bilinear)
     {"YEXP_DYNRES_STEADY", "1"},       // the steady controller (dynres_steady.h)
     {"YEXP_CORE3", "1"},               // this build may place threads on host core 3 when the launch gives it (game
                                        // threads stay on 0-2: WWHD_CORE3 / WWHD_GUEST_CORE3 are 0; the copy thread goes there)
@@ -83,6 +83,29 @@ inline constexpr Default kYoshiB1[] = {
     {"YEXP_MUTEX_FAST", "1"},          // guest mutex lock / unlock on one atomic word when nobody waits (mutex_fast.h)
     {"YEXP_GS", "1"},                  // GX2 geometry shaders on deko3d (yexp_gs.h); =0: GS draws skipped as before
 };
+// (base/post1231, 12-31) after kYoshiB1, same rules: the fixed post-chain cuts. Evidence: HW stock GPU 307.2 A-B-A
+// 700-702 (W1-4, floor 0.55) aligned in level 56.6 -> 59.4 fps, GPU busy -1.45 ms, and 703-705 (1-1) 58.3 / 58.1 -> 59.0
+// fps; 0 "mirroring stops", HW pictures A vs B within the A-A noise. Both are pixel-exact by construction
+// (gfx/deko/postcut.h). Each turns off with =0.
+inline constexpr Default kYoshiC1[] = {
+    {"YEXP_PAD_MIRROR", "1"},          // the GamePad picture of the TV buffer is presented without its own scan copy
+    {"YEXP_PRESENT_PLAIN", "1"},       // the small present shader when nothing but the exposure applies
+};
+// (base/best1231) after kYoshiC1, same rules: thick tiled (volume) textures detiled per micro tile. Evidence: HW stock
+// GPU 307.2 A-B-A 745-747 (W1-4 level window) max frame 81 / 84 ms -> 45 ms, level fps 59.75 / 58.26 -> 59.86; HW
+// pictures B vs A within the A-A noise. Checked against the address function per slice (gfx/deko/detile_fast.h). =0: off.
+inline constexpr Default kYoshiD1[] = {
+    {"WWHD_DK_FAST_DETILE_THICK", "1"},  // no element-by-element decode of thick levels (surfaces.cpp decode_level)
+};
+// (base/best0101) after kYoshiD1, same rules. YEXP_MUTEX_LEAN: HW stock GPU 307.2 A-B-A 755-757 (1-1) level max
+// 142 / 143 -> 133 ms (the music+1712 frame), fps 57.82 / 57.95 -> 58.12; rides on kYoshiB1's YEXP_MUTEX_FAST (threads.cpp:
+// without it the word only logs). WWHD_DK_IMAGE_CHUNKS_START=4: A-B-A 778-780 (1-1) the world-map chunk frame 58 / 59 ms
+// and the 1-1 intro chunk frame 55 / 53 ms -> both <= 34 ms, for ~109 ms at boot before the swapchain (4 = Yoshi's
+// observed chunk peak; gfx/deko/image_chunks_start.h). =0: off.
+inline constexpr Default kYoshiE1[] = {
+    {"YEXP_MUTEX_LEAN", "1"},              // word mutex fast paths without the spin copy's barriers (threads.cpp)
+    {"WWHD_DK_IMAGE_CHUNKS_START", "4"},   // the image heap's 4 chunks made in memory_init, none in a frame later
+};
 // only when core 3 is usable (above)
 inline constexpr Default kYoshiP6Core3[] = {
     {"WWHD_DK_ASYNC_COPY", "1"},       // the copy thread
@@ -100,14 +123,29 @@ inline constexpr Default kPmcs[] = {
     {"YEXP_SINGLE_CHANNEL_REPLICATE", "1"},  // R8 / L8 views replicate their channel (surfaces.cpp)
     {"YEXP_TEX_PER_USE", "1"},               // texture check schedule per use + intermittent probe (tex_check.h)
     {kHudDepthWord, "1"},                    // the promoted HUD target keeps its depth (draw.cpp)
+    // (tier C, 12-31) per-state pixel-shader variants, ONLY ones a Switch HW bench read EXACT (yshbench FRS, job
+    // 521) may be in the table. The variant files are compiled from the title, so they never ship: yexp-shspec.tsv /
+    // .wdk1 beside the pack or in YEXP_SHADER_SPEC_DIR; without them the word only logs "[yexp-spec] OFF".
+    {"YEXP_SHADER_SPEC", "1"},
+    // (pmcs-look, 12-31) the GamePad (battle card hand, Cutout tracing: the one touch-only action) on the one
+    // screen: holding the right stick click 2 s pops the GamePad panel up to 80 % and back (platform/pad_popup.h);
+    // touches inside the popped panel reach the game. Not X (field Paint Hammer, read on press), not +/- (map); the
+    // stick clicks are not in the game's controls. No corner picture: the TV picture stays whole until popped.
+    {"YEXP_VPAD_TOUCH", "1"},           // VPADRead hands the touch to the game (hle/vpad_touch.h; before: never any touch)
+    {"YEXP_PAD_POPUP", "StickR:2000"},  // hold the right stick click 2 s: the GamePad panel pops up and back
+    // (pmcs-gamepad0101) docked the touch screen is out of reach, so a Cutout (touch only) could not be traced: over
+    // the popped panel the right stick / D-pad move a cursor (+ the gyro when docked: "auto"), A touches (held + moved
+    // = a drag: card flick, Cutout trace), B puts the panel back; fingers still work in handheld (last used wins).
+    // Panel down: nothing changes, every button is the game's (platform/padkit/pointer.h).
+    {"YEXP_PAD_POINTER", "auto"},
     // (shared2) YEXP_REMOTE_FRESH=1, the remote-test agent's word, comes from the generic dev table (kGenericDevPmcs,
     // overrides.tsv dev:1): development builds only, as c279258's #if YEXP_DEV_TOOLS row here did
 };
-inline constexpr const char kPmcsMarker[] = "word defaults pmcs-s1";
+inline constexpr const char kPmcsMarker[] = "word defaults pmcs-s3";  // (s2 = pmcs-look b780f97: touch + pop-up; s3 = + pointer)
 
 // the boot log names it, and pack_remote.sh finds it in the ELF (word_defaults=s2 in PACKAGE.txt; p8 / p6 before
 // base/shared2; f1 / b1 after; "word defaults p8" stays a prefix so older greps still see a p8-or-later build)
-inline constexpr const char kMarker[] = "word defaults p8 s2 f1 b1";  // (feat-yoshifeat: + kYoshiF1; best1230: + kYoshiB1)
+inline constexpr const char kMarker[] = "word defaults p8 s2 f1 b1 c1 d1 e1";  // (feat-yoshifeat: + kYoshiF1; best1230: + kYoshiB1; post1231: + kYoshiC1; best1231: + kYoshiD1; best0101: + kYoshiE1)
 
 // (base/generic) kGenericYoshi / kGenericPmcs / kGenericOther: the words every title carries, generated from
 // tools/swhdbase/generic/generic_set.tsv; applied after the title tables, before the common table, unset words only.
@@ -160,6 +198,9 @@ inline int apply_boot(Title title, const Default (&common)[N], Get get, Set set,
         k += apply(kYoshiS2, sizeof kYoshiS2 / sizeof kYoshiS2[0], get, set, on_set);
         k += apply(kYoshiF1, sizeof kYoshiF1 / sizeof kYoshiF1[0], get, set, on_set);
         k += apply(kYoshiB1, sizeof kYoshiB1 / sizeof kYoshiB1[0], get, set, on_set);
+        k += apply(kYoshiC1, sizeof kYoshiC1 / sizeof kYoshiC1[0], get, set, on_set);
+        k += apply(kYoshiD1, sizeof kYoshiD1 / sizeof kYoshiD1[0], get, set, on_set);
+        k += apply(kYoshiE1, sizeof kYoshiE1 / sizeof kYoshiE1[0], get, set, on_set);
         if (core3_usable()) k += apply(kYoshiP6Core3, sizeof kYoshiP6Core3 / sizeof kYoshiP6Core3[0], get, set, on_set);
     }
     if (title == Title::pmcs) k += apply(kPmcs, sizeof kPmcs / sizeof kPmcs[0], get, set, on_set);

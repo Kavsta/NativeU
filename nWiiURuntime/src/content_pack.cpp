@@ -156,6 +156,11 @@ std::string fold(std::string_view relative) {
 
 
 // ---- relsize: version-2 chunk decode (worker thread, chunk cache, read-ahead)
+namespace {
+std::atomic<WorkerHook> g_worker_hook{nullptr};
+}  // namespace
+void set_worker_hook(WorkerHook hook) { g_worker_hook.store(hook, std::memory_order_relaxed); }
+
 struct Pack::Codec {
     struct Batch {  // compressed chunks of one large read: stored bytes read by the caller, decoded into its buffer
         struct Item { size_t src, len; uint8_t* dst; size_t raw; };
@@ -167,6 +172,7 @@ struct Pack::Codec {
     struct Slot {
         enum State : uint8_t { pending, ready, failed } state = pending;
         bool started = false, ahead = false;
+        uint32_t waiters = 0;  // fetch() callers asleep on this slot: make_room() never evicts it under them
         std::shared_ptr<std::vector<uint8_t>> data;
         uint64_t tick = 0;
     };
@@ -283,9 +289,21 @@ struct Pack::Codec {
         ZSTD_DCtx* d = ZSTD_createDCtx();
         std::vector<uint8_t> tmp;
         std::unique_lock lock(mu);
+        bool hooked = false;
         for (;;) {
             cv.wait(lock, [&] { return stop || !urgent.empty() || !later.empty(); });
             if (stop) break;
+            if (!hooked) {
+                if (const WorkerHook hook = g_worker_hook.load(std::memory_order_relaxed)) {  // tests only
+                    const WorkerJob kind = head_kind();
+                    lock.unlock();
+                    hook(kind);
+                    lock.lock();
+                    hooked = !urgent.empty() || !later.empty();  // another worker may have taken it meanwhile
+                    continue;  // re-check stop and the queues: they may have changed while unlocked
+                }
+            }
+            hooked = false;
             auto& q = !urgent.empty() ? urgent : later;
             Job job = std::move(q.front());
             q.pop_front();
@@ -302,8 +320,14 @@ struct Pack::Codec {
                 cv.notify_all();
                 continue;
             }
+            if (stale(job.key)) {
+                // cpak-drain: a read-ahead chunk a reader moved to the urgent queue sits in both queues; the second
+                // copy is dropped here. That pop may be the one that empties the queues: wake drain(), which saw
+                // this job still queued on its last check and waits for a notify that no finish() will send.
+                notify_if_idle();
+                continue;
+            }
             const auto it = slots.find(job.key);
-            if (it == slots.end() || it->second.state != Slot::pending || it->second.started) continue;
             it->second.started = true;
             ++busy;
             lock.unlock();
@@ -315,6 +339,19 @@ struct Pack::Codec {
         }
         lock.unlock();
         ZSTD_freeDCtx(d);
+    }
+    void notify_if_idle() {  // mu held: drain()'s predicate turned true
+        if (urgent.empty() && later.empty() && busy == 0) cv.notify_all();
+    }
+    bool stale(uint64_t key) const {  // mu held: a chunk job the worker drops (decoded, started elsewhere, evicted)
+        const auto it = slots.find(key);
+        return it == slots.end() || it->second.state != Slot::pending || it->second.started;
+    }
+    WorkerJob head_kind() const {  // mu held, a queue not empty: what run() takes next
+        const Job& j = !urgent.empty() ? urgent.front() : later.front();
+        if (j.batch) return WorkerJob::batch;
+        if (stale(j.key)) return WorkerJob::stale;
+        return !urgent.empty() ? WorkerJob::chunk : WorkerJob::ahead;
     }
     void finish(uint64_t key, bool ok, std::shared_ptr<std::vector<uint8_t>> data) {  // mu held
         const auto it = slots.find(key);
@@ -329,7 +366,7 @@ struct Pack::Codec {
         while (slots.size() >= slots_cap) {
             auto victim = slots.end();
             for (auto it = slots.begin(); it != slots.end(); ++it)
-                if (it->second.state != Slot::pending && (victim == slots.end() || it->second.tick < victim->second.tick))
+                if (it->second.state != Slot::pending && it->second.waiters == 0 && (victim == slots.end() || it->second.tick < victim->second.tick))
                     victim = it;
             if (victim == slots.end()) return false;
             slots.erase(victim);
@@ -356,9 +393,14 @@ struct Pack::Codec {
             return it->second.data;
         }
         if (it == slots.end() || it->second.state == Slot::failed) {
-            if (it != slots.end()) slots.erase(it);
-            make_room();  // every slot pending: grow past the cap for this one
-            it = slots.emplace(key, Slot{}).first;
+            if (it != slots.end()) {  // failed: retry in place (keeps the waiter count of callers still asleep on it)
+                const uint32_t waiters = it->second.waiters;
+                it->second = Slot{};
+                it->second.waiters = waiters;
+            } else {
+                make_room();  // every slot pending: grow past the cap for this one
+                it = slots.emplace(key, Slot{}).first;
+            }
             if (threaded) {
                 ensure_thread();
                 urgent.push_back(Job{key, nullptr});
@@ -371,6 +413,11 @@ struct Pack::Codec {
             cv.notify_all();
         }
         bool mine = !threaded && !it->second.started;
+        // cpak-drain review: hold the slot while asleep. Without this a finished chunk could be evicted by another
+        // reader (cache full of pending slots) before this waiter took the lock back: nullptr = a failed read of a
+        // chunk that decoded fine. The slot cannot be erased while pending (make_room skips pending, fetch erases
+        // only failed slots), so the count is dropped on the same slot after the wait.
+        ++it->second.waiters;
         if (threaded) {
             const auto pending = [&] {
                 const auto s = slots.find(key);
@@ -388,6 +435,8 @@ struct Pack::Codec {
                 return s == slots.end() || s->second.state != Slot::pending;
             });
         }
+        it = slots.find(key);
+        if (it != slots.end()) --it->second.waiters;
         if (mine) {
             slots.find(key)->second.started = true;
             lock.unlock();

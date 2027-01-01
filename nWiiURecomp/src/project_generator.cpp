@@ -4,6 +4,7 @@
 #include "nwiiu/analyzer/analysis.h"
 #include "nwiiu/recomp/native_generator.h"
 #include "runtime/execution_image.h"
+#include "runtime/code_patch.h"
 #include "runtime/native_hooks.h"
 
 #include <algorithm>
@@ -774,6 +775,18 @@ ProjectSummary generate_native_project(
         }
     }
     std::set<uint32_t> patch_coverage = hook_addresses;
+    // macyoshi-recompimpl (runtime/code_patch_cover.h): a --fast-guard export keeps the blocks over the profile's
+    // code-patch addresses out of the chains and declares the addresses, so an installed patch (NWIIU_MAP60) leaves
+    // the fast-guard chain bound on under NWIIU_PATCH_COVER_CHAIN=1. Without --fast-guard nothing changes.
+    std::set<uint32_t> code_patch_cover;
+    if (options.fast_guard)
+        for (const auto& [name, spec] : config.code_patch_rows)
+            for (const auto& word : nwii::runtime::code_patch::parse(name, spec).words)
+                code_patch_cover.insert(word.address);
+    const auto covers_code_patch = [&](uint32_t start, uint64_t instructions) {
+        const auto it = code_patch_cover.lower_bound(start);
+        return it != code_patch_cover.end() && *it < static_cast<uint64_t>(start) + instructions * 4u;
+    };
     std::vector<uint32_t> uncovered_hooks;
     std::vector<TranslatedBlock> translated;
     translated.reserve(blocks.size());
@@ -855,7 +868,8 @@ ProjectSummary generate_native_project(
         const bool leaves = emit_leaf_chains();
         for (const auto& block : blocks) {
             if (execution_image.imports.contains(block.start) ||
-                hook_addresses.contains(block.start)) {
+                hook_addresses.contains(block.start) ||
+                covers_code_patch(block.start, block.instruction_count)) {
                 continue;
             }
             if (leaves && ends_in_blr(execution_image.memory, block))
@@ -1144,6 +1158,15 @@ ProjectSummary generate_native_project(
                             reloc_sites.empty()
                                 ? "    executor.arm_static_relocations({});\n"
                                 : "    executor.arm_static_relocations(kRelocSites);\n");
+        }
+        if (!code_patch_cover.empty()) {
+            std::string table = "#include \"runtime/code_patch_cover.h\"\n\nnamespace {\nconstexpr uint32_t kCodePatchCover[] = {";
+            for (const uint32_t address : code_patch_cover) table += hex32(address) + ", ";
+            table += "};\n}\n\n";
+            const std::string head = "void register_recompiled_blocks(";
+            const std::string arm = "    executor.declare_patch_coverage(kPatchCoverage);\n";
+            registry.insert(registry.find(head), table);
+            registry.insert(registry.find(arm) + arm.size(), "    nwii::runtime::cpcover::declare(kCodePatchCover);\n");
         }
         // nxleafblk --so-static: arm the runtime guard (anything setting XER[SO] stops the process).
         if (options.so_static)

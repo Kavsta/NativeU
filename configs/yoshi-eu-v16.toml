@@ -256,6 +256,36 @@ NWIIU_COMPILE_OVERLAY = "1"
 # recovery pulls t0 back by <= 1 ms per flip: 58.53 -> 59.62 fps, p50 17.18 -> 16.74, p99 17.67 -> 17.01 (3 + 3 runs),
 # map (interval 2) unchanged, pictures bit-identical. The Switch gets its card from env.txt, not from here.
 [env_profile.yoshi-mac-card]
+NWIIU_VS_SAMPLER = "1"   # 12-31 sponge fix (GX2SetVertexSampler), Mac only
+# best-0101: the words the installed play path (play_yoshi_1230.sh / play_yoshi_3p.sh, final0101 exe 33824ce3) set on
+# top of this profile, moved here so every launch path (nulauncher apps included) runs the final build's settings.
+# MAP60: the NWIIU_CODE_PATCH_MAP60 row above (60 fps map). HLE_LEAF: leaf hooks. SO_*: stream-out on the CPU
+# (batched, specialised, lazy SPIR-V). LOAD_BLOCK_ASYNC, SHADER_ASYNC_DEDUPE, SPECIAL_STATE / SPECIAL_WINDOW, STATE,
+# NX_THREAD_CPU, VSYNC_GRID=fixed as the play scripts have them. Each word's "0" in the caller's env still opts out.
+NWIIU_MAP60 = "1"
+NWIIU_HLE_LEAF = "1"
+NWIIU_LOAD_BLOCK_ASYNC = "1"
+NWIIU_SO_CPU = "1"
+NWIIU_SO_FAST = "1"
+NWIIU_SO_BATCH = "1"
+NWIIU_SO_SPEC = "1"
+NWIIU_SO_SPIRV_LAZY = "1"
+NWIIU_SHADER_ASYNC_DEDUPE = "1"
+NWIIU_STATE = "1"
+NWIIU_NX_THREAD_CPU = "1"
+NWIIU_VSYNC_GRID = "fixed"
+# macyoshi-gs2 12-31: Latte geometry shaders (W4-1 spool rail + yarn) via the compute pre-pass, own queue. Its pass-through
+# VS + PS come from the first-launch scan (gs_prep.h, NW4F GS groups) and its kernels from <list>.nwgs: all built behind the card.
+NWIIU_GS_EMU = "1"
+# macyoshi-gsbatch 12-31: GS draws batched on the GPU (kernel + gather encoded into the frame, no per-draw CPU wait).
+# BONUS_MAP000 +1.1 fps / -0.5 ms per frame on box8, W3-9 / W4-1 neutral, 0 live cold (G1). Needs exe >= 33824ce3.
+NWIIU_GS_GPU_BATCH = "1"
+# macyoshi-prewarm-start 12-31 (USER: "if changes get made, shaders should be invalidated at the beginning and recompiled
+# at the start, not in game"): a new runner / translator / profile / config / list holds the start behind the compile card
+# for the WHOLE list (no tier-1 early close, no deadline, no background tail); a later start with the same fingerprint keeps
+# the tiered fast start. Fingerprint in <cache>/prewarm-full.nwfm (runtime/prewarm_full.h). Dev: NWIIU_PREWARM_FULL=0.
+# USER 12-31 ~13:00: option B = full compile at EVERY start behind the card, then 0 in game
+NWIIU_PREWARM_FULL = "1"
 NWIIU_CB_UNGATED = "audio"
 NWIIU_DD_PIPE = "1"
 NWIIU_DD_SURFACE_TRUST = "8"
@@ -298,6 +328,88 @@ NWIIU_VTX_CACHE = "1"
 NWIIU_YIELD_PARK_EVENT = "1"
 NWIIU_PKT_STABLE = "1"
 NWIIU_VSYNC_GRACE_RECOVER_US = "1000"
+# yoshi3p 2026-12-30 (USER: a 3rd player on the Mac, sharing P2's stats): the layout of the shadow player
+# (runtime/shadow_player.h). Inert unless NWIIU_SHADOW_PLAYERS=1 (play_yoshi NWIIU_YOSHI_PLAYERS=3, which also needs
+# NWIIU_PLAYERS >= 3): a second body with P2's number 1 (P2's colour, settings, counters and records), controller
+# id 2 = KPAD channel 1 (the Mac's player 3; another connected channel if P2 confirmed on that one). It is spawned
+# with the game's SpawnPlayer 02119998 360 frames after P2's body appears (after the level's START intro, which
+# releases only the game's own players), again 30 frames after it is gone, then put at P1's position through the
+# body's setPosition (vtable +0x13C; a bare spawn sits inside the ground at (30,22)) and activated (0280E398), and
+# put back at P1 when more than 24 units away. Its partner handle (+0x9A0, which the game's 2-player update calls
+# through unchecked) is P1's. The live count (stage +0xF4) stays 2, so every 2-slot array and count stays as the game
+# knows it. The game's own drop-in join (join=0211BB4C,slot=10C,slot_bytes=14) also works but leaves the co-op join
+# event waiting for its pull-in, which froze P2 too (yoshi3p c7-c14): not used. No generated-code change.
+# yoshi3p-ui 2026-12-31 (USER playtest: "the third Yoshi is controlled by the player two joystick"): the pad reads of a
+# body use the controller id BYTE of its input object (Player +0x4E0 -> +0x394, sampler 02946C5C), which SpawnPlayer
+# copies from the number's spawn record (stage +0xF8 + number * 0x14: +8). input= / input_dev= give the shadow its own.
+# colour_fn / colour_at: the body's design setter 028F2DDC(player, id) and the id at Player +0x570 (b1 runs u2/u3: the
+# game gives P1 id 1 green and P2 id 2 red; 3 = light blue, 4 = yellow). USER 12-31: P1 green and P2 red as in the
+# 2-player game (colour1 / colour2 not given = left to the game), P3 light blue (colour3=3). Later, a decorative Yoshi
+# per player: the ids are the game's design ids, so a per-player choice only has to end up in colour1..colour3.
+NWIIU_SHADOW_PLAYER_SPEC = "stage=102A7714,count=F4,objmgr=102B473C,list=90,number=56C,device=574,input=4E0,input_dev=394,spawn=02119998,expect=915E00F4,expect_at=80,source=1,channel=1,delay=30,partner=9A0,place=13C,vtable=8,pos=A0,activate=0280E398,area=D8,leash=24,start_delay=360,colour_fn=028F2DDC,colour_at=570,colour3=3,gamepad=1,fresh=30,side=1,fall=120,drop=3,follow=8,gap=40,lock=5F4,face_fn=0280E0A0,face_at=D0,settle=300,intro=028F00A0.me.#0+028F00A8.me.#0+0280E398.me.sD8+0293ACA4.m4EC+v13C.me.aA0+0280E0A0.me.sD0+0293AC5C.m4EC"
+# yoshi3p-laneC 2026-12-31 (USER: "on every level start P3 does exactly what P2 does ... to the side"): the level setup
+# 0211AE24 spawns all players in one loop (02119AE4: SpawnPlayer per number, +0xF4 reset to 0 first) and then places
+# them (02119E24, a walk of the player list): per body activate(body, area) 0280E398, [body+4EC] 0293ACA4, then
+# 028F0D5C = setPosition (vtable +13C) + facing 0280E0A0(body, 1|2) + colour id, then [body+4EC] 0293AC5C. P2's spot =
+# P1's x - 4 (two times the 2.0 at 10114840). Before that the setup gives each list member 028F00A0(body, 0) and
+# 028F00A8(body, 0). fresh=30: the frame after a level setup (P1 + P2 bodies both new) the shadow is spawned at once and
+# these steps run on it in the same game frame, with P2's area word (+D8) and facing (+D0), at P2 + (P2 - P1) (side=1);
+# fall/drop: 120 frames later off by > 3 units (ledge, wall) -> P2's spot moved half way back to P1; follow=8: P2 moved
+# > 8 units in one frame (door, pipe) -> the shadow next to it again. gap=40: the leash puts the shadow 4 units beside
+# P1 (away from P2), not on P1 (on one spot one Yoshi rides on the other's head). lock=5F4: boss rooms open with a demo
+# script (data/demo_script/game/bossdemo_*: PlayerFreeReady .. PlayerActLock PLAYER_1/PLAYER_2 .. PlayerFreeEnd) that
+# holds the bodies it knows by the byte +5F4 (1 = held) and releases only PLAYER_1/PLAYER_2 (list positions 0, 1), so
+# the shadow stayed held after the intro (box8 boss_map061 dumps: +5F4 P1 1->0, P2 1->0, P3 1->1). The shadow now takes
+# P2's byte on each change and, while held, mirrors P2's position (+ side offset) and facing (0280E0A0 with P2's +D0).
+# yoshi3p-int 2027-01-01: settle=300: the START drop camera is zoomed onto P1 + P2, so the shadow beside P2 is outside
+# it; for 300 frames after the level-start spawn the bubble (below) does not count it off screen (g11: egg at f=1702 without).
+# yoshi3p-laneB 2026-12-31 (USER: P3 off screen / dead comes back in the egg like P2, the egg floats like P2's):
+# runtime/shadow_bubble.h. The game's camera checks only its 2 players (020292F8 -> 02028550 loops 2 numbers) and
+# bubbles one the frame it is pushed past the screen edge (box8 lbb1: P2 act 0x26 revive_select on the first frame
+# off screen, no timer). For the shadow: the body is tested against the game camera's 6 clip planes
+# ([[[102A7714]+E4]+1D0]+3D8, the test of 020219A0/02BB5800) and after out= frames off screen the game's own
+# start-bubble virtual (act ctrl vtable +0x4B4 = 02873EEC(ctrl, 1)) is called once; the game then floats the egg
+# (P2 vs P3 tracks match in lbb1) and pops it on input. Death needs nothing: the dead act (0x6B, 028CDF50) already
+# bubbles a body of number 1 next to a living player. The leash (leash=24 above) waits while the shadow is on screen,
+# in calm acts (bubble / revive / dead) and while counting; it acts only when transformed (ride +0x564), with no
+# camera, after out + grace frames, or after calm_cap frames stuck in a calm act. NWIIU_SHADOW_BUBBLE=0 = off.
+NWIIU_SHADOW_BUBBLE_SPEC = "actobj=4FC,actctrl=28,act=1D4,vt=20,bubble=4B4,bubble_arg=1,calm=26+27+28+6A+6B,skip=1D+1F+20+21+22+23+24+2B+2C+5B+6C,ride=564,view=102A7714,view1=E4,view2=1D0,planes=3D8,nplanes=6,margin=0,pos=AC,out=30,grace=120,retry=60,calm_cap=1800"
+# yoshi3p-ui 2026-12-31 (USER: "update the add player screen to support a third player by shrinking the other two and
+# make the panel green ... only shown when we have 3 controllers connected"): runtime/extra_panel.h. The co-op
+# Controller Settings screen (task EnvPlayStyle, two EnvPlayStyleInfo panels, all children of the EnvManager task at
+# [102A55B4]) gets a third panel built by the game's own panel constructor 02A22F34 (index 1 = player 2's settings,
+# which the shadow shares), the three panels at x -416 / 0 / 416 and 70 %, the third one's "Player 2" title as "Player 3". USER
+# 12-31 colours: P1 green, P2 red, P3 blue like the bodies: while the third panel is on offer panel 1's red window
+# textures get red and green swapped (tint1, sel1) and panel 2's blue ones show their blue as red with their red as
+# green and blue (tint2, sel2 = 02000003; a plain red/blue swap leaves the green and turns out orange); the third
+# panel is a player-2 panel, blue as built. items= are the panes of the six cursor stops (controls
+# A / B, throw style patient / hasty / tilt, OK) in the order of the panel's button list, so the cursor ring follows its
+# shrunk panel. Inert unless NWIIU_SHADOW_PLAYERS=1 and two KPAD
+# controllers are connected; NWIIU_EXTRA_PANEL=0 keeps the game's two-panel screen.
+# yoshi3p-panelfix 01-01: ctx_args = the panel also on the menu-opened screen (modes 0/1; the game's ctx arg 6 in mode 0);
+# shadow gamepad=1 = P3 on the GamePad when P1 and P2 both confirmed on KPAD controllers.
+NWIIU_EXTRA_PANEL_SPEC = "root=102A55B4,screen=EnvPlayStyle,panel=EnvPlayStyleInfo,ctor=02A22F34,expect=3884AA44,expect_at=3C,ctx_fn=02B379BC,ctx_obj=1029AA20,ctx_arg=7,prio=91,index=1,claim_fn=02A22EC4,press_fn=0209BE00,press_arg=1,press_mask=20,tint1=W_base_red+W_playerbase_01,sel1=01000203,tint2=W_base_blue+W_playerbase_02,sel2=02000003,title=T_player_02,items=N_concheck_00+N_concheck_01+N_concheck_03+N_concheck_04+N_concheck_05+N_button_ok,x2a=-296,x2b=296,x3a=-416,x3b=0,x3c=416,scale=70,ctx_args=6+7+7"
+# yoshi3p-p3label 2026-12-31 (USER: "there are 2 P2's when the second one should be P3"): runtime/player_label.h. The
+# "P1"/"P2" markers over the players and on the controller screen's cursor are one BFRES model (LIFE02MULTIPL, a shape
+# per number); there is no "P3" in the game. The runtime builds one from the game's own "2" shape in private guest
+# memory (upper half of the digit kept and mirrored = "3") and gives it only to the shadow body's marker and the third
+# panel's cursor tag (their material 1 = the "2P" one), then has the game re-record those models' display lists
+# (02BF6F9C(model, pass key) = 02BF6EF4 with the model's own flags). Player 2 keeps its "P2". NWIIU_PLAYER_LABEL=0 = off.
+NWIIU_PLAYER_LABEL_SPEC = "rebuild=02BF6F9C,expect=80A300D8,expect_at=0,source=1,cut=-60,region=62000000,region_size=20000"
+# yoshi3p-laneA 2027-01-01 (USER: no hearts when Yoshis bump into each other, only for enemies): runtime/bump_hearts.h.
+# The game shows a player's heart ring + tag once the player has given no input for 300 frames ([102ED6A4]); the idle
+# counter is PlLifeCtrl (body+4D8) + 5D0, read only by 02929ECC. A pushed Yoshi is idle, so the ring popped up "on bumps".
+# off = the runtime zeroes the counter every frame; damage/heal rings (029296FC arms +5CC directly) are unchanged.
+# b1 s11600: stock = rings ~300 frames after a push / for idle players; off = no rings, counters 0. on = stock.
+NWIIU_BUMP_HEARTS = "off"
+NWIIU_BUMP_HEARTS_SPEC = "ctrl=4D8,counter=5D0,max=4B0,thr=102ED6A4+102ED6A8"
+# macyoshi-speedimpl (12-31) NWIIU_SO_GATHER + NWIIU_SO_LAND (so_cpu.h Op::Gather, so_land.h; active with the launcher's
+# SO_CPU/SO_FAST words): the bone-palette stream-out kernels run on the CPU instead of a GPU job + batch flush per frame,
+# landed with one write + indexed stream-cache invalidate per buffer. b1 A-B-B-A at 1-5 (yoshi-4k): SO GPU jobs 900 -> 0
+# per 300 swaps, flushes 1/f -> 0, SO render-thread ms 0.32 -> 0.13, frames identical (6/6 dumps); 1-3 SO_CPU=2 verify
+# 80.9 M words diff 0, 11 kernels, 0 rejected. USER 12-30 TV log had 1.3-3.1 ms per SO flush late in the session.
+NWIIU_SO_GATHER = "1"
+NWIIU_SO_LAND = "1"
 # macbest NWIIU_MAC_THREAD_RT=rt (macOS only, mac_thread_rt.h; no-op elsewhere): Mach time-constraint policy on the guest
 # thread and the render-ring consumer (period = 1/FPS_CAP, 50 % computation). On top of the rows above, mac-best34
 # app, 3 + 3 runs: level 59.59 -> 59.92 fps, p50 16.75 -> 16.68, p99 17.04 -> 16.90 (frames on the 59.94 grid),
@@ -312,12 +424,19 @@ NWIIU_MAC_THREAD_RT = "rt"
 # 0 mismatches over all 5 captures). box8 (M2 8 GB) s7400: 61-list GPU busy 18.4 ms/f (54 fps) -> 85-list 7.5 ms/f
 # (59.94 = cap), the 2-target main pass fragment 10.5 -> 2.0 ms/f; frames 900/1800 identical, live 0.
 NWIIU_MSL_FRAG_INLINE = "1"
-NWIIU_MSL_FRAG_INLINE_LIST = "02b933dd12717dd0,052dc31ca4b1b4c7,058ee48aa5efe068,0677e0172c967773,0eb7f266812ce03f,1241e499e1e07a19,144442c9c8037ffe,1d008bf5ca8a12b6,1fe9a58480d8bc22,21c61cf6fd37789b,23b4527a84ee42bf,23c8fcbffcadee81,288daf41599fc806,2d9f08d4a7b7b596,2ff1d887997b7349,31135ce9de4d00d0,339298057a2cbafd,3726b98077a5aeb2,40257681545eab61,429f7faf9b4295d7,51b794110f0dbf31,529c38cba6c04a6b,5622023822f5b3fa,56fa6e9ff77dcb90,5eea24e59a0772af,6853044627e64a33,6b75634a71c543ad,6d5f3071e8f4bdd7,70574bbb14713d65,733ae7510f99100d,7662026bc594d675,76d657a29fa2d2da,7d1b2208dda6f0ed,7f1c6503e297bbe1,7fd235c0a027dfa5,8020fcd73a7bc9ad,8111da7540783de4,81eeccd32c7f0f9e,87137021fce70ee8,87d477dcfd6b21db,883be3bdf61086a5,8c1ca4a928c50ae4,90b8924d5e153112,99b412a7eab66997,9aa1b68022e3434d,9b14562ce97e3f6a,9cd0413f5950d465,9ecb12665b9b5e3a,9f7480e94cbbf45a,a11eaa13a1dc8071,a7e8aec229eba79d,a9352bd9d14a1385,ac09c45710bc9cf0,adacd9f8939837bf,adba104660d55a0a,b0357f5abe61dee4,b35c2d2bba832ea8,b3f8f3e107ee3d8d,b80a32bd5d437ceb,ba1348da32ed5fcd,bcdbe395143cf3ba,c44038f4318cb218,c5ce76d20f9a53c3,c6eca51978f4bccc,cd6691edfd3a18b7,d0733ab45b000889,d1b1d730a54f08a3,d2f9525186d50610,d6c433f02f0b49b4,d7e2d00135a1097b,dbe63a6802e8ac11,dd58fde18b130da3,e0fce4d3aad62388,e11ca9ccef456778,e141f64857a3e608,e654430ddc0bc59d,e8ca95d06fd12c72,ea843ee1588e8474,ec32a5a90e9d0354,f21ba62840ff03bf,f3b4d63b86187a3b,f7aa723e096efbfa,f7f2578d330deee8,f9fdb16ef3ebc5a4,fdb27265adb91221"
+NWIIU_MSL_FRAG_INLINE_LIST = "02b933dd12717dd0,052dc31ca4b1b4c7,058ed25a08be77b2,058ee48aa5efe068,05f30aab9bc8fc5f,0677e0172c967773,09a28a5df9a775b7,0e0978301a53bf5b,0e9eaae9ea8a41cd,0eb7f266812ce03f,10bdf20933370d97,10bf3b77af732f65,1241e499e1e07a19,12b27d8b2ba86994,144442c9c8037ffe,16d707be65e1341e,1991ad254b5cefbb,19d0852a9c6d6d97,1af5949f5381737c,1d008bf5ca8a12b6,1ed6592db9495962,1fe9a58480d8bc22,21c61cf6fd37789b,2208d3a3e5de13cf,22ebcdf1ae3e4e1d,23b4527a84ee42bf,23c8fcbffcadee81,23d7b3d91758d695,25cfd5a54cec53aa,288daf41599fc806,2d6ebed966e83a01,2d9f08d4a7b7b596,2e8299820a2e1887,2ff1d887997b7349,31135ce9de4d00d0,3167f0c707a7e215,3314fc263435bd9f,339298057a2cbafd,3726b98077a5aeb2,37964813578243c2,389c866564b8025b,3919e9a37a021004,392a2b109dd19afb,39e5045db4603ce6,3f49c013a83e00bd,40257681545eab61,429f7faf9b4295d7,439f55b284ccc879,4728cf5778de9167,4a7a604235be00bb,5021b85b66dcbbc9,502b625198eb75ea,514f6779c522a040,51b794110f0dbf31,529c38cba6c04a6b,5538d2123b3e7b70,5622023822f5b3fa,56a829ae40b1ba1b,56fa6e9ff77dcb90,5889fd6884ef8798,58d20b39e75db9e0,593f0685e61028ad,5eea24e59a0772af,60fca0d58b27c186,631733af5c27042b,66d32c2632a9700b,682778ad93515695,6853044627e64a33,6b75634a71c543ad,6bb8e1a735c9019b,6bbbc5eb1e098e13,6d5f3071e8f4bdd7,6f586440392b1062,70574bbb14713d65,733ae7510f99100d,7662026bc594d675,76a4ee7f03e202fe,76d657a29fa2d2da,78e90772528db897,7b5c41e519100c31,7c2975498db1ce05,7d1b2208dda6f0ed,7d8a8aeb67b6482f,7f1c6503e297bbe1,7f8a090cd31464ba,7fa6ee6d7ef82b3c,7fd235c0a027dfa5,8020fcd73a7bc9ad,8080c6cb0015e217,8111da7540783de4,81a9b36a45352e9a,81eeccd32c7f0f9e,8387624207834a1b,839b07caa99602c9,85e9e1782924541a,865df96978e2ebea,87137021fce70ee8,87d477dcfd6b21db,883be3bdf61086a5,88c51e836599b876,894bec6c7b9ccfb3,8af3eeb0b387f141,8b1793c1f723a4fb,8c1ca4a928c50ae4,8f33997398e5332e,90b8924d5e153112,99b412a7eab66997,9aa1b68022e3434d,9b14562ce97e3f6a,9b3ebc9d12cfa537,9cd0413f5950d465,9cf98198579d6e01,9dfe5afb686763e0,9ecb12665b9b5e3a,9f5f79dbf27781e0,9f7480e94cbbf45a,a0e37a359496ae17,a11eaa13a1dc8071,a1938f73d3b7970a,a2dba70a72af91e0,a338f59b7455be8a,a7e8aec229eba79d,a908304d2d5ce2d1,a9352bd9d14a1385,aa1f37c34d0b57a3,abcaca7e6c2585d9,ac09c45710bc9cf0,ac7a1b2fa9d61471,adacd9f8939837bf,adba104660d55a0a,b0357f5abe61dee4,b04330f9cfece763,b1d1c0074e3bfcc0,b35c2d2bba832ea8,b3f8f3e107ee3d8d,b522cafddc5f83b7,b80a32bd5d437ceb,b84dffbeaef01c8d,b9727848c561ac46,b9cb28a5b564e49a,b9d08bdc3d4f0179,ba1348da32ed5fcd,bad42f16e32ba361,bca58234b3dc59a3,bcdbe395143cf3ba,c44038f4318cb218,c4d68f36ea10dc84,c4e7d18c3e580aec,c514922ab106dfec,c5ce76d20f9a53c3,c6eca51978f4bccc,cb99b3f98fdfe4f7,cc8d5b41c8e734a8,cd6691edfd3a18b7,cf16df54027d605d,d0733ab45b000889,d1b1d730a54f08a3,d2f9525186d50610,d649424d25c31268,d6c433f02f0b49b4,d7e2d00135a1097b,dbe63a6802e8ac11,dd58fde18b130da3,e0fce4d3aad62388,e11ca9ccef456778,e12d795f54a85cbb,e141f64857a3e608,e654430ddc0bc59d,e716a11c6813cb7c,e79cdfba1ac6a792,e8ca95d06fd12c72,e9441da65d0e42cc,e9c18633016b28d3,ea843ee1588e8474,eaae1c79099a97e1,ec32a5a90e9d0354,ec7df17af7816032,f1c5241d19871a7e,f21ba62840ff03bf,f328d661ee28feef,f3b4d63b86187a3b,f59183531c458112,f7aa723e096efbfa,f7f2578d330deee8,f89729f0d4ed7b04,f9fdb16ef3ebc5a4,fb018e02cfb1d1ce,fb339e0131f32001,fdb27265adb91221,ff3462f190144edc"
 # macvtx 2026-12-25 NWIIU_MSL_VERT_INLINE=1: the same inline pass on the VERTEX stage (positions!), list mode only. Each listed
 # vertex shader was bit-exact (colour + depth, shreplay v:inline) on every covered draw of 5 captured frames (1996 draws,
 # 0 mismatches, 121 shaders verified) and >= 5 pct faster in aggregate replay (29 shaders, 12.7 -> 11.1 ms isolated).
 NWIIU_MSL_VERT_INLINE = "1"
-NWIIU_MSL_VERT_INLINE_LIST = "068a169f2a097260,0d7c587d764d5da2,1bae96d820bd7cbc,24221c308eb1671d,24a60953c81bc309,24d1132d8150aff0,2c15a7258cf9d0e3,2d1ac4cea7ae8e2b,2dbd5b4042801845,3291c56c862fdc05,34d1358ffe689512,38ae6e06d66e6fff,418f20ea04038466,4648a39a044986a3,46f259a60bbd6088,581f4f5f8c22e085,674ac769b5b40331,715229c0d47fcdf6,72b9b4b534c63211,7367ba44a35af881,7bdd3960c168e8a5,9f2964f2929f3e96,a0146ca73f4e1ab3,b3f6d522f3cade6b,c9bbc5316e475ccd,cb7786afe2b28470,dc774d4902ad545b,e0d6ea02c8c7d3e5,f68ded6ff561bd22"
+NWIIU_MSL_VERT_INLINE_LIST = "0069a2e62c8c9266,00fb995dcbade3b2,01c11a60d68f5490,02475da4c9eebb7b,0333794db4ac5a29,04372c1263994dbd,053593e775599363,065fd8da0fdae2f0,068a169f2a097260,07b09683bb76ccf6,087063511c2e6592,092071b641019835,0c5955b0c445847a,0d7c587d764d5da2,0dc489efb9150a39,107fb078b17f62c8,1172b005b649f844,12032e4b9d3dcda6,147c4661aef2fb34,155dc57a98c9f0c1,18e68c36433df823,1bae96d820bd7cbc,1ce201cf2e99918f,1d865bc36d2dba3e,1e90db12f6a7a9b9,21de4c3dc51b0371,2280e7984b259260,22b095a631a1a804,22b8ee6767a7fbe9,236eb51519bf7327,23a5e029df3369ad,23a603c7bf6fcbc2,24221c308eb1671d,24a60953c81bc309,24d1132d8150aff0,288c2c6a57a6ba53,2943dcb3dd72291c,2a31e6448d8b1a58,2b86d650f2724fea,2c15a7258cf9d0e3,2d1ac4cea7ae8e2b,2dbd5b4042801845,2dd6e55eab9e7b5b,2e89cfe8ea521cdb,2f2d82c632a70cdb,30917b3dffcc0a6a,30b738f29fec3467,30cd054d6fe8468f,322b4bce60ad5010,324039acabc7e165,3291c56c862fdc05,332f41b9c203ade7,34d1358ffe689512,35bb706d60edf958,36ba7d6e55ac0f0f,38ae6e06d66e6fff,3a1da7a88a02769c,3a46426a7f04dd23,3d50790784bac31a,3e7a907583b33e4a,402ee82049cb2a25,40ecd08d2a07e3a5,418f20ea04038466,447cec076084af86,4648a39a044986a3,46f259a60bbd6088,477a92f05988b891,47b26a2a63e2d0fd,48ede017ace165f6,50739b1bd6588541,51a707a7c457f669,529b2088da205df1,52cba18181c81de8,55912628eee28dd0,5598e4f6756b0d8f,578f036f2ddf4f4b,5f4fec4c9661f2e0,600eb44ebcbec214,603f491cb61b2587,611af5c30e89861a,6231a2d148986b44,628d63059a5f3b3d,62b0103a30efc460,643596b34ee46a74,6558dd50ccae2fbf,674ac769b5b40331,69d87a5b11d82942,6a629bf01ca124aa,6ae05db1d52560b6,715229c0d47fcdf6,72b9b4b534c63211,72f622d8507cd7d7,7367ba44a35af881,753a380f8926a6f3,7546c35e2ae67cb8,762e792f4adb78ea,77a33ef226b883c3,7bdd3960c168e8a5,7ce82439bc2d1c9d,7d483eb55f393d48,7d92658bbebb3db7,80699fb1992aadf3,8074fcc98bce8e78,81eec9bdaa2eb40a,828e73b785b7e007,8630c7b2af1b3474,86b0f9cdfbdbaf4d,8862a192fa792da4,8d069dda37183f53,8f4aa0fa4b6f5026,9eb9a79db2684c68,9f2964f2929f3e96,9ffb83a8da5f650c,a2466a82ec203729,a30566ea4706eaec,a4d56a36ff870588,a5a4679574817de0,a5d6170cdda3e907,aa5474566b35ac87,aaed49f78c153f6e,acd61a66cd72bfa2,ade399eec0be1dda,aee77ab1dc3270d5,b0cf6a07a6b9a087,b3f6d522f3cade6b,b416de8e6561be76,b50e27d221be6ae7,b512c258e53c3088,b5a3da6b314f0acc,b62f2404724be670,b9bab32128ec7a44,c1b2f54a19b54eeb,c3905c33a5260df0,c83138d2f4c5d8c2,c92d7680eb695d9d,c9bbc5316e475ccd,ca27f699ede6c5dd,cb7786afe2b28470,cb87840119195d68,d38742cfdbd7b81c,d5f09f683f66774a,da00d1435b9adba9,dab32a36fed0094d,dc774d4902ad545b,dcb4f9676c2b002c,dfdd1f764b2a09ea,e0d6ea02c8c7d3e5,e417dbe95b5eeda8,e6237a76425df49f,e68a5edecd1210a3,e6e46b67a05cdec9,e7afd45cd5e98678,ea7ea480786d0aeb,ebf10586d5159325,eda217551108ed8e,edc5ded6fb418931,f0a43c988ec1b377,f18de655ea51b8a9,f3325a39eb3b444b,f6755f33bcbbaed2,fab11413f48f5765,fac8ea06ccc4bd08"
+# macyoshi-recompimpl 2026-12-31: Switch generator flavour on the Mac (export --fast-guard --indirect-chain --lean-pc) with the code-patch
+# cover (runtime/code_patch_cover.h): MAP60 no longer switches the fast-guard chains off. box8 A-B-A vs the plain flavour, MAP60 on:
+# main 6.38/5.66/6.20 ms (1-5), 6.26/5.38/6.22 (1-3), dispatches 68-77 k -> 8 k per frame, pictures md5-identical.
+# ONLY with an exe built from that export flavour (a plain-flavour exe ignores the cover word; INDIRECT_CHAIN needs fast-guard blocks).
+NWIIU_INDIRECT_CHAIN = "1"
+NWIIU_SLICE_SLACK = "64"
+NWIIU_PATCH_COVER_CHAIN = "1"
 
 [env_profile.yoshi-fast]
 base = "nativeu-fast, nativeu-threaded, yoshi, yoshi-mac-card"
@@ -327,8 +446,44 @@ base = "nativeu-fast, nativeu-threaded, yoshi, yoshi-mac-card"
 # ring instead of pushed through SDL (NWIIU_MTL_DRAW_DIRECT: DD_UNI + DD_IDX). box8 (M2 8 GB): see nxslow "macdirect".
 [env_profile.yoshi-direct]
 base = "yoshi-fast"
+# macyoshi2p (USER 12-30 "lock Yoshi to performance cores"): guest / render / audio / resolve threads at QoS
+# user-interactive (runtime/mac_pcore.h; Apple Silicon has no hard affinity, this is the P-core lever). Mac only:
+# here, not in yoshi-fast, which the Switch profile yoshi-nx carries.
+NWIIU_PCORE = "1"
 NWIIU_UNIFORM_DIRECT = "1"
 NWIIU_MTL_DRAW_DIRECT = "1"
+# macyoshi-speedimpl (12-31): long-session cache sizes (USER 12-30 90-min TV log). The display-list xfer memo (2 MB
+# default) was full from swap 7500 and refused 200-380 lists/f (fast 99 -> 55-65 %); 32 MB keeps the exact path
+# (up to +30 MB RAM). The shader translation memo (512 default) let the draw-packet shader slot fall from 97 % hits
+# to 0-50 % at swap 28800; 65536 + content-first (as WWHD ships) keeps it. box8 1-5 run: pictures identical,
+# live 0, no change in a 30 s run (the gain needs a long session).
+NWIIU_NX_DL_XFER_KB = "32768"
+NWIIU_TRANSLATION_CAP = "65536"
+NWIIU_SHADER_CONTENT_FIRST = "1"
+
+# macyoshi-1230 (NWIIU_PROFILE=yoshi-4k, macOS Metal; opt-in, default off): yoshi-direct + MetalFX spatial upscale of
+# the presented 1280x720 TV frame to 3x = 3840x2160 (a 4K TV gets 1:1 pixels; smaller drawables are scaled down by the
+# SDL present). The game itself still renders at 720p (no RES_SCALE). Zero-copy IOSurface ring + our 0.3 sharpen as in
+# color-splash-fast. NWIIU_UPSCALE_DEFER=1 (USER 2026-12-30): the upscale is committed without a main-thread wait and the
+# previous frame is presented: +1 frame of present latency. Laptop 1-4 busy state: synchronous 45 fps (5.4 ms wait per
+# frame) vs deferred 53 fps (native 720p 56 on the same loaded laptop), about +2 ms GPU per frame. NWIIU_UPSCALE_DEFER=0
+# opts out. Same switch as the Mac menu "Upscaler > MetalFX (3x)", but with the zero-copy path the menu alone does not set.
+[env_profile.yoshi-4k]
+base = "yoshi-direct"
+NWIIU_UPSCALE = "metalfx"
+NWIIU_UPSCALE_SCALE = "3"
+NWIIU_UPSCALE_ZEROCOPY = "1"
+NWIIU_UPSCALE_SHARPEN = "0.3"
+NWIIU_UPSCALE_DEFER = "1"
+# macyoshi2p (12-30): up to 4 players for the TV. Controllers join in connection order (P1 = GamePad + keyboard,
+# P2-4 = Wii U Pro Controllers on KPAD 0-2 with connect callbacks); with one controller it plays exactly as before.
+# NWIIU_PLAYERS=1 opts out.
+NWIIU_PLAYERS = "4"
+# macyoshi-tvaudio (USER 12-30: crackle with the sound through the TV, fine on the laptop): on an HDMI / DisplayPort /
+# AirPlay / Bluetooth output the cushion goes 60 -> 100 ms and the HAL IO buffer 512 -> 1024 frames, re-applied when
+# the default output changes mid-game (runtime/audio_route.h). Built-in speakers keep the yoshi rows. Logs
+# AUDIO-ROUTE (device, transport, rate) and AUDIO-UNDERRUN lines. NWIIU_AUDIO_LATENCY_MS=0 opts out.
+NWIIU_AUDIO_LATENCY_MS = "auto"
 
 # nxspeed 2026-12-22: Switch play profile (NWIIU_PROFILE=yoshi-nx in sdmc:/switch/nxport-yoshi/env.txt). The same
 # Mac-validated speed sets as yoshi-fast, minus what has no deko3d meaning or costs Switch memory:

@@ -524,6 +524,73 @@ static void recorded_test(const char *path, int frames) {
          read_pair(CP_FIFO_WRITE));
 }
 
+// Bytes written while the chip's FIFO is unlinked never reach the chip, and the CPU's write position put back
+// over them (as Boom Blox does) moves nothing either: the chip's own position moves only with bursts sent while
+// linked, as Dolphin's GatherPipeBursted moves it (boomblox-fifo-0101). Before, the link took the CPU's position
+// as the chip's, the chip read the unlinked bytes, and the position put back behind them then read as a whole
+// turn of the FIFO of old memory. Prints what the chip read as a digest, the same in every mode.
+static void relink_test(size_t total) {
+  hw_write(PI_FIFO_BASE, BASE, 4);
+  hw_write(PI_FIFO_END, END, 4);
+  hw_write(PI_FIFO_WRITE, BASE, 4);
+  write_pair(CP_FIFO_BASE, BASE);
+  write_pair(CP_FIFO_END, END);
+  write_pair(CP_FIFO_READ, BASE);
+  write_pair(CP_FIFO_WRITE, BASE);
+  hw_write(CP_CONTROL, CONTROL_READ_ENABLE | CONTROL_LINK, 2);
+  gx_recording = 1;
+  seen_bytes = seen_commands = 0;
+  uint8_t *made = malloc(total + 65536);
+  size_t made_bytes = 0, commands = 0, sent = 0, unlinked = 0, held = 0;
+  while (made_bytes < total) {
+    made_bytes += make_command(made + made_bytes, 60);
+    commands++;
+    while (sent < made_bytes) {
+      int n = (int)(1u << (next_random() % 3));
+      if (sent + (size_t)n > made_bytes) n = 1;
+      store(made + sent, n);
+      sent += (size_t)n;
+    }
+    if (next_random() % 97 == 0) {
+      // A stretch linked with reads off (the chip held): the chip's position still moves, read at re-enable.
+      hw_write(CP_CONTROL, CONTROL_LINK, 2);
+      size_t until = made_bytes;
+      for (int k = 0; k < 8; k++) until += make_command(made + until, 60), commands++;
+      while (sent < until) { int n = (int)(1u << (next_random() % 3)); if (sent + (size_t)n > until) n = 1; store(made + sent, n); sent += (size_t)n; }
+      made_bytes = until;
+      hw_write(CP_CONTROL, CONTROL_READ_ENABLE | CONTROL_LINK, 2);
+      held++;
+    }
+    if (next_random() % 64) continue;
+    // Padded to a whole burst (as GXFlush), the CPU's position read, then unlinked (reads still on).
+    while (gx_pipe_part_bytes()) { uint8_t nop = COMMAND_NOP; store(&nop, 1); made[made_bytes++] = COMMAND_NOP; sent++; commands++; }
+    uint32_t saved = game_peek(PI_FIFO_WRITE, 4);
+    hw_write(CP_CONTROL, CONTROL_READ_ENABLE, 2);
+    uint32_t junk = 32 * (1 + next_random() % 20);  // Whole bursts of stray commands, up to 640 bytes.
+    for (uint32_t i = 0; i < junk; i++) { uint8_t b = (uint8_t)(0x39 + i); store(&b, 1); }
+    hw_write(CP_CONTROL, CONTROL_READ_ENABLE | CONTROL_LINK, 2);  // Linked again,
+    hw_write(PI_FIFO_WRITE, saved, 4);                             // then the CPU's position put back.
+    hw_write(CP_CONTROL, CONTROL_READ_ENABLE | CONTROL_LINK, 2);  // Another register write: nothing more read.
+    unlinked++;
+  }
+  while (gx_pipe_part_bytes()) { uint8_t nop = COMMAND_NOP; store(&nop, 1); made[made_bytes++] = COMMAND_NOP; commands++; }
+  if (gx_linear_active) gx_linear_settle(1);
+  // Bounded: a chip that read old memory waits for the rest of a draw that never comes.
+  for (int i = 0; i < 2000 && graphics_busy(); i++) { struct timespec pause = {0, 1000000}; nanosleep(&pause, 0); }
+  CHECK(!graphics_busy());
+  if (graphics_busy()) { printf("relink: the chip is stuck\n"); exit(finish()); }
+  gx_run_on_graphics(count_parsed, 0);
+  size_t same = 0;
+  while (same < seen_bytes && same < made_bytes && seen[same] == made[same]) same++;
+  printf("relink: %zu unlinked and %zu held stretches, made %zu, read %zu, same for %zu, read %llx\n", unlinked, held, made_bytes, seen_bytes, same,
+         (unsigned long long)fnv(seen, seen_bytes));
+  CHECK(unlinked > 10 && held > 2);
+  CHECK_EQ(seen_bytes, made_bytes);
+  CHECK(seen_bytes == made_bytes && !memcmp(seen, made, made_bytes));
+  CHECK_EQ(read_pair(CP_FIFO_WRITE), hw_peek(PI_FIFO_WRITE, 4));
+  free(made);
+}
+
 int main(int count, char **arguments) {
   memory_start();
   static const GxBackend none = {.name = "none"};
@@ -537,6 +604,8 @@ int main(int count, char **arguments) {
     recorded_test(arguments[2], count > 3 ? atoi(arguments[3]) : 0);
   } else if (!strcmp(what, "handover")) {
     handover_test();
+  } else if (!strcmp(what, "relink")) {
+    relink_test(count > 2 ? (size_t)atol(arguments[2]) : 4u << 20);
   } else if (!strcmp(what, "breakpoint")) {
     breakpoint_test();
   } else {

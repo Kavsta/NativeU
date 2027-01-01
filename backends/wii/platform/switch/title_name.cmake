@@ -1,0 +1,17 @@
+# The Homebrew Menu's name: "NativeU - <Game>". A name given outright wins; else the profile's display_name
+# (configs/<title>/title.toml); else the NRO's own name.
+function(wii_display_name out given profile nro)
+    set(_name "${given}")
+    if(_name STREQUAL "")
+        set(_game "${nro}")
+        if(NOT profile STREQUAL "")
+            file(STRINGS "${profile}" _lines REGEX "^display_name[ \t]*=")
+            if(NOT _lines MATCHES "\"([^\"]+)\"")
+                message(FATAL_ERROR "no display_name in ${profile}")
+            endif()
+            set(_game "${CMAKE_MATCH_1}")
+        endif()
+        set(_name "NativeU - ${_game}")
+    endif()
+    set(${out} "${_name}" PARENT_SCOPE)
+endfunction()

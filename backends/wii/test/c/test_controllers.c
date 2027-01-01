@@ -1,3 +1,4 @@
+#include <math.h>
 // The controller settings (controllers.c, settings_file.c): the file the console writes
 // reads back as every default, each kind of mistake is caught on its line, the keyboard
 // works the controls it's bound to, and the console writes the file on its first run and
@@ -94,6 +95,87 @@ int main(int count, char **arguments) {
   CHECK(bound(GLFW_KEY_SPACE, KEY_A) && bound(GLFW_KEY_ENTER, KEY_A));
   CHECK(!bound(GLFW_KEY_Q, KEY_SHAKE));
   CHECK(bound(GLFW_KEY_SPACE, KEY_BOARD));  // Space still steps on the board too.
+
+  // [motion]: defaults, every setting, and its mistakes; a fresh load is back to the defaults.
+  const MotionSettings *motion = controllers_motion();
+  CHECK(motion->swing_gain == 1 && !motion->peak_hold && motion->throw_mode == THROW_MOTION);
+  CHECK(!strcmp(motion->throw_button, "r") && motion->throw_hold == BUTTON_A);
+  CHECK_EQ(line_of("[motion]\nswing_gain = 2.5\npeak_hold = yes\nthrow = meter\nthrow_button = zr\nthrow_hold = a, b\n"
+                   "meter_seconds = 0.8\nmeter_curve = 2\nlight_g = 1\nmedium_g = 2.5\nstrong_g = 4\nswing_seconds = 0.3\nswing_direction = 0 1 -1\npush_direction = 0 0 -1\n"), 0);
+  CHECK(motion->swing_gain == 2.5f && motion->peak_hold && motion->throw_mode == THROW_METER);
+  CHECK(!strcmp(motion->throw_button, "zr"));
+  CHECK_EQ(motion->throw_hold, BUTTON_A | BUTTON_B);
+  CHECK(motion->meter_seconds == 0.8f && motion->meter_curve == 2 && motion->light_g == 1 && motion->medium_g == 2.5f && motion->strong_g == 4);
+  CHECK(motion->swing_seconds == 0.3f && motion->direction[1] == 1 && motion->direction[2] == -1);
+  CHECK(motion->push[0] == 0 && motion->push[1] == 0 && motion->push[2] == -1);
+  CHECK_EQ(line_of("[motion]\nthrow = meter\nthrow = motion\n"), 0);
+  CHECK(motion->throw_mode == THROW_MOTION);
+  CHECK_EQ(line_of("[motion]\nthrow_hold = none\n"), 0);
+  CHECK_EQ(motion->throw_hold, 0);
+  CHECK_EQ(line_of("[board]\nsource = none\n"), 0);
+  CHECK(motion->swing_gain == 1 && motion->throw_mode == THROW_MOTION && motion->throw_hold == BUTTON_A);
+  CHECK(motion->push[1] == 1 && motion->push[2] == 0 && motion->direction[2] == -1);
+  CHECK_EQ(line_of("[motion]\nswing_gain = 9\n"), 2);
+  CHECK_EQ(line_of("[motion]\nswing_gain = 0\n"), 2);
+  CHECK_EQ(line_of("[motion]\nswing_gain = big\n"), 2);
+  CHECK_EQ(line_of("[motion]\nswing_gain =\n"), 2);
+  CHECK_EQ(line_of("[motion]\npeak_hold = sometimes\n"), 2);
+  CHECK_EQ(line_of("[motion]\nthrow = button\n"), 2);
+  CHECK_EQ(line_of("[motion]\nthrow_button = q\n"), 2);
+  CHECK_EQ(line_of("[motion]\nthrow_hold = home\n"), 2);
+  CHECK_EQ(line_of("[motion]\nmeter_seconds = 0.1\n"), 2);
+  CHECK_EQ(line_of("[motion]\nstrong_g = 6.5\n"), 2);
+  CHECK_EQ(line_of("[motion]\nmedium_g = -1\n"), 2);
+  CHECK_EQ(line_of("[motion]\npush_direction = 0 0 0\n"), 2);
+  CHECK_EQ(line_of("[motion]\npush_direction = 0 nan 1\n"), 2);
+  CHECK_EQ(line_of("[motion]\nswing_direction = inf 0 0\n"), 2);
+  CHECK_EQ(line_of("[motion]\nswing_seconds = 1\n"), 2);
+  CHECK_EQ(line_of("[motion]\nswing_direction = 0 1\n"), 2);
+  CHECK_EQ(line_of("[motion]\nswing_direction = 0 0 0\n"), 2);
+  CHECK_EQ(line_of("[motion]\nswing_direction = 0 1 0 2\n"), 2);
+  CHECK_EQ(line_of("[motion]\nwobble = yes\n"), 2);
+  // (boomblox-meterzones-0102) meter_zones / strong_from_g, the zones word, and [menu].
+  CHECK_EQ(line_of("[board]\nsource = none\n"), 0);
+  CHECK(fabsf(motion->meter_zones[0] - 0.4333f) < 1e-6f && fabsf(motion->meter_zones[1] - 0.4333f) < 1e-6f && motion->strong_from_g == 4.55f);
+  CHECK_EQ(line_of("[motion]\nmeter_zones = 0.3 0.5\nstrong_from_g = 4.6\n"), 0);
+  CHECK(motion->meter_zones[0] == 0.3f && motion->meter_zones[1] == 0.5f && motion->strong_from_g == 4.6f);
+  CHECK_EQ(line_of("[motion]\nmeter_zones = 0.5 0.5\n"), 2);
+  CHECK_EQ(line_of("[motion]\nmeter_zones = 0.4\n"), 2);
+  CHECK_EQ(line_of("[motion]\nstrong_from_g = 7\n"), 2);
+  {
+    MotionSettings word_motion;
+    motion_defaults(&word_motion);
+    CHECK_EQ(controllers_zones_word(&word_motion, 0), 0);
+    CHECK_EQ(controllers_zones_word(&word_motion, ""), 0);
+    CHECK_EQ(controllers_zones_word(&word_motion, "0.2 0.2"), 1);
+    CHECK(word_motion.meter_zones[0] == 0.2f && word_motion.meter_zones[1] == 0.2f);
+    CHECK_EQ(controllers_zones_word(&word_motion, "0.9 0.9"), (uint64_t)-1);
+    CHECK(word_motion.meter_zones[0] == 0.2f);  // kept
+  }
+  const MenuSettings *menu = controllers_menu();
+  CHECK_EQ(line_of("[board]\nsource = none\n"), 0);
+  CHECK(!menu->on && !strcmp(menu->button, "minus") && !menu->title_file[0]);
+  CHECK_EQ(line_of("[menu]\nsettings = yes\nbutton = zl\ntitle_file = Main.mus\n"), 0);
+  CHECK(menu->on && !strcmp(menu->button, "zl") && !strcmp(menu->title_file, "Main.mus"));
+  CHECK_EQ(line_of("[menu]\ntitle_file = none\n"), 0);
+  CHECK(!menu->title_file[0]);
+  CHECK_EQ(line_of("[menu]\nsettings = perhaps\n"), 2);
+  CHECK_EQ(line_of("[menu]\nbutton = q\n"), 2);
+  CHECK_EQ(line_of("[menu]\ntitle_file = a-name-that-is-far-too-long-for-the-title-file-field-xx\n"), 2);
+  CHECK_EQ(line_of("[menu]\ncolour = red\n"), 2);
+  CHECK(strstr(controllers_default_text(), "[motion]\n") && strstr(controllers_default_text(), "# throw = motion\n"));
+  // [pads] join: connect by default, press when asked, and back to connect on a fresh load.
+  CHECK(!controllers_join_on_press());
+  CHECK_EQ(line_of("[pads]\njoin = press\n"), 0);
+  CHECK(controllers_join_on_press());
+  CHECK_EQ(line_of("[pads]\njoin = connect\n"), 0);
+  CHECK(!controllers_join_on_press());
+  CHECK_EQ(line_of("[pads]\njoin = press\n"), 0);
+  CHECK_EQ(line_of("[board]\nsource = none\n"), 0);
+  CHECK(!controllers_join_on_press());
+  CHECK_EQ(line_of("\n[pads]\njoin = later\n"), 3);
+  CHECK_EQ(line_of("[pads]\nwhen = press\n"), 2);
+  CHECK(strstr(controllers_default_text(), "[pads]\n") && strstr(controllers_default_text(), "# join = connect\n"));
 
   // Each mistake is caught on its own line.
   CHECK_EQ(line_of("[player1]\nsource = keyboard\n[player5]\nsource = pad\n"), 4);

@@ -69,3 +69,12 @@ target_include_directories(variant_key_test PRIVATE ${WWHD_ROOT}/runtime/src/gfx
 set_target_properties(variant_key_test PROPERTIES CXX_STANDARD 20)
 target_compile_options(variant_key_test PRIVATE "SHELL:-include \"${CEMU_DIR}/cemu_shim.h\"" -Wno-unused-parameter)
 target_link_libraries(variant_key_test PRIVATE cemu_latte_host)
+
+# (swhd-base gskill) host test of the KILL* instructions and the geometry-shader cuts, decompiler + uam; synthetic
+# programs, no game data. tools/swhdbase/test_gs_kill.sh, or cmake --build <dir> --target yexp_gs_kill_test
+add_executable(yexp_gs_kill_test EXCLUDE_FROM_ALL ${WWHD_ROOT}/runtime/tools/yexp_gs_kill_test.cpp
+                                 ${WWHD_ROOT}/runtime/src/gfx/deko/glsl_convert.cpp)
+target_include_directories(yexp_gs_kill_test PRIVATE ${WWHD_ROOT}/runtime/src/gfx/deko)
+set_target_properties(yexp_gs_kill_test PROPERTIES CXX_STANDARD 20)
+target_compile_options(yexp_gs_kill_test PRIVATE "SHELL:-include \"${CEMU_DIR}/cemu_shim.h\"" -Wno-unused-parameter)
+target_link_libraries(yexp_gs_kill_test PRIVATE cemu_latte_host uamlib)

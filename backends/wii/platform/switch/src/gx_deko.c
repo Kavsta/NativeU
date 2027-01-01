@@ -48,6 +48,7 @@
 #include "nx_census.h"
 #include "nx_wii.h"
 #include "nx_remote.h"
+#include "nxfps.h"
 
 enum {
   SLOTS = 2, SWAP_IMAGES = 2, SCREEN_WIDTH = 1280, SCREEN_HEIGHT = 720,
@@ -473,14 +474,14 @@ static void prof_log(void) {
   char text[768];
   if (gx_zones_on >= 2) {
     gx_zones_format(ms, text, sizeof text);
-    nx_wii_log("%s", text);
+    nx_wii_log_soon("%s", text);
   }
   nx_wii_prof_format(ms, ZONE_COUNT, &prof_gpu, text, sizeof text);
   for (char *line = text, *next; *line; line = next) {
     next = strchr(line, '\n');
     if (!next) break;
     *next++ = 0;
-    nx_wii_log("%s", line);
+    nx_wii_log_soon("%s", line);
   }
   prof_gpu = (NxProfGpu){0};
   prof_pictures = 0;
@@ -1015,7 +1016,8 @@ static int bind_constants(void) {
     uint32_t offset = VERTEX_RING + at;
     DkGpuAddr gpu = dkMemBlockGetGpuAddr(slot->data) + offset;
     memcpy((uint8_t *)dkMemBlockGetCpuAddr(slot->data) + offset, blocks[i].data, blocks[i].bytes);
-    unsigned stages = deko_block_stages(i, CONSTANTS_PIXEL, one_stage_blocks);
+    // The ubershader's key is read by both of its stages, whatever NX_WII_DEKO_ONE_STAGE says.
+    unsigned stages = i == CONSTANTS_UBER ? DEKO_STAGE_VERTEX | DEKO_STAGE_FRAGMENT : deko_block_stages(i, CONSTANTS_PIXEL, one_stage_blocks);
     if (stages & DEKO_STAGE_VERTEX) dkCmdBufBindUniformBuffer(cmd, DkStage_Vertex, (uint32_t)i, gpu, bytes);
     if (stages & DEKO_STAGE_FRAGMENT) dkCmdBufBindUniformBuffer(cmd, DkStage_Fragment, (uint32_t)i, gpu, bytes);
     blocks[i].dirty = 0;
@@ -1114,6 +1116,25 @@ static void poke(int depth, int x, int y, int width, uint32_t rgba, float depth_
     for (int i = 0; i < 4; i++) c.color[i] = (float)((rgba >> (i * 8)) & 255) / 255.0f;
   }
   clear(&c);
+}
+
+// Fills (hud.h's overlays: the throw meter and its hint): one scissored clear of the picture each, in the game's pixels,
+// after the frame and before present's blit, so they reach the screen and the frame shots. As poke's clears, but the
+// state is set once for the lot (boomblox-nxmeter-1231).
+static void fill(const GxFill *fills, int count) {
+  TRACE("fill");
+  if (!started || count <= 0) return;
+  enum { FILLS_MOST = 2048 };  // the settings screen's text takes ~1050 (boomblox-meterzones-0102)
+  static DkScissor areas[FILLS_MOST];
+  static float colors[FILLS_MOST][4];
+  int n = deko_fill_rects(fills, count, gx_scale_numerator, gx_scale_denominator, efb_width, efb_height, areas, colors, FILLS_MOST);
+  if (!n) return;
+  before_3d();
+  for (int i = 0; i < n; i++) {
+    dkCmdBufSetScissors(cmd, 0, &areas[i], 1);
+    dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, colors[i][0], colors[i][1], colors[i][2], colors[i][3]);
+  }
+  scissor_dirty = 1;  // the game's own again for the next draw
 }
 
 // Makes `to` an image of this kind and size, keeping the one it has when it fits: the full barrier
@@ -1303,13 +1324,14 @@ static void shot_if_wanted(const GxRectangle *from) {
   if (rgba) gx_shot_write(rgba, width, height);
 }
 
+// The 5 s statistics: into the log buffer only (nx_wii_log_soon), as this is the graphics thread at a present.
 static void log_now(void) {
   uint64_t now = armGetSystemTick();
   if (counts.presents != 1 && now - counts.last_tick < armNsToTicks(5000000000ull)) return;
   counts.last_tick = now;
-  if (batch_strips) nx_wii_log("strips: %llu batches, %llu draws saved", (unsigned long long)strip_batches,
-                               (unsigned long long)strips_joined);
-  nx_wii_log("present %llu: %llu draws (%llu skipped), %u stages (%llu missing), %u programs, %llu uploads (%llu MiB), "
+  if (batch_strips) nx_wii_log_soon("strips: %llu batches, %llu draws saved", (unsigned long long)strip_batches,
+                                    (unsigned long long)strips_joined);
+  nx_wii_log_soon("present %llu: %llu draws (%llu skipped), %u stages (%llu missing), %u programs, %llu uploads (%llu MiB), "
              "%llu copies, %llu reads (%llu waits, %llu back already, %llu let go for room), %llu flushes, %d image chunks, %d retired, %llu out of memory "
              "(image %llu+%llu, descriptors %llu, upload %llu, vertices %llu, read-back %llu)",
              (unsigned long long)counts.presents, (unsigned long long)counts.draws, (unsigned long long)counts.skipped, stage_count,
@@ -1319,11 +1341,47 @@ static void log_now(void) {
              chunk_count, retired_count, (unsigned long long)counts.no_memory, (unsigned long long)no_memory_kind[0],
              (unsigned long long)no_memory_kind[1], (unsigned long long)no_memory_kind[2], (unsigned long long)no_memory_kind[3],
              (unsigned long long)no_memory_kind[4], (unsigned long long)no_memory_kind[5]);
-  extern unsigned gx_shader_fallbacks, gx_shader_fallbacks_none, gx_shader_vertex_fallbacks, gx_shader_vertex_fallbacks_none;  // gx_shader.c, NX_WII_SHADER_FALLBACK=1.
-  if (gx_shader_fallbacks || gx_shader_fallbacks_none || gx_shader_vertex_fallbacks || gx_shader_vertex_fallbacks_none) {
-    nx_wii_log("shaders: %u fragment keys drawn with a fallback, %u left out (no stand-in), %u vertex keys with one, %u left out",
-               gx_shader_fallbacks, gx_shader_fallbacks_none, gx_shader_vertex_fallbacks, gx_shader_vertex_fallbacks_none);
+  // gx_shader.c: NX_WII_SHADER_FALLBACK=1 and NX_WII_UBERSHADER=1.
+  extern unsigned gx_shader_fallbacks, gx_shader_fallbacks_none, gx_shader_vertex_fallbacks, gx_shader_vertex_fallbacks_none, gx_shader_uber_keys;
+  if (gx_shader_fallbacks || gx_shader_fallbacks_none || gx_shader_vertex_fallbacks || gx_shader_vertex_fallbacks_none || gx_shader_uber_keys) {
+    nx_wii_log_soon("shaders: %u fragment keys drawn with a fallback, %u left out (no stand-in), %u vertex keys with one, %u left out, "
+               "%u keys drawn with the ubershader",
+               gx_shader_fallbacks, gx_shader_fallbacks_none, gx_shader_vertex_fallbacks, gx_shader_vertex_fallbacks_none, gx_shader_uber_keys);
   }
+}
+
+// NX_WII_SHOW_FPS=1 (boomblox-switch-1231): the frames presented each half second, top-left, cleared onto the
+// screen image after the picture's blit (nxfps.h: rectangles, one scissored clear each; no shader). Not in shots.
+static int fps_meter_on = -1;
+static NxFpsMeter fps_meter;
+static void fps_meter_draw(int image) {
+  if (fps_meter_on < 0) {
+    const char *word = getenv("NX_WII_SHOW_FPS");
+    fps_meter_on = word && !strcmp(word, "1");
+    nxfps_reset(&fps_meter);
+    if (fps_meter_on) nx_wii_log("deko: frame-rate meter on (NX_WII_SHOW_FPS=1): frames presented a second, top-left");
+  }
+  if (!fps_meter_on) return;
+  nxfps_frame(&fps_meter, armTicksToNs(armGetSystemTick()), 500000000ull);
+  char text[8];
+  nxfps_text(fps_meter.shown, text);
+  NxFpsRect rects[1 + 7 * 7];
+  int count = nxfps_rects(text, 16, 16, 4, rects, (int)(sizeof rects / sizeof *rects));
+  float rgb[3];
+  nxfps_colour(fps_meter.shown, rgb);
+  dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);  // the blit's writes land before the clears
+  DkImageView view;
+  dkImageViewDefaults(&view, &swap_images[image]);
+  const DkImageView *colors[] = {&view};
+  dkCmdBufBindRenderTargets(cmd, colors, 1, NULL);
+  for (int i = 0; i < count; i++) {
+    DkScissor area = {(uint32_t)rects[i].x, (uint32_t)rects[i].y, (uint32_t)rects[i].w, (uint32_t)rects[i].h};
+    dkCmdBufSetScissors(cmd, 0, &area, 1);
+    if (i == 0) dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, 0, 0, 0, 1);
+    else dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, rgb[0], rgb[1], rgb[2], 1);
+  }
+  targets_dirty = scissor_dirty = 1;  // the game's own target and scissor again for the next draw
+  drawn_since_transfer = 1;
 }
 
 static void present(const GxRectangle *from) {
@@ -1348,6 +1406,7 @@ static void present(const GxRectangle *from) {
     dkCmdBufBlitImage(cmd, &source, &picture, &target, &screen, DkBlitFlag_FilterLinear, 0);
   }
   transfer_end(0);
+  fps_meter_draw(image);
   if (prof_split) dkCmdBufReportCounter(cmd, DkCounter_Timestamp, prof_report_gpu((int)(slot - slots), 1));
   submit();
   dkQueueSignalFence(queue, &slot->fence, true);
@@ -1389,4 +1448,5 @@ const GxBackend gx_backend_deko = {
   .read_ready = read_ready,
   .read_finish = read_finish,
   .poke = poke,
+  .fill = fill,
 };

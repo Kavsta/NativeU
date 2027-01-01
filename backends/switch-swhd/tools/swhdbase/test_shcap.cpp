@@ -70,6 +70,67 @@ static void test_quota() {
     CHECK(q.keys() == 2);
 }
 
+// (yshgather2) corpus-wide shape quota, the skip index text, the quiet gauge
+static void test_shape() {
+    uint32_t fa[8] = {7, 0, 0, 0, 0, 0, 0, 0}, fb[8] = {7, 0, 0, 0, 0, 0, 0, 0};
+    const uint64_t k = shape_key(1, 2, 3, fa, 4, 5, 0);
+    CHECK(k == shape_key(1, 2, 3, fb, 4, 5, 0));
+    CHECK(k != shape_key(9, 2, 3, fa, 4, 5, 0) && k != shape_key(1, 9, 3, fa, 4, 5, 0) && k != shape_key(1, 2, 9, fa, 4, 5, 0));
+    CHECK(k != shape_key(1, 2, 3, fa, 9, 5, 0) && k != shape_key(1, 2, 3, fa, 4, 9, 0) && k != shape_key(1, 2, 3, fa, 4, 5, 1));
+    fb[7] = 1;
+    CHECK(k != shape_key(1, 2, 3, fb, 4, 5, 0));
+    CHECK(shape_key(1, 2, 3, fa, 4, 5, 0) != shape_key(2, 1, 3, fa, 4, 5, 0));
+    // off: everything wanted, nothing counted
+    ShapeQuota off;
+    CHECK(!off.on() && off.want(k) && off.take(k) && off.take(k) && off.take(k) && off.want(k));
+    off.give_back(k);
+    // index text: counts add up, comments, blank lines, tabs, CRLF, a key without a count = 1
+    char line[64];
+    std::snprintf(line, sizeof line, "%016llx", (unsigned long long)k);
+    const std::string txt = std::string("# corpus\n\n") + line + " 1\r\n" + "00000000000000AB\t3\n  00000000000000cd  # c\n" +
+                            "00000000000000ab 1\n";
+    ShapeQuota q;
+    std::string err;
+    CHECK(q.load(txt.data(), txt.size(), 2, err) && err.empty() && q.on() && q.n() == 2 && q.known() == 3);
+    CHECK(q.want(k) && q.take(k) && !q.want(k) && !q.take(k));  // index 1 + 1 taken = 2
+    q.give_back(k);
+    CHECK(q.want(k) && q.take(k) && !q.want(k));
+    CHECK(!q.want(0xABull) && !q.take(0xABull));  // 3 + 1 >= 2
+    CHECK(q.want(0xCDull) && q.take(0xCDull) && !q.want(0xCDull));  // 1 (no count) + 1
+    CHECK(q.want(0x12345ull) && q.take(0x12345ull) && q.take(0x12345ull) && !q.take(0x12345ull));  // new: N
+    // N = 1: an indexed key is never taken
+    ShapeQuota one;
+    CHECK(one.load(txt.data(), txt.size(), 1, err) && !one.want(k) && !one.want(0xCDull) && one.want(0x77ull));
+    // bad lines: the whole index refused (empty, so the caller turns the capture off)
+    for (const char* bad : {"123\n", "00000000000000ag 1\n", "000000000000000ab 1\n", "00000000000000ab x\n",
+                            "00000000000000ab 1 2\n", "00000000000000ab-1\n", "00000000000000ab 99999999\n"}) {
+        ShapeQuota b;
+        std::string e;
+        CHECK(!b.load(bad, std::strlen(bad), 2, e) && !e.empty() && b.known() == 0);
+    }
+    {
+        ShapeQuota b;
+        std::string e;
+        const char* t = "00000000000000ab 1\nzz\n";
+        CHECK(!b.load(t, std::strlen(t), 1, e) && e.find("line 2") != std::string::npos && b.want(0xABull) && b.known() == 0);
+    }
+    ShapeQuota empty;
+    CHECK(empty.load("", 0, 2, err) && empty.on() && empty.known() == 0 && empty.take(1) && empty.take(1) && !empty.take(1));
+    ShapeQuota en;
+    en.enable(1);
+    CHECK(en.on() && en.take(5) && !en.take(5));
+    // quiet: frames since the last frame that added a record
+    Quiet z;
+    CHECK(z.frames == 0 && z.total == 0);
+    z.frame_done(0);
+    z.frame_done(0);
+    CHECK(z.frames == 2 && z.total == 0);
+    z.frame_done(3);
+    CHECK(z.frames == 0 && z.total == 3);
+    z.frame_done(0);
+    CHECK(z.frames == 1 && z.total == 3);
+}
+
 static Record sample_record(uint64_t ps) {
     Record r;
     r.head.ps = ps;
@@ -417,6 +478,7 @@ int main() {
     test_xxh64();
     test_words();
     test_quota();
+    test_shape();
     test_record();
     test_tic();
     test_file();

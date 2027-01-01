@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "gx_tint.h"
 #include "gx.h"
 
 enum {
@@ -54,6 +55,7 @@ void gx_light_read_colors(float material[2][4], float ambient[2][4]) {
     unpack_color(gx.xf[XF_MATERIAL + channel], material[channel]);
     unpack_color(gx.xf[XF_AMBIENT + channel], ambient[channel]);
   }
+  if (gx_tint_on()) gx_tint_colors(material, 2), gx_tint_colors(ambient, 2);  // (gx_tint.h)
 }
 
 // Sent only when light memory was written since (gx_transform.c).

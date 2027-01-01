@@ -1,5 +1,6 @@
 // pmharden: these tests use assert(); keep it live in Release (-DNDEBUG) builds.
 #undef NDEBUG
+#include "runtime/gx2_poly_offset.h"
 #include "runtime/state_archive.h"
 #include "runtime/gx2_dl_sampler.h"
 #include "runtime/gx2_blend_constant.h"
@@ -7,6 +8,7 @@
 #include "runtime/executor.h"
 #include "runtime/machine.h"
 #include "runtime/gx2_runtime.h"
+#include "runtime/gs_rows.h"
 #include "runtime/gx2_sampler_init.h"
 #include "runtime/gx2_depth_array.h"
 #include "runtime/gx2_format.h"
@@ -1644,6 +1646,49 @@ void test_init_fetch_shader_emits_exact_latte_program() {
 // FMT_2_10_10_10 (0x19), R in the low bits. Expected words = the fetch
 // microcode Wind Waker HD builds itself for its 10_10_10_2 normals (same
 // three words), and the vertex input the translator reads back.
+// macyoshi-gs4: gsrows::fetch_program (the offline GS-row generator) builds byte-for-byte the program this HLE
+// writes, for every GX2 attribute format, flags, masks, endian modes, buffers and a two-clause (18-stream) set.
+void test_init_fetch_shader_matches_gs_rows_builder() {
+    std::vector<std::vector<nwii::runtime::gsrows::Stream>> sets;
+    {
+        std::vector<nwii::runtime::gsrows::Stream> all;
+        for (uint32_t t = 0; t <= 0x13; ++t) {
+            const uint32_t flags[4] = {0, 0x200, 0x100 | 0x200, 0x800};
+            const uint32_t fmt = t | flags[t % 4];
+            all.push_back({t % 32, t % 3, t * 4, fmt, nwii::runtime::gsrows::default_mask(fmt), t % 4});
+        }
+        sets.push_back({all.begin(), all.begin() + 16});
+        sets.push_back({all.begin() + 2, all.end()});           // 18 streams: two VTX clauses
+        sets.push_back({{15, 0, 48, 0x813, 0x00010203, 3}, {5, 0, 64, 0x80D, 0x00010405, 3}});
+        sets.push_back({{7, 2, 0xFFFF, 0x20B, 0x03020100, 1}});
+        sets.push_back({{3, 0, 8, 0x900 | 0x0D, 0x00010405, 3}, {4, 1, 0, 0xB00 | 0x05, 0x00040405, 2}});  // int+scaled
+        sets.push_back({});
+    }
+    for (size_t k = 0; k < sets.size(); ++k) {
+        const auto& set = sets[k];
+        const uint32_t n = static_cast<uint32_t>(set.size());
+        const auto want = nwii::runtime::gsrows::fetch_program(set);
+        auto image = make_image();
+        image.memory.map(kFetchShader, 0x20, {true, true, false});
+        image.memory.map(kFetchBuffer, 0x1000, {true, true, false});
+        image.memory.map(kAttribStreams, 0x20 * 32, {true, true, false});
+        image.imports.emplace(kInitFetchShaderImport, nwii::runtime::ImportTarget{"gx2", "GX2InitFetchShaderEx"});
+        for (uint32_t i = 0; i < n; ++i)
+            write_attrib_stream(image, i, set[i].location, set[i].buffer, set[i].offset, set[i].format, 0, 0,
+                                set[i].mask, set[i].endian);
+        CafeRuntime runtime(image);
+        Executor executor(image);
+        runtime.register_imports(executor);
+        auto cpu = init_fetch_cpu(n);
+        const auto stop = executor.run(cpu, 1);
+        test::require(stop.category == StopCategory::instruction_budget, "gs4: HLE fetch build returns");
+        test::require(image.memory.read32(kFetchShader + 0x08, 0) == want.size(), "gs4: program size equal");
+        bool same = true;
+        for (size_t i = 0; i < want.size(); ++i) same = same && image.memory.read8(kFetchBuffer + static_cast<uint32_t>(i), 0) == want[i];
+        test::require(same, "gs4: gsrows::fetch_program == GX2InitFetchShaderEx HLE bytes");
+    }
+}
+
 void test_init_fetch_shader_10_10_10_2_is_fmt_2_10_10_10() {
     auto image = make_image();
     image.memory.map(kFetchShader, 0x20, {true, true, false});
@@ -2382,6 +2427,40 @@ void test_set_pixel_sampler_tracks_slot_and_rejects_invalid_id() {
                       runtime.gx2().state().pixel_sampler_addresses[17] ==
                           kSampler,
                   "GX2SetPixelSampler rejects an invalid slot atomically");
+}
+
+// macyoshi-sponge NWIIU_VS_SAMPLER: GX2SetVertexSampler is a no-op with the
+// gate off; with it on it tracks the sampler struct per slot like the pixel one.
+void test_set_vertex_sampler_gated() {
+    constexpr uint32_t kSetVertexSamplerImport = 0xC0006F80;
+    auto image = make_image();
+    image.memory.map(kSampler, 0x0C, {true, true, false});
+    image.imports.emplace(
+        kSetVertexSamplerImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2SetVertexSampler"});
+    CafeRuntime runtime(image);
+    Executor executor(image);
+    runtime.register_imports(executor);
+    const auto call = [&](uint32_t sampler, uint32_t id) {
+        CPUContext cpu;
+        cpu.pc = kSetVertexSamplerImport;
+        cpu.lr = kReturn;
+        cpu.gpr[3] = sampler;
+        cpu.gpr[4] = id;
+        return executor.run(cpu, 1).category;
+    };
+    nwii::runtime::vs_sampler_set_for_test(0);
+    test::require(call(kSampler, 0) == StopCategory::instruction_budget &&
+                      runtime.gx2().state().vertex_sampler_addresses[0] == 0,
+                  "GX2SetVertexSampler gate off: no-op");
+    nwii::runtime::vs_sampler_set_for_test(1);
+    test::require(call(kSampler, 17) == StopCategory::instruction_budget &&
+                      runtime.gx2().state().vertex_sampler_addresses[17] == kSampler,
+                  "GX2SetVertexSampler tracks a validated sampler slot");
+    test::require(call(kSampler, 18) == StopCategory::guest_fault &&
+                      runtime.gx2().state().vertex_sampler_addresses[17] == kSampler,
+                  "GX2SetVertexSampler rejects an invalid slot atomically");
+    nwii::runtime::vs_sampler_set_for_test(-1);
 }
 
 void test_get_current_display_list_returns_active_buffer() {
@@ -5335,6 +5414,61 @@ void test_flush_submits_pending_command_state() {
     test::require(!cpu.gpr[3], "future 64-bit token cannot retire");
 }
 
+// asa (Unity): register initialisers and queries that were stubs.
+void test_init_regs_and_queries() {
+    auto image = make_image();
+    constexpr uint32_t masks = 0xc0ffef00, poly = masks + 4, retired = masks + 8, pitch = masks + 12;
+    image.imports.emplace(masks, nwii::runtime::ImportTarget{"gx2", "GX2InitTargetChannelMasksReg"});
+    image.imports.emplace(poly, nwii::runtime::ImportTarget{"gx2", "GX2InitPolygonOffsetReg"});
+    image.imports.emplace(retired, nwii::runtime::ImportTarget{"gx2", "GX2GetRetiredTimeStamp"});
+    image.imports.emplace(pitch, nwii::runtime::ImportTarget{"gx2", "GX2GetSurfaceMipPitch"});
+    image.imports.emplace(kFlushImport, nwii::runtime::ImportTarget{"gx2", "GX2Flush"});
+    constexpr uint32_t stack = 0x31000000, reg = 0x31000100, surface = 0x31000200;
+    image.memory.map(stack, 0x1000, {true, true, false});
+    CafeRuntime runtime(image);
+    Executor executor(image);
+    runtime.register_imports(executor);
+    CPUContext cpu;
+    cpu.lr = kReturn;
+    auto invoke = [&](uint32_t pc) {
+        cpu.pc = pc;
+        const auto result = executor.run(cpu, cpu.instruction_count + 1);
+        test::require(result.category == StopCategory::instruction_budget && cpu.pc == kReturn, "returns");
+    };
+    cpu.gpr[1] = stack;
+    image.memory.write32(stack + 8, 0x9, 0);  // t7
+    cpu.gpr[3] = reg;
+    for (uint32_t i = 0; i < 7; ++i) cpu.gpr[4 + i] = i + 1;
+    invoke(masks);
+    test::require(image.memory.read32(reg, 0) == 0x97654321u, "CB_TARGET_MASK nibbles t0..t7 (t7 from the stack)");
+    cpu.gpr[3] = reg;
+    const auto set = [&](uint32_t n, double v) { cpu.fpr[n][0] = std::bit_cast<uint64_t>(v); };
+    set(1, 1.5); set(2, 2.0); set(3, -0.5); set(4, 0.25); set(5, 3.0);
+    invoke(poly);
+    std::array<uint32_t, 5> words{};
+    for (uint32_t i = 0; i < 5; ++i) words[i] = image.memory.read32(reg + 4 * i, 0);
+    const auto o = nwii::runtime::poly_offset_from_reg(words);
+    test::require(o.front_offset == 1.5f && o.front_scale == 2.0f && o.back_offset == -0.5f &&
+                      o.back_scale == 0.25f && o.clamp == 3.0f,
+                  "GX2InitPolygonOffsetReg is GX2SetPolygonOffsetReg's inverse");
+    invoke(kFlushImport);
+    invoke(kFlushImport);
+    invoke(retired);
+    test::require(cpu.gpr[3] == 0 && cpu.gpr[4] == 0, "GX2GetRetiredTimeStamp does not fence a single poll");
+    invoke(retired);
+    test::require(cpu.gpr[4] == 0, "nor a second one");
+    invoke(retired);
+    test::require(cpu.gpr[3] == 0 && cpu.gpr[4] == 2 && runtime.gx2().state().retired_timestamp == 2,
+                  "a spinning guest (3 unchanged polls) retires everything submitted");
+    invoke(retired);
+    test::require(cpu.gpr[4] == 2, "already retired: the same answer, no further fence");
+    image.memory.write32(surface + 0x3C, 256, 0);
+    cpu.gpr[3] = surface;
+    cpu.gpr[4] = 0;
+    invoke(pitch);
+    test::require(cpu.gpr[3] == 256, "GX2GetSurfaceMipPitch level 0 is the surface pitch");
+}
+
 void test_draw_done_flushes_and_reports_completion() {
     auto image = make_image();
     image.imports.emplace(
@@ -5745,6 +5879,7 @@ int main() {
     test_invalidate_unmapped_buffer_is_noop();
     test_calc_fetch_shader_size_matches_latte_formula();
     test_init_fetch_shader_emits_exact_latte_program();
+    test_init_fetch_shader_matches_gs_rows_builder();
     test_init_fetch_shader_10_10_10_2_is_fmt_2_10_10_10();
     test_init_fetch_shader_empty_attrib_set();
     test_init_fetch_shader_struct_fault_is_atomic();
@@ -5780,6 +5915,7 @@ int main() {
     test_set_pixel_shader_tracks_shader();
     test_set_fetch_shader_tracks_shader();
     test_set_pixel_sampler_tracks_slot_and_rejects_invalid_id();
+    test_set_vertex_sampler_gated();
     test_get_current_display_list_returns_active_buffer();
     test_nested_display_list_restores_outer_buffer();
     test_calc_surface_struct_fault_is_atomic();
@@ -5838,6 +5974,7 @@ int main() {
     test_swap_scan_buffers_advances_status();
     test_set_context_state_tracks_bound_shadow_state();
     test_flush_submits_pending_command_state();
+    test_init_regs_and_queries();
     test_draw_done_flushes_and_reports_completion();
     return 0;
 }

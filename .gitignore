@@ -57,3 +57,7 @@ frame-timeline.csv
 
 # Local Switch debug logs and shader replay captures
 nxdbg-out/
+
+# Companion blocks (docs/wiiu-performance.md): translated title code and title profiles stay local
+*.companion.cpp
+*.pcs

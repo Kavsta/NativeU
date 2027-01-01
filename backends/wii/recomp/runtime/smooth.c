@@ -23,7 +23,7 @@ static Smooth smooth;
 static SmoothBoost boost;
 static SmoothProfile profile;
 static uint32_t stage;
-static int log_seconds, was_locked;
+static int log_seconds, was_locked, was_held;
 // The test burn: up to 4 phases of (logic, draw) seconds, each burn_phase_s long, in turn.
 static double burn_logic_s[4], burn_draw_s[4], burn_phase_s, burn_start;
 static int burn_phases;
@@ -113,7 +113,7 @@ static void second_line(double wall, int skip) {
   fprintf(stderr, "smooth: second steps %u draws %u speed %.0f%% gap ms mean %.1f sd %.1f max %.1f debt %.1f cost draw %.1f "
           "step %.1f%s stage %u boost %d lost %llu phase %d\n", second_steps, second_draws, second_steps * smooth.cfg.step / took * 100.0,
           mean * 1e3, sqrt(spread > 0 ? spread : 0) * 1e3, gap_most * 1e3, smooth.debt * 1e3, smooth.draw_cost * 1e3,
-          smooth.step_cost * 1e3, smooth.locked ? " locked" : "", stage, boost.on, (unsigned long long)smooth.lost,
+          smooth.step_cost * 1e3, smooth.locked ? " locked" : smooth.held ? " held" : "", stage, boost.on, (unsigned long long)smooth.lost,
           burn_phases ? burn_phase(wall) : -1);
   second_start = wall;
   second_steps = second_draws = second_gaps = 0;
@@ -131,6 +131,12 @@ static int skip_hook(Cpu *c, uint32_t address) {
     was_locked = smooth.locked;
     fprintf(stderr, "smooth: %s (drawn step %.1f ms of %.1f, step %llu)\n", was_locked ? "every other picture from here"
             : "every picture again", smooth.draw_cost * 1e3, smooth.cfg.step * 1e3, (unsigned long long)smooth.steps);
+  }
+  if (smooth.held != was_held) {
+    was_held = smooth.held;
+    fprintf(stderr, "smooth: %s (drawn step %.1f ms, left-out step %.1f, of %.1f; free rate %.0f pictures a second, step %llu)\n",
+            was_held ? "hold: every other picture from here" : "hold ended: every picture again", smooth.draw_cost * 1e3,
+            smooth.step_cost * 1e3, smooth.cfg.step * 1e3, smooth_free_rate(&smooth), (unsigned long long)smooth.steps);
   }
   boost_check(wall);
   if (log_seconds) second_line(wall, skip);
@@ -177,6 +183,12 @@ void smooth_start(void) {
     fprintf(stderr, "smooth: SMOOTH=%s SMOOTH_MAX_SKIP=%s refused: modes 1 or 2, 1 to %d in a row\n", mode_word ? mode_word : "",
             most ? most : "", SMOOTH_MAX_SKIP);
     mode = 0;
+  }
+  // SMOOTH_HOLD=1: the even half rate when far over budget (mode 1 only; "0" / "1", anything else refused).
+  const char *hold_word = word("SMOOTH_HOLD");
+  int hold = !hold_word ? 0 : !strcmp(hold_word, "1") ? 1 : !strcmp(hold_word, "0") ? 0 : -1;
+  if (hold && !smooth_hold(&smooth, hold)) {
+    fprintf(stderr, "smooth: SMOOTH_HOLD=%s refused: 0 or 1, with SMOOTH=1 only\n", hold_word);
   }
   if (mode && (!profile.draw_pass || !skip_at)) {
     fprintf(stderr, "smooth: SMOOTH=%d refused: the title's profile names no `skip ADDR draw_pass`\n", mode);
@@ -235,8 +247,9 @@ void smooth_start(void) {
 #endif
   if (skip_at && profile.draw_pass) *skip_at = skip_hook;  // mode 0 with a boost: measures only
   if (watch_at && when != SMOOTH_BOOST_OFF && when != SMOOTH_BOOST_LOAD) *watch_at = watch_hook;
-  fprintf(stderr, "smooth: on: mode %d (at most %d draws left out in a row, late at %.2f of a step), draw pass %08x; CPU boost %s",
-          mode, smooth.cfg.max_skip, SMOOTH_LATE, profile.draw_pass,
+  fprintf(stderr, "smooth: on: mode %d (at most %d draws left out in a row, late at %.2f of a step%s), draw pass %08x; CPU boost %s",
+          mode, smooth.cfg.max_skip, SMOOTH_LATE, smooth.cfg.hold ? "; hold: every other one when mode 1 would draw under " SMOOTH_HOLD_RATE_TEXT " a second" : "",
+          profile.draw_pass,
           when == SMOOTH_BOOST_OFF ? "off" : when == SMOOTH_BOOST_STAGE ? "by stage" : when == SMOOTH_BOOST_LOAD ? "by load" : "by stage or load");
   if (when != SMOOTH_BOOST_OFF && when != SMOOTH_BOOST_LOAD) fprintf(stderr, " (stages %u-%u)", profile.boost_lo, profile.boost_hi);
   fprintf(stderr, "\n");

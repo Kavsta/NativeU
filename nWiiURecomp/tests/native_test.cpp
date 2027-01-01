@@ -1344,6 +1344,8 @@ void test_startup_surface_generation() {
         Case{uint32_t{0x7D6900AE}, "::lbzx(", false},
         Case{uint32_t{0xFFC0F01C}, "::fctiw(", false},
         Case{x_form(63, 4, 3, 5, 0), "::fcmpu(", false},
+        // asa: fcmpo cr0,f1,f2 (0xFC011040, Mono) emits the fcmpu CR update.
+        Case{uint32_t{0xFC011040}, "::fcmpu(cpu, 0, 1, 2)", false},
         Case{x_form(63, 3, 0, 5, 12), "::frsp(", false},
         Case{x_form(63, 3, 0, 5, 15), "::fctiwz(", false},
         Case{x_form(63, 3, 4, 5, 20), "::fsub(", false},
@@ -1399,6 +1401,9 @@ void test_startup_surface_generation() {
         Case{uint32_t{0x7FE7336E}, "::sthux(", false},
         Case{uint32_t{0x7D006028}, "::lwarx(", false},
         Case{uint32_t{0x7C00F06C}, "::dcbst(", false},
+        // asa: icbi r0,r3 / r0,r7 (Unity Mono icache flush): a pc-advancing no-op.
+        Case{uint32_t{0x7C001FAC}, "::dcbst(cpu);  // icbi", false},
+        Case{uint32_t{0x7C003FAC}, "::dcbst(cpu);  // icbi", false},
         Case{uint32_t{0x7D8A4114}, "::adde(", false},
         Case{uint32_t{0x7CE0552C}, "::stwbrx(", false},
         Case{uint32_t{0x7ED461EE}, "::stbux(", false},
@@ -1436,6 +1441,22 @@ void test_startup_surface_generation() {
             "indexed_or_carry_form", kProgramAddress,
             std::array<uint32_t, 2>{word, 0x4E800020}, {});
     };
+    // pushmo 12-31: lhbrx / sthbrx are written out (no ppc:: helper, shard ABI unchanged).
+    test::require(
+        emission(x_form(31, 3, 4, 8, 790)).find(
+            "cpu.gpr[3] = static_cast<uint16_t>(__builtin_bswap16(memory.read16(cpu.gpr[4] + cpu.gpr[8], cpu.pc)));") !=
+            std::string::npos,
+        "lhbrx emission reads ra+rb byte-reversed");
+    test::require(
+        emission(x_form(31, 27, 0, 8, 918)).find(
+            "memory.write16(cpu.gpr[8], static_cast<uint16_t>(__builtin_bswap16(static_cast<uint16_t>(cpu.gpr[27]))), cpu.pc);") !=
+            std::string::npos,
+        "sthbrx emission with ra=0 uses rb alone and stores RS");
+    for (const uint32_t xo : {790u, 918u}) {
+        bool threw = false;
+        try { (void)emission(x_form(31, 3, 4, 8, xo, true)); } catch (const std::exception&) { threw = true; }
+        test::require(threw, "lhbrx./sthbrx. (Rc=1) stay unsupported");
+    }
     test::require(
         emission(x_form(31, 6, 4, 5, 631)).find(
             "nwii::runtime::ppc::lfdux(cpu, memory, 6, 4, 5);") !=

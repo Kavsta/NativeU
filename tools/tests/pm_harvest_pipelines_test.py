@@ -20,6 +20,7 @@ def expect(cond, what, out=None):
 MERGE = """#!/bin/bash
 # stub nwiiu_pipeline_merge: merge/sigs write --out, info prints; STUB_MERGE_RC fails merge
 cmd=$1; shift; out=""; all="$*"
+echo "${NWIIU_PROFILE-}|${NWIIU_TITLE_CONFIG-}" >> "${STUB_ENV_LOG:-/dev/null}"
 while [ $# -gt 0 ]; do [ "$1" = --out ] && { out=$2; shift; }; shift; done
 case $cmd in
   merge) [ "${STUB_MERGE_RC:-0}" = 0 ] || exit "$STUB_MERGE_RC"; echo new-list > "$out" ;;
@@ -64,6 +65,13 @@ with tempfile.TemporaryDirectory() as d:
     r = run()
     expect(r.returncode == 0 and open(lst).read() == "new-list\n", "clean harvest exits 0 and writes the list", r)
     expect(os.listdir(tmpdir) == [], "no temp dirs left behind: %r" % os.listdir(tmpdir), r)
+
+    envlog, cfg = os.path.join(d, "env.log"), os.path.join(d, "p.toml")
+    run(STUB_ENV_LOG=envlog)
+    expect(set(open(envlog).read().split()) == {"p|" + cfg}, "the merge tool sees the title config of the scan profile")
+    os.remove(envlog)
+    run(STUB_ENV_LOG=envlog, NWIIU_TITLE_CONFIG="/x/other.toml")
+    expect(set(open(envlog).read().split()) == {"p|/x/other.toml"}, "a caller's title config wins")
 
     r = run(STUB_EMIT_RC="1")
     expect(r.returncode == 7 and "variant harvest failed" in r.stdout, "a failed variant harvest fails the script", r)

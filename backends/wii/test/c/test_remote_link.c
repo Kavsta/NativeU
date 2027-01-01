@@ -18,6 +18,7 @@ void hw_write(uint32_t a, uint32_t v, int n) {}
 uint32_t input_buttons(int player) { return 0; }
 int input_connected(int player) { return player == 0; }
 void input_snapshot(int player, PlayerState *out) { memset(out, 0, sizeof *out); }
+void input_report_snapshot(int player, PlayerState *out) { memset(out, 0, sizeof *out); }
 Attachment input_attachment(int player) { return ATTACHMENT_CLASSIC; }
 const char *input_attachment_name(Attachment attachment) { return "classic"; }
 float input_battery_level(int player) { return 1; }

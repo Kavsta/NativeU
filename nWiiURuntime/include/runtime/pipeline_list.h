@@ -130,6 +130,52 @@ std::vector<uint64_t> priority_ids(const std::vector<PipelineRecord>& journal,
 std::vector<uint64_t> priority_ids_from_use_log(const std::vector<PipelineRecord>& records,
                                                 std::string_view log_text, size_t max_distinct = 0);
 
+// --- translate-only records (sidecar <list>.nwtr, NWIIU_PREWARM_TRANSLATE_ONLY, default on with a list) ---
+// macyoshi-livecomp: a session can translate a shader pair that never becomes a graphics pipeline record
+// (stream-out / points draws the renderer skips or runs another way), so the pipeline list cannot carry it and a
+// fresh cache translates it live on first use. A translate-only record names the pair by its stamp-free ids
+// (vs_id, ps_id, ps_full + cube) - the same ids a pipeline record resolves through the scan's stage index - plus
+// the translation key of the session that saw it. The prewarm resolves it like a pipeline record (src blob, stage
+// pair, catalog) and stores the stages, but builds no pipeline. A sidecar file so runtimes without this code ignore
+// it. Text: `NWTR 1` then `R <key> <vs_id> <ps_id> <ps_full> <cube hex>` per record, sorted by identity.
+struct TranslateRecord {
+    shcache::ShaderKey key;  // translation key of the session that saw it (stamp-bound)
+    shcache::ShaderKey vs_id, ps_id, ps_full;
+    uint32_t ps_cube = 0;
+    bool operator==(const TranslateRecord&) const = default;
+    // Identity = the stamp-free pair (vs_id, ps_full, ps_cube); the key is not part of it.
+    bool same_pair(const TranslateRecord& o) const {
+        return vs_id == o.vs_id && ps_full == o.ps_full && ps_cube == o.ps_cube;
+    }
+};
+// Sorted by identity; one record per pair (the first in input order keeps its key and ps_id).
+std::string serialize_translate_only(std::vector<TranslateRecord> records);
+std::string parse_translate_only(std::string_view text, std::vector<TranslateRecord>& out);  // "" ok
+std::string read_translate_only(const std::filesystem::path& file, std::vector<TranslateRecord>& out);
+bool write_translate_only(const std::filesystem::path& file, const std::vector<TranslateRecord>& records);
+// <list> with the extension .nwtr.
+std::filesystem::path translate_only_path(const std::filesystem::path& list);
+// The sidecar a launch reads: NWIIU_PREWARM_TRANSLATE_ONLY (`0` = none, a path = that file, unset / `1` = the
+// list's sidecar) given the list path (empty = no list). Empty path = none; `why` says which ("off", "no list").
+// Existence is not checked. The first-launch marker and the prewarm both use it.
+std::filesystem::path translate_only_file(const char* option, const std::filesystem::path& list, std::string* why);
+// The prewarm form of a record: a PipelineRecord with only key + ids set (pipeline_hash 0, no streams), which the
+// prewarm resolves but never hands to the pipeline builder.
+PipelineRecord as_prewarm_record(const TranslateRecord& t);
+// Harvest: the src/ blobs of `dirs` (ids computed from each blob) whose pair no record of `pipelines` has (by
+// vs_id + ps_full + cube) and no earlier dir already gave. Pass `pipelines` filtered by the gates the player runs
+// (filter(list, gates)): a pair only a gated-off record has is translated live there, so it must stay listed. Blobs whose ps_full cannot be computed (legacy blob, no
+// cube sidecar) are counted in `no_ids`, not emitted: another machine could not resolve them exactly.
+struct TranslateOnlyScan {
+    std::vector<TranslateRecord> records;
+    size_t blobs = 0, covered = 0, no_ids = 0;
+};
+TranslateOnlyScan translate_only_from_cache(const std::vector<std::filesystem::path>& dirs,
+                                            const std::vector<PipelineRecord>& pipelines);
+// Union of record sets (first wins per pair, input order), minus the pairs `pipelines` already has.
+std::vector<TranslateRecord> merge_translate_only(const std::vector<std::vector<TranslateRecord>>& sources,
+                                                  const std::vector<PipelineRecord>& pipelines);
+
 // --- list file ---
 struct ListInfo {
     uint32_t list_version = 0, key_version = 0, format_version = 0;

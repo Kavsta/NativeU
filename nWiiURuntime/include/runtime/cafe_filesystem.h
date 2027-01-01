@@ -101,6 +101,8 @@ public:
 
     // The save root the launch was given (--save-root), canonical; nullopt without one.
     const std::optional<std::filesystem::path>& save_root() const { return save_root_; }
+    // The title folder's content/ directory (its parent holds code/ and meta/ for a folder title).
+    const std::filesystem::path& content_root() const { return content_root_; }
     // nustate (savestate.h): clients, handles, open files (re-opened on load
     // by root-relative path: a state moves between machines), directories.
     void state_io(state::Archive& ar);

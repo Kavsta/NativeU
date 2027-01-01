@@ -40,7 +40,8 @@
   X("NWIIU_NX_REMOTE_FRESH")   \
   X("NX_WII_FRESH_DRYRUN")     /* nx_remote_nx.c: the fresh way home decided and logged, not taken */ \
   X("NX_WII_SAVES_FROM")       /* nx_remote_nx.c: a pristine home copied in at every start (test runs) */ \
-  X("NX_WII_RIG_ARGV")         /* nx_wii_main.c: a test agent's launch words from the root env.txt */
+  X("NX_WII_RIG_ARGV")         /* nx_wii_main.c: a test agent's launch words from the root env.txt */ \
+  X("NX_WII_DISC_PACK_BENCH")  /* nx_wii_main.c: index,index,...: "cpakbench:" read + decode cost of each pack at boot */
 
 // getenv(name) in a dev build, else 0. (nx_portable.c, tested on the host.)
 const char *nx_wii_dev_word(const char *name);

@@ -1,0 +1,39 @@
+# A panel with a hotspot list (synthetic: a button top left, a slider mid right, a switch bottom left): the D-pad
+# jumps control to control; a click near a control lands on it; a click on a slider stays where the cursor is.
+words popup=X:2000 pointer=nogyro hotspots=100,100,200,100;600,450,300,100;100,800,50,50
+screen mouse=1 diag=55
+at 0 buttons=X
+at 2100 buttons=none
+expect popped=1 u=0.5 v=0.5
+at 2200 buttons=Right
+expect u=0.75 v=0.5
+at 2250 buttons=none
+at 2300 buttons=Left
+expect u=0.2 v=0.15
+at 2350 buttons=none
+at 2400 buttons=Down
+expect u=0.125 v=0.825
+at 2450 buttons=none
+# nothing below the switch: the cursor stays
+at 2500 buttons=Down
+expect u=0.125 v=0.825
+at 2550 buttons=none
+# the mouse puts the cursor just right of the button (0.02 past its edge), then A: the press lands on the button
+at 2600 direct=0.32,0.15
+at 2650 direct=up
+at 2700 buttons=A
+expect touch=1 u=0.296 v=0.15 from_cursor=1 tol=0.001
+at 2800 buttons=none
+# on the slider, a press stays exactly where the cursor is (its position is the value)
+at 2900 direct=0.83,0.5
+at 2950 direct=up
+at 3000 buttons=A
+expect touch=1 u=0.83 v=0.5 tol=0.0001
+at 3100 buttons=none
+# far from every control: where the cursor is
+at 3200 direct=0.5,0.95
+at 3250 direct=up
+at 3300 buttons=A
+expect touch=1 u=0.5 v=0.95 tol=0.0001 touches=6
+at 3400 buttons=none
+expect touch=0

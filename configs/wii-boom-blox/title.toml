@@ -1,0 +1,6 @@
+# The name in "NativeU - <Game>" (backends/wii/recomp/tools/brand_app.py); the disc header says "Spielberg | EA BoomBlox".
+display_name = "Boom Blox"
+# The disc IDs this profile packages on the Mac (tools/native_build.py): the window title above, mac-controls.ini
+# beside this file as the app's controls.ini, and the picture scale (a player's WII_RECOMP_SCALE still wins).
+disc_ids = ["RBKE69"]
+mac_scale = 3

@@ -1,6 +1,6 @@
 # Switch 1 • Color Splash EU • Port Prisma and Ruddy Road
 
-Use the **lab** variant to reproduce the measurements. Prepare a separate player tree for manual play. The current source combines the collaborator’s shared backend at `a309c21` with the optional Color Splash fixes from `c3d00c1`.
+Use the **lab** variant with `--fountain` to reproduce the measurements. Prepare a separate player tree for manual play. The current source combines the collaborator’s shared backend from `best-0101` at `3578c0c3` with the optional Color Splash fixes from `c3d00c1`.
 
 ## Assemble the sources
 
@@ -16,22 +16,22 @@ python3 "$pmcs/prepare.py" "$work/player" --variant player --fountain
 
 | Source | Verified Git tree before private inputs |
 |---|---|
-| Current shared lab | `d6deba214b18594dc883374c8fd9e5f2d7db5df5` |
-| Lab with fixes | `048219ddc9244757bc3c99dd7f43fe8e69e65fb2` |
-| Player with fixes | `df25b08c01ec2d498a161ce1bad8f96cde386e6d` |
+| Current shared lab | `fc6086796ed3da118ad3d8549405707962ee63a1` |
+| Lab with fixes | `5eedd2237acde43ac36a3429335847136ea95d0b` |
+| Player with fixes | `106cfc50c3277f8e5cadc0a5423e42bf94c1fa37` |
 
 Continue with the [build instructions](BUILDING-switch-pmcs.md) or [player instructions](PLAYER.md) using the directory already prepared. Use your own EU inputs, shader pack and a disposable copy of your save. Keep the wireless launcher, test saves and HOME saves separate. The patches contain no game data, shaders, save files, device configuration or binaries.
 
 ## Changes and limits
 
 - **Ruddy Road** — deko3d reserved five words for a pair of vertex address packets that require six. At a chunk boundary the next allocation could overwrite part of a packet. The reservation now uses both command sizes. The old writer reproduced the observed B197 method `0x1f28` with data `0x200205f2` in 12 of 48,195 synthetic layouts. It overran in 2,040 cases. Both corrected writers had zero overruns and zero signature matches.
-- **Frame pacing** — the presenting guest thread can consume one flip retired during its own swap. A fresh receipt requires adjacent swaps, matching ownership, one retirement and the native interval. It expires after 1 ms and cannot satisfy a second wait. Explicit late-flip mode takes priority. Leave `YEXP_LATE_FLIP_NOWAIT` unset for this comparison. Set `YEXP_SERVICE_FLIP=1` or `0` explicitly so the same executable serves both runs.
-- **Paint mask** — a narrowly matched BC4 coverage texture paired with a small BC1 input uses a limited mip blend. This mitigated excess shine on distant faces in the earlier field run. The guest sampler cache and other textures retain their settings. Use `YEXP_MASK_DETAIL=0` for a visual control. A brief title highlight and intermittent layered or uncoloured Toad still need independent checks. The material switching experiments are excluded.
+- **Frame pacing** — the presenting guest thread can consume one flip retired during its own swap. A fresh receipt requires adjacent swaps, matching ownership, one retirement and the native interval. It expires after 1 ms and cannot satisfy a second wait. Explicit late-flip mode takes priority. Leave `NATIVEU_LATE_FLIP_NOWAIT` unset for this comparison. Set `NATIVEU_SERVICE_FLIP=1` or `0` explicitly so the same executable serves both runs.
+- **Paint mask** — a narrowly matched BC4 coverage texture paired with a small BC1 input uses a limited mip blend. This mitigated excess shine on distant faces in the earlier field run. The guest sampler cache and other textures retain their settings. Use `NATIVEU_MASK_DETAIL=0` for a visual control. A brief title highlight and intermittent layered or uncoloured Toad still need independent checks. The material switching experiments are excluded.
 - **Lab only** — check queue state even when a semaphore signals, bound retries and stream writes, record the first driver fault and guard the return to the launcher. A failed remote run must exit without an automatic restart. The guard logic passed host checks. No deliberate GPU fault was injected on hardware.
 
 ## Earlier hardware pacing comparison
 
-The instrumented lab NRO had SHA-256 `ce886fab3eb3bad7c909f64daa2e3628a419a617c9f25be07cd7391cd483b7ff`. Both runs used the same executable and [route](../tests/fountain_fixed.route), stock clocks, 1280 × 720, `WWHD_DYNAMIC_RES=0`, `WWHD_RES_SCALE=1.0` and the same EU shader pack. Start from the same Blue District save copy each time. The route marks Blue and Red script loads and captures five views. Keep audio, GamePad display, shader pack, save state and graphics settings identical across the pair.
+The instrumented lab NRO had SHA-256 `ce886fab3eb3bad7c909f64daa2e3628a419a617c9f25be07cd7391cd483b7ff`. Both runs used the same executable and [route](../tests/fountain_fixed.route), stock clocks, 1280 × 720, `NATIVEU_DYNAMIC_RES=0`, `NATIVEU_RES_SCALE=1.0` and the same EU shader pack. Start from the same Blue District save copy each time. The route marks Blue and Red script loads and captures five views. Keep audio, GamePad display, shader pack, save state and graphics settings identical across the pair.
 
 The enabled run `swhdfnt11-69b64d40` came first with 2,431 presentations. The disabled run `swhdfnt12-0e4971ca` had 2,430. Both returned cleanly without reported queue faults or query timeouts. One pair establishes a useful control. Repeat in reverse order to measure run-to-run variation.
 
@@ -63,7 +63,7 @@ For existing run directories containing `yexp.log` and `pmcs-frames.csv`, run `p
 
 ## Shared backend hardware comparison
 
-Three new runs covered the same Blue District, Red District and fountain windows at 1280 × 720, with dynamic resolution disabled, `YEXP_SERVICE_FLIP=1`, the same save contents, and stock clocks of 1,020 MHz CPU, 307.2 MHz GPU and 1,331.2 MHz memory. The older baseline was followed by the combined backend and a repeat of the older build. A separate run toggled rectangle handling on the combined backend. The older control also carried a path trace. The shared build SHA-256 was `17ad98d2afca3230d793afaef7e82db367e5b6aaa0d4fdaef065ffcb1f924283`.
+Three new runs covered the same Blue District, Red District and fountain windows at 1280 × 720, with dynamic resolution disabled, `NATIVEU_SERVICE_FLIP=1`, the same save contents, and stock clocks of 1,020 MHz CPU, 307.2 MHz GPU and 1,331.2 MHz memory. The older baseline was followed by the combined backend and a repeat of the older build. A separate run toggled rectangle handling on the combined backend. The older control also carried a path trace. The shared build SHA-256 was `17ad98d2afca3230d793afaef7e82db367e5b6aaa0d4fdaef065ffcb1f924283`.
 
 | Scene | Earlier control | Combined backend | Fresh control | Combined with rectangle handling |
 |---|---:|---:|---:|---:|
@@ -77,7 +77,7 @@ Three new runs covered the same Blue District, Red District and fountain windows
 
 The new receipts are `1eaca3c2` (combined), `e259c03b` (control), and `924b62c9` (rectangle handling). Each run produced five screen captures, returned normally and reported zero queue faults or occlusion timeouts. Across the new runs, the launcher restored the previous test files and reported a fresh process on return.
 
-The combined backend gives no measured FPS gain over the controls. Its rectangle handler restores about one skipped draw per frame and passed both coverage checks in the last run. This was tested with `YEXP_RECT=2` for limited diagnostic output. It remains optional for Color Splash. All 134 hardware shader requests came from cache in both combined runs. The backend also classifies empty PM4 register writes as no-ops rather than reporting them as unhandled packets.
+The combined backend gives no measured FPS gain over the controls. Its rectangle handler restores about one skipped draw per frame and passed both coverage checks in the last run. This was tested with `NATIVEU_RECT=2` for limited diagnostic output. It remains optional for Color Splash. All 134 hardware shader requests came from cache in both combined runs. The backend also classifies empty PM4 register writes as no-ops rather than reporting them as unhandled packets.
 
 The combined lab completed the title, world map and Ruddy Road route in Ryujinx. Both old and combined runs compiled 22 shaders on that longer route with clean local caches. They reported at least 12 occlusion timeouts each and no queue faults. Keep long-route coverage and Switch hardware qualification separate from the fountain result.
 
@@ -97,3 +97,41 @@ python3 backends/switch-pmcs/tests/fountain_intervals.py "$RUN_DIR"
 The shader check requires actual shader requests in the log. The coverage check reports skipped draws, unsupported packets and similar gaps separately from frame time. Review the images even when the checks pass. Current lab route images use `route-*.png`, while older logs use `window-*.png`.
 
 On the earlier detailed fountain sample, material program `06CD7627B54FC106` accounted for 17.75 ms across 462 draws targeting five colour buffers. The earlier world-map trace had 38.77 ms median GPU busy and 0.01 ms median submit gaps. The map program `2AA4325166EFDAF4` took 11.75 ms across 21 draws in a detailed sample. Prioritise fragment work, coverage and attachment traffic. Compare GPU busy time and full frame time separately.
+
+## January 2, 2027 • best-0101 handheld clock comparison
+
+The merged EU lab ran at fixed 1280 × 720 on Switch 1. The NRO SHA-256 was `fb8114cf0d0ac9d3653d93da7a02b5965c9b34e3a1407b1b9c0568052ce8d1f9`. The recompiler’s new floating-point and epilogue output changed the hashes of three generated units. The loader, asset and audio hook functions still matched the earlier EU version. NativeU accepts both reviewed generator outputs and still rejects unknown inputs. The cross-build used the title metadata generated on the Mac before configuring in the isolated devkitA64 VM.
+
+The exact NRO passed the [fixed route](../tests/fountain_fixed.route) in muted Ryujinx first. It recorded 2,368 presentations and five full-size captures. All 145 requested shaders came from cache and both coverage checks passed. The emulator used `NATIVEU_NO_PCV=1`. Remove that key on hardware.
+
+Each wireless run used the same private Blue District checkpoint and 1,836-entry camera pack, with the GamePad feed, audio processing, depth compression and fixed scale enabled. No optional shader-specialisation table was installed. Use `NATIVEU_TV=0`, `NATIVEU_SERVICE_FLIP=1`, `NATIVEU_RECT=2`, `NATIVEU_GPU_CENSUS=30`, `NATIVEU_GPU_DETAIL=1`, `NATIVEU_STATS=150` and `NATIVEU_PORT_SWAPS=1030`. Change only `NATIVEU_GPU_MHZ` between conditions. CPU and memory stayed at 1,020 and 1,331.2 MHz. Each exit restored the GPU to 307.2 MHz and the launcher’s original test slot was verified after each run.
+
+### Frame rate by run order
+
+| Receipt | GPU MHz | Clock samples | Presents | Blue FPS | Entry FPS | Walking FPS | Fountain FPS |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `fc8cf1e2` | 307.2 | 10 | 2,433 | 30.00 | 24.43 | 23.50 | 23.25 |
+| `7b308815` | 384 | 10 | 2,435 | 29.99 | 24.51 | 23.58 | 23.42 |
+| `46fecfd0` | 384 | 10 | 2,436 | 29.94 | 24.62 | 23.66 | 23.59 |
+| `9e51240f` | 307.2 | 10 | 2,435 | 29.95 | 24.43 | 23.27 | 23.27 |
+
+### Fountain timing in the same order
+
+Each row covers 276 consecutive presentation intervals at port +625 through +900. GPU figures are medians of periodic samples. The last three columns are means for the 150-frame window between swaps 2101 and 2251. Thread, wait and GPU activity overlap.
+
+| GPU MHz | Median ms | p95 ms | Worst ms | GPU busy ms | Five-target pass ms | Main CPU ms | Render CPU ms | DrawDone wait ms |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 307.2 | 42.94 | 45.65 | 46.55 | 37.06 | 19.27 | 20.90 | 22.84 | 20.20 |
+| 384 | 42.58 | 45.39 | 46.41 | 30.77 | 15.72 | 21.23 | 22.51 | 19.48 |
+| 384 | 42.21 | 45.27 | 46.00 | 30.78 | 15.73 | 21.09 | 22.28 | 19.52 |
+| 307.2 | 42.89 | 45.76 | 46.76 | 37.01 | 19.21 | 20.86 | 22.90 | 19.51 |
+
+### Interpretation and scope
+
+Both orders produced the same result. GPU busy time at the fountain fell by about 6.3 ms at 384 MHz. The five-target pass fell from about 19.2 to 15.7 ms. Presentation remained near 42–43 ms and 23–24 FPS. GPU frequency alone did not reach 30 FPS. In these windows the renderer used about 22–23 ms of CPU per frame, the main thread used about 21 ms and its two DrawDone waits totalled about 19.5–20.2 ms. These are overlapping measurements. They identify graphics submission and CPU/GPU synchronisation as remaining work.
+
+All four hardware receipts completed cleanly, with five captures each, zero logged queue faults or occlusion timeouts, no unimplemented imports, zero live shader compilations and passing render coverage. The same 134 shaders were requested on each physical route. The captured views showed the expected scene and no obvious new defect. Small pixel differences were present across repeat runs. Still images cannot rule out intermittent flashes.
+
+This route starts from an existing field save. The new companion-panel controls, a full opening movie, docked input, world-map performance and a complete game playthrough were not retested in this comparison. Earlier results for those paths remain separate. The installed HOME player and its save were not replaced. Private game data, saves, shader packs, tokens and device addresses are excluded from Git.
+
+The merged source includes the contributor's default fused-single and epilogue changes. Thirty-one host recompiler tests passed, including 16.8 million floating-point slot comparisons. NativeU also passed its nine targeted Wii runtime checks, eight applicable FIFO checks, 39 app-builder checks, 21 Switch source checks, five settings checks, GamePad and touch checks, 7,505 movie-slot checks, and the vertex reservation and pacing regressions. The FIFO recording test was skipped because no private recording was supplied. These checks do not establish compatibility for every title in the merged branch.

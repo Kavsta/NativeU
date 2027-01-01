@@ -412,6 +412,12 @@ struct PrewarmResult {
     uint64_t us_load = 0;      // tr/ + src/ loads and the staged assembly (VS/PS stage loads)
     uint64_t us_build = 0;     // the build callback for translations loaded/built from tr/ or src/
     uint64_t us_staged = 0;    // the build callback for staged (assembled) translations
+    // macyoshi-livecomp: translate-only records (<list>.nwtr) in `entries`; of them, how many have their
+    // translation / stages ready afterwards (counted in `built`, no pipeline is built for them).
+    uint64_t translate_only = 0, translate_only_ready = 0;
+    // Of `skipped`: translate-only records cut by the deadline / a cancel. Not in deadline_skipped / cancelled, so
+    // they do not hold back complete() (the scan marker): a cut pair only costs its live translate later.
+    uint64_t translate_only_cut = 0;
 };
 
 // Callback that builds the GPU pipeline for one record (the translation is
@@ -476,6 +482,10 @@ public:
     // filtered by the active gates (a record needing a gate that is off is not
     // built). `list_status` (optional) says what happened with the list.
     std::vector<PipelineRecord> replay_records(std::string* list_status = nullptr);
+    // macyoshi-livecomp: the translate-only records of the list's sidecar (<NWIIU_PREWARM_LIST>.nwtr, or the
+    // file NWIIU_PREWARM_TRANSLATE_ONLY names; =0 off) in prewarm form (plist::as_prewarm_record): key + ids,
+    // pipeline_hash 0. Empty without a list, a sidecar, or when the file is refused (`status` says which).
+    std::vector<PipelineRecord> translate_only_records(std::string* status = nullptr);
     // Journal a built pipeline (deduplicated).
     void note_pipeline(const LatteTranslation& t, uint64_t pipeline_hash,
                        uint32_t blend_word, std::span<const StreamDesc> streams);

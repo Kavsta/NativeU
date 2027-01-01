@@ -142,6 +142,8 @@ std::vector<Case> cases() {
     helper("stwcx.", x_form(3, 20, 21, 150, true));
     helper("lswi", x_form(5, 20, 7, 597));   // fallback block (not pin-safe)
     helper("psq_l", (56u << 26) | (1u << 21) | (20u << 16) | 8u);  // fallback block
+    mem("lhbrx", x_form(3, 20, 21, 790));   // pushmo 12-31: written-out byte-reversed halfword forms
+    mem("sthbrx", x_form(3, 20, 21, 918));
     if (NWIIU_FAULT_MWPAIRS) {
         // base - 0x404 = 4 bytes before a granule start: kData - 4 (unmapped, uncommitted granule: the pair's
         // first word faults) and, in the fresh scenario, the last word of the previous (committed) fresh granule

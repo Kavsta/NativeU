@@ -24,6 +24,7 @@
 #include "runtime/tex_preload.h"
 #include "runtime/flightrec.h"
 #include "runtime/gx2_runtime.h"
+#include "runtime/gx2_gs_emu.h"
 #include "runtime/ctx_host_keep.h"
 #include "runtime/gx2_state_regions.h"
 #include "runtime/gx2_list_xfer.h"
@@ -3926,6 +3927,10 @@ void Gx2Runtime::apply_prepared_command(
     switch (kind) {
     case PreparedCommand::vertex_shader:
         bind_shader(memory_, a[0], 0x134, pc, state_.vertex_shader_address);
+        if (state_.geometry_pm4 != 0 && a[1] != gsemu::kPm4BindMarker) {  // macyoshi-gs: as the handler
+            state_.geometry_shader_address = 0;
+            state_.geometry_pm4 = 0;
+        }
         break;
     case PreparedCommand::pixel_shader:
         bind_shader(memory_, a[0], 0xE8, pc, state_.pixel_shader_address);
@@ -5347,6 +5352,13 @@ runtime.register_handler(
         cpu.gpr[3] = mode;
         return HleAction::return_to_lr;
     });
+// pushmo 12-31: GX2_DRC_SINGLE (one GamePad), what Cemu reports.
+runtime.register_handler(
+    "gx2", "GX2GetSystemDRCMode",
+    [](CPUContext& cpu, GuestMemory&) {
+        cpu.gpr[3] = 1;
+        return HleAction::return_to_lr;
+    });
 runtime.register_handler(
     "gx2", "GX2GetSystemTVAspectRatio",
     [](CPUContext& cpu, GuestMemory&) {
@@ -5371,6 +5383,8 @@ runtime.register_handler(
             cpu.gpr[4] = static_cast<uint32_t>(state_.submitted_timestamp);
             return HleAction::return_to_lr;
         });
+    // pushmo 12-31's GX2GetRetiredTimeStamp (retire on every poll) folded into the one handler below
+    // (best-0101: ASA's non-blocking form; a guest spinning on it retires after kRetiredSpinPolls polls).
     runtime.register_handler(
         "gx2", "GX2WaitTimeStamp", [this](CPUContext& cpu, GuestMemory&) {
             const uint64_t value = (uint64_t{cpu.gpr[3]} << 32) | cpu.gpr[4];
@@ -6192,8 +6206,43 @@ runtime.register_handler(
             return false;
         };
         bool any = false;
-        const auto vs_local = plan ? std::nullopt : pm4::synth_vertex(decoded);
-        if (const auto& vs = plan ? plan->vs : vs_local) {  // SQ_PGM_START_VS block
+        // macyoshi-gs NWIIU_GS_EMU: a GS-mode list (SQ_PGM_START_GS) binds a synthesised GX2GeometryShader and its
+        // VS block is the copy shader (not a vertex shader); an ES block (SQ_PGM_START_ES) is the vertex shader;
+        // a plain VS block unbinds the GS. Word off: unchanged.
+        bool gs_list = false;
+        if (gsemu::enabled()) {
+            gs_list = decoded.has(0x21B);
+            const auto issue_marked = [&](const char* wanted, uint32_t object) {
+                for (size_t index = lean_copydl ? lean_first_index(wanted) : 0;
+                     index < display_list_handler_names_.size(); ++index) {
+                    if (display_list_handler_names_[index] != wanted) continue;
+                    CPUContext issue = cpu;
+                    issue.gpr[3] = object;
+                    issue.gpr[4] = gsemu::kPm4BindMarker;
+                    if (!record_display_list_command(static_cast<uint32_t>(index + 1), issue)) {
+                        display_list_handlers_[index](issue, memory_);
+                    }
+                    return true;
+                }
+                return false;
+            };
+            // A plain VS list unbinds only once a GS list was seen: titles (and levels before one) without
+            // GS lists record no extra command.
+            static std::atomic<bool> gs_seen{false};
+            if (gs_list) {
+                if (const auto gs = pm4::synth_geometry(decoded)) {
+                    gs_seen.store(true, std::memory_order_relaxed);
+                    any |= issue_marked("GX2SetGeometryShader", synth(gs->words, gs->size_word, gs->ptr_word));
+                }
+            } else if (decoded.has(0x216) && gs_seen.load(std::memory_order_relaxed)) {
+                any |= issue_marked("GX2SetGeometryShader", 0);
+            }
+            if (const auto es = pm4::synth_es(decoded)) {  // SQ_PGM_START_ES block: the vertex shader (keeps the GS)
+                any |= issue_marked("GX2SetVertexShader", synth(es->words, es->size_word, es->ptr_word));
+            }
+        }
+        const auto vs_local = plan || gs_list ? std::nullopt : pm4::synth_vertex(decoded);
+        if (const auto& vs = gs_list ? vs_local : plan ? plan->vs : vs_local) {  // SQ_PGM_START_VS block
             any |= issue_shader("GX2SetVertexShader",
                                 synth(vs->words, vs->size_word, vs->ptr_word));
         }
@@ -6611,6 +6660,11 @@ runtime.register_handler(
         [this](CPUContext& cpu, GuestMemory&) {
             bind_shader(memory_, cpu.gpr[3], 0x134, cpu.pc,
                         state_.vertex_shader_address);
+            // macyoshi-gs: a vertex shader bound other than as a PM4 list's ES ends a PM4-bound GS
+            if (state_.geometry_pm4 != 0 && cpu.gpr[4] != gsemu::kPm4BindMarker) {
+                state_.geometry_shader_address = 0;
+                state_.geometry_pm4 = 0;
+            }
             if (NWII_CACHED_GETENV("NWIIU_SHADER_SET_TRACE") != nullptr) std::fprintf(stderr, "SHSET VS=%08X draws=%llu pc=%08X lr=%08X\n", cpu.gpr[3], static_cast<unsigned long long>(state_.draw_count), cpu.pc, cpu.lr);
             return HleAction::return_to_lr;
         });
@@ -6673,6 +6727,22 @@ runtime.register_handler(
             state_.pixel_sampler_addresses[id] = sampler_value_bind(
                 by_value, sampler_value_, id, state_.pixel_sampler_addresses[id], cpu.gpr[3],
                 read_words(cpu.gpr[3]), read_words, write_words);
+            return HleAction::return_to_lr;
+        });
+    // macyoshi-sponge NWIIU_VS_SAMPLER (gx2_vs_sampler.h): the vertex-stage
+    // sampler struct (r3) for slot r4. Gate off: a no-op as before.
+    runtime.register_handler(
+        "gx2", "GX2SetVertexSampler",
+        [this](CPUContext& cpu, GuestMemory&) {
+            if (!vs_sampler_enabled()) return HleAction::return_to_lr;
+            const uint32_t id = cpu.gpr[4];
+            if (id >= state_.vertex_sampler_addresses.size()) {
+                throw GuestFault("invalid GX2 vertex sampler id", id, 4,
+                                 cpu.pc, MemoryAccess::read);
+            }
+            memory_.validate_range(cpu.gpr[3], 0x0C, cpu.pc,
+                                   MemoryAccess::read);
+            state_.vertex_sampler_addresses[id] = cpu.gpr[3];
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
@@ -7340,9 +7410,15 @@ runtime.register_handler(
             }
             return HleAction::return_to_lr;
         });
+    // macyoshi-gs NWIIU_GS_EMU (gx2_gs_emu.h): the GS blocks (kcache banks of
+    // the geometry shader). Word off: a no-op as before.
     runtime.register_handler(
         "gx2", "GX2SetGeometryUniformBlock",
-        [](CPUContext&, GuestMemory&) {
+        [this](CPUContext& cpu, GuestMemory&) {
+            if (!gsemu::enabled()) return HleAction::return_to_lr;
+            gsemu::g_set_block_calls.fetch_add(1, std::memory_order_relaxed);
+            bind_uniform_block(memory_, cpu.gpr[3], cpu.gpr[4], cpu.gpr[5],
+                               cpu.pc, state_.geometry_uniform_blocks);
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
@@ -7401,6 +7477,29 @@ runtime.register_handler(
                 std::fprintf(stderr, "CBT draw=%llu DrawEx mode=%u count=%u cb0=%08X lr=%08X\n",
                              static_cast<unsigned long long>(state_.draw_count), cpu.gpr[3], cpu.gpr[4],
                              state_.color_buffers[0].args[0], cpu.lr);
+            notify(Gx2Event::draw);
+            gx2_stream_out_advance(state_.stream_out);
+            return HleAction::return_to_lr;
+        });
+    // pushmo 12-31: GX2DrawStreamOut(mode, GX2StreamOutBuffer*): a non-indexed,
+    // one-instance draw of as many vertices as stream-out wrote into the buffer.
+    runtime.register_handler(
+        "gx2", "GX2DrawStreamOut",
+        [this, queries](CPUContext& cpu, GuestMemory&) {
+            if (queries->suppress || cpu.gpr[4] == 0) return HleAction::return_to_lr;
+            const uint32_t buffer = cpu.gpr[4];
+            const uint32_t context = memory_.read32(buffer + 0x1C, cpu.pc);
+            if (context == 0) return HleAction::return_to_lr;
+            const auto desc = gx2_stream_out_buffer(
+                memory_.read32(buffer, cpu.pc), memory_.read32(buffer + 4, cpu.pc),
+                memory_.read32(buffer + 0x10, cpu.pc), memory_.read32(buffer + 0x14, cpu.pc),
+                memory_.read32(buffer + 0x18, cpu.pc));
+            const uint32_t count = gx2_stream_out_draw_count(
+                memory_.read32(context, cpu.pc), desc.size, memory_.read32(buffer + 8, cpu.pc));
+            if (count == 0) return HleAction::return_to_lr;
+            state_.last_draw = {true, false, cpu.gpr[3], count, 0, 0, 0, 1};
+            ++state_.draw_count;
+            plan_stream_out(count, 1);
             notify(Gx2Event::draw);
             gx2_stream_out_advance(state_.stream_out);
             return HleAction::return_to_lr;
@@ -8014,6 +8113,74 @@ runtime.register_handler(
                              cpu.gpr[3], cpu.gpr[4], static_cast<unsigned long long>(state_.draw_count), cpu.lr);
             return HleAction::return_to_lr;
         });
+    // asa (Unity): register-struct initialisers and two queries (Cemu GX2_State /
+    // GX2_Surface / GX2_Command). Unstubbed, the zeroed CB_TARGET_MASK disabled
+    // every colour write (a uniform cleared screen).
+    runtime.register_handler(
+        "gx2", "GX2InitTargetChannelMasksReg",
+        [this](CPUContext& cpu, GuestMemory&) {
+            // reg in r3, t0..t6 in r4..r10, t7 in the first stack argument (sp+8).
+            uint32_t mask = 0;
+            for (uint32_t i = 0; i < 7; ++i) mask |= (cpu.gpr[4 + i] & 0xFu) << (4 * i);
+            mask |= (memory_.read32(cpu.gpr[1] + 8, cpu.pc) & 0xFu) << 28;
+            memory_.write32(cpu.gpr[3], mask, cpu.pc);
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "gx2", "GX2InitPolygonOffsetReg",
+        [this](CPUContext& cpu, GuestMemory&) {
+            // (reg, frontOffset, frontScale, backOffset, backScale, clamp) in f1..f5; the
+            // words GX2SetPolygonOffsetReg reads: FRONT_SCALE x16, FRONT_OFFSET, BACK_SCALE x16,
+            // BACK_OFFSET, CLAMP (float32 bit patterns, poly_offset_from_reg's inverse).
+            const auto f = [&cpu](uint32_t n) {
+                return static_cast<float>(std::bit_cast<double>(cpu.fpr[n][0]));
+            };
+            const std::array<float, 5> words{f(2) * 16.0f, f(1), f(4) * 16.0f, f(3), f(5)};
+            for (uint32_t i = 0; i < 5; ++i)
+                memory_.write32(cpu.gpr[3] + 4 * i, std::bit_cast<uint32_t>(words[i]), cpu.pc);
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "gx2", "GX2GetRetiredTimeStamp", [this](CPUContext& cpu, GuestMemory&) {
+            // Non-blocking like the hardware query: report what is retired. A guest that polls
+            // the same answer 3 times in a row is spinning; then retire everything submitted
+            // through the same fence as GX2WaitTimeStamp (a per-frame throttle poll never fences).
+            constexpr uint32_t kRetiredSpinPolls = 3;
+            if (state_.retired_timestamp < state_.submitted_timestamp) {
+                retired_poll_repeats_ = retired_poll_value_ == state_.retired_timestamp
+                                            ? retired_poll_repeats_ + 1 : 1;
+                retired_poll_value_ = state_.retired_timestamp;
+                if (retired_poll_repeats_ >= kRetiredSpinPolls) {
+                    live_frame_fence(rthread::kFenceDrawDone, false);
+                    state_.retired_timestamp = state_.submitted_timestamp;
+                    retired_poll_repeats_ = 0;
+                }
+            }
+            cpu.gpr[3] = static_cast<uint32_t>(state_.retired_timestamp >> 32);
+            cpu.gpr[4] = static_cast<uint32_t>(state_.retired_timestamp);
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "gx2", "GX2GetSurfaceMipPitch",
+        [this](CPUContext& cpu, GuestMemory&) {
+            const uint32_t surface = cpu.gpr[3];
+            const uint32_t level = cpu.gpr[4];
+            const uint32_t pitch = read_be32(memory_, surface + 0x3C, cpu.pc);
+            if (level == 0) {
+                cpu.gpr[3] = pitch;
+                return HleAction::return_to_lr;
+            }
+            const auto mip = latte_mip_level_layout(read_be32(memory_, surface + 0x30, cpu.pc),
+                                                    read_be32(memory_, surface + 0x14, cpu.pc),
+                                                    read_be32(memory_, surface + 0x04, cpu.pc),
+                                                    read_be32(memory_, surface + 0x08, cpu.pc), level);
+            // KNOWN GAP (asa review 3): AddrLib/Cemu round levels > 0 up to powers of two
+            // (ComputeMipLevelDimensions / _ComputeSurfaceInfo* NextPow2), drop thick to thin under 4
+            // slices and refuse 1D MSAA; latte_surface.cpp does none of these yet, so non-power-of-two,
+            // 3D thick and array chains can differ here and in GX2CalcSurfaceSizeAndAlignment offsets.
+            cpu.gpr[3] = mip ? mip->pitch : std::max<uint32_t>(pitch >> level, 1u);
+            return HleAction::return_to_lr;
+        });
     runtime.register_handler(
         "gx2", "GX2SetTargetChannelMasksReg",
         [this](CPUContext& cpu, GuestMemory&) {
@@ -8473,16 +8640,54 @@ runtime.register_handler(
           "GX2SetGeometryShaderOutputRingBuffer", "GX2SetGeometryTexture",
           "GX2SetLineWidth", "GX2SetPixelSamplerBorderColor",
           "GX2SetPointSize",
-          "GX2SetVertexSampler",
+          // pushmo 12-31: the register-struct forms of the three above (same no-op).
+          "GX2SetLineWidthReg", "GX2SetPointLimitsReg", "GX2SetPointSizeReg",
+          // (GX2SetVertexSampler has its own handler above: NWIIU_VS_SAMPLER, a no-op with the word off.)
           "GX2SetVertexSamplerBorderColor"}) {
         // wwhd5: real handler registered above when NWIIU_BLEND_CONSTANT is on
         if (blend_constant_enabled() &&
             std::string_view(symbol) == "GX2SetBlendConstantColorReg") {
             continue;
         }
+        // macyoshi-gs NWIIU_GS_EMU (gx2_gs_emu.h): GX2SetGeometryShader(gs) binds the
+        // object (the renderer reads its registers, GS and copy programs at the
+        // draw). Same registration slot either way; word off = the no-op as before.
+        if (std::string_view(symbol) == "GX2SetGeometryShader") {
+            runtime.register_handler("gx2", symbol, [this](CPUContext& cpu, GuestMemory&) {
+                if (!gsemu::enabled()) return HleAction::return_to_lr;
+                gsemu::g_set_shader_calls.fetch_add(1, std::memory_order_relaxed);
+                if (cpu.gpr[3] != 0)
+                    memory_.validate_range(cpu.gpr[3], gsemu::kGsObjectSize, cpu.pc, MemoryAccess::read);
+                state_.geometry_shader_address = cpu.gpr[3];
+                state_.geometry_pm4 = cpu.gpr[3] != 0 && cpu.gpr[4] == gsemu::kPm4BindMarker ? 1u : 0u;
+                return HleAction::return_to_lr;
+            });
+            continue;
+        }
         runtime.register_handler(
             "gx2", symbol,
             [](CPUContext&, GuestMemory&) {
+                return HleAction::return_to_lr;
+            });
+    }
+    // pushmo 12-31: the GX2Perf performance-counter API (debug/profiling only). No counters
+    // exist here: one pass (a title drawing inside a per-pass loop still draws once);
+    // every other call returns 0 (FALSE / no result) and writes nothing.
+    runtime.register_handler(
+        "gx2", "GX2PerfGetNumPasses", [](CPUContext& cpu, GuestMemory&) {
+            cpu.gpr[3] = 1;
+            return HleAction::return_to_lr;
+        });
+    for (const char* symbol :
+         {"GX2PerfInit", "GX2PerfFree", "GX2PerfFrameStart", "GX2PerfFrameEnd",
+          "GX2PerfPassStart", "GX2PerfPassEnd", "GX2PerfTagStart", "GX2PerfTagEnd",
+          "GX2PerfTagEnable", "GX2PerfMetricEnable", "GX2PerfMetricsClear",
+          "GX2PerfSetCollectionMethod",
+          "GX2PerfGetResultByFrame", "GX2PerfGetResultByTagId"}) {
+        runtime.register_handler(
+            "gx2", symbol,
+            [](CPUContext& cpu, GuestMemory&) {
+                cpu.gpr[3] = 0;
                 return HleAction::return_to_lr;
             });
     }

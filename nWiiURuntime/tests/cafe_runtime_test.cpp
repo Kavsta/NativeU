@@ -14,6 +14,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <tuple>
 #include <cstdio>
 #include <cstdlib>
 #include <string_view>
@@ -102,6 +103,35 @@ ExecutionImage make_image() {
         kAxUserIsProtected,
         nwii::runtime::ImportTarget{"snd_core", "AXUserIsProtected"});
     return image;
+}
+
+// asa: VPADGetTPCalibratedPointEx scales to the requested resolution.
+void test_touch_calibrated_ex() {
+    auto image = make_image();
+    constexpr uint32_t call = kCapturedA + 0x104;
+    image.imports.emplace(call, nwii::runtime::ImportTarget{"vpad", "VPADGetTPCalibratedPointEx"});
+    CafeRuntime cafe(image);
+    Executor executor(image);
+    cafe.register_imports(executor);
+    for (const auto& [mode, w, h] : {std::tuple{0u, 1920u, 1080u}, std::tuple{1u, 1280u, 720u},
+                                     std::tuple{2u, 854u, 480u}}) {
+        image.memory.write16(kData + 0x10, 2048, 0);  // raw x (centre)
+        image.memory.write16(kData + 0x12, 1024, 0);  // raw y (lower quarter, y up)
+        image.memory.write16(kData + 0x14, 1, 0);
+        image.memory.write16(kData + 0x16, 0, 0);
+        CPUContext cpu{};
+        cpu.pc = call;
+        cpu.lr = kReturn;
+        cpu.gpr[3] = 0;
+        cpu.gpr[4] = mode;
+        cpu.gpr[5] = kData;
+        cpu.gpr[6] = kData + 0x10;
+        test::require(executor.run(cpu, 1).category == StopCategory::instruction_budget &&
+                          image.memory.read16(kData, 0) == w / 2 &&
+                          image.memory.read16(kData + 2, 0) == h * 3 / 4 &&
+                          image.memory.read16(kData + 4, 0) == 1,
+                      "calibrated Ex point in the requested resolution");
+    }
 }
 
 void test_offline_network_clock() {
@@ -1241,6 +1271,44 @@ void test_ax_voice_mixes_pcm16_into_final_output() {
 }
 
 
+// asa: AXIsVoiceRunning follows AXSetVoiceState; AXSetVoiceCurrentOffset seeks; AXSetMaxVoices accepts.
+void test_ax_running_seek_and_max_voices() {
+    auto image = make_image();
+    image.memory.map(0x01000000, 0x20000, {true, true, false});
+    constexpr uint32_t api = 0xC0001200;
+    const char* names[] = {"AXAcquireVoiceEx", "AXSetVoiceOffsets", "AXSetVoiceState",
+                           "AXIsVoiceRunning", "AXSetVoiceCurrentOffset", "AXGetVoiceOffsets",
+                           "AXSetMaxVoices"};
+    for (uint32_t i = 0; i < std::size(names); ++i)
+        image.imports.emplace(api + i * 4, nwii::runtime::ImportTarget{"snd_core", names[i]});
+    CafeRuntime cafe(image); Executor executor(image); cafe.register_imports(executor);
+    CPUContext cpu; cpu.lr = kReturn;
+    const auto call = [&](uint32_t index, std::initializer_list<uint32_t> arguments) {
+        std::fill(cpu.gpr.begin() + 3, cpu.gpr.end(), 0);
+        std::copy(arguments.begin(), arguments.end(), cpu.gpr.begin() + 3);
+        cpu.pc = api + index * 4;
+        test::require(executor.run(cpu, cpu.instruction_count + 1).category == StopCategory::instruction_budget,
+                      "AX API returns");
+        return cpu.gpr[3];
+    };
+    constexpr uint32_t offsets = kData, out = kData + 0x40;
+    image.memory.write16(offsets, 10, 0);
+    image.memory.write32(offsets + 8, 391, 0);
+    image.memory.write32(offsets + 16, kData + 0x1000, 0);
+    const uint32_t voice = call(0, {31, 0, 0});
+    call(1, {voice, offsets});
+    test::require(call(3, {voice}) == 0, "a stopped voice is not running");
+    call(2, {voice, 1});
+    test::require(call(3, {voice}) == 1, "AXSetVoiceState(1) makes it run");
+    call(4, {voice, 200});
+    call(5, {voice, out});
+    test::require(image.memory.read32(out + 0xC, 0) == 200 && image.memory.read32(voice + 0x40, 0) == 200,
+                  "AXSetVoiceCurrentOffset seeks (offsets and the VPB)");
+    call(2, {voice, 0});
+    test::require(call(3, {voice}) == 0, "AXSetVoiceState(0) stops it");
+    test::require(call(6, {64}) == 0, "AXSetMaxVoices succeeds");
+}
+
 // Queue another allocation while the current stream block is still playing,
 // then update its end/next-loop addresses after the handoff, as Color Splash
 // does. Covers PCM16 sample, PCM8 byte and ADPCM nibble address units.
@@ -1497,6 +1565,8 @@ int main(int argc, char** argv) {
     }
     test_exact_routing_and_captured_state();
     test_offline_network_clock();
+    test_touch_calibrated_ex();
+    test_ax_running_seek_and_max_voices();
     test_offline_resolver();
     test_offline_friends_lifecycle();
     test_lzma_dictionary_streams();

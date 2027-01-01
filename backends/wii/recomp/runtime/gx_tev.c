@@ -7,6 +7,7 @@
 
 #include "debug.h"
 #include "gaps.h"
+#include "gx_tint.h"
 #include "gx.h"
 #include "gx_backend.h"
 
@@ -390,6 +391,7 @@ unsigned gx_tev_read(TevKey *key, TevValues *values) {
   read_indirect_values(key, values);
   read_colors(gx.tev_color, values->registers);
   read_colors(gx.tev_konst, values->constants);
+  if (gx_tint_on()) gx_tint_colors(values->registers, 4), gx_tint_colors(values->constants, 4);  // (gx_tint.h)
   uint32_t test = gx.bp[BP_ALPHA_TEST];
   int first = (test >> 16) & 7, second = (test >> 19) & 7, logic = (test >> 22) & 3;
   if (!always_passes(first, second, logic)) {

@@ -3,7 +3,7 @@
 ## What and why
 Everything title-specific for this title, kept out of the core PR:
 - `configs/yoshi-eu-v16.toml`: target (hash-pinned), generator options, HLE/rewrite rows, env profiles
-  (`yoshi`, `yoshi-fast`, `yoshi-direct`, `yoshi-mac-card`, `yoshi-nx` with frame-mode rows).
+  (`yoshi`, `yoshi-fast`, `yoshi-direct`, `yoshi-4k` (MetalFX 3x deferred present, opt-in), `yoshi-mac-card`, `yoshi-nx` with frame-mode rows).
 - `configs/yoshi-eu-v16/*.nwpl|.nwsg|.nwpr`: shipped pipeline list union, signatures and prewarm priorities.
   Hash/key lists only, no shader code.
 - `tools/yoshi_*.py|.sh`, `tools/yoshi-pad-*.txt`: route/save/profile helpers and pad scripts, with tests

@@ -2,12 +2,15 @@
 // writes from them, reading it back, and setting the players up.
 #include <GLFW/glfw3.h>
 #include <errno.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "controllers.h"
 #include "settings_file.h"
+#include "settings_menu.h"
+#include "gyro_prefs.h"
 
 enum { KEYS_PER_CONTROL = 4, LIST_MOST = 8 };
 
@@ -47,6 +50,9 @@ static struct {
   int ready;  // Defaults set, at least.
   PlayerSettings players[PLAYERS];
   int board;
+  MotionSettings motion;  // [motion]
+  int join_on_press;  // [pads] join = press: a controller is no one's until its first button press.
+  MenuSettings menu;      // [menu]
   char remote_mode[16];
   int keys[KEY_CONTROLS][KEYS_PER_CONTROL];
   int key_counts[KEY_CONTROLS];
@@ -102,6 +108,8 @@ static void set_defaults(void) {
   }
   settings.ready = 1;
   settings.board = 1;
+  motion_defaults(&settings.motion);
+  menu_settings_defaults(&settings.menu);
   strcpy(settings.remote_mode, "auto");
   for (int c = 0; c < KEY_CONTROLS; c++) {
     char why[128];
@@ -190,6 +198,91 @@ static int player_key(PlayerSettings *player, const char *key, const char *value
   return 0;
 }
 
+// A number from `low` to `high`, both included.
+static int number_in(const char *value, float low, float high, float *out, const char *key, char *why, size_t why_bytes) {
+  char *end;
+  errno = 0;
+  float number = strtof(value, &end);
+  if (end == value || *end || errno || !(number >= low && number <= high)) {
+    snprintf(why, why_bytes, "%s is a number from %g to %g", key, low, high);
+    return 0;
+  }
+  *out = number;
+  return 1;
+}
+
+static const struct { const char *name; uint32_t button; } wii_buttons[] = {
+  {"a", BUTTON_A}, {"b", BUTTON_B}, {"one", BUTTON_ONE}, {"two", BUTTON_TWO}, {"plus", BUTTON_PLUS}, {"minus", BUTTON_MINUS},
+  {"c", BUTTON_NUNCHUK_C}, {"z", BUTTON_NUNCHUK_Z},
+};
+
+static int motion_key(MotionSettings *motion, const char *key, const char *value, char *why, size_t why_bytes) {
+  char parts[LIST_MOST][32];
+  if (!strcmp(key, "swing_gain")) return number_in(value, 0.1f, 8, &motion->swing_gain, key, why, why_bytes);
+  if (!strcmp(key, "peak_hold")) return yes_or_no(value, &motion->peak_hold, key, why, why_bytes);
+  if (!strcmp(key, "throw")) {
+    if (!strcmp(value, "motion") || !strcmp(value, "meter")) {
+      motion->throw_mode = !strcmp(value, "meter") ? THROW_METER : THROW_MOTION;
+      return 1;
+    }
+    snprintf(why, why_bytes, "throw is motion (the controller's own) or meter (a power meter on the throw button)");
+    return 0;
+  }
+  if (!strcmp(key, "throw_button")) {
+    if (one_of(value, pad_buttons, sizeof pad_buttons / sizeof *pad_buttons) < 0) {
+      snprintf(why, why_bytes, "throw_button is a controller button: a, b, x, y, l, r, zl, zr, plus, minus, home, capture, left_stick, right_stick or a dpad_ direction");
+      return 0;
+    }
+    snprintf(motion->throw_button, sizeof motion->throw_button, "%s", value);
+    return 1;
+  }
+  if (!strcmp(key, "throw_hold")) {
+    int count = settings_list(value, parts, LIST_MOST);
+    uint32_t hold = 0;
+    for (int i = 0; i < count; i++) {
+      size_t b = 0;
+      while (b < sizeof wii_buttons / sizeof *wii_buttons && strcmp(parts[i], wii_buttons[b].name)) b++;
+      if (b < sizeof wii_buttons / sizeof *wii_buttons) hold |= wii_buttons[b].button;
+      else if (strcmp(parts[i], "none")) {
+        snprintf(why, why_bytes, "throw_hold is Wii Remote buttons: a, b, one, two, plus, minus, c, z, or none");
+        return 0;
+      }
+    }
+    if (count < 0) {
+      snprintf(why, why_bytes, "throw_hold takes at most %d buttons", LIST_MOST);
+      return 0;
+    }
+    motion->throw_hold = hold;
+    return 1;
+  }
+  if (!strcmp(key, "meter_seconds")) return number_in(value, 0.2f, 10, &motion->meter_seconds, key, why, why_bytes);
+  if (!strcmp(key, "meter_curve")) return number_in(value, 0.1f, 10, &motion->meter_curve, key, why, why_bytes);
+  if (!strcmp(key, "light_g")) return number_in(value, 0, 6, &motion->light_g, key, why, why_bytes);
+  if (!strcmp(key, "medium_g")) return number_in(value, 0, 6, &motion->medium_g, key, why, why_bytes);
+  if (!strcmp(key, "strong_g")) return number_in(value, 0, 6, &motion->strong_g, key, why, why_bytes);
+  if (!strcmp(key, "strong_from_g")) return number_in(value, 0, 6, &motion->strong_from_g, key, why, why_bytes);
+  if (!strcmp(key, "meter_zones")) {
+    if (throw_meter_zones_parse(value, motion->meter_zones)) return 1;
+    snprintf(why, why_bytes, "meter_zones is two shares of the bar, light (green) then medium (yellow), each 0.05 to 0.9, "
+             "leaving at least 0.05 for strong (red): 0.4333 0.4333");
+    return 0;
+  }
+  if (!strcmp(key, "swing_seconds")) return number_in(value, 0.05f, 0.6f, &motion->swing_seconds, key, why, why_bytes);
+  if (!strcmp(key, "swing_direction") || !strcmp(key, "push_direction")) {
+    float way[3];
+    char end;
+    if (sscanf(value, "%f %f %f %c", &way[0], &way[1], &way[2], &end) != 3 || (way[0] == 0 && way[1] == 0 && way[2] == 0) ||
+        !isfinite(way[0]) || !isfinite(way[1]) || !isfinite(way[2])) {
+      snprintf(why, why_bytes, "%s is three numbers, x y z in the remote's axes, not all 0: 0 1 0 is towards the screen", key);
+      return 0;
+    }
+    memcpy(!strcmp(key, "swing_direction") ? motion->direction : motion->push, way, sizeof way);
+    return 1;
+  }
+  snprintf(why, why_bytes, "[motion] has swing_gain, push_direction, peak_hold, throw, throw_button, throw_hold, meter_seconds, meter_curve, light_g, medium_g, strong_g, strong_from_g, meter_zones, swing_seconds and swing_direction");
+  return 0;
+}
+
 static int on_key(void *context, const char *section, const char *key, const char *value, char *why, size_t why_bytes) {
   (void)context;
   int player;
@@ -214,6 +307,37 @@ static int on_key(void *context, const char *section, const char *key, const cha
     snprintf(why, why_bytes, "[board] has source = keyboard or none");
     return 0;
   }
+  if (!strcmp(section, "motion")) return motion_key(&settings.motion, key, value, why, why_bytes);
+  if (!strcmp(section, "pads")) {
+    if (!strcmp(key, "join") && (!strcmp(value, "connect") || !strcmp(value, "press"))) {
+      settings.join_on_press = !strcmp(value, "press");
+      return 1;
+    }
+    snprintf(why, why_bytes, "[pads] has join = connect or press");
+    return 0;
+  }
+  if (!strcmp(section, "menu")) {
+    MenuSettings *menu = &settings.menu;
+    if (!strcmp(key, "settings")) return yes_or_no(value, &menu->on, key, why, why_bytes);
+    if (!strcmp(key, "button")) {
+      if (one_of(value, pad_buttons, sizeof pad_buttons / sizeof *pad_buttons) < 0) {
+        snprintf(why, why_bytes, "[menu] button is a controller button: a, b, x, y, l, r, zl, zr, plus, minus, left_stick, right_stick or a dpad_ direction");
+        return 0;
+      }
+      snprintf(menu->button, sizeof menu->button, "%s", value);
+      return 1;
+    }
+    if (!strcmp(key, "title_file")) {
+      if (strlen(value) >= sizeof menu->title_file) {
+        snprintf(why, why_bytes, "[menu] title_file is at most %d letters", (int)sizeof menu->title_file - 1);
+        return 0;
+      }
+      snprintf(menu->title_file, sizeof menu->title_file, "%s", !strcmp(value, "none") ? "" : value);
+      return 1;
+    }
+    snprintf(why, why_bytes, "[menu] has settings (yes or no), button and title_file");
+    return 0;
+  }
   if (!strcmp(section, "keys")) {
     int control = one_of(key, control_names, KEY_CONTROLS);
     if (control < 0) {
@@ -222,7 +346,7 @@ static int on_key(void *context, const char *section, const char *key, const cha
     }
     return bind_keys((KeyControl)control, value, why, why_bytes);
   }
-  snprintf(why, why_bytes, "the sections are [remotes], [player1] to [player%d], [board] and [keys]", PLAYERS);
+  snprintf(why, why_bytes, "the sections are [remotes], [player1] to [player%d], [motion], [pads], [board] and [keys]", PLAYERS);
   return 0;
 }
 
@@ -260,10 +384,10 @@ int controllers_load_layers(const char *preset, const char *text, char *error, s
 }
 
 const char *controllers_default_text(void) {
-  static char text[8192];
+  static char text[12288];
   size_t at = 0;
 #define PUT(...) at += (size_t)snprintf(text + at, sizeof text - at, __VA_ARGS__)
-  PUT("# Wii Recomp's controllers. Every setting is shown at its default, after a #. To change\n"
+  PUT("# NativeU's controllers. Every setting is shown at its default, after a #. To change\n"
       "# one, take its # away and edit it. The environment variables WII_RECOMP_REMOTES and\n"
       "# WII_RECOMP_ATTACHMENT, when set, win over [remotes] mode and player 1's attachment.\n\n"
       "[remotes]\n"
@@ -296,6 +420,56 @@ const char *controllers_default_text(void) {
     if (p == 0) PUT("# How fast the gyro moves the pointer, and the button that brings it back to the middle.\n");
     PUT("# gyro_speed = 1.0\n# recenter = right_stick\n");
   }
+  PUT("\n[motion]\n"
+      "# For controllers that can't swing as a Wii Remote does. A Wii Remote swung hard reads 3 g\n"
+      "# or more; a controller held in both hands and pushed reads far less, so games take it for\n"
+      "# a weak swing. swing_gain makes a controller's own motion bigger, around gravity, from 0.1\n"
+      "# to 8; peak_hold (yes or no) keeps the strongest sample between the remote's reports.\n"
+      "# swing_gain = 1.0\n"
+      "# Where a push towards the screen goes, in the remote's axes (x right, y towards the screen,\n"
+      "# z out of its face), for games that read a throw as a chop: 0 0 -1 makes a push a chop down.\n"
+      "# push_direction = 0 1 0\n"
+      "# peak_hold = no\n"
+      "# throw: motion leaves swings to the controller's own motion. meter shows a power meter\n"
+      "# while throw_button is held, its marker sweeping from end to end; letting go swings the\n"
+      "# remote, strong with the marker in the middle, medium either side and light at the ends.\n"
+      "# throw_hold is held on the remote with it, until the swing lets go.\n"
+      "# throw = motion\n"
+      "# throw_button = r\n"
+      "# throw_hold = a\n"
+      "# The meter: seconds from end to end, and how strength falls from the middle, as\n"
+      "# 1 - |position|^meter_curve (1 is even; higher keeps the middle strong for longer).\n"
+      "# meter_seconds = 1.2\n"
+      "# meter_curve = 1.0\n"
+      "# How much of the bar is light (green, the two ends together) and medium (yellow, both\n"
+      "# sides together); strong (red, the middle) is the rest. The word WII_RECOMP_METER_ZONES\n"
+      "# (the same two numbers) wins over this line.\n"
+      "# meter_zones = 0.4333 0.4333\n"
+      "# The swing it makes: its peak in g (0 to 6) at the ends, where the medium part starts and in\n"
+      "# the middle, its length in seconds, and its way in the remote's axes (x right, y towards the\n"
+      "# screen, z out of its face).\n"
+      "# light_g = 3.35\n"
+      "# medium_g = 3.75\n"
+      "# strong_g = 5.2\n"
+      "# Where the strong part starts, in g; light stops 0.15 g under medium_g and medium 0.15 g\n"
+      "# under this, so no throw falls between two of the game's strengths.\n"
+      "# strong_from_g = 4.55\n"
+      "# swing_seconds = 0.32\n"
+      "# swing_direction = 0 0 -1\n");
+  PUT("\n[pads]\n"
+      "# When a controller becomes a player: connect (in the order they connect) or press (in the\n"
+      "# order of their first button press, which is swallowed; a controller that is connected\n"
+      "# but never used, such as a driver's stand-in, then takes no one's place).\n"
+      "# join = connect\n");
+  PUT("\n[menu]\n"
+      "# A settings screen of the console's own over the game, for each player's gyro aiming (on or\n"
+      "# off, speed, inverted axes), kept in gyro.ini beside this file, never in the game's save:\n"
+      "# turn settings to yes, then hold `button` (minus) a moment; a tap is still the button.\n"
+      "# title_file is part of a disc file's name read at the game's title, where a hint shows\n"
+      "# (none for no hint). The word WII_RECOMP_SETTINGS_MENU (0 or 1) wins over settings.\n"
+      "# settings = no\n"
+      "# button = minus\n"
+      "# title_file = none\n");
   PUT("\n[board]\n"
       "# The simulated Balance Board, in games made for one: keyboard, or none.\n"
       "# source = keyboard\n\n"
@@ -331,6 +505,19 @@ int controllers_board(void) {
   ready();
   return settings.board;
 }
+const MenuSettings *controllers_menu(void) {
+  ready();
+  return &settings.menu;
+}
+const MotionSettings *controllers_motion(void) {
+  ready();
+  return &settings.motion;
+}
+
+int controllers_join_on_press(void) {
+  ready();
+  return settings.join_on_press;
+}
 
 
 int controllers_controls_for(int key, KeyControl controls[], int most) {
@@ -345,6 +532,18 @@ int controllers_controls_for(int key, KeyControl controls[], int most) {
     }
   }
   return count;
+}
+
+int controllers_zones_word(MotionSettings *motion, const char *word) {
+  if (!word || !*word) return 0;
+  if (throw_meter_zones_parse(word, motion->meter_zones)) {
+    fprintf(stderr, "controllers: the throw meter's parts from WII_RECOMP_METER_ZONES: light %.3f, medium %.3f, strong %.3f\n",
+            (double)motion->meter_zones[0], (double)motion->meter_zones[1], (double)(1 - motion->meter_zones[0] - motion->meter_zones[1]));
+    return 1;
+  }
+  fprintf(stderr, "controllers: WII_RECOMP_METER_ZONES is two shares of the bar (light medium, e.g. 0.4333 0.4333), not \"%s\": "
+          "kept light %.3f, medium %.3f\n", word, (double)motion->meter_zones[0], (double)motion->meter_zones[1]);
+  return -1;
 }
 
 static void stop(const char *path, int line, const char *why) {
@@ -380,6 +579,11 @@ void controllers_start(void) {
   if (controllers_preset) fprintf(stderr, "controllers: the title's preset, then %s\n", path);
   setenv("WII_RECOMP_REMOTES", settings.remote_mode, 0);  // For remote_link.c, unless it's set already.
   input_board_enable(settings.board);
+  input_peak_hold(settings.motion.peak_hold);
+  controllers_zones_word(&settings.motion, getenv("WII_RECOMP_METER_ZONES"));
+  // (boomblox-meterzones-0102) the settings screen and the player's gyro choices (their own file)
+  settings_menu_configure(&settings.menu, getenv("WII_RECOMP_SETTINGS_MENU"));
+  gyro_prefs_start();
   // Players with a keyboard or mouse are there from the start; the others come with a controller.
   const char *chosen = getenv("WII_RECOMP_ATTACHMENT");
   for (int p = 0; p < PLAYERS; p++) {

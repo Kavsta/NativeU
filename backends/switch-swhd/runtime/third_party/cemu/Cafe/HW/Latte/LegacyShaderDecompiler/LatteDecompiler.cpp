@@ -165,7 +165,7 @@ bool LatteDecompiler_ParseCFInstruction(LatteDecompilerShaderContext* shaderCont
 			cfInstruction.exportSourceGPR = (cfWord0 >> 15) & 0x7F;
 			return true;
 		}
-		else if (cf_inst23_7 == GPU7_CF_INST_EMIT_VERTEX)
+		else if (cf_inst23_7 == GPU7_CF_INST_EMIT_VERTEX || cf_inst23_7 == GPU7_CF_INST_EMIT_CUT_VERTEX || cf_inst23_7 == GPU7_CF_INST_CUT_VERTEX)
 		{
 			// this CF instruction is only available when the geometry shader stage is active
 			LatteDecompilerCFInstruction& cfInstruction = instructionList.emplace_back();
@@ -360,10 +360,14 @@ bool LatteDecompiler_IsALUTransInstruction(bool isOP3, uint32 opcode)
 		opcode == ALU_OP2_INST_PRED_SETGE_INT ||
 		opcode == ALU_OP2_INST_KILLE_INT ||
 		opcode == ALU_OP2_INST_KILLGT_INT ||
+		opcode == ALU_OP2_INST_KILLGE_INT ||
 		opcode == ALU_OP2_INST_KILLNE_INT ||
+		opcode == ALU_OP2_INST_KILLGT_UINT ||
+		opcode == ALU_OP2_INST_KILLGE_UINT ||
 		opcode == ALU_OP2_INST_KILLGT ||
 		opcode == ALU_OP2_INST_KILLGE ||
 		opcode == ALU_OP2_INST_KILLE ||
+		opcode == ALU_OP2_INST_KILLNE ||
 		opcode == ALU_OP2_INST_MUL_IEEE ||
 		opcode == ALU_OP2_INST_FLOOR ||
 		opcode == ALU_OP2_INST_FRACT ||
@@ -998,7 +1002,7 @@ void LatteDecompiler_ParseClauses(LatteDecompilerShaderContext* decompilerContex
 		{
 			// no sub-instructions
 		}
-		else if (cfInstruction.type == GPU7_CF_INST_EMIT_VERTEX)
+		else if (cfInstruction.type == GPU7_CF_INST_EMIT_VERTEX || cfInstruction.type == GPU7_CF_INST_EMIT_CUT_VERTEX || cfInstruction.type == GPU7_CF_INST_CUT_VERTEX)
 		{
 			// no sub-instructions
 		}

@@ -5,6 +5,9 @@
 #include "runtime/gpu_stream.h"
 #include "runtime/latte_shader.h"
 #include "runtime/msl_convert.h"
+#include "runtime/pipeline_list.h"
+#include "runtime/shader_scan.h"
+#include "runtime/title_config.h"
 #include "test_support.h"
 
 #include "runtime/frame_target.h"
@@ -159,6 +162,23 @@ void test_alpha_fold() {
           [](const char* k, const char* v) { ::setenv(k, v, 1); });
     test::require(nwii::runtime::latte_alpha_fold_enabled(),
                   "profile value of NWIIU_ALPHA_FOLD turns the latte gate on");
+}
+
+// pmcs-look: the GamePad pop-up on the right stick click, both Color Splash profiles; never for other titles; the
+// user's value (or "0") wins.
+void test_pad_popup_word() {
+    for (const char* name : {"color-splash", "color-splash-fast"}) {
+        test::require(has(profile_vars(name), "NWIIU_PAD_POPUP", "StickR:2000"), "color-splash pop-up on StickR 2 s");
+        Env z;
+        z.set("NWIIU_PAD_POPUP", "0");
+        apply(name, [&](const char* k) { return z.get(k); }, [&](const char* k, const char* v) { z.set(k, v); });
+        test::require(std::string(z.get("NWIIU_PAD_POPUP")) == "0", "user can turn the pop-up off");
+    }
+    for (const char* name : {"wwhd", "wwhd-fast", "nativeu-fast", "bringup-fast"}) {
+        for (const auto& [k, val] : profile_vars(name)) {
+            test::require(k != "NWIIU_PAD_POPUP", "pop-up word is Color Splash's only");
+        }
+    }
 }
 
 // pm-mfx: MetalFX 2x is the color-splash default present; wwhd unchanged.
@@ -887,6 +907,34 @@ void test_shared_fast_profiles() {
 
 // Yoshi: the correctness profile stays as validated by the bring-up; yoshi-fast = shared sets + yoshi
 // (the title rows last, so they win).
+// The ASA app launches with no extra env, so the rows it needs to boot and to look right must be in its config
+// (the installed app stopped at boot on padscore::WPADEnableWBC while STUB_MISSING_HLE was only in run scripts).
+void test_asa_profile() {
+    if (!title_config_present("asa-eu-v18.toml")) return;
+    const std::string path = std::string(NWIIU_CONFIGS_DIR) + "/asa-eu-v18.toml";
+    const auto asa = title_profile_vars("asa", path.c_str());
+    test::require(asa.found && asa.error.empty(), "asa profile parses");
+    test::require(has(asa.vars, "NWIIU_STUB_MISSING_HLE", "1"), "asa stubs missing imports");
+    test::require(has(asa.vars, "NWIIU_TEX_R16", "2"), "asa reads R16 little-endian");
+    test::require(has(asa.vars, "NWIIU_COMPANION_NATIVE", "1") && has(asa.vars, "NWIIU_INTERP_CHAIN", "2"),
+                  "asa module code: companion blocks + interpreter chain");
+    // asa-popup-1231: the pop-up panel's pointer, gyro on in a window too (USER 12-31: no pointer for the gyro)
+    test::require(has(asa.vars, "NWIIU_PAD_POPUP", "X:2000") && has(asa.vars, "NWIIU_PAD_POINTER", "on"),
+                  "asa pop-up on X 2 s with the pointer (gyro always)");
+    test::require(has(asa.vars, "NWIIU_AUDIO_DEVICE_CLOCK", "1") && has(asa.vars, "NWIIU_AUDIO_DIRECT", "1"),
+                  "asa audio is device-paced with service points off the main thread (asa-audio-1231)");
+    // asa-mac-swhdcpu-0101: asa-swhd = asa + the SWHD tier on one core + RT; asa itself does not turn the tier on
+    const auto swhd = title_profile_vars("asa-swhd", path.c_str());
+    test::require(swhd.found && swhd.error.empty(), "asa-swhd profile parses");
+    test::require(has(swhd.vars, "NWIIU_SWHD_CPU", "1") && has(swhd.vars, "NWIIU_GUEST_CORES", "1") &&
+                      has(swhd.vars, "NWIIU_MAC_THREAD_RT", "rt"),
+                  "asa-swhd: tier on, one core, RT");
+    test::require(!has(asa.vars, "NWIIU_SWHD_CPU", "1") && has(asa.vars, "NWIIU_GUEST_CORES", "3"),
+                  "asa keeps the block path on three cores");
+    test::require(has(swhd.vars, "NWIIU_TEX_R16", "2") && has(swhd.vars, "NWIIU_COMPANION_NATIVE", "1"),
+                  "asa-swhd keeps the asa rows");
+}
+
 void test_yoshi_fast_profile() {
     if (!title_config_present("yoshi-eu-v16.toml")) return;
     const std::string path = std::string(NWIIU_CONFIGS_DIR) + "/yoshi-eu-v16.toml";
@@ -916,12 +964,49 @@ void test_yoshi_fast_profile() {
     }
     // macdirect: yoshi-direct = yoshi-fast + the two direct words; yoshi-fast itself does not carry them.
     const auto direct = title_profile_vars("yoshi-direct", path.c_str());
-    test::require(direct.found && direct.error.empty() && direct.vars.size() == fast.vars.size() + 2, "yoshi-direct parses");
+    test::require(direct.found && direct.error.empty() && direct.vars.size() == fast.vars.size() + 6, "yoshi-direct parses (+ UNIFORM_DIRECT, MTL_DRAW_DIRECT, PCORE, 3 cache rows)");
+    // macyoshi-speedimpl: long-session cache sizes, Mac play profiles only (yoshi-nx does not carry them)
+    test::require(has(direct.vars, "NWIIU_NX_DL_XFER_KB", "32768") && has(direct.vars, "NWIIU_TRANSLATION_CAP", "65536") &&
+                      has(direct.vars, "NWIIU_SHADER_CONTENT_FIRST", "1") && !has(fast.vars, "NWIIU_TRANSLATION_CAP", "65536"),
+                  "yoshi-direct: xfer memo 32 MB, translation cap 65536, content-first");
     for (const auto& [k, v] : fast.vars)
         test::require(has(direct.vars, k.c_str(), v.c_str()), "yoshi-direct keeps every yoshi-fast row: " + k);
     test::require(has(direct.vars, "NWIIU_UNIFORM_DIRECT", "1") && has(direct.vars, "NWIIU_MTL_DRAW_DIRECT", "1") &&
                       !has(fast.vars, "NWIIU_UNIFORM_DIRECT", "1") && !has(fast.vars, "NWIIU_MTL_DRAW_DIRECT", "1"),
                   "yoshi-direct adds UNIFORM_DIRECT + MTL_DRAW_DIRECT");
+    // macyoshi-1230: yoshi-4k = yoshi-direct + MetalFX spatial 3x present (opt-in) with the deferred present
+    // (USER 12-30, +1 frame latency); no internal res scale, and no other profile picks up the upscaler.
+    const auto k4 = title_profile_vars("yoshi-4k", path.c_str());
+    test::require(k4.found && k4.error.empty() && k4.vars.size() == direct.vars.size() + 7, "yoshi-4k parses");
+    for (const auto& [k, v] : direct.vars)
+        test::require(has(k4.vars, k.c_str(), v.c_str()), "yoshi-4k keeps every yoshi-direct row: " + k);
+    test::require(has(k4.vars, "NWIIU_UPSCALE", "metalfx") && has(k4.vars, "NWIIU_UPSCALE_SCALE", "3") &&
+                      has(k4.vars, "NWIIU_UPSCALE_ZEROCOPY", "1") && has(k4.vars, "NWIIU_UPSCALE_SHARPEN", "0.3") &&
+                      has(k4.vars, "NWIIU_UPSCALE_DEFER", "1"),
+                  "yoshi-4k: MetalFX 3x zero-copy, sharpen 0.3, deferred present");
+    // macyoshi2p: 2-4 players on the TV profile only (automatic; one controller = as before)
+    test::require(has(k4.vars, "NWIIU_PLAYERS", "4"), "yoshi-4k: NWIIU_PLAYERS=4");
+    // macyoshi-tvaudio: route-aware audio latency on the TV profile only (built-in speakers unchanged)
+    test::require(has(k4.vars, "NWIIU_AUDIO_LATENCY_MS", "auto"), "yoshi-4k: NWIIU_AUDIO_LATENCY_MS=auto");
+    for (const auto* vars : {&plain.vars, &fast.vars, &direct.vars})
+        for (const auto& [kk, vv] : *vars) test::require(kk != "NWIIU_AUDIO_LATENCY_MS", "only yoshi-4k sets NWIIU_AUDIO_LATENCY_MS");
+    test::require(!has(fast.vars, "NWIIU_PCORE", "1") && has(direct.vars, "NWIIU_PCORE", "1") && has(k4.vars, "NWIIU_PCORE", "1"),
+                  "yoshi-direct / -4k: NWIIU_PCORE=1 (P-core QoS, Mac only: not in yoshi-fast, which yoshi-nx carries)");
+    for (const auto* vars : {&plain.vars, &fast.vars, &direct.vars})
+        for (const auto& [kk, vv] : *vars) test::require(kk != "NWIIU_PLAYERS", "only yoshi-4k sets NWIIU_PLAYERS");
+    for (const char* k : {"NWIIU_RES_SCALE"})
+        for (const auto& [kk, vv] : k4.vars) test::require(kk != k, std::string("yoshi-4k does not set ") + k);
+    for (const auto* vars : {&plain.vars, &fast.vars, &direct.vars})
+        for (const auto& [kk, vv] : *vars) test::require(kk != "NWIIU_UPSCALE" && kk != "NWIIU_UPSCALE_DEFER", "only yoshi-4k sets NWIIU_UPSCALE / _DEFER");
+    // macyoshi-prewarm-start: full start prewarm on a changed build, Mac profiles only (the card), not the correctness set.
+    for (const auto* vars : {&fast.vars, &direct.vars, &k4.vars})
+        test::require(has(*vars, "NWIIU_PREWARM_FULL", "1"), "yoshi Mac profiles: NWIIU_PREWARM_FULL=1 (USER 12-31 option B: full compile at every start)");
+    for (const auto& [kk, vv] : plain.vars) test::require(kk != "NWIIU_PREWARM_FULL", "plain yoshi does not set NWIIU_PREWARM_FULL");
+    {
+        const auto nx = title_profile_vars("yoshi-nx", path.c_str());
+        test::require(nx.found && nx.error.empty(), "yoshi-nx parses");
+        for (const auto& [kk, vv] : nx.vars) test::require(kk != "NWIIU_PREWARM_FULL", "yoshi-nx (Switch) does not set NWIIU_PREWARM_FULL");
+    }
     // macbest: the Mac play card (shared runtime words of the Switch card) + grid recovery, in yoshi-fast only.
     const auto card = title_profile_vars("yoshi-mac-card", path.c_str());
     test::require(card.found && card.error.empty() && card.vars.size() >= 40, "yoshi-mac-card parses");
@@ -931,6 +1016,10 @@ void test_yoshi_fast_profile() {
         for (const auto& [pk, pv] : plain.vars)
             test::require(pk != k || k == "NWIIU_GX2_LEAN", "Mac card row overrides a yoshi correctness row: " + k);
     }
+    // macyoshi-speedimpl: CPU stream-out gather + lean landing on the Mac card (SO_REUSE stays off)
+    test::require(has(card.vars, "NWIIU_SO_GATHER", "1") && has(card.vars, "NWIIU_SO_LAND", "1") &&
+                      !has(card.vars, "NWIIU_SO_REUSE", "1") && !has(card.vars, "NWIIU_SCAN_SKIP_DRC", "1"),
+                  "yoshi-mac-card: SO_GATHER + SO_LAND on, SO_REUSE and SCAN_SKIP_DRC off");
     test::require(has(fast.vars, "NWIIU_VSYNC_GRACE_RECOVER_US", "1000") && has(fast.vars, "NWIIU_GATE_HANDOFF", "1") &&
                       has(fast.vars, "NWIIU_SYNC_DIRECT", "1") && has(fast.vars, "NWIIU_GX2_LEAN", "import") &&
                       has(fast.vars, "NWIIU_MAC_THREAD_RT", "rt"),
@@ -1254,6 +1343,43 @@ void test_checked_in_title_profiles_parse() {
     std::printf("checked-in title configs: %zu file(s), %zu profile section(s)\n", files, sections);
 }
 
+// Pushmo World: the shipped list behind the compile card, and the scan that rebuilds its shaders.
+void test_pushmo_shader_list() {
+    if (!title_config_present("pushmo-us-v0.toml")) return;
+    const std::string path = std::string(NWIIU_CONFIGS_DIR) + "/pushmo-us-v0.toml";
+    const auto p = title_profile_vars("pushmo", path.c_str());
+    test::require(p.found && p.error.empty(), "pushmo profile parses");
+    test::require(has(p.vars, "NWIIU_SHADER_LIST", "1") && has(p.vars, "NWIIU_SHADER_OPT_CACHE", "1") &&
+                      has(p.vars, "NWIIU_SHADER_PREWARM", "1") && has(p.vars, "NWIIU_SHADER_PREWARM_THREADS", "auto") &&
+                      has(p.vars, "NWIIU_SHADER_ASYNC_DISK_HIT", "4096") &&
+                      has(p.vars, "NWIIU_RASTER_STATE", "1") && has(p.vars, "NWIIU_RT_FORMATS", "1"),
+                  "pushmo: list + prewarm rows, with the list's gates on");
+    test::require(has(p.vars, "NWIIU_AUDIO_WALL_CLOCK", "1") && has(p.vars, "NWIIU_AUDIO_CUSHION_MS", "60"),
+                  "pushmo: wall-clock audio with a host cushion");
+    test::require(has(p.vars, "NWIIU_DRC_TV_TOUCH", "1"), "pushmo: TV click is GamePad touch (mirror title)");
+    test::require(has(p.vars, "NWIIU_HEAP_FAST", "1") && has(p.vars, "NWIIU_HEAP_MIRROR_DELTA", "1") &&
+                      has(p.vars, "NWIIU_HEAP_MIRROR_DEFER", "1"),
+                  "pushmo: cheap expanded-heap mirroring (load screens)");
+    const auto scan = nwii::runtime::scan::load_profile(path);
+    test::require(scan.profile && nwii::runtime::scan::validate_profile(*scan.profile).empty() &&
+                      std::find(scan.profile->containers.begin(), scan.profile->containers.end(), "fsha_gx2") !=
+                          scan.profile->containers.end(),
+                  "pushmo: [shader_scan] reads the GX2-struct FSHA archives");
+    const auto cfg = nwii::runtime::titlecfg::load_shader_list(path);
+    test::require(cfg.error.empty() && cfg.shader_list && cfg.shader_list->gates == "raster,formats",
+                  "pushmo: [shader_list] parses");
+    std::vector<nwii::runtime::shcache::PipelineRecord> list;
+    std::vector<nwii::runtime::plist::SigRecord> sigs;
+    test::require(nwii::runtime::plist::read_list(cfg.shader_list->list, list).empty() && !list.empty(),
+                  "pushmo: shipped list reads with this build's versions");
+    test::require(nwii::runtime::plist::read_signatures(cfg.shader_list->signatures, sigs).empty() && !sigs.empty(),
+                  "pushmo: shipped signatures read");
+    for (const auto& r : list) {
+        test::require((r.vs_id.lo | r.vs_id.hi) != 0 && (r.ps_full.lo | r.ps_full.hi) != 0 && r.raster_key != 0,
+                      "pushmo: every record is resolvable (vs id, ps_full, raster word)");
+    }
+}
+
 // The shared base guards Paper Mario: gates that came with the other bring-ups
 // (all default off) stay out of both built-in profiles.
 void test_pm_keeps_title_gates_off() {
@@ -1476,6 +1602,7 @@ int main() {
     test_wwhd_rows_moved_unchanged();
     test_checked_in_title_profiles_parse();
     test_pm_keeps_title_gates_off();
+    test_pushmo_shader_list();
     test_tphd();
     test_block_chain_resolves_profile_row();
     test_trig_turns();
@@ -1497,6 +1624,7 @@ int main() {
     test_shared_fast_profiles();
     test_yoshi_frame_pin_rows();
     test_yoshi_frame_pin_gimmick_literals();
+    test_asa_profile();
     test_yoshi_fast_profile();
     test_yoshi_nx_profile();
     test_color_splash_nx_profile();
@@ -1509,6 +1637,7 @@ int main() {
     test_discard_fragdepth();
     test_alpha_fold();
     test_metalfx_default();
+    test_pad_popup_word();
     test_user_values_win();
     return 0;
 }

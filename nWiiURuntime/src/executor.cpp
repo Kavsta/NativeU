@@ -1,5 +1,7 @@
 #include "runtime/slice_inline.h"
 #include "runtime/executor.h"
+#include "runtime/swhd_cpu.h"  // macyoshi-swhdcpu
+#include "runtime/code_patch_cover.h"
 #include "runtime/fault_table.h"
 #include "runtime/native_lookup.h"
 #include "runtime/ax_ungated.h"
@@ -32,6 +34,7 @@
 #include "runtime/direct_import.h"
 
 #include "nwiiu/analyzer/ppc_instruction.h"
+#include "runtime/interp_chain.h"
 #include "runtime/ppc_semantics.h"
 #include "runtime/pinned_args.h"
 
@@ -61,6 +64,44 @@ void so_static_violation(uint32_t pc) {
 }
 
 namespace {
+// code_patch_cover.h: publish_chain_bound zeroed the bound only because a patch exists (gate on, executor set),
+// and every published patch is declared: chained code cannot reach one.
+inline bool cover_chain_bound_ok() {
+    return g_patch_any && g_chain_gate.enabled && cpcover::declared() && !cpcover::uncovered();
+}
+// asa (Mono checked arithmetic): XO-form OE variants run as their base form after XER[OV]
+// (and sticky SO) is set from the operands, so a record form copies the new SO into CR0.
+// Returns the base extended opcode, or `xo` unchanged for forms handled elsewhere
+// (addze/addme/subfze/subfme/divw carry their own OE argument).
+uint32_t apply_overflow_enable(CPUContext& cpu, const nwiiu::analyzer::PpcInstruction& instruction, uint32_t xo) {
+    if ((xo & 0x200) == 0) return xo;
+    const uint32_t base = xo & 0x1FF;
+    const uint32_t a = cpu.gpr[instruction.ra()];
+    const uint32_t b = cpu.gpr[instruction.rb()];
+    const uint32_t ca = (cpu.xer & ppc::kXerCa) != 0 ? 1u : 0u;
+    const auto sum_ov = [](uint32_t x, uint32_t y, uint32_t carry) {
+        const int64_t r = int64_t{static_cast<int32_t>(x)} + static_cast<int32_t>(y) + carry;
+        return r < INT32_MIN || r > INT32_MAX;
+    };
+    bool ov = false;
+    switch (base) {
+    case 266: case 10: ov = sum_ov(a, b, 0); break;             // addo, addco
+    case 138: ov = sum_ov(a, b, ca); break;                     // addeo
+    case 40: case 8: ov = sum_ov(~a, b, 1); break;              // subfo, subfco: b + ~a + 1
+    case 136: ov = sum_ov(~a, b, ca); break;                    // subfeo
+    case 104: ov = a == 0x80000000u; break;                     // nego
+    case 235: {                                                 // mullwo
+        const int64_t p = int64_t{static_cast<int32_t>(a)} * static_cast<int32_t>(b);
+        ov = p < INT32_MIN || p > INT32_MAX;
+        break;
+    }
+    case 459: ov = b == 0; break;                               // divwuo
+    default: return xo;
+    }
+    ppc::set_ov(cpu, ov);
+    return base;
+}
+
 inline bool native_patch_overlap(uint32_t pc, uint32_t count) {
     return g_patch_any && range_has_patch(pc, count);
 }
@@ -106,6 +147,9 @@ namespace {
 // Trivially destructible on purpose: a thread_local with a destructor (or a
 // dynamic initialiser) is reached through a TLS wrapper with a guard test.
 thread_local ImportTls t_import_tls;
+// Set by swhd_step only (this host thread, this call): run_slice ends the slice when a block after the first starts
+// at a module function entry, so multi-block normal-path steps hand calls back to the SWHD module.
+thread_local bool (*t_swhd_entry_stop)(uint32_t) = nullptr;
 static_assert(std::is_trivially_destructible_v<ImportTls>);
 // A direct import's handler threw (cpu.import_pending 3); rare path only.
 thread_local std::exception_ptr t_direct_error;
@@ -296,9 +340,15 @@ inline void call_pinned(NativeThunk block, CPUContext& cpu,
 
 Executor::Executor(ExecutionImage& image)
     : image_(image), native_pages_(0x10000), chain_directory_(0x10000, empty_chain_page()) {
+    // macyoshi-swhdcpu: the tier's stop addresses before any worker runs (the import map is not guarded).
+    if (const char* w = std::getenv("NWIIU_SWHD_CPU"); w != nullptr && w[0] != '\0' && !(w[0] == '0' && w[1] == '\0'))
+        swhd::prepare_executor(*this);
     if (const char* indirect = std::getenv("NWIIU_INDIRECT_CHAIN");
         indirect != nullptr && indirect[0] == '1' && !dispatch_diagnostics_enabled()) {
         indirect_chain_ = true;
+    }
+    if (const char* cover = std::getenv("NWIIU_PATCH_COVER_CHAIN"); cover != nullptr && cover[0] == '1') {
+        cover_chain_ = true;
     }
     if (const char* causes = std::getenv("NWIIU_EXIT_CAUSES"); causes != nullptr && causes[0] == '1') {
         set_exit_causes(true);
@@ -351,6 +401,10 @@ void Executor::register_native_pinned(uint32_t address,
     pinned_blocks_ = true;
 }
 
+bool Executor::has_native(uint32_t address) const {
+    return (address & 3u) == 0 && aligned_native(native_pages_, address) != nullptr;
+}
+
 void Executor::register_native(uint32_t address, uint64_t instruction_count,
                                NativeThunk thunk, NativeThunk block) {
     if (instruction_count == 0) {
@@ -371,6 +425,9 @@ void Executor::register_native(uint32_t address, uint64_t instruction_count,
         return;
     }
     if (block != nullptr) plain_blocks_ = true;
+    // code_patch_cover.h: a block over a declared code-patch address is never a chain target, direct (generator)
+    // or indirect (no `block` here: the dispatcher enters it through the thunk, whose patch test applies).
+    if (block != nullptr && cpcover::declared() && cpcover::covers_range(address, instruction_count)) block = nullptr;
     auto& page = native_pages_[address >> 16];
     if (page == nullptr) {
         page = std::make_unique<NativePage>();
@@ -719,12 +776,15 @@ void Executor::step(CPUContext& cpu) {
         case 20:
         case 54:
         case 86:
+        case 982:  // icbi
         case 119:
         case 247:
         case 375:
         case 439:
         case 534:
         case 662:
+        case 790:
+        case 918:
             if (instruction.rc() ||
                 ((xo == 0 || xo == 32) &&
                  (instruction.rt() & 0x3) != 0)) {
@@ -768,6 +828,17 @@ void Executor::step(CPUContext& cpu) {
         case 1003:
         case 922:
         case 954:
+        // asa: OE forms (apply_overflow_enable): addo, addco, addeo, subfo, subfco, subfeo,
+        // nego, mullwo, divwuo.
+        case 778:
+        case 522:
+        case 650:
+        case 552:
+        case 520:
+        case 648:
+        case 616:
+        case 747:
+        case 971:
             break;
         case 598:  // sync, lwsync
         case 854:  // eieio
@@ -825,7 +896,7 @@ void Executor::step(CPUContext& cpu) {
             unsupported(pc, "reserved dcbz field");
         }
         if ((xo == 339 || xo == 467) && instruction.spr() != 8 &&
-            instruction.spr() != 9 &&
+            instruction.spr() != 9 && instruction.spr() != 1 &&  // asa: XER (Mono OE checks)
             !ppc::spr_is_gqr(instruction.spr())) {
             unsupported(pc, "unsupported SPR");
         }
@@ -884,7 +955,7 @@ void Executor::step(CPUContext& cpu) {
         if (instruction.xo5() == 23) {
             break;
         }
-        if (xo == 0) {
+        if (xo == 0 || xo == 32) {  // fcmpu, fcmpo (asa: Mono)
             if ((instruction.rt() & 0x3) != 0) {
                 unsupported(pc, "reserved floating-point compare bits");
             }
@@ -1095,7 +1166,7 @@ void Executor::step(CPUContext& cpu) {
                       instruction.uimm() << 16);
         return;
     case 31:
-        switch (xo) {
+        switch (apply_overflow_enable(cpu, instruction, xo)) {
         case 0:
             ppc::cmp(cpu, instruction.bf(), instruction.ra(),
                      instruction.rb());
@@ -1195,6 +1266,24 @@ void Executor::step(CPUContext& cpu) {
             ppc::stwbrx(cpu, image_.memory, instruction.rs(), instruction.ra(),
                         instruction.rb());
             return;
+        case 790: {  // lhbrx
+            const uint32_t address = (instruction.ra() == 0 ? 0 : cpu.gpr[instruction.ra()]) +
+                                     cpu.gpr[instruction.rb()];
+            cpu.gpr[instruction.rt()] =
+                static_cast<uint16_t>(__builtin_bswap16(image_.memory.read16(address, cpu.pc)));
+            cpu.pc += 4;
+            return;
+        }
+        case 918: {  // sthbrx
+            const uint32_t address = (instruction.ra() == 0 ? 0 : cpu.gpr[instruction.ra()]) +
+                                     cpu.gpr[instruction.rb()];
+            image_.memory.write16(address,
+                                  static_cast<uint16_t>(__builtin_bswap16(
+                                      static_cast<uint16_t>(cpu.gpr[instruction.rs()]))),
+                                  cpu.pc);
+            cpu.pc += 4;
+            return;
+        }
         case 1014:
             ppc::dcbz(cpu, image_.memory, instruction.ra(), instruction.rb());
             return;
@@ -1207,6 +1296,9 @@ void Executor::step(CPUContext& cpu) {
             return;
         case 86:
             ppc::dcbf(cpu);
+            return;
+        case 982:  // icbi: no instruction cache to invalidate; advances pc like dcbst
+            ppc::dcbst(cpu);
             return;
         case 32:
             ppc::cmpl(cpu, instruction.bf(), instruction.ra(),
@@ -1318,6 +1410,11 @@ void Executor::step(CPUContext& cpu) {
                      instruction.rb(), instruction.rc());
             return;
         case 339:
+            if (instruction.spr() == 1) {  // mfxer (interpreter only; recompiled code has none)
+                cpu.gpr[instruction.rt()] = cpu.xer;
+                cpu.pc += 4;
+                return;
+            }
             ppc::mfspr(cpu, instruction.rt(), instruction.spr());
             return;
         case 316:
@@ -1338,6 +1435,13 @@ void Executor::step(CPUContext& cpu) {
                       instruction.rb(), xo == 1003, instruction.rc());
             return;
         case 467:
+            if (instruction.spr() == 1) {  // mtxer: SO, OV, CA and the string byte count
+                const uint32_t value = cpu.gpr[instruction.rs()] & 0xE000007Fu;
+                if ((value & ppc::kXerSo) != 0) ppc::set_ov(cpu, true);  // keeps the SO-static guard honest
+                cpu.xer = value;
+                cpu.pc += 4;
+                return;
+            }
             ppc::mtspr(cpu, instruction.rs(), instruction.spr());
             return;
         case 536:
@@ -1545,7 +1649,8 @@ void Executor::step(CPUContext& cpu) {
         } else if (instruction.xo5() == 23) {
             ppc::fsel(cpu, instruction.rt(), instruction.ra(),
                       instruction.frc(), instruction.rb());
-        } else if (xo == 0) {
+        } else if (xo == 0 || xo == 32) {
+            // fcmpo = fcmpu for the CR field; VXVC (FPSCR) is not modelled, as for fcmpu.
             ppc::fcmpu(cpu, instruction.bf(), instruction.ra(),
                        instruction.rb());
         } else if (xo == 12) {
@@ -1863,6 +1968,125 @@ bool Executor::direct_import(CPUContext& cpu) {
     return tls.bypass.cpu == nullptr;
 }
 
+int Executor::swhd_call_import(CPUContext& cpu, uint32_t active_thread, std::optional<ExecutionStop>& stop) {
+    (void)active_thread;
+    cpu.import_tls = tls_cache_enabled() ? static_cast<void*>(&t_import_tls) : nullptr;
+    ImportTls& tls = import_tls(cpu);
+    if ((cpu.pc & 3) != 0) return 0;
+    // The lean loop's import path (GX2 lean bindings, hot fast handlers, mutex thin, small copies, leaf imports),
+    // with the same per-thread decisions as lean_dispatch.
+    const bool imports = lean_import_enabled() && !trace_enabled_ && lean_import_diag_clear();
+    if (imports) {
+        const bool leaf_imports = leafimport::enabled() && !startup_trace::enabled();
+        const bool mem_ungated = memfree::enabled() && !startup_trace::enabled();
+        const bool mutex_thin = mutexthin::enabled() && !startup_trace::enabled();
+        tls.pending = 0;
+        bool handled = false;
+        try {
+            handled = lean_import_one(cpu, leaf_imports, mem_ungated, mutex_thin, tls);
+        } catch (const GuestFault& fault) {
+            tls.pending = 0;
+            stop = with_faulting_word(make_guest_fault_stop(fault, cpu));
+            return 3;
+        }
+        if (handled) {
+            ++execcount::local().exits[execcount::kImport];
+            return 1;
+        }
+        const uint8_t pending = tls.pending;
+        tls.pending = 0;
+        if (pending == 1) {
+            stop = make_stop(StopCategory::guest_exit, "guest requested exit", cpu);
+            return 3;
+        }
+        if (pending == 2) return 2;
+    }
+    // The full path (no lean binding, or the lean path is off).
+    const ImportTarget* import_target = nullptr;
+    const HleHandler* import_handler = nullptr;
+    lookup_import_cached(cpu.pc, import_target, import_handler);  // also the import's GX2 gate kind (nxgate)
+    if (import_target == nullptr || import_handler == nullptr) return 0;
+    cpu.current_instruction.reset();
+    struct Gate {
+        HleGate* gate;
+        explicit Gate(HleGate* g) : gate(g) {
+            if (gate != nullptr) gate->enter();
+        }
+        ~Gate() {
+            if (gate != nullptr) gate->leave();
+        }
+    };
+    HleAction action;
+    {
+        Gate gate{hle_gate_};
+        framecost::census_hit(cpu.lr);
+        try {
+            action = (*import_handler)(cpu, image_.memory);
+        } catch (const GuestFault& fault) {
+            stop = with_faulting_word(make_guest_fault_stop(fault, cpu));
+            return 3;
+        }
+    }
+    ++execcount::local().exits[execcount::kImport];
+    if (!cpu.running || action == HleAction::exit) {
+        cpu.running = false;
+        stop = make_stop(StopCategory::guest_exit, "guest requested exit", cpu);
+        return 3;
+    }
+    if (action == HleAction::reschedule) return 2;
+    if (action != HleAction::resume) cpu.pc = cpu.lr;
+    return 1;
+}
+
+int Executor::swhd_step(CPUContext& cpu, std::optional<ExecutionStop>& stop, uint32_t budget) {
+    // Up to `budget` instructions of the normal path (shards, else the interpreter): code the module has no entry
+    // for, e.g. the rest of a function a loaded state stopped in. It ends at a block boundary past the budget or at
+    // a stop address (a tier sentinel). thread 0: the SWHD hook stays out. 1 ran, 2 reschedule, 3 terminal.
+    // A registered native block at pc (a native hook such as BpeLoop / TaskWait, or a native-TU block) must fit the
+    // step, or run_slice hands it to the interpreter: with one-block steps (NWIIU_SWHD_STEP=1) every hook on the
+    // normal path was skipped (w51: the loaded job poller decompressed through BpeLoop 02BBBB04 in the interpreter,
+    // 86 M steps, 570-600 ms frames; its TaskWait hook never parked). A block admitted by the wider budget still
+    // ends the slice right after it (run_slice: endpoint = count + that block).
+    uint64_t step = budget == 0 ? 1 : budget;
+    // Not when a bypass is pending for this pc: run_slice then hands the block to the interpreter, which must not
+    // get the wider budget (a one-block run must not pass a real-address sentinel).
+    const PatchBypass& pending = t_import_tls.bypass;
+    if ((cpu.pc & 3) == 0 && !(pending.cpu == &cpu && pending.pc == cpu.pc))
+        if (const auto* native = aligned_native(native_pages_, cpu.pc);
+            native != nullptr && native->instruction_count > step)
+            step = native->instruction_count;
+    struct EntryStop {
+        explicit EntryStop(bool on) { t_swhd_entry_stop = on ? &swhd::is_module_entry : nullptr; }
+        ~EntryStop() { t_swhd_entry_stop = nullptr; }
+    } entry_stop{step > 1};
+    auto slice = run_slice(cpu, cpu.instruction_count + step, 0);
+    if (slice.category == SliceCategory::terminal) {
+        stop = std::move(slice.terminal);
+        if (!stop) stop = make_stop(StopCategory::guest_exit, "guest requested exit", cpu);
+        return 3;
+    }
+    if (slice.category == SliceCategory::reschedule) return swhd_stops_.contains(cpu.pc) ? 1 : 2;
+    return 1;
+}
+
+void Executor::swhd_add_stops(uint32_t base, uint32_t count, uint32_t stride) {
+    if (swhd_stops_.contains(base)) return;  // done (prepare_executor at construction, then on())
+    const uint32_t page = base & ~0xFFFu;
+    const uint32_t end = (base + count * stride + 0xFFFu) & ~0xFFFu;
+    try {
+        image_.memory.map(page, end - page, MemoryPermissions{true, false, true});
+    } catch (const std::exception&) {
+        // already mapped (a second call for a neighbouring range)
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t a = base + i * stride;
+        if (!swhd_stops_.insert(a).second) continue;
+        if (!image_.imports.emplace(a, ImportTarget{"swhd", "stop"}).second ||
+            !hle_handlers_.emplace(a, [](CPUContext&, GuestMemory&) { return HleAction::reschedule; }).second)
+            throw std::logic_error("SWHD stop address collides with an import or HLE handler");
+    }
+}
+
 // cschain F1 (NWIIU_NATIVE_CHAIN): the next transfer after a native dispatch,
 // without the diagnostic preamble of a full run_slice iteration. Every test the
 // full iteration makes before a native dispatch is made here in the same order
@@ -1977,6 +2201,11 @@ ExecutionSlice Executor::run_slice(
 ExecutionSlice Executor::run_slice(
     CPUContext& cpu, uint64_t absolute_instruction_endpoint,
     uint32_t active_thread) {
+    // macyoshi-swhdcpu NWIIU_SWHD_CPU=1 (runtime/swhd_cpu.h): the thread runs the SWHD translation on its fiber.
+    if (swhd::maybe() && active_thread != 0) [[unlikely]] {
+        if (swhd::on(*this, image_.memory))
+            return swhd::run_slice(*this, cpu, absolute_instruction_endpoint, active_thread);
+    }
     static std::unordered_map<uint32_t, uint64_t> opening_profile;
     const bool profile_opening =
         NWII_CACHED_GETENV("NWIIU_OPEN_PROFILE") != nullptr;
@@ -2063,12 +2292,11 @@ ExecutionSlice Executor::run_slice(
                       !profile_opening && exec_profile == nullptr;
     // Keep the existing interpreter and guest accounting. Skip the outer
     // diagnostics/import dispatch only while each next PC is provably ordinary.
-    static const bool chain_fallback = [] {
-        const char* value = std::getenv("NWIIU_INTERP_CHAIN");
-        return value && std::string_view(value) == "1";
-    }();
-    const bool chain_steps = chain_fallback && lean && !trace_enabled_ &&
+    // asa-unityperf: 1 = below the first import, 2 = every import-free span (interp_chain.h).
+    const int chain_mode = interpchain::mode();
+    const bool chain_steps = chain_mode != 0 && lean && !trace_enabled_ &&
                              lean_import_diag_clear() && !pclog::config().enabled();
+    const uint64_t swhd_first_count = cpu.instruction_count;
     while (true) {
         // Enablement is process-cached; avoid the helper call and argument
         // loads on every dispatched block when PC sampling is disabled.
@@ -2087,6 +2315,8 @@ ExecutionSlice Executor::run_slice(
             ++execcount::local().exits[execcount::kSliceEnd];
             return {SliceCategory::quantum, std::nullopt};
         }
+        if (t_swhd_entry_stop != nullptr && cpu.instruction_count != swhd_first_count && t_swhd_entry_stop(cpu.pc)) [[unlikely]]
+            return {SliceCategory::quantum, std::nullopt};  // a SWHD normal-path step reached a module entry
         // NWIIU_DISPATCH_RING=1 keeps the last 6000 dispatches
         // and prints them when a guest fault stops execution.
         {
@@ -2320,6 +2550,9 @@ ExecutionSlice Executor::run_slice(
             // nxguest: --fast-guard bound and --indirect-chain table for this
             // dispatch (block_chain.h chain_fast / indirect_target).
             publish_chain_bound(cpu);
+            if (cover_chain_ && cpu.chain_endpoint == 0 && cover_chain_bound_ok()) {
+                cpu.chain_endpoint = cpu.native_instruction_endpoint;
+            }
             cpu.chain_pages = indirect_chain_ && lean && native_chain_ >= 2 &&
                                       !trace_enabled_ && cpu.chain_endpoint != 0
                                   ? static_cast<const void*>(chain_directory_.data())
@@ -2631,17 +2864,29 @@ ExecutionSlice Executor::run_slice(
                 // An import may change the table, so recompute its lower bound
                 // after each trip through the full dispatcher. Never fold a
                 // native boundary, even when its instruction budget is short.
-                const uint32_t first_import = image_.imports.empty()
-                    ? UINT32_MAX : image_.imports.begin()->first;
+                interpchain::Span span = chain_mode >= 2
+                    ? interpchain::import_free_span(image_.imports, cpu.pc)
+                    : interpchain::below_first_import(image_.imports);
+                uint64_t chained = 0;
                 while (cpu.running && cpu.instruction_count < absolute_instruction_endpoint &&
-                       cpu.pc < first_import && !(cpu.pc & 3u) &&
-                       t_import_tls.bypass.cpu == nullptr && !aligned_native(native_pages_, cpu.pc)) {
+                       !(cpu.pc & 3u) && t_import_tls.bypass.cpu == nullptr) {
+                    if (!span.contains(cpu.pc)) {
+                        // Rule 2 follows a branch into another import-free span (a call into
+                        // another module); an import address itself has an empty span.
+                        if (chain_mode < 2) break;
+                        span = interpchain::import_free_span(image_.imports, cpu.pc);
+                        if (!span.contains(cpu.pc)) break;
+                    }
+                    if (aligned_native(native_pages_, cpu.pc)) break;
                     ++counts.interp_steps;
                     ++execcount::local().exits[execcount::kOther];
                     if (fallback_log::on()) fallback_log::step(cpu.pc, false);
                     if (interpreted) [[unlikely]] interpreted->hit(cpu.pc);
+                    ++chained;
                     step(cpu);
                 }
+                if (chained != 0)
+                    interpchain::chained_steps().fetch_add(chained, std::memory_order_relaxed);
             }
         } catch (const GuestFault& fault) {
             return terminal(with_faulting_word(

@@ -2,7 +2,10 @@
 #include "runtime/savestate.h"
 #include "runtime/code_patch.h"
 #include "runtime/frame_timeline.h"
+#include "runtime/swhd_cpu.h"
 #include "runtime/machine.h"
+#include "runtime/os_context_publish.h"
+#include "runtime/companion_blocks.h"
 #include "runtime/audio_pace.h"  // nxaudiodirect: adapt_stats (skipped_cb)
 #include "runtime/slice_inline.h"
 #include "runtime/slice_probe.h"
@@ -97,6 +100,7 @@ Machine::Machine(ExecutionImage& image, std::filesystem::path title_root,
     current_ = nullptr;
     slice_start_instruction_count_ = 0;
     current_core_ = 0;
+    os_context_publish_ = oscontext::enabled_from_env();  // asa-gcctx
     // multicore: NWIIU_GUEST_CORES=1 (default, cooperative reference) | 2 | 3 host threads for the Cafe cores;
     // the legacy NWIIU_HOST_THREADS (1 = 3 threads, 2/3, 0) only when GUEST_CORES is unset (guest_cores.h).
     // maccores NWIIU_WORKER_THREAD (guest_cores_policy.h, default off): that guest thread on its own host worker;
@@ -157,7 +161,8 @@ Machine::Machine(ExecutionImage& image, std::filesystem::path title_root,
     std::map<uint32_t, uint32_t> guest_imports;
     if (const char* cafe_libs = std::getenv("NWIIU_CAFE_LIBS");
         cafe_libs != nullptr && *cafe_libs != '\0') {
-        guest_imports = coreinit_.mount_cafe_libs(cafe_libs);
+        guest_imports = coreinit_.mount_cafe_libs(
+            resolve_cafe_libs(cafe_libs, filesystem_.content_root()));
     }
     cafe_runtime_.register_imports(executor_, guest_imports);
     for (const auto& [address, name] : hle_hooks) {
@@ -178,6 +183,42 @@ Machine::Machine(ExecutionImage& image, std::filesystem::path title_root,
         executor_.register_hle(row.trampoline, [this, row](CPUContext& cpu, GuestMemory&) {
             return row.signal ? coreinit_.task_signal(cpu, row) : coreinit_.task_wait_park(cpu, row);
         });
+        // yoshi-bob: the same row at a SWHD module site (a wait row enters only while idle, as task_wait_hook)
+        swhd::register_task_site(row.hook, row.trampoline,
+                                 row.signal ? std::function<bool(const CPUContext&)>{}
+                                            : [this, row](const CPUContext& c) {
+                                                  return taskwait::check(row.wait, c, image_.memory) ==
+                                                         taskwait::State::idle;
+                                              });
+    }
+
+    // asa-unityperf NWIIU_COMPANION_NATIVE: recompiled blocks of the modules mounted above
+    // (runtime/companion_blocks.h). After every import, hook and code patch is in place.
+    if (companion_enabled() && !companion_catalog().empty()) {
+        const auto installed = install_companion_blocks(executor_, image_, companion_catalog(),
+                                                        companion_verify());
+        std::fprintf(stderr, "COMPANION-NATIVE offered=%zu installed=%zu changed=%zu blocked=%zu verify=%d\n",
+                     installed.offered, installed.installed, installed.changed, installed.blocked,
+                     companion_lockstep() ? 2 : companion_verify() ? 1 : 0);
+        if (companion_lockstep()) {
+            // Diagnostic: every block entry is compared with the interpreter (single guest core only:
+            // another core's stores between the two executions would read as differences).
+            set_companion_lockstep(&executor_);
+            if (const char* cores = std::getenv("NWIIU_GUEST_CORES"); cores == nullptr || std::string_view(cores) != "1") {
+                std::fprintf(stderr, "COMPANION-LOCKSTEP needs NWIIU_GUEST_CORES=1: differences reported with more "
+                                     "guest cores are not reliable\n");
+            }
+            std::atexit([] {
+                const auto counts = companion_lockstep_counts();
+                std::fprintf(stderr, "COMPANION-LOCKSTEP blocks=%llu distinct=%llu mismatches=%llu bails=%llu left=%llu unbounded=%llu\n",
+                             static_cast<unsigned long long>(counts.blocks),
+                             static_cast<unsigned long long>(counts.distinct),
+                             static_cast<unsigned long long>(counts.mismatches),
+                             static_cast<unsigned long long>(counts.bails),
+                             static_cast<unsigned long long>(counts.left),
+                             static_cast<unsigned long long>(counts.unbounded));
+            });
+        }
     }
 
     CPUContext main;
@@ -391,6 +432,7 @@ void Machine::finish_thread(Thread& target) {
     target.detached_at_exit =
         (image_.memory.read8(target.address + abi::kOsThreadAttrOffset, 0) & 8u) != 0;
     target.state = ThreadState::moribund;
+    swhd::thread_finished(target.address);  // macyoshi-swhdcpu: its fiber ends with it
     target.sleeping = false;
     target.wait_object = 0;
     sched_pinned_changed(target);  // nxmpexit
@@ -423,6 +465,7 @@ bool Machine::retire_terminated_thread(uint32_t thread_address, bool detached_on
     // address after the exit HLE returned. Leaving it moribund makes that
     // worker skip requeueing it; a subsequent create appends a new generation.
     queue_deallocator(terminated);
+    coreinit_.release_thread_tls(thread_address);
     live_threads_.erase(thread_address);
     terminated.wait_object = 0;
     terminated.wake_tick = 0;
@@ -683,6 +726,17 @@ Machine::Thread* Machine::select_ready(uint32_t excluded_thread) {
         }
     }
     return nullptr;
+}
+
+// asa-gcctx: Cafe OS saves a thread's registers into its OSContext at every switch; guest code (Mono's GC) reads
+// a stopped thread's registers and stack pointer from there.
+void Machine::publish_os_context(const Thread& t) {
+    if (!os_context_publish_ || t.state == ThreadState::moribund) return;
+    // A queued callback borrowing this thread runs on its CPUContext; the thread's own registers wait in
+    // callback_saved_context_ and its OSContext keeps what was published when it stopped (review asa-gcctx).
+    if (active_callback_ && t.address == callback_thread_address_) return;
+    // asa-mac-swhdcpu: a SWHD-tier thread publishes r1 = 0 (whole-stack GC scan, os_context_publish.h)
+    oscontext::publish_thread(image_.memory, t.address, t.cpu, swhd::active());
 }
 
 void Machine::enqueue(Thread& candidate) {
@@ -1660,6 +1714,7 @@ ExecutionStop Machine::run(uint64_t global_instruction_budget,
             slice.terminal->instruction_count = executed;
             return *slice.terminal;
         }
+        publish_os_context(*current_);  // asa-gcctx: the slice is over, the thread stops running here
         if (current_->state == ThreadState::running) {
             enqueue(*current_);
         }

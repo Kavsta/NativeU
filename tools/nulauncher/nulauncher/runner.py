@@ -17,7 +17,9 @@ from .errors import DISK, INTERRUPTED, REFUSED, NuError
 
 GRACE_S = 10
 # Words that change what a build emits come from the manifest, never from the caller's shell.
-SCRUB = ("NWIIU_", "NWII_", "WII_RECOMP_", "YEXP_")
+# NATIVEU_ covers the standardised names (NATIVEU_WII_ENGINE_NATIVELIB* = WII_RECOMP_NATIVELIB*,
+# NATIVEU_WII_SWHD_* = WII_SWHD_*), which the Wii translator reads as well as the legacy ones.
+SCRUB = ("NWIIU_", "NWII_", "WII_RECOMP_", "WII_SWHD_", "YEXP_", "NATIVEU_")
 NINJA = re.compile(rb"^\[(\d+)/(\d+)\]")
 
 

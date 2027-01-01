@@ -10,8 +10,9 @@ import os, shutil, subprocess, sys, tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 RDV, MP, ST, MS = "rendezvous.h", "hle/yexp_mp_quiet.h", "platform/sampler_targets.h", "mutex_spin.h"
 MF = "mutex_fast.h"  # (yoshispikes2) YEXP_MUTEX_FAST
+YW = "yield_watch.h"  # (yoshi-heap-1231) YEXP_MUTEX_LEAN
 TESTS = {RDV: "rendezvous_test", MP: "yexp_mp_quiet_test", ST: "sampler_targets_test", MS: "mutex_spin_test",
-         MF: "mutex_fast_test"}
+         MF: "mutex_fast_test", YW: "yield_watch_test"}
 MUTATIONS = [
     (MF, "mf recursion not counted",
      "        mx.mw.count.fetch_add(1, std::memory_order_relaxed);\n        return true;\n    }\n    if (cur == 0",
@@ -32,8 +33,39 @@ MUTATIONS = [
     (MF, "mf cross-thread unlock frees at once", "            if (left > 0) return false;\n            mx.mw.count.store(0",
      "            mx.mw.count.store(0"),
     (MF, "mf set does not wake", "    mx.cv.notify_all();\n}", "}"),
-    (MF, "mf spin copy not set on a fast claim", "        mx.fast.set_owner(self, core);\n        return true;\n    }\n    return false;",
+    (MF, "mf spin copy not set on a fast claim", "        else mx.fast.set_owner(self, core);\n        return true;\n    }\n    return false;",
      "        return true;\n    }\n    return false;"),
+    # (yoshi-heap-1231) YEXP_MUTEX_LEAN
+    (MF, "lean copy not set on a fast claim", "        if (Lean) mx.fast.set_owner_relaxed(self, core);\n        else mx.fast.set_owner(self, core);\n        return true;\n    }\n    return false;",
+     "        if (!Lean) mx.fast.set_owner(self, core);\n        return true;\n    }\n    return false;"),
+    (MF, "lean copy not set on a trylock", "            if (Lean) mx.fast.set_owner_relaxed(self, core);\n            else mx.fast.set_owner(self, core);",
+     "            if (!Lean) mx.fast.set_owner(self, core);"),
+    (MF, "lean claim sets a null copy", "        if (Lean) mx.fast.set_owner_relaxed(self, core);\n        else mx.fast.set_owner(self, core);\n        return true;\n    }\n    return false;",
+     "        if (Lean) mx.fast.set_owner_relaxed(nullptr, core);\n        else mx.fast.set_owner(self, core);\n        return true;\n    }\n    return false;"),
+    (MF, "lean unlock keeps the spin copy", "            mw_clear_copy<Lean>(mx, self);\n            return true;  // nobody waits",
+     "            if (!Lean) mw_clear_copy<Lean>(mx, self);\n            return true;  // nobody waits"),
+    (MF, "lean unlock clears another owner's copy", "    const void* exp = self;\n    mx.fast.owner.compare_exchange_strong(exp, nullptr, Lean",
+     "    const void* exp = Lean ? mx.fast.owner.load() : self;\n    mx.fast.owner.compare_exchange_strong(exp, nullptr, Lean"),
+    (MS, "lean copy owner_core not set", "        owner_core.store(o ? core : ~0u, std::memory_order_relaxed);\n        owner.store(o, std::memory_order_relaxed);",
+     "        owner.store(o, std::memory_order_relaxed);"),
+    (YW, "yw add does not count", "    void add(uint32_t addr) { n[bucket(addr)].fetch_add(1, std::memory_order_relaxed); }",
+     "    void add(uint32_t addr) { (void)addr; }"),
+    (YW, "yw remove does not uncount", "    void remove(uint32_t addr) { n[bucket(addr)].fetch_sub(1, std::memory_order_relaxed); }",
+     "    void remove(uint32_t addr) { (void)addr; }"),
+    (YW, "yw add to the next bucket", "    void add(uint32_t addr) { n[bucket(addr)].fetch_add(",
+     "    void add(uint32_t addr) { n[(bucket(addr) + 1) % kBuckets].fetch_add("),
+    (YW, "yw bucket = low bits", "return (addr * 0x9E3779B1u) >> 26;", "return (addr >> 2) & (kBuckets - 1);"),
+    (YW, "yw maybe never", "return n[bucket(addr)].load(std::memory_order_relaxed) != 0;", "return false && n[bucket(addr)].load(std::memory_order_relaxed) != 0;"),
+    (YW, "yw maybe always", "return n[bucket(addr)].load(std::memory_order_relaxed) != 0;", "return true || n[bucket(addr)].load(std::memory_order_relaxed) != 0;"),
+    (YW, "yw notify without a freed mutex", "    if (!freed || parked == 0) return false;", "    if (parked == 0) return false;"),
+    (YW, "yw notify without parked threads", "    if (!freed || parked == 0) return false;", "    if (!freed) return false;"),
+    (YW, "yw old rule looks at the filter", "    return !lean || w.maybe(addr);", "    return w.maybe(addr);"),
+    (YW, "yw lean without the word mutex", "return want_lean && mutex_fast;", "return want_lean;"),
+    (YW, "yw begin does not count", "{ if (w && lean) f.add(w); }", "{ (void)f; (void)lean; (void)w; }"),
+    (YW, "yw end does not uncount", "{ if (w && lean) f.remove(w); }", "{ (void)f; (void)lean; (void)w; }"),
+    (YW, "yw begin counts w = 0", "{ if (w && lean) f.add(w); }", "{ if (lean) f.add(w); }"),
+    (YW, "yw begin ignores lean", "{ if (w && lean) f.add(w); }", "{ if (w) f.add(w); }"),
+    (YW, "yw lean ignores the filter", "    return !lean || w.maybe(addr);", "    return true;"),
     (MF, "mf unlock keeps the spin copy", "    mx.fast.owner.compare_exchange_strong(exp, nullptr,", "    (void)exp; if (0) mx.fast.owner.compare_exchange_strong(exp, nullptr,"),
     (MF, "mf set wakes one", "    mx.cv.notify_all();\n}", "    mx.cv.notify_one();\n}"),
     (MF, "mf handed resets the count", "    if (handed) return;\n", "\n"),
@@ -104,6 +136,12 @@ MUTATIONS = [
     (MS, "owner copy not stored", "        owner.store(o, std::memory_order_release);\n    }", "        (void)o;\n    }"),
 ]
 EQUIVALENT = [
+    # (yoshi-heap-1231) YEXP_MUTEX_LEAN: the memory order of the spin copy (a hint, never read for data) changes cost only
+    (MF, "lean copy clear with release (cost only)", "Lean ? std::memory_order_relaxed : std::memory_order_release,",
+     "std::memory_order_release,"),
+    (MF, "lean lock ignores Lean in mw_lock (cost only)", "    if (mw_lock_fast<Lean>(mx, self, core)) return;", "    if (mw_lock_fast<!Lean>(mx, self, core)) return;"),
+    (MS, "lean copy store with release (cost only)", "        owner_core.store(o ? core : ~0u, std::memory_order_relaxed);\n        owner.store(o, std::memory_order_relaxed);",
+     "        owner_core.store(o ? core : ~0u, std::memory_order_relaxed);\n        owner.store(o, std::memory_order_release);"),
     # (yoshispikes2) the unlock of a free mutex writing count / word: the same in one thread; differs only when a fast
     # claim races it (review 12-30), which the single-threaded comparison cannot order
     (MF, "mf free unlock writes", "        if (w == 0) {  // free", "        if (false) {  // free"),
@@ -135,7 +173,7 @@ def compile_and_run(src_dir, test, san, scale):
 def mutant(header, old, new, sans):
     d = tempfile.mkdtemp(prefix="rdvsrc_")
     try:
-        for rel in (RDV, MP, ST, MS, MF):
+        for rel in (RDV, MP, ST, MS, MF, YW):
             os.makedirs(os.path.join(d, os.path.dirname(rel)), exist_ok=True)
             shutil.copy(os.path.join(ROOT, "runtime/src", rel), os.path.join(d, rel))
         p = os.path.join(d, header)
@@ -143,10 +181,13 @@ def mutant(header, old, new, sans):
         if text.count(old) != 1:
             return "pattern %d times" % text.count(old)
         open(p, "w").write(text.replace(old, new))
-        for san in sans:
-            res = compile_and_run(d, TESTS[header], san, "1")
-            if res != "pass":
-                return "killed (%s, %s)" % (res, san.split(",")[0])
+        # (yoshi-heap-1231) mutex_spin.h is also mutex_fast.h's spin copy (set_owner_relaxed: YEXP_MUTEX_LEAN)
+        tests = [TESTS[header]] + (["mutex_fast_test"] if header == MS else [])
+        for test in tests:
+            for san in sans:
+                res = compile_and_run(d, test, san, "1")
+                if res != "pass":
+                    return "killed (%s, %s, %s)" % (res, san.split(",")[0], test)
         return "SURVIVED"
     finally:
         shutil.rmtree(d, ignore_errors=True)

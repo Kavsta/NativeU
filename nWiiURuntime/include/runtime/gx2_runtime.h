@@ -19,6 +19,7 @@
 #include "runtime/executor.h"
 #include "runtime/hot_imports.h"
 #include "runtime/gx2_sampler_value.h"
+#include "runtime/gx2_vs_sampler.h"  // macyoshi-sponge NWIIU_VS_SAMPLER
 #include "runtime/mem_ungated.h"
 #include "runtime/dl_same.h"  // yoshiwaits NWIIU_NX_DL_SAME
 #include <cstddef>
@@ -372,6 +373,18 @@ struct Gx2State {
     uint64_t draw_count{};
     Gx2DrawState last_draw;
     std::array<uint32_t, 18> pixel_sampler_addresses{};
+    // macyoshi-sponge NWIIU_VS_SAMPLER (gx2_vs_sampler.h): GX2SetVertexSampler's
+    // sampler structs. Not in state_io (the save layout stays as it is): after a
+    // load they are bound again by the game's next GX2SetVertexSampler, and an
+    // unset slot reads through the default sampler as before.
+    std::array<uint32_t, 18> vertex_sampler_addresses{};
+    // macyoshi-gs NWIIU_GS_EMU (gx2_gs_emu.h): GX2SetGeometryShader's object and
+    // GX2SetGeometryUniformBlock's blocks. Not in state_io (as the samplers
+    // above): the game binds them again before its next GS draw.
+    uint32_t geometry_shader_address{};
+    // 1 = bound from a raw PM4 shader list (pm4::synth_geometry): GS mode without GX2SetShaderModeEx (Yoshi).
+    uint32_t geometry_pm4{};
+    std::array<Gx2UniformBlockState, 16> geometry_uniform_blocks{};
     Gx2InvalidateState last_invalidate;
     // Ring of the most recent GX2Invalidate calls (mode != 0), `invalidate_seq`
     // counts all of them; draw-prep memo/cache consume it (pmr2b).
@@ -843,6 +856,10 @@ private:
     uint32_t live_frames_{};
     uint64_t live_frame_ticket_{};   // commands submitted at the last frame fence
     bool live_frame_fenced_{};       // a frame fence ran since the last swap
+    // asa: GX2GetRetiredTimeStamp is a non-blocking query on hardware; it fences only when
+    // the guest spins on an unchanged answer (kRetiredSpinPolls in a row).
+    uint64_t retired_poll_value_{~uint64_t{0}};
+    uint32_t retired_poll_repeats_{};
     // Frame fence: GX2DrawDone, and GX2SwapScanBuffers when the frame had no
     // DrawDone. frames 0: everything queued. frames 1: the previous frame.
     void live_frame_fence(int kind, bool is_swap) {

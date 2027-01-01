@@ -28,6 +28,7 @@
 
 #include "../../../recomp/runtime/disc_pack.h"
 #include "../../../recomp/runtime/drive.h"
+#include "../../../recomp/runtime/pack_bench.h"
 #include "nx_census.h"
 #include "nx_remote.h"
 #include "../../../recomp/runtime/gx_backend.h"
@@ -46,10 +47,15 @@ static FILE *log_file;
 void nx_wii_log(const char *format, ...) {
   va_list list;
   va_start(list, format);
-  vfprintf(stderr, format, list);
+  nx_wii_log_put(stderr, 1, format, list);
   va_end(list);
-  fputc('\n', stderr);
-  fflush(stderr);
+}
+
+void nx_wii_log_soon(const char *format, ...) {
+  va_list list;
+  va_start(list, format);
+  nx_wii_log_put(stderr, 0, format, list);
+  va_end(list);
 }
 
 
@@ -74,6 +80,7 @@ static void *flush_log(void *unused) {
     }
     svcSleepThread(1000000000ll);
     uint64_t start = nx_census_start();
+    gx_recipes_write_waiting();  // WII_RECOMP_RECIPES_LATER=1: the new shader recipes, here instead of at the draw.
     fflush(stderr);
     if (log_file) fsync(fileno(log_file));
     nx_census_add(NX_CENSUS_LOG, start, 0);
@@ -123,6 +130,8 @@ static void harvest_recipe(const void *header, size_t header_bytes, const void *
   if (nx_wii_recipe_harvest(nx_wii_out_dir, NX_WII_ROOT, header, header_bytes, record, record_bytes) && !failed++)
     nx_wii_log("shader recipes: can't write the harvest file in %s", nx_wii_out_dir);
 }
+
+static void bench_say(const char *line) { nx_wii_log("%s", line); }
 
 int main(int count, char **arguments) {
   mkdir(NX_WII_ROOT, 0777);
@@ -188,6 +197,10 @@ int main(int count, char **arguments) {
   // Each new shader recipe also goes to the run folder as text the agent fetches (kirbyplay1230): a session's
   // recipes outlive the fresh home the next run clears.
   if (launch.remote_home) gx_recipe_harvest_hook = harvest_recipe;
+  // kirbyhitch-1231: the log writer below writes them each second, and the exit before its records.
+  gx_recipes_later_pump = 1;
+  nx_remote_before_end = gx_recipes_write_last;  // (a player's quit: atexit / console_power_off)
+  if (gx_recipes_later_on()) nx_wii_log("shader recipes: new ones written by the log writer, not at the draw (WII_RECOMP_RECIPES_LATER=1)");
   if (!nx_remote_fresh_home()) return 1;
   set_defaults();
   {
@@ -246,6 +259,14 @@ int main(int count, char **arguments) {
   if (!disc) disc = NX_WII_ROOT "/disc/sys";  // The drive takes the sys folder; files/ sits beside it.
   // NX_WII_DISC_PACK: the disc as a pack (recomp/tools/pack_disc.py: <name>.cpak + .000, .001),
   // a few big files instead of thousands. A missing or damaged pack falls back to the folder.
+  // NX_WII_DISC_PACK_BENCH (dev builds): each listed pack read whole on the disc worker's core first
+  // (NX_WII_IO_CORE, default 0): card and decode time per codec on this console, one line each.
+  const char *bench = nx_wii_dev_word("NX_WII_DISC_PACK_BENCH");
+  if (bench && *bench) {
+    const char *io_core = getenv("NX_WII_IO_CORE");
+    int failed = pack_bench_run(bench, io_core && *io_core ? atoi(io_core) : 0, bench_say);
+    nx_wii_log("cpakbench: done, %d failed", failed);
+  }
   const char *packed = getenv("NX_WII_DISC_PACK");
   if (packed && *packed) {
     char why[400];

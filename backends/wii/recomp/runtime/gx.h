@@ -124,6 +124,8 @@ void gx_xf_note(uint32_t address, uint32_t count);
 // Decodes the texture a map points at, or returns 0 if it has none, or if it is what the
 // memo says it was.
 DecodedTexture gx_decode_texture(int map, TextureMemo *memo);
+uint64_t gx_texture_key(int map);  // gx_tint.h's texture key for a map's texture, or 0
+uint64_t gx_texture_where(int map);  // its image register and address
 uint64_t gx_palette_identity(uint32_t image, uint32_t palette);  // Which colors a paletted image has now; 0 for others.
 void gx_palette_peek(uint32_t slot, uint16_t *out, int count);  // A palette's first entries, for the draw inspector.
 void gx_load_palette(void);
@@ -222,7 +224,9 @@ typedef struct {
 enum { GX_VARYING_UV = 0, GX_VARYING_COLOR = MAX_TEXTURE_MAPS };
 
 enum {
-  CONSTANTS_PIXEL, CONSTANTS_DRAW, CONSTANTS_MATRICES, CONSTANTS_NORMALS, CONSTANTS_POST, CONSTANTS_LIGHTS, CONSTANTS_BLOCKS,
+  CONSTANTS_PIXEL, CONSTANTS_DRAW, CONSTANTS_MATRICES, CONSTANTS_NORMALS, CONSTANTS_POST, CONSTANTS_LIGHTS,
+  CONSTANTS_UBER,  // The key itself, for the ubershader (gx_uber.h).
+  CONSTANTS_BLOCKS,
 };
 
 void gx_text_add(ShaderText *text, const char *format, ...);
@@ -329,3 +333,4 @@ struct GLFWwindow *window_handle(void);
 void window_refresh_size(void);
 void window_size(int *width, int *height);
 void window_run(void);
+void window_title_frames(unsigned frames, double seconds);  // Once a second, from any thread: the frame rate for the title bar.

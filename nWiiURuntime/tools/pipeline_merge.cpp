@@ -9,6 +9,9 @@
 //   nwiiu_pipeline_merge sigs  --out FILE.nwsg CACHE_DIR...
 //   nwiiu_pipeline_merge info  LIST
 //   nwiiu_pipeline_merge coverage LIST LOG...
+//   nwiiu_pipeline_merge translate-only --list LIST [--out FILE.nwtr] [--add FILE.nwtr]... [--index INDEX] [-v] CACHE_DIR...
+//       translations of CACHE_DIR's src/ blobs no LIST record builds a pipeline for (by vs_id + ps_full), plus the
+//       --add files' records LIST still lacks: the sidecar the prewarm translates too (ids, keys; no programs).
 //   nwiiu_pipeline_merge tiers --list LIST --out FILE.nwpr [--keep FILE.nwpr] [--hash-tags] TAG=CACHE_DIR...
 //       prewarm priority tiers (NWIIU_SHADER_PREWARM_PRIORITY): per TAG the list records that CACHE_DIR's
 //       journals used (identities only; --hash-tags stores plist::room_tag(TAG), what the `auto` spec looks up,
@@ -51,6 +54,8 @@ int usage() {
                  "       nwiiu_pipeline_merge sigs --out FILE CACHE_DIR...\n"
                  "       nwiiu_pipeline_merge tiers --list LIST --out FILE.nwpr [--keep FILE.nwpr] [--hash-tags] TAG=CACHE_DIR...\n"
                  "       nwiiu_pipeline_merge tiers-use --list LIST --out FILE.nwpr [--keep FILE.nwpr] [--max N] [--hash-tags] TAG=USE_LOG...\n"
+                 "       nwiiu_pipeline_merge translate-only --list LIST [--gates G] [--out FILE.nwtr] [--add FILE.nwtr]... [--index INDEX] [-v] CACHE_DIR...\n"
+                 "       nwiiu_pipeline_merge stage-probe --target CACHE_DIR (--tr FILE.nwtr | --key HEX...) [-v] SRC_CACHE_DIR...\n"
                  "       nwiiu_pipeline_merge info LIST\n"
                  "       nwiiu_pipeline_merge coverage LIST LOG...\n"
                  "       nwiiu_pipeline_merge vsdiag LIST INDEX_FILE SIGS_FILE SRC_CACHE_DIR\n"
@@ -233,6 +238,14 @@ int main(int argc, char** argv) {
         [](const char* k, const char* v) { setenv(k, v, 0); });
     const std::string cmd = argv[1];
     if (cmd == "merge" || cmd == "sigs") {
+        // a named profile that loads nothing (no title config, no section, unreadable) would leave the gates
+        // off and every id wrong without a word (Pushmo World shipped such a list once): refuse
+        const char* profile = std::getenv("NWIIU_PROFILE");
+        const auto source = nwii::runtime::envprofile::describe(profile);
+        if (profile != nullptr && *profile != '\0' && (source.rfind("none", 0) == 0 || source.rfind("error", 0) == 0)) {
+            std::fprintf(stderr, "NWIIU_PROFILE=%s: %s\n", profile, source.c_str());
+            return 1;
+        }
         std::filesystem::path out;
         plist::Gates gates{true, true};
         std::vector<std::filesystem::path> inputs, lists;
@@ -332,6 +345,157 @@ int main(int argc, char** argv) {
                     "with_ps_full=%zu raster=%zu formats=%zu -> %s\n",
                     raw, merged.size(), kept.size(), merged.size() - kept.size(), gates.raster, gates.formats,
                     with_ids, with_full, raster, fmt, out.c_str());
+        return 0;
+    }
+    if (cmd == "translate-only") {
+        // macyoshi-livecomp: translations the sessions made that no list record builds a pipeline for
+        // (stream-out / skipped draws): a sidecar <list>.nwtr the prewarm translates too. Ids under the profile.
+        std::filesystem::path list_file, out, index_file;
+        std::vector<std::filesystem::path> adds, dirs;
+        bool verbose = false;
+        plist::Gates gates{true, true};
+        for (int i = 2; i < argc; ++i) {
+            const std::string a = argv[i];
+            if (a == "--list" && i + 1 < argc) list_file = argv[++i];
+            else if (a == "--gates" && i + 1 < argc) {
+                const auto g = plist::parse_gates(argv[++i]);
+                if (!g) { std::fprintf(stderr, "bad --gates\n"); return 3; }
+                gates = *g;
+            }
+            else if (a == "--out" && i + 1 < argc) out = argv[++i];
+            else if (a == "--add" && i + 1 < argc) adds.push_back(argv[++i]);
+            else if (a == "--index" && i + 1 < argc) index_file = argv[++i];
+            else if (a == "-v") verbose = true;
+            else if (!a.empty() && a[0] == '-') return usage();
+            else dirs.push_back(a);
+        }
+        // no input: --out would be replaced by an empty file (a forgotten --add drops every carried record)
+        if (list_file.empty() || (dirs.empty() && adds.empty())) return usage();
+        std::vector<shcache::PipelineRecord> list;
+        if (const auto why = plist::read_list(list_file, list); !why.empty()) {
+            std::fprintf(stderr, "%s: %s\n", list_file.c_str(), why.c_str());
+            return 1;
+        }
+        // a pair only a gated-off record has is translated live under those gates: dedupe against active records
+        list = plist::filter(std::move(list), gates);
+        for (const auto& d : dirs) {
+            std::error_code ec;
+            if (!std::filesystem::is_directory(d / "src", ec)) {
+                std::fprintf(stderr, "%s: no src/ dir (not a cache dir)\n", d.c_str());
+                return 1;
+            }
+        }
+        std::vector<std::vector<plist::TranslateRecord>> sources;
+        for (const auto& a : adds) {  // an unreadable --add would silently drop what it carried: refuse
+            std::vector<plist::TranslateRecord> t;
+            if (const auto why = plist::read_translate_only(a, t); !why.empty()) {
+                std::fprintf(stderr, "%s: %s\n", a.c_str(), why.c_str());
+                return 1;
+            }
+            sources.push_back(std::move(t));
+        }
+        const auto scan = plist::translate_only_from_cache(dirs, list);
+        sources.insert(sources.begin(), scan.records);  // this box's ids (recomputed) first
+        const auto all = plist::merge_translate_only(sources, list);
+        std::printf("ids under profile=%s cube=%d shader_mask=%d spi_map=%d\n",
+                    std::getenv("NWIIU_PROFILE") ? std::getenv("NWIIU_PROFILE") : "(none)",
+                    latte_cube_enabled() ? 1 : 0, latte_shader_mask_enabled() ? 1 : 0,
+                    latte_spi_map_enabled() ? 1 : 0);
+        std::printf("blobs=%zu covered_by_list=%zu no_ids=%zu new=%zu carried=%zu translate_only=%zu\n",
+                    scan.blobs, scan.covered, scan.no_ids, scan.records.size(),
+                    all.size() >= scan.records.size() ? all.size() - scan.records.size() : 0, all.size());
+        if (!index_file.empty()) {  // how many the first-launch scan's stage index can resolve
+            std::ifstream f(index_file, std::ios::binary);
+            const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+            const auto stamp = plist::StageIndex::stamp_of(text);
+            plist::StageIndex idx;
+            if (!stamp || !idx.parse(text, *stamp)) {
+                std::fprintf(stderr, "%s: not a stage index\n", index_file.c_str());
+                return 1;
+            }
+            size_t vs = 0, psf = 0;
+            for (const auto& t : all) {
+                const bool v = idx.vs(t.vs_id).has_value(), p = idx.psf(t.ps_full).has_value();
+                vs += v;
+                psf += p;
+                if (verbose) {
+                    std::printf("TR key=%s vs_indexed=%d psf_indexed=%d\n", t.key.hex().c_str(), v, p);
+                }
+            }
+            std::printf("index: vs_id indexed %zu/%zu, ps_full indexed %zu/%zu (the rest needs the PS catalog)\n",
+                        vs, all.size(), psf, all.size());
+        } else if (verbose) {
+            for (const auto& t : all) std::printf("TR key=%s\n", t.key.hex().c_str());
+        }
+        if (!out.empty()) {
+            if (!plist::write_translate_only(out, all)) { std::fprintf(stderr, "write failed\n"); return 1; }
+            std::printf("-> %s\n", out.c_str());
+        }
+        return 0;
+    }
+    if (cmd == "stage-probe") {
+        // macyoshi-livecomp: would these translations be live on TARGET? For each key (a translate-only
+        // file's records, or keys given with --key), its src blob from SRC_CACHE_DIRs gives the VS/PS stage keys under
+        // TARGET's stamp (from its st_index.nwsi) and the profile's gates; both stages in TARGET/st = the draw
+        // assembles without a live translate (stage_hits=2).
+        std::filesystem::path target, tr_file;
+        std::vector<std::filesystem::path> dirs;
+        std::vector<shcache::ShaderKey> keys;
+        bool verbose = false;
+        for (int i = 2; i < argc; ++i) {
+            const std::string a = argv[i];
+            if (a == "--target" && i + 1 < argc) target = argv[++i];
+            else if (a == "--tr" && i + 1 < argc) tr_file = argv[++i];
+            else if (a == "--key" && i + 1 < argc) {
+                const std::string h = argv[++i];
+                shcache::ShaderKey k;
+                if (h.size() != 32) return usage();
+                k.hi = std::strtoull(h.substr(0, 16).c_str(), nullptr, 16);
+                k.lo = std::strtoull(h.substr(16).c_str(), nullptr, 16);
+                keys.push_back(k);
+            } else if (a == "-v") verbose = true;
+            else if (!a.empty() && a[0] == '-') return usage();
+            else dirs.push_back(a);
+        }
+        if (target.empty() || dirs.empty() || (tr_file.empty() && keys.empty())) return usage();
+        if (!tr_file.empty()) {
+            std::vector<plist::TranslateRecord> tr;
+            if (const auto why = plist::read_translate_only(tr_file, tr); !why.empty()) {
+                std::fprintf(stderr, "%s: %s\n", tr_file.c_str(), why.c_str());
+                return 1;
+            }
+            for (const auto& t : tr) keys.push_back(t.key);
+        }
+        std::ifstream f(plist::StageIndex::path(target), std::ios::binary);
+        const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        const auto stamp = plist::StageIndex::stamp_of(text);
+        if (!stamp) {
+            std::fprintf(stderr, "%s: no stage index (stamp unknown)\n", target.c_str());
+            return 1;
+        }
+        shcache::ShaderDiskCache tgt(target);
+        size_t no_src = 0, both = 0, vs_only = 0, ps_only = 0, none = 0;
+        for (const auto& k : keys) {
+            shcache::ShaderSource src;
+            bool got = false;
+            for (const auto& d : dirs) {
+                shcache::ShaderDiskCache disk(d);
+                if (disk.has_source(k) && disk.load_source(k, src)) { got = true; break; }
+            }
+            if (!got) { ++no_src; if (verbose) std::printf("PROBE key=%s no_src\n", k.hex().c_str()); continue; }
+            bool vh = false, ph = false;
+            try {
+                const auto inputs = latte_vertex_inputs(src.fetch_program, src.vs_regs);
+                vh = tgt.has_stage(shcache::vs_stage_key(src.vs_program, src.vs_regs,
+                                                         shcache::vertex_signature(inputs), *stamp));
+                ph = tgt.has_stage(shcache::ps_stage_key(src.ps_program, *stamp, src.ps_regs, src.ps_cube_mask));
+            } catch (const std::exception&) {
+            }
+            (vh && ph ? both : vh ? vs_only : ph ? ps_only : none) += 1;
+            if (verbose) std::printf("PROBE key=%s vs=%d ps=%d\n", k.hex().c_str(), vh, ph);
+        }
+        std::printf("stage-probe stamp=%s keys=%zu both=%zu vs_only=%zu ps_only=%zu none=%zu no_src=%zu\n",
+                    stamp->c_str(), keys.size(), both, vs_only, ps_only, none, no_src);
         return 0;
     }
     if (cmd == "tiers") {
@@ -562,6 +726,17 @@ int main(int argc, char** argv) {
         std::vector<shcache::PipelineRecord> recs;
         const auto why = plist::read_list(argv[2], recs);
         if (!why.empty()) { std::fprintf(stderr, "%s\n", why.c_str()); return 1; }
+        // translate-only sidecar (<LIST>.nwtr) when present: its keys cover translate lines too
+        std::error_code tr_ec;
+        if (const auto tr_file = plist::translate_only_path(argv[2]); std::filesystem::exists(tr_file, tr_ec)) {
+            std::vector<plist::TranslateRecord> tr;
+            if (const auto w = plist::read_translate_only(tr_file, tr); !w.empty()) {
+                std::fprintf(stderr, "%s: %s\n", tr_file.c_str(), w.c_str());
+                return 1;
+            }
+            for (const auto& t : tr) recs.push_back(plist::as_prewarm_record(t));
+            std::printf("translate-only sidecar: %zu records\n", tr.size());
+        }
         for (int i = 3; i < argc; ++i) {
             std::ifstream in(argv[i]);
             std::stringstream ss;

@@ -45,7 +45,7 @@ class SwitchPlatform(unittest.TestCase):
         undefined = [f"-Wl,-U,_{name}" for name in ("wii_recomp_title_charges", "wii_recomp_title_defers_interrupts",
                                                     "wii_recomp_title_flat", "wii_recomp_title_yoshi_mem",
                                                     "wii_recomp_title_cpu_crb_at", "wii_entry_watch", "wii_entry_skip",
-                                                    "wii_entry_hook_profile")] if sys.platform == "darwin" else []
+                                                    "wii_entry_hook_profile", "wii_entry_extra_profile")] if sys.platform == "darwin" else []
         for defines in ([], ["-DDEFERS"], ["-DFLAT"], ["-DENTRY"]):
             with tempfile.TemporaryDirectory() as folder:
                 program = Path(folder) / "program"
@@ -425,12 +425,55 @@ class RemoteRuns(unittest.TestCase):
         self.assertIn('if (nx_wii_prof_split()) setenv("WII_RECOMP_GX_ZONES", "1", 0);', main)
         self.assertIn('if (gx_zones_on >= 2)', deko)
 
+    def test_periodic_lines_and_recipes_stay_off_hot_threads(self):
+        """kirbyhitch-1231: the 5 s statistics at present and the route steps never flush the log on their thread;
+        new shader recipes can be written by the log writer (WII_RECOMP_RECIPES_LATER) and before the exit's records."""
+        deko = (PLATFORM / "gx_deko.c").read_text()
+
+        def body(text, name):
+            start = text.index("\nstatic " + name)
+            return text[start:text.index("\n}\n", start)]
+
+        for name in ("void log_now(", "void prof_log("):
+            self.assertIn("nx_wii_log_soon(", body(deko, name), name)
+            self.assertNotIn("nx_wii_log(", body(deko, name), name)
+        self.assertIn('nx_wii_log_soon("input: %s%s"', body((PLATFORM / "nx_pads.c").read_text(), "void run_script_command("))
+        self.assertIn('nx_wii_log_soon("present %llu: %llu draws so far', (PLATFORM / "gx_nx.c").read_text())
+        main = (PLATFORM / "nx_wii_main.c").read_text()
+        log = main[main.index("void nx_wii_log(const char *format, ...) {"):main.index("static void *flush_log(")]
+        self.assertIn("nx_wii_log_put(stderr, 1, format, list);", log)
+        self.assertIn("nx_wii_log_put(stderr, 0, format, list);", log)
+        flusher = body(main, "void *flush_log(")
+        self.assertLess(flusher.index("gx_recipes_write_waiting();"), flusher.index("fflush(stderr);"))
+        self.assertLess(flusher.index("nx_census_start()"), flusher.index("gx_recipes_write_waiting();"))
+        self.assertLess(main.index("gx_recipes_later_pump = 1;"), main.index("gx_recipes_later_on()"))
+        self.assertLess(main.index("nx_wii_load_env(env_file)"), main.index("gx_recipes_later_on()"))
+        self.assertIn("nx_remote_before_end = gx_recipes_write_last;", main)
+        say = body(remote := (PLATFORM / "nx_remote_nx.c").read_text(), "void say(")
+        self.assertIn("nx_wii_log_direct(stderr, fd, line, (size_t)n, 250, fd_write, sleep_ms)", say)
+        self.assertNotIn("write(fd", say)
+        self.assertEqual(remote.count("fileno(stderr)"), 1)
+        self.assertIn("if (fd == -2) fd = fileno(stderr);", say)
+        console = (RUNTIME / "console.c").read_text()
+        self.assertIn("gx_recipes_write_last();", console[console.index("void console_power_off("):])
+        self.assertIn("atexit(gx_recipes_write_last);", (RUNTIME / "gx_recipes.c").read_text())
+        remote = (PLATFORM / "nx_remote_nx.c").read_text()
+        exit_body = body(remote, "void do_exit(")
+        self.assertLess(exit_body.index('record_folder("end"'), exit_body.index("before_end(end_kind);"))
+        self.assertLess(exit_body.index("before_end(end_kind);"), exit_body.index('fsdevCommitDevice("sdmc");'))
+        guard = body(remote, "void before_end(")
+        for kind in ("NX_END_CRASH", "NX_END_ABORT", "NX_END_GPU_HANG", "NX_END_WATCHDOG"):
+            self.assertIn("end != " + kind, guard)
+        leave = remote[remote.index("void nx_remote_leave("):remote.index("void __wrap___libnx_exit(int rc) {")]
+        self.assertLess(leave.index('record_folder("end", status, nx_remote_exit_code'), leave.index("before_end(end);"))
+
+
     def test_chord_and_route_in_the_pads(self):
         pads = (PLATFORM / "nx_pads.c").read_text()
-        self.assertIn("nx_remote_buttons(nx_exit_keys(held,", pads)
+        self.assertIn("nx_remote_buttons(nx_exit_keys(held | others_held,", pads)
         self.assertIn("if (exit_keys & NX_KEY_PLUS) state.buttons &= ~PAD_PLUS;", pads)
         self.assertIn("if (exit_keys & NX_KEY_UP) state.buttons &= ~PAD_UP;", pads)
-        self.assertLess(pads.index("uint64_t held = padGetButtons(&pad);"), pads.index("nx_remote_buttons(nx_exit_keys(held,"))
+        self.assertLess(pads.index("uint64_t held = p1 ? p1->buttons : padGetButtons(&pad);"), pads.index("nx_remote_buttons(nx_exit_keys(held | others_held,"))
         self.assertIn("nx_remote_route_split(", pads)
         self.assertIn('getenv("NX_WII_INPUT_FILE")', pads)
 

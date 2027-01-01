@@ -80,7 +80,7 @@ void image_descriptor_free_later(uint32_t id);
 // the sampler descriptor slot for GX2 sampler words (SQ_TEX_SAMPLER_WORD0..2): cached by its words and
 // the two flags; compare: a depth-compare sampler; integer: an integer texture (nearest filtering only).
 // When the cache is full the least recently used slot that no in-flight frame uses is rewritten.
-uint32_t sampler_id(const uint32_t* samplerWords, bool compare, bool integer);
+uint32_t sampler_id(const uint32_t* samplerWords, bool compare, bool integer, const uint32_t* border = nullptr);  // (stubaudit) border: YEXP_LATTE_EXACT REGISTER colour
 // a sampler slot from an earlier sampler_id is used by this frame too (the draw path's texture cache): the
 // cache's eviction then leaves it alone until the GPU is done with this frame. (An eviction advances
 // R.surfaceEpoch: cached lookups of the evicted slot are redone.)
@@ -188,6 +188,10 @@ struct SurfaceSet {
     Surface* tvSource = nullptr;  // the buffer last copied to the TV scan buffer
     Surface* drcSource = nullptr; // the buffer last copied to the GamePad's (drcScan)
     Surface* scanSrc = nullptr;   // ... while its copy is not made yet (present reads it directly)
+    // (yoshi-post-1231) YEXP_PAD_MIRROR: the frame whose GamePad scan copy was the TV picture itself (no copy made;
+    // gamepad_source presents the TV picture, postcut::pad_pick), 0 = never
+    uint64_t padMirrorFrame = 0;
+    bool padMirrorOff = false;  // a frame after a mirror had no GamePad copy: mirroring stops for the session
 };
 extern SurfaceSet S;
 
@@ -317,6 +321,9 @@ struct PresentSource {
 PresentSource present_source();
 // the GamePad picture to show (gfxsw::gamepad_view), in kGamepadImageId; none while it is not drawn
 PresentSource gamepad_source();
+// (yoshi-post-1231) the surface gamepad_source presents (the GamePad scan copy, or with YEXP_PAD_MIRROR the TV
+// picture), nullptr while there is none (also: the controller does not act as the GamePad)
+Surface* gamepad_picture();
 
 // ---- internal resolution (gfx/gl's, surfaces.cpp): screen-shaped render targets get res_scale() x their guest
 // size (WWHD_RES_SCALE, 0.5..2; dynamic resolution, backend.cpp, lowers it while the GPU is the limit)

@@ -43,6 +43,7 @@ struct PendingImage {
 
 struct PendingRecord {
     shcap::Record rec;
+    uint64_t shape = 0;  // (yshgather2) its shape key (taken in the shape quota)
     std::vector<int> images;  // per tex ref: index into G.images, -1 = none (null image)
 };
 
@@ -50,6 +51,9 @@ struct State {
     bool ready = false;
     shcap::Config cfg;
     shcap::Quota quota;
+    shcap::ShapeQuota shape;  // (yshgather2) YEXP_SHADER_CAPTURE_SKIP / _SHAPE_N
+    shcap::Quiet quiet;       // (yshgather2) goal counter shcap_quiet
+    uint64_t skippedKnown = 0;
     shcap::Stats stats;
     std::vector<uint8_t> imageDesc, samplerDesc;  // CPU shadows of the descriptor sets
     std::unordered_map<uint64_t, std::pair<const uint8_t*, uint32_t>> code;  // (hash << 1 | vertex) -> DKSH bytes
@@ -80,6 +84,35 @@ void setup() {
     g_shcapOn = G.cfg.on;
     if (!g_shcapOn) return;
     G.quota = shcap::Quota(G.cfg.n);
+    // (yshgather2) the corpus index: a word given but not usable turns the capture off (no silent full capture)
+    {
+        const char* skip = getenv("YEXP_SHADER_CAPTURE_SKIP");
+        const char* sn = getenv("YEXP_SHADER_CAPTURE_SHAPE_N");
+        const uint32_t n = uint32_t(shcap::parse_num(sn, 2, 1, 64));
+        if (sn && *sn && shcap::parse_num(sn, 0, 1, 64) == 0) {
+            LOG("[yexp] shcap: bad YEXP_SHADER_CAPTURE_SHAPE_N=%s (1..64): capture off", sn);
+            g_shcapOn = G.cfg.on = false;
+            return;
+        }
+        if (skip && *skip) {
+            std::string text, err;
+            FILE* f = fopen(skip, "rb");
+            if (f) {
+                char buf[16384];
+                for (size_t k; (k = fread(buf, 1, sizeof buf, f)) > 0;) text.append(buf, k);
+                fclose(f);
+            }
+            if (!f || !G.shape.load(text.data(), text.size(), n, err)) {
+                LOG("[yexp] shcap: YEXP_SHADER_CAPTURE_SKIP=%s: %s: capture off", skip, f ? err.c_str() : "cannot read");
+                g_shcapOn = G.cfg.on = false;
+                return;
+            }
+            LOG("[yexp] shcap: corpus index %s: %zu shape keys known, %u records per shape key", skip, G.shape.known(), n);
+        } else if (sn && *sn) {
+            G.shape.enable(n);
+            LOG("[yexp] shcap: %u records per shape key (no corpus index)", n);
+        }
+    }
     G.imageDesc.assign(size_t(kImageDescriptors) * 32, 0);
     G.samplerDesc.assign(size_t(kSamplerDescriptors) * 32, 0);
     LOG("[yexp] shcap: YEXP_SHADER_CAPTURE=%s, %u records per key, frames %llu-%llu every %u, max %llu MiB "
@@ -308,6 +341,12 @@ void shcap_draw(const ShcapDraw& d) {
     // dynamic state and the draw
     memcpy(h.viewport, &d.viewport, sizeof h.viewport);
     h.flip_y = d.flipY;
+    // (yshgather2) a shape the corpus already holds SHAPE_N records of costs nothing more
+    pr.shape = shcap::shape_key(h.vs, h.ps, h.state, h.color_fmt, h.depth_fmt, d.prim, h.flip_y);
+    if (!G.shape.want(pr.shape)) {
+        G.skippedKnown++;
+        return;
+    }
     h.scissor[0] = d.scissor.x, h.scissor[1] = d.scissor.y, h.scissor[2] = d.scissor.width, h.scissor[3] = d.scissor.height;
     memcpy(h.blend_const, d.blendConst, sizeof h.blend_const);
     h.stencil[0] = d.stencil[0], h.stencil[1] = d.stencil[1];
@@ -425,12 +464,18 @@ void shcap_draw(const ShcapDraw& d) {
         else G.stats.skipped_quota++;
         return;  // (its blobs stay in the chunk: harmless, deduplicated)
     }
+    if (!G.shape.take(pr.shape)) {  // (yshgather2) a record of this shape was taken earlier in this frame
+        G.quota.give_back(h.key);
+        G.skippedKnown++;
+        return;
+    }
     G.records.push_back(std::move(pr));
 }
 
 void shcap_present() {
     if (!g_shcapFrame) return;
     g_shcapFrame = false;
+    uint64_t added = 0;  // (yshgather2) records this frame wrote
     if (!G.records.empty() && !G.images.empty()) {
         // the images' raw bytes: the GPU copies them (plain mapping, as stored) into a readback block after the frame
         uint64_t total = 0;
@@ -495,18 +540,32 @@ void shcap_present() {
         }
         if (!ok) {
             G.quota.give_back(pr.rec.head.key);
+            G.shape.give_back(pr.shape);
             G.stats.skipped_incomplete++;
             continue;
         }
         G.chunk.record(shcap::encode_record(pr.rec));
         G.stats.records++;
+        added++;
     }
     flush_chunk();
-    LOG("%s", shcap::stats_line(G.stats, G.quota.keys()).c_str());
+    G.quiet.frame_done(added);
+    LOG("%s known=%llu quiet=%llu", shcap::stats_line(G.stats, G.quota.keys()).c_str(), (unsigned long long)G.skippedKnown,
+        (unsigned long long)G.quiet.frames);
     G.records.clear();
     G.images.clear();
     G.imageAt.clear();
     G.imageBytesFrame = 0;
+}
+
+// (yshgather2) goal counters (yexp_exit_switch.cpp goal_reached): shcap_quiet = capture frames in a row without a new
+// record (absolute), shcap_records = records written (counted from the goal's point). false: capture off / other name
+bool shcap_goal_value(const std::string& name, uint64_t& v, bool& relative) {
+    if (!g_shcapOn && G.stats.records == 0) return false;
+    // (a FULL file takes no more frames: it counts as quiet for good, so a goal on it still ends the run)
+    if (name == "shcap_quiet") return relative = true, v = G.stats.full ? (~0ull >> 1) : G.quiet.frames, true;
+    if (name == "shcap_records") return relative = false, v = G.quiet.total, true;
+    return false;
 }
 
 }  // namespace gfxdk

@@ -56,6 +56,52 @@ def check(root):
                for path in sorted(host - nx - allowed)]
     if not host:
         errors.append(f"no sources found under {root}")
+    errors += header_use_errors(root, nx, allowed)
+    return errors
+
+
+# best-0101: an allowlisted source whose header an NX-built source includes links only if the header itself gives the
+# Switch something (inline stubs for non-Apple hosts), or the allow line names the NX file that stubs it
+# ("... stubs it"). Otherwise the NRO link fails ~30 min in (companion_blocks / cafe_tls / cafe_vmem, 01-01).
+STUB_GUARD = re.compile(r"#if\s+!\s*\(?\s*defined\(__APPLE__\)")
+
+
+def header_use_errors(root, nx, allowed):
+    root = Path(root)
+    lines = {}
+    for line in (root / ALLOWLIST).read_text().splitlines():
+        if line.strip() and not line.startswith("#"):
+            path, _, reason = line.strip().partition(" ")
+            lines[path] = reason
+    nx_text = {}
+    for path in nx:
+        f = root / path
+        if f.suffix in SUFFIXES and f.is_file():
+            nx_text[path] = f.read_text(errors="replace")
+    header_dirs = [root / "nWiiURuntime/include/runtime", root / "nWiiURuntime/src"]
+    errors = []
+    for path in sorted(allowed):
+        stem = Path(path).stem
+        header = next((d / f"{stem}.h" for d in header_dirs if (d / f"{stem}.h").is_file()), None)
+        if header is None:
+            continue
+        inc = re.compile(r'#include\s+"(?:runtime/)?' + re.escape(stem) + r'\.h"')
+        users = [p for p, t in nx_text.items() if inc.search(t)]
+        # headers included by headers an NX source includes (one level: cafe_coreinit.h -> cafe_tls.h)
+        for h in (root / "nWiiURuntime/include/runtime").glob("*.h"):
+            if h != header and inc.search(h.read_text(errors="replace")):
+                hinc = re.compile(r'#include\s+"(?:runtime/)?' + re.escape(h.stem) + r'\.h"')
+                users += [f"{p} (via {h.name})" for p, t in nx_text.items() if hinc.search(t)]
+        if not users:
+            continue
+        reason = lines.get(path, "")
+        stubbed = re.search(r"(\S+\.(?:cpp|c|h)) stubs it", reason)
+        if STUB_GUARD.search(header.read_text(errors="replace")):
+            continue
+        if stubbed and any(p.endswith(stubbed.group(1)) for p in nx):
+            continue
+        errors.append(f"{ALLOWLIST}: {path} is left out, but the NX build uses its header {header.name} "
+                      f"({', '.join(sorted(users)[:3])}): add it to {NX_LIST} or give the header Switch stubs")
     return errors
 
 

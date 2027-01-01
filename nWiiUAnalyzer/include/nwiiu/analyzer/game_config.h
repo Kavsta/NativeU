@@ -4,6 +4,8 @@
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <utility>
+#include <vector>
 #include <string>
 #include <string_view>
 
@@ -54,6 +56,11 @@ struct GameConfig {
     // Unknown names are a load-time error, not a silent no-op: a typo here
     // costs a 25-minute rebuild to discover otherwise.
     std::map<uint32_t, std::string> hle_hooks;
+    // macyoshi-recompimpl: every `NWIIU_CODE_PATCH_<NAME> = "ADDR:OLD>NEW;..."` row of any
+    // [env_profile.*] table, as (NAME, spec). The runtime installs them (runtime/code_patch.h); a
+    // --fast-guard export keeps the blocks over their addresses out of the chains so an installed
+    // patch no longer turns every fast-guard chain off (project_generator.cpp).
+    std::vector<std::pair<std::string, std::string>> code_patch_rows;
     // 0 keeps the generator's own default rather than pinning it here.
     uint32_t blocks_per_shard{};
     // Set `target_prefix` in the profile to name the generated CMake targets

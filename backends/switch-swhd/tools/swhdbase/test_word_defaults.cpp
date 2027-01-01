@@ -2,7 +2,7 @@
 // (base/p6) MPL-2.0. Host test of package 6's built-in word defaults (runtime/src/yexp/yexp_word_defaults.h):
 // the word table. For every default word, through the reader the build uses: unset -> after the defaults it is ON (the
 // 09-best value); =0 in the env -> OFF (the old behaviour). Plus: apply() keeps explicit values, the Yoshi table wins
-// over the common table (WWHD_DYNAMIC_RES 0.6, not 0), SO_REUSE is not a default, every key has a reader check here.
+// over the common table (WWHD_DYNAMIC_RES 0.55, not 0), SO_REUSE is not a default, every key has a reader check here.
 // Synthetic env (a map), no game data.
 #include <cassert>
 #include <cmath>
@@ -20,7 +20,11 @@
 #include "yexp_so_cpu.h"
 #include "strict_mul.h"
 #include "yexp_gs.h"
-#include "yexp_rect.h"  // parse_mode
+#include "yexp_rect.h"  // (gapsrect proposal) parse_mode
+#include "postcut.h"    // (post1231) word_on
+#include "detile_fast.h"  // (best1231) word_on
+#include "image_chunks_start.h"  // (best0101) chunks_start::parse
+#include "padkit/padkit.h"  // (pmcs-gamepad0101) the pop-up + pointer words as the Switch glue parses them
 
 static int g_fail = 0;
 #define CHECK(c)                                                         \
@@ -38,7 +42,10 @@ static const char* word(const Env& e, const char* k) {
 }
 static constexpr size_t kYoshi = std::size(yexpwords::kYoshiP6) + std::size(yexpwords::kYoshiP8) +
                                  std::size(yexpwords::kYoshiS2) + std::size(yexpwords::kYoshiF1) +
-                                 std::size(yexpwords::kYoshiB1);  // (base/p8, shared2, feat, best1230)
+                                 std::size(yexpwords::kYoshiB1) +
+                                 std::size(yexpwords::kYoshiC1) +
+                                 std::size(yexpwords::kYoshiD1) +
+                                 std::size(yexpwords::kYoshiE1);  // (base/p8, shared2, feat, best1230, post1231, best1231, best0101)
 static constexpr size_t kAll = kYoshi + std::size(yexpwords::kYoshiP6Core3);
 // (base/generic) generic words a title's boot adds beyond its own tables: Yoshi AUDOUT_DRAIN, FS_CPAK (DYNRES_STEADY
 // is already Yoshi's); pmcs also DYNRES_STEADY (and, dev builds, the agent word YEXP_REMOTE_FRESH); both the three dev-only
@@ -84,7 +91,7 @@ static const Reader kReaders[] = {
     {"YEXP_RDV_FAST", [](const char* e) { return yexpwords::exact_one(e); }},
     {"YEXP_MP_QUIET", [](const char* e) { return yexpwords::exact_one(e); }},
     {"YEXP_SO_AOT", [](const char* e) { return yexp_so::parse_aot(e) == 1; }},
-    {"WWHD_DYNAMIC_RES", [](const char* e) { return yexpwords::dynres_on(e) && std::fabs(yexpwords::dynres_lo(e) - 0.6f) < 1e-6f; }},
+    {"WWHD_DYNAMIC_RES", [](const char* e) { return yexpwords::dynres_on(e) && std::fabs(yexpwords::dynres_lo(e) - 0.55f) < 1e-6f; }},
     {"YEXP_DYNRES_STEADY", [](const char* e) { return steadyres::on_from_env(e); }},
     {"YEXP_CORE3", [](const char* e) { return yexpcore3::allowed(true, true, 0xf, e); }},
     {"WWHD_DK_ASYNC_COPY", [](const char* e) { return yexpwords::async_copy_on(e, false); }},
@@ -106,17 +113,29 @@ static const Reader kReaders[] = {
     {"YEXP_GS", [](const char* e) { return yexp_gs::parse_mode(e) == 1; }},
     // yexp_rect.cpp yexp_rect_mode(): 1 = on, no log
     {"YEXP_RECT", [](const char* e) { return yexp_rect::parse_mode(e) == 1; }},
+    // (post1231) surfaces.cpp / backend.cpp: postcut::word_on
+    {"YEXP_PAD_MIRROR", [](const char* e) { return postcut::word_on(e); }},
+    {"YEXP_PRESENT_PLAIN", [](const char* e) { return postcut::word_on(e); }},
+    // (best1231) surfaces.cpp fast_thick: detilefast::word_on
+    {"WWHD_DK_FAST_DETILE_THICK", [](const char* e) { return detilefast::word_on(e); }},
+    // (best0101) threads.cpp mutex_lean_decide: exact_one (and MUTEX_FAST on: kYoshiB1); memory.cpp memory_init: parse
+    {"YEXP_MUTEX_LEAN", [](const char* e) { return yexpwords::exact_one(e); }},
+    {"WWHD_DK_IMAGE_CHUNKS_START", [](const char* e) { return gfxdk::chunks_start::parse(e) == 4; }},
 };
 
 static void test_table() {
     std::set<std::string> keys;
     for (const auto* t : {&yexpwords::kYoshiP6[0], &yexpwords::kYoshiP8[0], &yexpwords::kYoshiS2[0], &yexpwords::kYoshiF1[0],
-                          &yexpwords::kYoshiB1[0], &yexpwords::kYoshiP6Core3[0]}) {
+                          &yexpwords::kYoshiB1[0], &yexpwords::kYoshiC1[0],
+                          &yexpwords::kYoshiD1[0], &yexpwords::kYoshiE1[0], &yexpwords::kYoshiP6Core3[0]}) {
         const size_t n = t == yexpwords::kYoshiP6   ? std::size(yexpwords::kYoshiP6)
                          : t == yexpwords::kYoshiP8 ? std::size(yexpwords::kYoshiP8)
                          : t == yexpwords::kYoshiS2 ? std::size(yexpwords::kYoshiS2)
                          : t == yexpwords::kYoshiF1 ? std::size(yexpwords::kYoshiF1)
                          : t == yexpwords::kYoshiB1 ? std::size(yexpwords::kYoshiB1)
+                         : t == yexpwords::kYoshiC1 ? std::size(yexpwords::kYoshiC1)
+                         : t == yexpwords::kYoshiD1 ? std::size(yexpwords::kYoshiD1)
+                         : t == yexpwords::kYoshiE1 ? std::size(yexpwords::kYoshiE1)
                                                     : std::size(yexpwords::kYoshiP6Core3);
         for (size_t i = 0; i < n; i++) {
             CHECK(keys.insert(t[i].key).second);  // unique over both tables
@@ -145,6 +164,19 @@ static void test_table() {
           keys.count("YEXP_MUTEX_FAST") && keys.count("YEXP_GS"));
     for (const auto& d : yexpwords::kYoshiB1) CHECK(!std::strcmp(d.value, "1"));
     CHECK(!keys.count("YEXP_HEAPIDX_VERIFY") && !keys.count("YEXP_HEAPIDX_STATS"));
+    // (post1231) exactly the two post-chain cuts, both "1"
+    CHECK(std::size(yexpwords::kYoshiC1) == 2 && keys.count("YEXP_PAD_MIRROR") && keys.count("YEXP_PRESENT_PLAIN"));
+    for (const auto& d : yexpwords::kYoshiC1) CHECK(!std::strcmp(d.value, "1"));
+    // (best1231) exactly the thick detiling word, "1"
+    CHECK(std::size(yexpwords::kYoshiD1) == 1 && keys.count("WWHD_DK_FAST_DETILE_THICK"));
+    for (const auto& d : yexpwords::kYoshiD1) CHECK(!std::strcmp(d.value, "1"));
+    // (best0101) exactly LEAN=1 + CHUNKS_START=4; LEAN needs the word mutex, so YEXP_MUTEX_FAST must be a default too
+    CHECK(std::size(yexpwords::kYoshiE1) == 2 && keys.count("YEXP_MUTEX_LEAN") && keys.count("WWHD_DK_IMAGE_CHUNKS_START"));
+    for (const auto& d : yexpwords::kYoshiE1)
+        if (!std::strcmp(d.key, "YEXP_MUTEX_LEAN")) CHECK(!std::strcmp(d.value, "1"));
+        else CHECK(!std::strcmp(d.value, "4"));
+    CHECK(keys.count("YEXP_MUTEX_FAST"));
+    CHECK(gfxdk::chunks_start::parse("4") == 4 && gfxdk::chunks_start::parse("0") == 0);
 }
 
 // the word table: unset -> on, =0 -> off, each word alone (the others stay at their defaults)
@@ -183,7 +215,7 @@ static void test_off_without_table() {
 
 static void test_precedence_and_values() {
     // Yoshi value beats the common table; an explicit value beats both
-    CHECK(!std::strcmp(word(boot({}), "WWHD_DYNAMIC_RES"), "0.6"));
+    CHECK(!std::strcmp(word(boot({}), "WWHD_DYNAMIC_RES"), "0.55"));
     CHECK(!std::strcmp(word(boot({{"WWHD_DYNAMIC_RES", "0.7"}}), "WWHD_DYNAMIC_RES"), "0.7"));
     CHECK(!std::strcmp(word(boot({{"YEXP_TEX_FIRST_N", "64"}}), "YEXP_TEX_FIRST_N"), "64"));
     int n = 0;
@@ -211,7 +243,7 @@ static void test_core3_gate() {
     // asked explicitly without core 3: the env decides, clamped to core 2 as before
     const Env asked = boot({{"WWHD_DK_ASYNC_COPY", "1"}, {"WWHD_DK_ASYNC_COPY_CORE", "3"}}, true, nullptr, 0x7);
     CHECK(async_on(asked) && yexpwords::async_copy_core(word(asked, "WWHD_DK_ASYNC_COPY_CORE"), false, false) == 2);
-    CHECK(!std::strcmp(yexpwords::kMarker, "word defaults p8 s2 f1 b1"));  // pack_remote.sh greps the ELF for it
+    CHECK(!std::strcmp(yexpwords::kMarker, "word defaults p8 s2 f1 b1 c1 d1 e1"));  // the packager greps the ELF for it
 }
 
 static void test_reader_rules() {
@@ -232,7 +264,7 @@ static void test_reader_rules() {
     CHECK(yexp_so::parse_whole("2") == 2 && yexp_so::parse_whole("0") == 0 && yexp_so::parse_whole(nullptr) == 0);
 }
 
-// (swhd-base shared1) Color Splash's title table: its six words for a pmcs boot, never for Yoshi or other titles;
+// (swhd-base shared1) Color Splash's title table: its words for a pmcs boot, never for Yoshi or other titles;
 // explicit values win; none of them is a Yoshi speed word; the Yoshi boot is exactly package 8's
 static Env boot_title(const Env& given, yexpwords::Title t, int* count = nullptr) {
     Env env = given;
@@ -252,7 +284,9 @@ static Env boot_title(const Env& given, yexpwords::Title t, int* count = nullptr
 static void test_pmcs_table() {
     using yexpwords::Title;
     const char* want[][2] = {{"PMCS_TV", "1"}, {"WWHD_DK_SKIP_TV", "0"}, {"YEXP_SINGLE_CHANNEL_REPLICATE", "1"},
-                             {"YEXP_TEX_PER_USE", "1"}, {"YEXP_HUD_DEPTH", "1"}};
+                             {"YEXP_TEX_PER_USE", "1"}, {"YEXP_HUD_DEPTH", "1"},
+                             {"YEXP_SHADER_SPEC", "1"}, {"YEXP_VPAD_TOUCH", "1"}, {"YEXP_PAD_POPUP", "StickR:2000"},
+                             {"YEXP_PAD_POINTER", "auto"}};
     // (shared2) YEXP_REMOTE_FRESH: the generic dev table's (agent word, dev builds only), no longer a kPmcs row
     CHECK(!!word(boot_title({}, Title::pmcs), "YEXP_REMOTE_FRESH") == bool(YEXP_DEV_TOOLS));  // agent word: dev builds only
     CHECK(std::size(yexpwords::kPmcs) == std::size(want));
@@ -272,9 +306,21 @@ static void test_pmcs_table() {
     CHECK(y == boot({}));  // the Yoshi boot = package 8's (bool form)
     CHECK(o == boot({}, false));
     const Env x = boot_title({{"PMCS_TV", "0"}, {"YEXP_REMOTE_FRESH", "0"}}, Title::pmcs, &n);
-    CHECK(!std::strcmp(word(x, "PMCS_TV"), "0") && !std::strcmp(word(x, "YEXP_REMOTE_FRESH"), "0") && n == int(4 + kGenericNewPmcs - (YEXP_DEV_TOOLS ? 1 : 0)) + 2);
+    CHECK(!std::strcmp(word(x, "PMCS_TV"), "0") && !std::strcmp(word(x, "YEXP_REMOTE_FRESH"), "0") && n == int(8 + kGenericNewPmcs - (YEXP_DEV_TOOLS ? 1 : 0)) + 2);
     CHECK(gfxdk::tex_per_use_parse(word(p, "YEXP_TEX_PER_USE")) && !gfxdk::tex_per_use_parse(word(y, "YEXP_TEX_PER_USE")));
-    CHECK(!std::strcmp(yexpwords::kPmcsMarker, "word defaults pmcs-s1"));
+    CHECK(!std::strcmp(yexpwords::kPmcsMarker, "word defaults pmcs-s3"));
+    // (pmcs-look + pmcs-gamepad0101) the words as input_switch.cpp parses them: pop-up on the right stick click held
+    // 2 s, the pointer on (gyro auto), none refused (a refused pointer = bad & 2, or & 8 when it would share the
+    // pop-up's button: the right stick CLICK is not the cursor's, only the stick's movement is)
+    padkit::Words pw;
+    CHECK(padkit::parse_words(word(p, "YEXP_PAD_POPUP"), word(p, "YEXP_PAD_POINTER"), pw) == 0u);
+    CHECK(pw.popup.mask == 0x00020000u && pw.popup.hold_ns == 2000000000ull);
+    CHECK(pw.pointer.enabled && pw.pointer.policy == padkit::screen::Policy::automatic);
+    CHECK(pw.pointer.click == 0x8000u && pw.pointer.close == 0x4000u);  // A touches, B puts the panel back
+    CHECK(!(padkit::pointer::Cursor::owned(pw.pointer) & pw.popup.mask));
+    CHECK(!word(p, "YEXP_GAMEPAD_PIP") && !word(p, "YEXP_TOUCH_ON_TV"));  // TV picture whole until popped
+    CHECK(!word(y, "YEXP_VPAD_TOUCH") && !word(y, "YEXP_PAD_POPUP") && !word(y, "YEXP_PAD_POINTER"));
+    CHECK(!word(o, "YEXP_VPAD_TOUCH") && !word(o, "YEXP_PAD_POPUP") && !word(o, "YEXP_PAD_POINTER"));
     // YEXP_HUD_DEPTH: draw.cpp reads kHudDepthWord through exact_one: on for Color Splash, off for Yoshi
     CHECK(!std::strcmp(yexpwords::kHudDepthWord, "YEXP_HUD_DEPTH"));
     CHECK(yexpwords::exact_one(word(p, yexpwords::kHudDepthWord)) && !yexpwords::exact_one(word(y, yexpwords::kHudDepthWord)));

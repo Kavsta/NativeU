@@ -13,12 +13,13 @@ build() {  # $1 source tree with gx2/, $2 output
 build "$root/runtime/src" "$tmp/t"; "$tmp/t"
 [ "${1:-}" = --mutate ] || exit 0
 killed=0; total=0
-mkdir -p "$tmp/m/gx2"
+mkdir -p "$tmp/m/gx2" "$tmp/m/gfx/deko"
+cp "$root/runtime/src/gfx/deko/latte_exact.h" "$tmp/m/gfx/deko/"  # (stubaudit) yexp_gx2_counts.cpp's census names
 while IFS='^' read -r file name old new; do
   [ -z "$file" ] && continue
   total=$((total + 1))
   cp "$root"/runtime/src/gx2/yexp_pm4.h "$root"/runtime/src/gx2/yexp_gx2_counts.{h,cpp} "$tmp/m/gx2/"
-  python3 -I -c 'import sys; s=open(sys.argv[1]).read(); assert s.count(sys.argv[2])==1, "STALE"; open(sys.argv[1],"w").write(s.replace(sys.argv[2], sys.argv[3]))' \
+  python3 -I -c 'import sys; o, n = (a.replace("\\n", "\n") for a in sys.argv[2:4]); s=open(sys.argv[1]).read(); assert s.count(o)==1, "STALE"; open(sys.argv[1],"w").write(s.replace(o, n))' \
     "$tmp/m/gx2/$file" "$old" "$new" || { echo "STALE $name"; continue; }
   if build "$tmp/m" "$tmp/mt" 2>/dev/null && "$tmp/mt" >/dev/null 2>&1; then echo "SURVIVED $name"; else killed=$((killed + 1)); fi
 done <<'M'
@@ -49,5 +50,7 @@ yexp_gx2_counts.h^pending not shader^&reason == &s.shaderPending || ^
 yexp_gx2_counts.h^unsupported is other^return g_yexp_gx2_draws_skip_unsupported;^return g_yexp_gx2_draws_skip_other;
 yexp_gx2_counts.cpp^benign not registered^{"gx2_skip_benign", &g_yexp_gx2_draws_skip_benign},^
 yexp_gx2_counts.h^total not counted^    g_yexp_gx2_stub_total.fetch_add(1, std::memory_order_relaxed);^
+yexp_gx2_counts.cpp^census without draws^if (g_yexp_state_census[gfxdk::latte_exact::kCensusDraws]) {^if (true) {
+yexp_gx2_counts.cpp^census zero rows skipped^        for (uint32_t i = 0; i < gfxdk::latte_exact::kCensusCount; i++)\n            log_msg("[gx2-state-census]^        for (uint32_t i = 0; i < gfxdk::latte_exact::kCensusCount; i++)\n            if (g_yexp_state_census[i]) log_msg("[gx2-state-census]
 M
 echo "mutants: $killed of $total killed"; [ $killed = $total ]

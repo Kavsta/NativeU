@@ -70,7 +70,12 @@ inline void yexp_gx2_stub(YexpGx2Stub s) {
     g_yexp_gx2_stub_total.fetch_add(1, std::memory_order_relaxed);
 }
 
-// (swhd-base gx2vis) at exit: "[gx2-stub-table] name count" for every stub called (check_gaps.py reads it)
+// (stubaudit) YEXP_STATE_CENSUS: per-draw / per-sampler counts of approximated or ignored state (gfx/deko/latte_exact.h
+// Census; render thread only, read at exit)
+extern uint64_t g_yexp_state_census[14];
+
+// (swhd-base gx2vis) at exit: "[gx2-stub-table] name count" for every stub called (check_gaps.py reads it); (stubaudit)
+// then "[gx2-state-census] name count" rows when the census ran
 void yexp_gx2_stub_report();
 
 // (swhd-base gx2vis) the cumulative counter a renderer skip goes to: `reason` is one of the members of `s`

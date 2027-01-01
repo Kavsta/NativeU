@@ -413,6 +413,8 @@ GxStage vk_stage_compile(int kind, const char *text) {
   uint64_t hash = text_hash(kind, source, bytes);
   uint32_t found = stage_find(hash);
   if (found) return found;
+  static unsigned live_stages;
+  if (gx_shaders_live) fprintf(stderr, "vulkan: live compile: stage %u (%s)\n", ++live_stages, kind == GX_STAGE_VERTEX ? "vertex" : "fragment");
   return keep_compiled(hash, compile_text(compiler, kind, source, bytes));
 }
 
@@ -650,6 +652,8 @@ static VkPipeline vk_pipeline_find_new(GxShader shader, const GxRenderState *sta
     float milliseconds = (float)((seconds_now() - start) * 1000);
     gx_stats.new_pipelines++;
     if (milliseconds > gx_stats.slowest_shader_ms) gx_stats.slowest_shader_ms = milliseconds;
+    static unsigned live_pipelines;
+    if (gx_shaders_live) fprintf(stderr, "vulkan: live compile: pipeline %u (%.1f ms)\n", ++live_pipelines, milliseconds);
     if (pipelines_file) {
       fwrite(&key, sizeof key, 1, pipelines_file);
       fflush(pipelines_file);

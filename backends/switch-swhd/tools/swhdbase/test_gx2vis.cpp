@@ -103,6 +103,33 @@ static void test_stubs() {
     CHECK(std::string(g_yexp_gx2_stub_names[kYexpStubTessellation]) == "GX2SetTessellation*");
 }
 
+// (stubaudit) the state census rows: none until a draw was counted, then every row (zeros too) after the stub table
+static void test_census() {
+    g_lines.clear();
+    g_yexp_state_census[1] = 7;  // sampler binds without draws: still no rows
+    yexp_gx2_stub_report();
+    for (const auto& l : g_lines) CHECK(l.find("[gx2-state-census]") == std::string::npos);
+    g_lines.clear();
+    g_yexp_state_census[0] = 10;
+    g_yexp_state_census[3] = 2;
+    yexp_gx2_stub_report();
+    size_t first = g_lines.size();
+    for (size_t i = 0; i < g_lines.size(); i++)
+        if (g_lines[i].find("[gx2-state-census]") == 0) { first = i; break; }
+    CHECK(first < g_lines.size() && g_lines[first] == "[gx2-state-census] 14 rows (draws / sampler_binds = denominators)");
+    CHECK(g_lines.size() == first + 15);
+    char want[128];
+    snprintf(want, sizeof want, "[gx2-state-census] %-40s %12llu", "draws", 10ull);
+    CHECK(has(want));
+    snprintf(want, sizeof want, "[gx2-state-census] %-40s %12llu", "sampler_binds", 7ull);
+    CHECK(has(want));
+    snprintf(want, sizeof want, "[gx2-state-census] %-40s %12llu", "smp_border_register_set", 2ull);
+    CHECK(has(want));
+    snprintf(want, sizeof want, "[gx2-state-census] %-40s %12llu", "zclip_split", 0ull);
+    CHECK(has(want));
+    for (auto& v : g_yexp_state_census) v = 0;
+}
+
 static void test_registry() {
     int empty = 0, unhandled = 0;
     for (const auto& r : registered()) {
@@ -135,6 +162,7 @@ int main() {
     test_registry();
     test_pm4();
     test_stubs();
+    test_census();  // (stubaudit)
     printf("gx2vis: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }

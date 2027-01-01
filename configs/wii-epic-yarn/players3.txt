@@ -1,0 +1,123 @@
+# Kirby's Epic Yarn (Wii, RK5E01): a third player.
+# Read by recomp/translate/entryhooks.py (--entry-hooks-extra: the hook and skip lines) and by
+# recomp/runtime/shadow_player.c (WII_RECOMP_SHADOW_PLAYERS=1; the rest). Format: runtime/shadow_player_logic.h.
+# Addresses and offsets only; no game code or data.
+#
+# The game has two player slots, so the third player is a shadow of player 2: one more body made by the game's own
+# builder with player 2's number (its bead counter and panel are player 2's), driven by remote 3 and drawn with the
+# blue yarn turned dark green. It appears when two players are in a stage and remote 3 is connected.
+
+hook 8063B958 sp_frame     # the controllers' per-frame read
+hook 8001007C sp_tick      # the stage manager's update, r3 = the manager
+hook 8000EAE0 sp_end       # the stage manager's destructor
+skip 8009CA74 sp_update    # a player's update
+skip 8008BCF0 sp_ride      # a player moved by what it stands on (r3 = the rider, r4 = what carries it)
+hook 80769F10 sp_obj_new   # a scene object's constructor
+hook 8076A000 sp_obj_del   # and destructor
+skip 8065D3A0 sp_draw0     # the scene objects' draw entries (r4 = the pass)
+skip 8076D7E0 sp_draw1
+skip 807709A0 sp_draw2
+skip 807720C0 sp_draw3
+skip 800217B8 sp_paint0    # a yarn figure's outline, drawn by the sorted scene (r3 = its scene object)
+
+sp sda 13
+sp let mgr = [sda-0x26A8]
+sp let p1 = [mgr+0x74]
+sp let p2 = [mgr+0x78]
+sp owner mgr
+
+# Remote 3 is let in (the game turns channels 2 and 3 away) and held sideways as remote 2 is.
+sp poke b sda-0x16EA = 1
+sp poke b sda-0x16E2 = [sda-0x16E3]b
+
+# Two players in the stage, the stage loaded, remote 3 connected: for one second.
+sp when [mgr+0x54] == 2
+sp when [mgr+0x34] == 5
+sp when [sda-0x16EE]b != 0
+sp when p2 != 0
+sp delay 60
+
+# Player 2 leaves, or remote 3 goes: the shadow goes too (and comes back a second after both are there again).
+sp keep [mgr+0x54] == 2
+sp keep p2 != 0
+sp keep [sda-0x16EE]b != 0
+
+# The shadow reads remote 3 where player 2 reads remote 2: the two channels' state changes places for its update.
+sp alias 0x808FC5B0 0x808FC6A0 240
+
+# Made as the game makes player 2 and lets it join, beside players 1 and 2 (the `side` rule below).
+sp spawn call scene = 0x80044CA4 [sda-0x2630] 6
+sp spawn call body = 0x8009AA28 mgr+0x84 1 scene 0
+sp spawn call 0x80080DB0 body 0
+sp spawn call 0x800A0A84 [body+0x50C]
+sp spawn call 0x800871A8 body 1
+sp spawn call 0x80080868 body 0 1 0 10
+sp spawn vcall [body+0x50C] 0xC 0 5 1
+sp spawn call 0x8009C184 body
+sp spawn place 0x8009D644 body
+sp spawn call 0x8008E408 body 1
+sp spawn call 0x80080DB0 body 1
+sp spawn set w body+0x74 = [p1+0x74]
+sp spawn if [p1+0xF4D]b != 0 set w body+0x5F4 = [p1+0x5F4]
+sp spawn if [p1+0xF4D]b != 0 set w body+0x5F8 = [p1+0x5F8]
+sp spawn if [p1+0xF4D]b != 0 set b body+0xF4D = 1
+sp spawn if [p1+0x75C] == 1 call 0x8008CC78 body
+sp spawn call form = 0x80085658 p1
+sp spawn if form != 0 call 0x80083F78 body [p1+0xC0C]
+sp spawn call 0x8009DBB4 body
+
+# Removed by its own destructor, before the manager's.
+sp end vcall body 8 1
+
+# The game's camera keeps players 1 and 2 in the picture and knows nothing of the third. More than 4 across or
+# 3.5 up or down outside the box those two span (the picture is about 18 by 13.5 at its closest), for a second and
+# a half: put back beside them.
+sp leash body+0xC p1+0xC 4.0 3.5 90 120
+sp leash_span p2+0xC
+sp leash place 0x8009D644 body
+
+# Never on another player: beside them (the game's own offset from player 1 to player 2, at least 1.6 and at most
+# 3: they often stand together or on each other's heads), past player 2, else past player 1 on the other side. A
+# spot it doesn't keep a third of a second later (a wall, no floor, someone there) gives way to the next. On a
+# player (closer than 0.8 across and 2 up or down; two side by side are about 1 apart) for a sixth of a second, it
+# is eased away 0.06 a frame, off a head too (`unride` below). The game lets players 1 and 2 stand on each other;
+# the third keeps to the side.
+sp side body+0xC p1+0xC p2+0xC 1.6 3.0 0.8 2.0
+sp side_check 20 2.5 3.0
+sp apart 0.06 10
+
+# Never a floor, never a passenger. A player's body is a floor for the others (its yarn model's collision, at +0x788:
+# one part, whose +0x6A says it is on and whose +0xA8 keeps a riders list, counted at +0x10): players 1 and 2 stood on
+# the shadow's head and went along with it, or it on theirs. The shadow's floor is kept off (after each of its updates
+# and each tick; the game turns it back on as its states change; the collision's own update then turns its solid
+# part off) and its riders list emptied. `unride` turns off the old head-ride exemption of the side rule: the shadow
+# on a player's head is pushed off like any overlap. The game's "moved by what it stands on" (8008BCF0) is also left
+# out between the shadow and players 1 and 2; 01-01 runs never saw it called for them (the carry between players goes
+# another way), so it is a backstop only.
+sp unride p1 p2
+sp update if [body+0x788] != 0 set b [[[body+0x788]+0xC]]+0x6A = 0
+sp update if [body+0x788] != 0 set w [[[[body+0x788]+0xC]]+0xA8]+0x10 = 0
+sp live if [body+0x788] != 0 set b [[[body+0x788]+0xC]]+0x6A = 0
+sp live if [body+0x788] != 0 set w [[[[body+0x788]+0xC]]+0xA8]+0x10 = 0
+
+# What it draws (passes 6 and 7: the opaque and the see-through draw; 5 only gathers): blue yarn turned dark green.
+sp draw_pass 6 7
+sp tint hue 170 280 135 0.55 1.0
+
+# The crown: only player 2 wears one. It is two quads of the 2P eye model, textures cr01_001.00 (key
+# 19dbf34c92e07fd5) and its shadow cr01sh_001.00 (2af67e6a3c78be49). The game draws both players' crowns together,
+# player 2's first, then the shadow's, in every frame (checked across join order, the shadow left or right of player 2,
+# player 2 removed and back, rejoins): the second draw of each in a frame is left out.
+sp hide_texture 19dbf34c92e07fd5 nth 2
+sp hide_texture 2af67e6a3c78be49 nth 2
+
+# For the log (WII_RECOMP_SHADOW_PLAYER_LOG=1): where the three are.
+sp show [p1+0xC]
+sp show [p1+0x10]
+sp show [p2+0xC]
+sp show [p2+0x10]
+sp show [body+0xC]
+sp show [body+0x10]
+# The stage's bead counters: player 1's, and player 2's that the shadow adds to (it carries player 2's number).
+sp show [[sda-0x2388]+0x410]
+sp show [[sda-0x2388]+0x414]

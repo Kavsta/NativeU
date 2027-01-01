@@ -1,5 +1,6 @@
 // nustate (2026-12-21): NativeU save states, see include/runtime/savestate.h.
 
+#include "runtime/swhd_cpu.h"
 #include "runtime/savestate.h"
 #include "runtime/fs_replace.h"
 #include "runtime/code_patch.h"  // map60
@@ -247,6 +248,7 @@ std::string Machine::guest_layout() const {
     uint64_t pages = 0;
     for (const auto& m : list) {
         if (!m.permissions.executable) continue;
+        if (swhd::stop_mapping(m.address, m.size)) continue;  // the SWHD tier's sentinel pages, not guest code
         mix(m.address);
         mix(m.size);
         // 4 KiB from every page-step address of the mapping (layout format of
@@ -369,6 +371,10 @@ void Machine::state_io(state::Archive& ar) {
 // ---- coreinit --------------------------------------------------------------
 
 void CafeCoreinit::state_io(state::Archive& ar) {
+    // asa: Cafe TLS blocks and the OSMapMemory window are not in the archive yet; refuse
+    // rather than write a state that loads with a wrong allocator / TLS layout.
+    if (ar.saving() && state_unsupported())
+        throw state::StateError("save state: Cafe TLS / virtual memory in use (not saved yet)");
     // nxmutex: owner / recursion of thin mutexes live in their words; the archive sees the MutexStates.
     if (!ar.schema() && !ar.loading()) thin_save_sync();
     ar.fields(frame_heaps_, mem1_base_, fg_base_, mem2_base_, expanded_heaps_, unit_heaps_,
@@ -381,6 +387,8 @@ void CafeCoreinit::state_io(state::Archive& ar) {
               locked_cache_, wait_sequence_, home_button_menu_enabled_, dim_enabled_,
               interrupts_enabled_);
     if (!ar.schema() && ar.loading()) thin_rebuild();
+    if (!ar.schema() && ar.loading() && overlay_arena_enabled_)
+        virt_memory_.set_floor(0xA0000000u + 448u * 1024 * 1024);
 }
 
 // ---- Cafe runtime (AX, VPAD edges, proc_ui, padscore, act, GX2) -----------
@@ -1123,6 +1131,10 @@ void at_run_boundary(Machine& machine) {
         ++g_save_at_next;
     }
     if (g_save_req.exchange(false)) {
+        if (swhd::active()) {  // macyoshi-swhdcpu: fibers hold registers the saved contexts would miss
+            set_status("SAVE-REFUSED: SWHD CPU tier (NWIIU_SWHD_CPU) is on");
+            return;
+        }
         g_req_swap.store(swap);
         g_armed_at = std::chrono::steady_clock::now();
         g_armed.store(true);

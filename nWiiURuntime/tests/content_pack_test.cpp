@@ -405,6 +405,161 @@ static void test_chunked_words() {
     fs::remove_all(root);
 }
 
+// cpak-drain (12-27): drain() hung forever with both workers idle (3 sightings in full ctest runs). A read-ahead
+// chunk that a reader needs before the worker starts it is queued twice (later + urgent). The worker decodes the
+// urgent copy, later pops the read-ahead copy, finds the slot ready and drops it; that drop emptied the queues
+// without a notify, so a drain() already waiting (it woke on the earlier finish and still saw the queued copy)
+// slept forever. The worker hook makes that order certain: read-ahead jobs wait until the reader moved chunk 4 to
+// the urgent queue, and the stale job waits 200 ms so drain() is surely asleep on the condition variable first.
+static std::atomic<const cpak::Pack*> g_drain_pack{nullptr};
+static std::atomic<int> g_drain_stale{0};
+static std::atomic<bool> g_drain_called{false};
+static void drain_hook(cpak::WorkerJob kind) {
+    using namespace std::chrono;
+    if (kind == cpak::WorkerJob::ahead) {
+        const auto t0 = steady_clock::now();
+        const cpak::Pack* pk = g_drain_pack.load();
+        // ahead_hits turns 1 under the codec lock together with the urgent push of chunk 4, and urgent jobs go
+        // first: no read-ahead job starts before chunk 4 is queued twice (whichever thread gets here first)
+        while (pk && pk->stats().ahead_hits == 0 && steady_clock::now() - t0 < seconds(5))
+            std::this_thread::sleep_for(milliseconds(1));
+    } else if (kind == cpak::WorkerJob::stale) {
+        g_drain_stale.fetch_add(1);
+        const auto t0 = steady_clock::now();
+        while (!g_drain_called && steady_clock::now() - t0 < seconds(5)) std::this_thread::sleep_for(milliseconds(1));
+        std::this_thread::sleep_for(milliseconds(200));
+    }
+}
+static void test_drain_stale_job() {
+    using namespace std::chrono;
+    const auto root = fs::temp_directory_path() /
+                      ("nwiiu-cpak4-" + std::to_string(steady_clock::now().time_since_epoch().count()));
+    const auto content = root / "title" / "content";
+    const std::string text = texty(16 * 4096, 41);
+    write(content / "t.gfa", text);
+    const auto index = root / "title" / "content.cpak";
+    cpak_test::pack_v2(content, index, 4096);
+    unsetenv("NWIIU_FS_CPAK_STEAL_MS");  // a stolen chunk 4 would change the counts below
+    setenv("NWIIU_FS_CPAK_THREAD", "1", 1);
+    setenv("NWIIU_FS_CPAK_AHEAD_KB", "16", 1);  // 4 chunks of read-ahead
+    std::string error;
+    auto pk = cpak::Pack::open(index, &error);
+    unsetenv("NWIIU_FS_CPAK_THREAD");
+    unsetenv("NWIIU_FS_CPAK_AHEAD_KB");
+    require(pk != nullptr && pk->worker_thread(), "drain: open: " + error);
+    g_drain_pack = pk.get();
+    cpak::set_worker_hook(drain_hook);
+    std::string b(100, '\0');
+    // chunk 0 (urgent), then chunks 1-4 queued as read-ahead; the worker holds them in the hook
+    require(pk->read(0, 0, b.data(), 100) == 100 && b == text.substr(0, 100), "drain: read chunk 0");
+    // not sequential (no new read-ahead): chunk 4 is still a queued read-ahead job -> moved to the urgent queue
+    require(pk->read(0, 4 * 4096 + 10, b.data(), 100) == 100 && b == text.substr(4 * 4096 + 10, 100), "drain: read chunk 4");
+    std::atomic<bool> drained{false};
+    std::thread t([&] {
+        g_drain_called = true;  // the stale job's 200 ms start here, not before the drain thread runs
+        pk->drain();
+        drained = true;
+    });
+    const auto t0 = steady_clock::now();
+    while (!drained && steady_clock::now() - t0 < seconds(5)) std::this_thread::sleep_for(milliseconds(5));
+    if (!drained) {
+        std::fprintf(stderr, "FAIL: drain: drain() still waiting 5 s after the last job (lost wake-up on a dropped stale job)\n");
+        std::fflush(stderr);
+        fs::remove_all(root);
+        std::_Exit(1);  // the drain thread can never be joined
+    }
+    t.join();
+    cpak::set_worker_hook(nullptr);
+    const auto st = pk->stats();
+    require(st.ahead_hits == 1 && st.ahead_chunks == 4, "drain: chunk 4 moved from read-ahead to urgent");
+    require(g_drain_stale.load() == 1, "drain: the read-ahead copy of chunk 4 was dropped as stale (got " +
+                                           std::to_string(g_drain_stale.load()) + ")");
+    require(st.worker_decodes == 5 && st.errors == 0, "drain: chunks 0-4 decoded once each on the worker");
+    g_drain_pack = nullptr;
+    pk.reset();
+    fs::remove_all(root);
+}
+
+// cpak-drain review (12-27): a reader waiting for chunk K could lose it when another reader evicted K (the cache was
+// full of pending chunks) between the worker's finish() and the waiter taking the lock back: fetch() returned nullptr
+// and the read failed (short read + stats().errors) for a chunk that decoded fine. Tiny cache (3 slots), no
+// read-ahead, 2 workers, 6 readers on random chunks: every read must succeed with the right bytes.
+static void test_evict_while_waiting() {
+    using namespace std::chrono;
+    const auto root = fs::temp_directory_path() /
+                      ("nwiiu-cpak5-" + std::to_string(steady_clock::now().time_since_epoch().count()));
+    const auto content = root / "title" / "content";
+    const std::string text = texty(64 * 4096, 51);
+    write(content / "t.gfa", text);
+    const auto index = root / "title" / "content.cpak";
+    cpak_test::pack_v2(content, index, 4096);
+    unsetenv("NWIIU_FS_CPAK_STEAL_MS");
+    setenv("NWIIU_FS_CPAK_THREAD", "2", 1);
+    setenv("NWIIU_FS_CPAK_AHEAD_KB", "0", 1);
+    setenv("NWIIU_FS_CPAK_CACHE_KB", "0", 1);  // slots_cap = 3
+    std::string error;
+    auto pk = cpak::Pack::open(index, &error);
+    unsetenv("NWIIU_FS_CPAK_THREAD");
+    unsetenv("NWIIU_FS_CPAK_AHEAD_KB");
+    unsetenv("NWIIU_FS_CPAK_CACHE_KB");
+    require(pk != nullptr && pk->worker_thread(), "evict: open: " + error);
+    std::atomic<int> bad{0};
+    std::vector<std::thread> readers;
+    // each reader: at least 0.6 s and at least 200 reads (a loaded ctest -j box still gets its reads in), at most 20 s
+    const auto t0 = steady_clock::now();
+    for (uint32_t r = 0; r < 6; ++r)
+        readers.emplace_back([&, r] {
+            uint32_t seed = 77 + r;
+            std::string b(100, '\0');
+            for (uint32_t n = 0; bad.load() == 0; ++n) {
+                const auto dt = steady_clock::now() - t0;
+                if ((n >= 200 && dt >= milliseconds(600)) || dt >= seconds(20)) break;
+                seed = seed * 1103515245u + 12345u;
+                const uint64_t off = uint64_t((seed >> 8) % 64) * 4096 + 7;
+                if (pk->read(0, off, b.data(), 100) != 100 || b != text.substr(off, 100)) bad.fetch_add(1);
+            }
+        });
+    for (auto& t : readers) t.join();
+    pk->drain();
+    const auto st = pk->stats();
+    require(bad.load() == 0 && st.errors == 0, "evict: reads failed while their chunk was evicted (bad " +
+                                                   std::to_string(bad.load()) + ", errors " + std::to_string(st.errors) + ")");
+    pk.reset();
+    fs::remove_all(root);
+}
+
+// cpak-drain: a reader that was woken gives its slot back. If the waiter count stayed up, make_room() could never
+// evict and the cache would grow past its cap: here chunk 0 must be gone after 9 newer chunks went through 3 slots.
+static void test_evict_after_wait() {
+    using namespace std::chrono;
+    const auto root = fs::temp_directory_path() /
+                      ("nwiiu-cpak6-" + std::to_string(steady_clock::now().time_since_epoch().count()));
+    const auto content = root / "title" / "content";
+    const std::string text = texty(10 * 4096, 61);
+    write(content / "t.gfa", text);
+    const auto index = root / "title" / "content.cpak";
+    cpak_test::pack_v2(content, index, 4096);
+    unsetenv("NWIIU_FS_CPAK_STEAL_MS");
+    setenv("NWIIU_FS_CPAK_THREAD", "1", 1);
+    setenv("NWIIU_FS_CPAK_AHEAD_KB", "0", 1);
+    setenv("NWIIU_FS_CPAK_CACHE_KB", "0", 1);  // slots_cap = 3
+    std::string error;
+    auto pk = cpak::Pack::open(index, &error);
+    unsetenv("NWIIU_FS_CPAK_THREAD");
+    unsetenv("NWIIU_FS_CPAK_AHEAD_KB");
+    unsetenv("NWIIU_FS_CPAK_CACHE_KB");
+    require(pk != nullptr && pk->worker_thread(), "release: open: " + error);
+    std::string b(100, '\0');
+    for (uint32_t c : {0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 0u})
+        require(pk->read(0, c * 4096 + 7, b.data(), 100) == 100 && b == text.substr(c * 4096 + 7, 100), "release: read");
+    const auto st = pk->stats();
+    require(st.cache_hits == 0 && st.worker_decodes == 11,
+            "release: chunk 0 still cached, slots are not released after a wait (hits " + std::to_string(st.cache_hits) +
+                ", decodes " + std::to_string(st.worker_decodes) + ")");
+    pk.reset();
+    fs::remove_all(root);
+}
+
 // relsize: content_pack_test --same <index A> <index B>: every file of pack B read through the runtime reader must
 // equal the same file of pack A (whole, in 8 MiB pieces, plus random ranges). Checks a re-packed (chunked) pack
 // against the pack it was made from without the loose files. --bench <index> [MiB] prints the cpakbench line.
@@ -606,6 +761,9 @@ int main(int argc, char** argv) {
     test_chunked(2, dict);
     test_chunked(0, dict);
     test_chunked_words();
+    test_drain_stale_job();
+    test_evict_while_waiting();
+    test_evict_after_wait();
     std::puts("content_pack_test OK");
     return 0;
 }

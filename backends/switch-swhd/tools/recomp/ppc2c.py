@@ -52,8 +52,77 @@ SINGLE = _os.environ.get("WWHD_RECOMP_SINGLE", "1") != "0"
 SINGLE_CHECK = _os.environ.get("WWHD_RECOMP_SINGLE_CHECK", "0") == "1"
 fp_state = 0  # bit 2n + half: register n's half (0 ps0, 1 ps1) holds a single-precision value
 cur_addr = 0  # the instruction being translated (for the check build)
-single_stats = [0, 0]  # multiplier operands: rounded, left as they are
+# multiplier operands: rounded, left as they are; (recomp-fused) single-precision results computed in float
+# (FUSED), of which fused multiply-adds; epilogue isyncs left out (ISYNC_EPILOGUE)
+single_stats = [0, 0, 0, 0, 0, 0]  # ... and FPR slot accesses kept in locals (FPR_SLOTS)
 SAVED_FPRS = sum(3 << (2 * n) for n in range(14, 32))  # f14-f31, both halves
+
+
+# ---- (recomp-fused) single-precision arithmetic in float ----
+# A single-precision instruction (fadds fsubs fmuls fdivs fmadds fmsubs fnmadds fnmsubs, and the paired-single
+# arithmetic per slot) whose operands all hold single-precision values (fp_state) is computed in float:
+# - fmadds and its family as one fused single operation (__builtin_fmaf: AArch64 fmadd s): the exact a*c+b rounded
+#   once to single, which is what the PowerPC computes (Dolphin's hardware-tested NI_madd: "only rounds once to
+#   32-bit"). The double form it replaces (a*c exact in double, + b rounded to double, then to single) rounds twice
+#   and is one unit in the last place off when the double sum lands on a midpoint between two singles: rare, and
+#   the float form is the right one there.
+# - fadds fsubs fmuls fdivs as the float operation: for these, rounding first to double (53 bits) and then to single
+#   (24) is the same as rounding once (53 >= 2*24 + 2), so the result is bit-identical to the double form.
+# Both forms give the same result for zeros, infinities, subnormals (the host does not flush them) and overflow; a
+# NaN stays a NaN (which payload, when two operands are NaNs, is the host's choice in either form; the subtracting
+# forms (fmsubs ps_msub and the negated ones) negate frB first, so a NaN frB comes back with its sign flipped; the
+# --ppc-nan-propagation builds wrap both in ppc_nan2/ppc_nan3). The value stays in a float register through a chain
+# (clang folds (float)(double)x). WWHD_RECOMP_FUSED_SINGLE=0 keeps the double forms (A/B; tests).
+_pass_on = lambda v: _os.environ.get(v, "0" if _os.environ.get("WWHD_RECOMP_PLAIN") == "1" else "1") != "0"  # = pass_on
+FUSED = _pass_on("WWHD_RECOMP_FUSED_SINGLE")
+# the compiler's isync after an epilogue's FPR reload (isyncfree.py) is left out: WWHD_RECOMP_ISYNC_EPILOGUE=0 keeps it
+ISYNC_EPILOGUE = _pass_on("WWHD_RECOMP_ISYNC_EPILOGUE")
+isync_free = frozenset()  # their addresses (fork_passes.fork_prepare)
+# the compiler's FPR save slots in locals (slotelide.py): WWHD_RECOMP_FPR_SLOTS=1 (off by default: it changes the
+# control flow of the functions it touches, so a PGO profile made before drops theirs; ASA has no profile)
+FPR_SLOTS = _os.environ.get("WWHD_RECOMP_FPR_SLOTS", "0") == "1"
+slot_at = {}  # this function's: address -> (kind, n, offset) (fork_passes.fork_begin_function)
+
+
+def slot_name(off):
+    return "fsl_%s%X" % ("m" if off < 0 else "", abs(off))
+
+
+def slot_text(d, kind, off):
+    """an FPR save slot's store or reload as a local (slotelide.py); bit for bit the memory round trip"""
+    v = slot_name(off)
+    single_stats[5] += 1
+    if kind == "save8":
+        return "%s = %s;" % (v, F0(d))
+    if kind == "save4":  # stfs then lfs: a single-precision value comes back as it is
+        return "%s = %s;" % (v, F0(d) if is_single(d, 0) else "ppc_stfs_lfs(%s)" % F0(d))
+    if kind == "load8":
+        return "%s = %s;" % (F0(d), v)
+    return "{ double v = %s; %s = v; %s = v; }" % (v, F0(d), F1(d))
+
+
+def is_single(n, half):
+    return SINGLE and bool(fp_state >> (2 * n + half) & 1)
+
+
+def fsingle(kind, x, y, z=None):
+    """the float form of a single-precision operation on register halves x, y (and z), each (n, half): kind is
+    div sub add mul (x op y) or madd msub nmadd nmsub (x * y +- z, negated); None unless FUSED and every operand
+    holds a single-precision value"""
+    ops = (x, y) if z is None else (x, y, z)
+    if not FUSED or not all(is_single(*o) for o in ops):
+        return None
+    f = ["(float)%s" % (F0(n) if h == 0 else F1(n)) for n, h in ops]
+    if SINGLE_CHECK:  # check builds: every operand taken as single is checked at run time (ppc_single_check)
+        f = ["(float)ppc_single_check(%s, 0x%08Xu)" % (F0(n) if h == 0 else F1(n), cur_addr) for n, h in ops]
+    single_stats[2] += 1
+    if kind in ("div", "sub", "add", "mul"):
+        return "(double)(%s %s %s)" % (f[0], {"div": "/", "sub": "-", "add": "+", "mul": "*"}[kind], f[1])
+    single_stats[3] += 1
+    neg = "-" if kind in ("msub", "nmsub") else ""
+    e = "(double)__builtin_fmaf(%s, %s, %s%s)" % (f[0], f[1], neg, f[2])
+    # the negation of the rounded single (ppc.h ppc_f32_rounded: clang would make it fnmadd, wrong for an exact zero)
+    return "-(double)ppc_f32_rounded(%s)" % e[len("(double)"):] if kind in ("nmadd", "nmsub") else e
 
 
 def M(n, half):
@@ -251,6 +320,9 @@ def translate(addr, w, ctx):
             fd, fs = d >> 2, a >> 2
             return "memmove(&c->cr[%d], &c->cr[%d], 4);" % (4 * fd, 4 * fs)
         if xo == 150:  # isync: orders later loads after earlier ones (acquire on Espresso's lock idioms)
+            if ISYNC_EPILOGUE and cur_addr in isync_free:  # (recomp-fused) the compiler's epilogue one (isyncfree.py)
+                single_stats[4] += 1
+                return "; /* isync (epilogue) */"
             return "__atomic_thread_fence(__ATOMIC_ACQUIRE);"
         raise Unhandled("op19 xo=%d" % xo)
 
@@ -322,6 +394,9 @@ def translate(addr, w, ctx):
             ra0(a), simm & 0xFFFFFFFF, " ".join("st32(ea + %d, %s);" % (4 * (r - d), R(r)) for r in range(d, 32)))
 
     # --- FP load/store D-form ---
+    if op in (48, 50, 52, 54) and a == 1 and addr in slot_at and addr == cur_addr:  # (recomp-fused) slotelide.py
+        kind, n, off = slot_at[addr]
+        return slot_text(d, kind, off)
     if op in (48, 49, 50, 51):  # lfs lfsu lfd lfdu
         upd = op in (49, 51)
         single = op in (48, 49)
@@ -595,6 +670,18 @@ def translate59(w, d, a, b, cc):
         })
     if xo not in ex:
         raise Unhandled("op59 xo=%d" % xo)
+    fl = None
+    if xo in (18, 20, 21):
+        fl = fsingle({18: "div", 20: "sub", 21: "add"}[xo], (a, 0), (b, 0))
+        fl = fl and nan2(fa, fb, fl)
+    elif xo == 25:
+        fl = fsingle("mul", (a, 0), (cc, 0))
+        fl = fl and nan2(fa, fc, fl)
+    elif xo in (28, 29, 30, 31):
+        fl = fsingle({28: "msub", 29: "madd", 30: "nmsub", 31: "nmadd"}[xo], (a, 0), (cc, 0), (b, 0))
+        fl = fl and nan3(fa, fb, fc, fl)
+    if fl:
+        return "{ double v = to_single(%s); %s = v; %s = v; }%s" % (fl, F0(d), F1(d), fp_rc(w))
     return "{ double v = to_single(%s); %s = v; %s = v; }%s" % (ex[xo], F0(d), F1(d), fp_rc(w))
 
 
@@ -678,34 +765,49 @@ def translate4(w, d, a, b, cc):
     def pair(e0, e1):
         return "{ double v0 = to_single(%s), v1 = to_single(%s); %s = v0; %s = v1; }%s" % (e0, e1, F0(d), F1(d), fp_rc(w))
 
+    def L(kind, x, y, z, old):
+        """one slot: the float form (fsingle) when its operands are single, else the double form `old`. x, y, z are
+        (n, half); the NaN rule's operand order is the PowerPC's (A, B, C)"""
+        e = fsingle(kind, x, y, z)
+        if not e:
+            return old
+        h = lambda o: F0(o[0]) if o[1] == 0 else F1(o[0])
+        return nan2(h(x), h(y), e) if z is None else nan3(h(x), h(z), h(y), e)
+
     if xo5 in (10, 11, 12, 13, 14, 15, 18, 20, 21, 23, 24, 25, 26, 28, 29, 30, 31):
         if xo5 == 10: return "{ double v0 = to_single(%s), v1 = %s; %s = v0; %s = v1; }" % (
-            nan2(A0, B1, "%s + %s" % (A0, B1)), C1, F0(d), F1(d))
+            L("add", (a, 0), (b, 1), None, nan2(A0, B1, "%s + %s" % (A0, B1))), C1, F0(d), F1(d))
         if xo5 == 11: return "{ double v0 = %s, v1 = to_single(%s); %s = v0; %s = v1; }" % (
-            C0, nan2(A0, B1, "%s + %s" % (A0, B1)), F0(d), F1(d))
-        if xo5 == 12: return pair(nan2(A0, C0, "%s * %s" % (A0, M(cc, 0))), nan2(A1, C0, "%s * %s" % (A1, M(cc, 0))))
-        if xo5 == 13: return pair(nan2(A0, C1, "%s * %s" % (A0, M(cc, 1))), nan2(A1, C1, "%s * %s" % (A1, M(cc, 1))))
-        if xo5 == 14: return pair(nan3(A0, B0, C0, "%s * %s + %s" % (A0, M(cc, 0), B0)),
-                                  nan3(A1, B1, C0, "%s * %s + %s" % (A1, M(cc, 0), B1)))
-        if xo5 == 15: return pair(nan3(A0, B0, C1, "%s * %s + %s" % (A0, M(cc, 1), B0)),
-                                  nan3(A1, B1, C1, "%s * %s + %s" % (A1, M(cc, 1), B1)))
-        if xo5 == 18: return pair(nan2(A0, B0, "%s / %s" % (A0, B0)), nan2(A1, B1, "%s / %s" % (A1, B1)))
-        if xo5 == 20: return pair(nan2(A0, B0, "%s - %s" % (A0, B0)), nan2(A1, B1, "%s - %s" % (A1, B1)))
-        if xo5 == 21: return pair(nan2(A0, B0, "%s + %s" % (A0, B0)), nan2(A1, B1, "%s + %s" % (A1, B1)))
+            C0, L("add", (a, 0), (b, 1), None, nan2(A0, B1, "%s + %s" % (A0, B1))), F0(d), F1(d))
+        if xo5 == 12: return pair(L("mul", (a, 0), (cc, 0), None, nan2(A0, C0, "%s * %s" % (A0, M(cc, 0)))),
+                                  L("mul", (a, 1), (cc, 0), None, nan2(A1, C0, "%s * %s" % (A1, M(cc, 0)))))
+        if xo5 == 13: return pair(L("mul", (a, 0), (cc, 1), None, nan2(A0, C1, "%s * %s" % (A0, M(cc, 1)))),
+                                  L("mul", (a, 1), (cc, 1), None, nan2(A1, C1, "%s * %s" % (A1, M(cc, 1)))))
+        if xo5 == 14: return pair(L("madd", (a, 0), (cc, 0), (b, 0), nan3(A0, B0, C0, "%s * %s + %s" % (A0, M(cc, 0), B0))),
+                                  L("madd", (a, 1), (cc, 0), (b, 1), nan3(A1, B1, C0, "%s * %s + %s" % (A1, M(cc, 0), B1))))
+        if xo5 == 15: return pair(L("madd", (a, 0), (cc, 1), (b, 0), nan3(A0, B0, C1, "%s * %s + %s" % (A0, M(cc, 1), B0))),
+                                  L("madd", (a, 1), (cc, 1), (b, 1), nan3(A1, B1, C1, "%s * %s + %s" % (A1, M(cc, 1), B1))))
+        if xo5 == 18: return pair(L("div", (a, 0), (b, 0), None, nan2(A0, B0, "%s / %s" % (A0, B0))),
+                                  L("div", (a, 1), (b, 1), None, nan2(A1, B1, "%s / %s" % (A1, B1))))
+        if xo5 == 20: return pair(L("sub", (a, 0), (b, 0), None, nan2(A0, B0, "%s - %s" % (A0, B0))),
+                                  L("sub", (a, 1), (b, 1), None, nan2(A1, B1, "%s - %s" % (A1, B1))))
+        if xo5 == 21: return pair(L("add", (a, 0), (b, 0), None, nan2(A0, B0, "%s + %s" % (A0, B0))),
+                                  L("add", (a, 1), (b, 1), None, nan2(A1, B1, "%s + %s" % (A1, B1))))
         if xo5 == 23:
             return "{ double v0 = ppc_fsel(%s, %s, %s), v1 = ppc_fsel(%s, %s, %s); %s = v0; %s = v1; }" % (
                 A0, B0, C0, A1, B1, C1, F0(d), F1(d))
         if xo5 == 24: return pair("ppc_fres(%s)" % B0, "ppc_fres(%s)" % B1)
-        if xo5 == 25: return pair(nan2(A0, C0, "%s * %s" % (A0, M(cc, 0))), nan2(A1, C1, "%s * %s" % (A1, M(cc, 1))))
+        if xo5 == 25: return pair(L("mul", (a, 0), (cc, 0), None, nan2(A0, C0, "%s * %s" % (A0, M(cc, 0)))),
+                                  L("mul", (a, 1), (cc, 1), None, nan2(A1, C1, "%s * %s" % (A1, M(cc, 1)))))
         if xo5 == 26: return pair("ppc_frsqrte(%s)" % B0, "ppc_frsqrte(%s)" % B1)
-        if xo5 == 28: return pair(nan3(A0, B0, C0, "%s * %s - %s" % (A0, M(cc, 0), B0)),
-                                  nan3(A1, B1, C1, "%s * %s - %s" % (A1, M(cc, 1), B1)))
-        if xo5 == 29: return pair(nan3(A0, B0, C0, "%s * %s + %s" % (A0, M(cc, 0), B0)),
-                                  nan3(A1, B1, C1, "%s * %s + %s" % (A1, M(cc, 1), B1)))
-        if xo5 == 30: return pair(nan3(A0, B0, C0, "-(%s * %s - %s)" % (A0, M(cc, 0), B0)),
-                                  nan3(A1, B1, C1, "-(%s * %s - %s)" % (A1, M(cc, 1), B1)))
-        if xo5 == 31: return pair(nan3(A0, B0, C0, "-(%s * %s + %s)" % (A0, M(cc, 0), B0)),
-                                  nan3(A1, B1, C1, "-(%s * %s + %s)" % (A1, M(cc, 1), B1)))
+        if xo5 == 28: return pair(L("msub", (a, 0), (cc, 0), (b, 0), nan3(A0, B0, C0, "%s * %s - %s" % (A0, M(cc, 0), B0))),
+                                  L("msub", (a, 1), (cc, 1), (b, 1), nan3(A1, B1, C1, "%s * %s - %s" % (A1, M(cc, 1), B1))))
+        if xo5 == 29: return pair(L("madd", (a, 0), (cc, 0), (b, 0), nan3(A0, B0, C0, "%s * %s + %s" % (A0, M(cc, 0), B0))),
+                                  L("madd", (a, 1), (cc, 1), (b, 1), nan3(A1, B1, C1, "%s * %s + %s" % (A1, M(cc, 1), B1))))
+        if xo5 == 30: return pair(L("nmsub", (a, 0), (cc, 0), (b, 0), nan3(A0, B0, C0, "-(%s * %s - %s)" % (A0, M(cc, 0), B0))),
+                                  L("nmsub", (a, 1), (cc, 1), (b, 1), nan3(A1, B1, C1, "-(%s * %s - %s)" % (A1, M(cc, 1), B1))))
+        if xo5 == 31: return pair(L("nmadd", (a, 0), (cc, 0), (b, 0), nan3(A0, B0, C0, "-(%s * %s + %s)" % (A0, M(cc, 0), B0))),
+                                  L("nmadd", (a, 1), (cc, 1), (b, 1), nan3(A1, B1, C1, "-(%s * %s + %s)" % (A1, M(cc, 1), B1))))
     if xo5 in (6, 7):  # psq_lx psq_stx psq_lux psq_stux
         xo6 = (w >> 1) & 0x3F
         upd = xo6 in (38, 39)

@@ -199,6 +199,21 @@ std::vector<Shader> find_struct_shaders(std::span<const Region> regions) {
     return scan_structs(regions, false);
 }
 
+std::vector<Shader> find_fsha_struct_shaders(std::span<const uint8_t> file) {
+    std::vector<Shader> out;
+    for (size_t off = 0; off + 16 <= file.size(); off += 4) {
+        if (be32(file, off) != 0x46534841 || file[off + 4] != 3 || file[off + 5] < 2 || file[off + 5] > 5 ||
+            file[off + 8] != 0xfe || file[off + 9] != 0xff) continue;
+        const uint32_t size = be32(file, off + 12);
+        if (size < 0x40 || size > file.size() - off || size > (64u << 20) || size % 4) continue;
+        const Region archive{0, {file.begin() + off, file.begin() + off + size}};
+        auto stages = scan_structs(std::span<const Region>(&archive, 1), true);
+        for (auto& s : stages) out.push_back(std::move(s));
+        off += size - 4;
+    }
+    return out;
+}
+
 // FSHA 3.5 resources can store GX2 structs instead of PM4 display lists.
 // Their program offsets are relative to the pointer word in the archive.
 std::vector<Shader> find_resource_shaders(std::span<const uint8_t> file, bool tar) {

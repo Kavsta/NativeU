@@ -1,6 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: MPL-2.0
-# (base/p6, p8, feat-yoshifeat, best1230) MPL-2.0. Host test of package 6's (and 8's kYoshiP8, shared2 kYoshiS2, kYoshiF1, best1230 kYoshiB1) built-in word defaults (runtime/src/yexp/yexp_word_defaults.h)
+# (base/p6, p8, feat-yoshifeat, best1230) MPL-2.0. Host test of package 6's (and 8's kYoshiP8, shared2 kYoshiS2, kYoshiF1, best1230 kYoshiB1, post1231 kYoshiC1, best1231 kYoshiD1, best0101 kYoshiE1) built-in word defaults (runtime/src/yexp/yexp_word_defaults.h)
 # through the readers the build uses, plus its mutation check with --mutate (each mutant edits a temporary copy of the
 # header; the test must fail for every one). ASan + UBSan, synthetic env, no game data.
 #   tools/swhdbase/test_word_defaults.sh [--mutate]
@@ -36,8 +36,9 @@ done <<'M'
 rdv off|{"YEXP_RDV_FAST", "1"},|{"YEXP_RDV_FAST", "0"},
 mp row gone|    {"YEXP_MP_QUIET", "1"},            // MP task queues notify only waiters, after the unlock|
 aot verify|{"YEXP_SO_AOT", "1"},|{"YEXP_SO_AOT", "2"},
-dynres floor 0.75|{"WWHD_DYNAMIC_RES", "0.6"},|{"WWHD_DYNAMIC_RES", "1"},
-dynres off|{"WWHD_DYNAMIC_RES", "0.6"},|{"WWHD_DYNAMIC_RES", "0"},
+dynres floor 0.75|{"WWHD_DYNAMIC_RES", "0.55"},|{"WWHD_DYNAMIC_RES", "1"},
+dynres off|{"WWHD_DYNAMIC_RES", "0.55"},|{"WWHD_DYNAMIC_RES", "0"},
+dynres floor 0.6 (pre 12-31)|{"WWHD_DYNAMIC_RES", "0.55"},|{"WWHD_DYNAMIC_RES", "0.6"},
 steady row gone|    {"YEXP_DYNRES_STEADY", "1"},       // the steady controller (dynres_steady.h)|
 core3 yes|{"YEXP_CORE3", "1"},|{"YEXP_CORE3", "yes"},
 async copy off|{"WWHD_DK_ASYNC_COPY", "1"},       // the copy thread|{"WWHD_DK_ASYNC_COPY", "0"},       // the copy thread
@@ -61,8 +62,8 @@ core3 pair never|        if (core3_usable()) k += apply(kYoshiP6Core3|        if
 common before yoshi|    if (yoshi) {\n        k += apply(kYoshiP6,|    k += apply(common, N, get, set, on_set);\n    if (yoshi) {\n        k += apply(kYoshiP6,
 yoshi ignored|    if (yoshi) {\n        k += apply(kYoshiP6,|    if (true) {\n        k += apply(kYoshiP6,
 common skipped|    return k + apply(common, N, get, set, on_set);|    return k;
-core3 asked before words|        k += apply(kYoshiP6, sizeof kYoshiP6 / sizeof kYoshiP6[0], get, set, on_set);\n        k += apply(kYoshiP8, sizeof kYoshiP8 / sizeof kYoshiP8[0], get, set, on_set);\n        k += apply(kYoshiS2, sizeof kYoshiS2 / sizeof kYoshiS2[0], get, set, on_set);\n        k += apply(kYoshiF1, sizeof kYoshiF1 / sizeof kYoshiF1[0], get, set, on_set);\n        k += apply(kYoshiB1, sizeof kYoshiB1 / sizeof kYoshiB1[0], get, set, on_set);\n        if (core3_usable())|        const bool c3 = core3_usable();\n        k += apply(kYoshiP6, sizeof kYoshiP6 / sizeof kYoshiP6[0], get, set, on_set);\n        k += apply(kYoshiP8, sizeof kYoshiP8 / sizeof kYoshiP8[0], get, set, on_set);\n        k += apply(kYoshiS2, sizeof kYoshiS2 / sizeof kYoshiS2[0], get, set, on_set);\n        k += apply(kYoshiF1, sizeof kYoshiF1 / sizeof kYoshiF1[0], get, set, on_set);\n        k += apply(kYoshiB1, sizeof kYoshiB1 / sizeof kYoshiB1[0], get, set, on_set);\n        if (c3)
-marker|"word defaults p8 s2 f1 b1"|"word defaults p8 f1 b1"
+core3 asked before words|        k += apply(kYoshiP6, sizeof kYoshiP6 / sizeof kYoshiP6[0], get, set, on_set);\n        k += apply(kYoshiP8, sizeof kYoshiP8 / sizeof kYoshiP8[0], get, set, on_set);\n        k += apply(kYoshiS2, sizeof kYoshiS2 / sizeof kYoshiS2[0], get, set, on_set);\n        k += apply(kYoshiF1, sizeof kYoshiF1 / sizeof kYoshiF1[0], get, set, on_set);\n        k += apply(kYoshiB1, sizeof kYoshiB1 / sizeof kYoshiB1[0], get, set, on_set);\n        k += apply(kYoshiC1, sizeof kYoshiC1 / sizeof kYoshiC1[0], get, set, on_set);\n        k += apply(kYoshiD1, sizeof kYoshiD1 / sizeof kYoshiD1[0], get, set, on_set);\n        k += apply(kYoshiE1, sizeof kYoshiE1 / sizeof kYoshiE1[0], get, set, on_set);\n        if (core3_usable())|        const bool c3 = core3_usable();\n        k += apply(kYoshiP6, sizeof kYoshiP6 / sizeof kYoshiP6[0], get, set, on_set);\n        k += apply(kYoshiP8, sizeof kYoshiP8 / sizeof kYoshiP8[0], get, set, on_set);\n        k += apply(kYoshiS2, sizeof kYoshiS2 / sizeof kYoshiS2[0], get, set, on_set);\n        k += apply(kYoshiF1, sizeof kYoshiF1 / sizeof kYoshiF1[0], get, set, on_set);\n        k += apply(kYoshiB1, sizeof kYoshiB1 / sizeof kYoshiB1[0], get, set, on_set);\n        k += apply(kYoshiC1, sizeof kYoshiC1 / sizeof kYoshiC1[0], get, set, on_set);\n        k += apply(kYoshiD1, sizeof kYoshiD1 / sizeof kYoshiD1[0], get, set, on_set);\n        k += apply(kYoshiE1, sizeof kYoshiE1 / sizeof kYoshiE1[0], get, set, on_set);\n        if (c3)
+marker|"word defaults p8 s2 f1 b1 c1 d1 e1"|"word defaults p8 f1 b1 c1 d1 e1"
 s2 depth off|{"WWHD_DK_DEPTH_COMPRESSION", "1"},|{"WWHD_DK_DEPTH_COMPRESSION", "0"},
 s2 depth row gone|    {"WWHD_DK_DEPTH_COMPRESSION", "1"},  // depth render targets with HwCompression (surfaces.cpp depth_compression)|
 s2 table never applied|        k += apply(kYoshiS2, sizeof kYoshiS2 / sizeof kYoshiS2[0], get, set, on_set);\n|
@@ -84,6 +85,8 @@ pmcs per use gone|    {"YEXP_TEX_PER_USE", "1"},               // texture check 
 pmcs hud depth off|{kHudDepthWord, "1"},|{kHudDepthWord, "0"},
 pmcs table never|    if (title == Title::pmcs) k += apply(kPmcs|    if (false) k += apply(kPmcs
 pmcs table for yoshi|    if (title == Title::pmcs) k += apply(kPmcs|    if (title != Title::other) k += apply(kPmcs
+pmcs spec off|{"YEXP_SHADER_SPEC", "1"},|{"YEXP_SHADER_SPEC", "0"},
+pmcs spec gone|    {"YEXP_SHADER_SPEC", "1"},\n|
 pmcs speed word|    {kHudDepthWord, "1"},|    {kHudDepthWord, "1"}, {"YEXP_RDV_FAST", "1"},
 generic never applied|    k += apply_generic(title, get, set, on_set);\n|
 generic yoshi gets other|               apply(kGenericDevYoshi, kGenericDevYoshiCount|               apply(kGenericDevOther, kGenericDevOtherCount
@@ -92,7 +95,16 @@ generic other empty|    return apply(kGenericOther, kGenericOtherCount, get, set
 dev rows never|apply(kGenericDevYoshi, kGenericDevYoshiCount, get, set, on_set);|0;
 bool form maps wrong|yoshi ? Title::yoshi : Title::other|yoshi ? Title::yoshi : Title::pmcs
 hud depth name|"YEXP_HUD_DEPTH";|"YEXP_HUD_DEPT";
-pmcs marker|"word defaults pmcs-s1"|"word defaults pmcs"
+pmcs marker|"word defaults pmcs-s3"|"word defaults pmcs-s2"
+pmcs pointer off|{"YEXP_PAD_POINTER", "auto"},|{"YEXP_PAD_POINTER", "off"},
+pmcs pointer on|{"YEXP_PAD_POINTER", "auto"},|{"YEXP_PAD_POINTER", "on"},
+pmcs pointer shares popup|{"YEXP_PAD_POINTER", "auto"},|{"YEXP_PAD_POINTER", "auto,click=StickR"},
+pmcs pointer bad|{"YEXP_PAD_POINTER", "auto"},|{"YEXP_PAD_POINTER", "automatic"},
+pmcs pointer row gone|    {"YEXP_PAD_POINTER", "auto"},\n|
+pmcs popup off|{"YEXP_PAD_POPUP", "StickR:2000"},|{"YEXP_PAD_POPUP", "0"},
+pmcs popup x|{"YEXP_PAD_POPUP", "StickR:2000"},|{"YEXP_PAD_POPUP", "X:2000"},
+pmcs vpad touch off|{"YEXP_VPAD_TOUCH", "1"},           //|{"YEXP_VPAD_TOUCH", "0"},           //
+pmcs popup row gone|    {"YEXP_PAD_POPUP", "StickR:2000"},  // hold the right stick click 2 s: the GamePad panel pops up and back\n|
 f1 so off|{"YEXP_SO_CPU", "1"},|{"YEXP_SO_CPU", "0"},
 f1 so verify|{"YEXP_SO_CPU", "1"},|{"YEXP_SO_CPU", "2"},
 f1 so row gone|    {"YEXP_SO_CPU", "1"},              // stream-out|    // stream-out
@@ -110,8 +122,33 @@ b1 gs row gone|    {"YEXP_GS", "1"},                  // GX2 geometry shaders on
 b1 verify added|    {"YEXP_GS", "1"},|    {"YEXP_GS", "1"}, {"YEXP_HEAPIDX_VERIFY", "1"},
 b1 table never applied|        k += apply(kYoshiB1, sizeof kYoshiB1 / sizeof kYoshiB1[0], get, set, on_set);\n|
 b1 table for pmcs|    if (title == Title::pmcs) k += apply(kPmcs|    if (title == Title::pmcs) k += apply(kYoshiB1, 4, get, set, on_set) + apply(kPmcs
-b1 marker|"word defaults p8 s2 f1 b1"|"word defaults p8 s2 f1"
+b1 marker|"word defaults p8 s2 f1 b1 c1 d1 e1"|"word defaults p8 s2 f1 c1 d1 e1"
+c1 mirror off|{"YEXP_PAD_MIRROR", "1"},|{"YEXP_PAD_MIRROR", "0"},
+c1 mirror row gone|    {"YEXP_PAD_MIRROR", "1"},          // the GamePad|    // the GamePad
+c1 plain off|{"YEXP_PRESENT_PLAIN", "1"},|{"YEXP_PRESENT_PLAIN", "0"},
+c1 plain yes|{"YEXP_PRESENT_PLAIN", "1"},|{"YEXP_PRESENT_PLAIN", "yes"},
+c1 table never applied|        k += apply(kYoshiC1, sizeof kYoshiC1 / sizeof kYoshiC1[0], get, set, on_set);\n|
+c1 table for pmcs|    if (title == Title::pmcs) k += apply(kPmcs|    if (title == Title::pmcs) k += apply(kYoshiC1, 2, get, set, on_set) + apply(kPmcs
+c1 marker|"word defaults p8 s2 f1 b1 c1 d1 e1"|"word defaults p8 s2 f1 b1 d1 e1"
 f1 table for pmcs|    if (title == Title::pmcs) k += apply(kPmcs|    if (title == Title::pmcs) k += apply(kYoshiF1, 2, get, set, on_set) + apply(kPmcs
-f1 marker|"word defaults p8 s2 f1 b1"|"word defaults p8 s2 b1"
+f1 marker|"word defaults p8 s2 f1 b1 c1 d1 e1"|"word defaults p8 s2 b1 c1 d1 e1"
+d1 thick off|{"WWHD_DK_FAST_DETILE_THICK", "1"},|{"WWHD_DK_FAST_DETILE_THICK", "0"},
+d1 thick yes|{"WWHD_DK_FAST_DETILE_THICK", "1"},|{"WWHD_DK_FAST_DETILE_THICK", "yes"},
+d1 thick row gone|    {"WWHD_DK_FAST_DETILE_THICK", "1"},  // no element|    // no element
+d1 table never applied|        k += apply(kYoshiD1, sizeof kYoshiD1 / sizeof kYoshiD1[0], get, set, on_set);\n|
+d1 table for pmcs|    if (title == Title::pmcs) k += apply(kPmcs|    if (title == Title::pmcs) k += apply(kYoshiD1, 1, get, set, on_set) + apply(kPmcs
+d1 marker|"word defaults p8 s2 f1 b1 c1 d1 e1"|"word defaults p8 s2 f1 b1 c1 e1"
+e1 lean off|{"YEXP_MUTEX_LEAN", "1"},|{"YEXP_MUTEX_LEAN", "0"},
+e1 lean yes|{"YEXP_MUTEX_LEAN", "1"},|{"YEXP_MUTEX_LEAN", "yes"},
+e1 lean row gone|    {"YEXP_MUTEX_LEAN", "1"},              // word mutex|    // word mutex
+e1 chunks 3|{"WWHD_DK_IMAGE_CHUNKS_START", "4"},|{"WWHD_DK_IMAGE_CHUNKS_START", "3"},
+e1 chunks 8|{"WWHD_DK_IMAGE_CHUNKS_START", "4"},|{"WWHD_DK_IMAGE_CHUNKS_START", "8"},
+e1 chunks off|{"WWHD_DK_IMAGE_CHUNKS_START", "4"},|{"WWHD_DK_IMAGE_CHUNKS_START", "0"},
+e1 chunks row gone|    {"WWHD_DK_IMAGE_CHUNKS_START", "4"},   // the image|    // the image
+e1 fast dropped from b1|    {"YEXP_MUTEX_FAST", "1"},|    {"YEXP_MUTEX_SPIN_US", "1"},
+e1 table never applied|        k += apply(kYoshiE1, sizeof kYoshiE1 / sizeof kYoshiE1[0], get, set, on_set);\n|
+e1 table for pmcs|    if (title == Title::pmcs) k += apply(kPmcs|    if (title == Title::pmcs) k += apply(kYoshiE1, 2, get, set, on_set) + apply(kPmcs
+e1 table for other|    return k + apply(common, N, get, set, on_set);|    if (title == Title::other) k += apply(kYoshiE1, 2, get, set, on_set);\n    return k + apply(common, N, get, set, on_set);
+e1 marker|"word defaults p8 s2 f1 b1 c1 d1 e1"|"word defaults p8 s2 f1 b1 c1 d1"
 M
 echo "$killed of $total mutations killed"; [ $killed = $total ]

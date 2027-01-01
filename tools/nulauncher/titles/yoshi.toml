@@ -18,3 +18,7 @@ config      = "configs/yoshi-eu-v16.toml"
 pass_config = true
 flags       = ["--wiiu-fast"]
 level       = "ingame"
+# The 3-player mod (a third Yoshi sharing player 2's stats, a third Controller Settings panel): OFF by default,
+# `nu run yoshi --target mac --players 3` turns it on (configs/yoshi-eu-v16.toml [env_profile.yoshi-mac-card]
+# holds its layout, inert without NWIIU_SHADOW_PLAYERS=1).
+players3 = { NWIIU_SHADOW_PLAYERS = "1", NWIIU_PLAYERS = "3" }

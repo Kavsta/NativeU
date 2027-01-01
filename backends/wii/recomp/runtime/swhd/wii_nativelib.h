@@ -2359,3 +2359,365 @@ static __attribute__((noinline)) void nl_bspline2_checked(Cpu* c, const int32_t*
 static inline void nl_bspline2_checked(Cpu* c, const int32_t* k, void (*game)(Cpu* __restrict)) { (void)k; game(c); }
 #endif
 #undef NL_BS_SDA
+
+/* ======== batch yarn2 (kirbyyarnfull): a game engine's adaptive subdivision of a strand ========
+ * yarn_subdiv(r3 obj, r4 A, r5 B, r6 span, r7 slot; f1 tA, f2 tB, f3 w): the points A and B (two floats each) are the
+ * strand at the parameters tA and tB. Not SDK code: a title's own (its profile names where), found by shape.
+ *
+ * What the game's code does (and the translation of it, which is what "the same" is measured against), one call:
+ *  - a frame of 0x70 bytes: the back chain, the return address in the caller's frame (r1 + 4), f28-f31 as doubles
+ *    (+0x30 .. +0x60) and as pairs through GQR0 (+0x38 .. +0x68: denormals flushed), r27-r31 (+0x1C .. +0x2C);
+ *  - tA == tB: return. Else dy = single(A.y - B.y), dx = single(A.x - B.x) (stored as floats at +0xC / +8) and
+ *    len2 = single(dx * dx + single(dy * dy)) (the multiply-add as a double product then sum);
+ *  - len2 <= obj + 0xDC (NaN: not <=), or the depth word obj + 0xE0 >= 10: EMIT: B's two words copied (as words) to
+ *    the staging slot's point buffer at its count (stage + 4 * slot: the count, + 0xC: the buffer), the count + 1; and
+ *    when depth < the byte obj + 0x10 (n): obj + 0xE4 += table[n - depth] - 1 (the weights cache's slots of the
+ *    subtree not made);
+ *  - else SPLIT: the mid point at +0x10 is set to the 0.0 word, mid = single(0.5 * single(tA + tB)); when depth < n
+ *    the weights word for it: obj + 0xC's array (0: none) at (byte obj + 0x11) * (span - 3) + obj + 0xE4, and
+ *    obj + 0xE4 + 1. Then the mid point by one of three evaluators, by bit 1 of the halfword obj + 0x14 and w: set and
+ *    w == 0.0: the spline point (bspline2_eval's row); set and w != 0.0: ev_a; clear: ev_b (out = r1 + 0x10, f1 = mid,
+ *    r3 obj, r4 span, r5 the weights word's pointer). depth + 1, the same for (A, mid; tA, mid) and (mid, B; mid,
+ *    tB), depth - 1. r27-r31, f28-f31 and the return address come back from the frame.
+ *
+ * The body is that recursion in host code: one host call per node, its frame's bytes written by the body (the dead
+ * ones too), every guest load and store the game's code makes made in the game's order (so memory that lies over
+ * other memory, a point over the frame, the obj over the stack, works out as it does in the game), the same double
+ * arithmetic with to_single at the same points (bit-exact by construction; -ffp-contract=off), and the evaluators
+ * called with the registers the game's code has at those calls. What it leaves out: the translation's register file
+ * traffic at the two recursive calls (every argument, f28-f31 both halves, r0, r3-r7 written back and read again),
+ * its entry polls, its stack accessors' checks (one check of the whole stack reach on entry), and the call of the
+ * spline row's wrapper (its body is called directly; a call it hands back goes to the wrapper, the game's code).
+ * The evaluators see what they read of the registers as the game's code has them: the arguments (r1, r3-r6, f1, f2),
+ * r27-r31 and f28-f31 both halves (they save them, so those reach memory), the return address; for the dead ones the
+ * processor's values where the body has them at hand (r0, r7, r11, f0-f6). A translation's own leftovers in dead
+ * registers (r8-r10, r12, the second halves of f1-f6, cr0/cr1) may differ: a function the compiler made never reads
+ * a register it did not write or was not passed.
+ * Registers at the return: r1, lr, r27-r31, f28-f31 (both halves) read back from the frame as the game's epilogue
+ * does; r3 and r4 as the last instruction leaves them (dead, a void function, but the translation writes them back:
+ * the depth word read after the children and the last child's r4; obj and the count, n, or table + slots in a leaf).
+ * The translation's callee-saved locals are trusted across a call (WII_SWHD_WB_SAVED, the Switch build), as here.
+ * Handed back to the game's code (nothing stored yet): GQR0 not plain floats (the pairs), tA or tB not a number of
+ * magnitude <= 2^126 (so no mid point is ever a NaN: the operand order of a sum of two NaNs is the compiler's), the
+ * 0.5 not exactly 0.5 (it is read again at every split, as the game's code does: a point buffer that runs over it
+ * changes it for both; a NaN there then, the one case left to the compiler's operand order), the stack reach (NL_SD_DEPTH frames below r1, the return address above), obj's 0xE8 bytes,
+ * A, B, the staging slot's two words or the two small-data constants not plain memory. A subtree deeper than
+ * NL_SD_DEPTH host frames is called as the function (the row: its own checks). A point buffer or table address
+ * that is not plain memory goes through the checked accessors.
+ * Polls: the body makes none of its own; the evaluators it calls through their wrappers poll at entry. With the
+ * spline row on, its body is called directly (no wrapper, no poll): a strand of spline points (up to ~1000 calls,
+ * well under a millisecond) answers interrupts at its end, where the game's code polls at every node.
+ * Hosts: AArch64 with plain float evaluation (the reasoning of the spline row's body, which it calls). */
+extern volatile unsigned char wii_nl_sd_check;
+void wii_nl_sd_note(int what, uint64_t game_ticks, uint64_t row_ticks);  /* what: as wii_nl_bs_note's */
+void wii_nl_sd_detail(int where, uint32_t game, uint32_t body);          /* a register's index, or 0x1000 + a region's byte */
+#ifndef NL_SUBDIV_HIT
+#define NL_SUBDIV_HIT() ((void)0)  /* tests count the outermost calls the body took */
+#endif
+#ifndef NL_SUBDIV_AGAIN
+#define NL_SUBDIV_AGAIN() ((void)0)  /* tests count the subtrees handed to the function past the host frames */
+#endif
+#if defined(__aarch64__) && !defined(NL_SUBDIV_OFF) && (!defined(__FLT_EVAL_METHOD__) || __FLT_EVAL_METHOD__ == 0)
+#define NL_SUBDIV 1
+#else
+#define NL_SUBDIV 0
+#endif
+typedef struct {
+    int32_t zero, half;            /* r2 displacements: the 0.0 word, the 0.5 */
+    uint32_t self, stage, table;   /* the function's address, the staging array, the skip table */
+    int bs_id;                     /* the spline row's id (its run-time word), -1: not placed in this translation */
+    const int32_t* bs;             /* its 13 constants: nl_bspline2_eval's z0, o0 .. z3, o3, u[5] */
+    void (*ev_a)(Cpu* __restrict);   /* the three evaluators the game's code calls (ev_s: the spline row's wrapper) */
+    void (*ev_s)(Cpu* __restrict);
+    void (*ev_b)(Cpu* __restrict);
+    void (*again)(Cpu* __restrict);  /* the function itself (the row) */
+} NlSdK;
+#define NL_SD_FRAME 0x70u
+#ifndef NL_SD_DEPTH
+#define NL_SD_DEPTH 16  /* host frames; the stack reach checked on entry (check_wii_nativelib.py: fewer, so it is passed) */
+#endif
+/* the return addresses the calls leave (the bl at word i: self + 4 * i + 4) */
+#define NL_SD_LR_A 0x1A4u
+#define NL_SD_LR_S 0x1BCu
+#define NL_SD_LR_B 0x1D4u
+#define NL_SD_LR_1 0x204u
+#define NL_SD_LR_2 0x228u
+typedef struct { uint32_t r[5]; double f[4][2]; } NlSdRegs;  /* r27-r31, f28-f31 (both halves) */
+typedef struct { Cpu* c; uint8_t* B; const NlSdK* k; uint32_t obj, span, slot, r2; int bs_on; } NlSd;
+static inline __attribute__((always_inline)) uint32_t nl_sd_rd(uint8_t* B, uint32_t a) { return nl_range_ok(a, 4) ? nl_rd32(B, a) : ld32(a); }
+static inline __attribute__((always_inline)) void nl_sd_wr(uint8_t* B, uint32_t a, uint32_t v) { if (nl_range_ok(a, 4)) nl_wr32(B, a, v); else st32(a, v); }
+static inline __attribute__((always_inline)) void nl_sd_get(const Cpu* c, NlSdRegs* g) {
+    for (int i = 0; i < 5; i++) g->r[i] = c->r[27 + i];
+    for (int i = 0; i < 4; i++) { g->f[i][0] = c->f[28 + i]; g->f[i][1] = c->p[28 + i]; }
+}
+static inline __attribute__((always_inline)) void nl_sd_put(Cpu* c, const NlSdRegs* g) {
+    for (int i = 0; i < 5; i++) c->r[27 + i] = g->r[i];
+    for (int i = 0; i < 4; i++) { c->f[28 + i] = g->f[i][0]; c->p[28 + i] = g->f[i][1]; }
+}
+static void nl_sd_node(NlSd* s, uint32_t sp0, uint32_t lr, uint32_t A, uint32_t Bp, double tA, double tB, double w,
+                       const NlSdRegs* in, uint32_t out[2], int depth);
+/* a recursive call: the next host frame, or past NL_SD_DEPTH the function with the registers the game's code sets */
+static void nl_sd_call(NlSd* s, uint32_t sp, uint32_t lr, uint32_t A, uint32_t Bp, double t1, double t2, double w,
+                       const NlSdRegs* me, uint32_t out[2], int depth, uint32_t r0) {
+    if (depth < NL_SD_DEPTH) { nl_sd_node(s, sp, lr, A, Bp, t1, t2, w, me, out, depth); return; }
+    Cpu* const c = s->c;
+    NL_SUBDIV_AGAIN();
+    nl_sd_put(c, me);
+    c->r[0] = r0; c->r[1] = sp; c->r[3] = s->obj; c->r[4] = A; c->r[5] = Bp; c->r[6] = s->span; c->r[7] = s->slot;
+    c->f[1] = t1; c->f[2] = t2; c->f[3] = w; c->lr = lr;
+    s->k->again(c);
+    out[0] = c->r[3]; out[1] = c->r[4];
+}
+static void nl_sd_node(NlSd* s, uint32_t sp0, uint32_t lr, uint32_t A, uint32_t Bp, double tA, double tB, double w,
+                       const NlSdRegs* in, uint32_t out[2], int depth) {
+    Cpu* const c = s->c;
+    uint8_t* const B = s->B;
+    const NlSdK* const k = s->k;
+    const uint32_t obj = s->obj, sp = sp0 - NL_SD_FRAME;
+    uint8_t* const pf = B + (sp & 0x3fffffffu);
+    uint8_t* const po = B + (obj & 0x3fffffffu);
+    /* the prologue: back chain, return address, f31 .. f28 (double, pair), r27-r31 */
+    nl_bs_st(pf, sp0);
+    nl_bs_st(pf + 0x74, lr);
+    for (int i = 3; i >= 0; i--) {
+        const uint64_t v = __builtin_bswap64(f64_as_u64(in->f[i][0]));
+        memcpy(pf + 0x30 + 0x10 * i, &v, 8);
+        nl_bs_st(pf + 0x38 + 0x10 * i, double_to_single_flushed(in->f[i][0]));
+        nl_bs_st(pf + 0x3C + 0x10 * i, double_to_single_flushed(in->f[i][1]));
+    }
+    for (int i = 0; i < 5; i++) nl_bs_st(pf + 0x1C + 4 * i, in->r[i]);
+    /* what the node keeps in r27-r31, f28-f31 (fmr: the first halves) */
+    NlSdRegs me = {{obj, A, Bp, s->span, s->slot}, {{tA, in->f[0][1]}, {tB, in->f[1][1]}, {w, in->f[2][1]}, {in->f[3][0], in->f[3][1]}}};
+    if (tA == tB) { out[0] = obj; out[1] = A; return; }
+    const double ay = ppc_lfs_value(nl_rd32(B, A + 4)), by = ppc_lfs_value(nl_rd32(B, Bp + 4)), ax = ppc_lfs_value(nl_rd32(B, A));
+    double f4 = to_single(ay - by);
+    const double bx = ppc_lfs_value(nl_rd32(B, Bp));
+    const double tol = ppc_lfs_value(nl_rd32(B, obj + 0xDC));
+    const double f5 = to_single(ax - bx);
+    nl_bs_st(pf + 0x0C, f32_as_u32((float)f4));
+    f4 = to_single(f4 * f4);
+    nl_bs_st(pf + 0x08, f32_as_u32((float)f5));
+    f4 = to_single(f5 * f5 + f4);
+    int32_t d = 0;
+    if (!(f4 < tol || f4 == tol)) {
+        d = (int32_t)nl_rd32(B, obj + 0xE0);
+        if (d < 10) goto split;
+    }
+    {   /* emit B */
+        const uint32_t at = k->stage + (s->slot << 2);
+        const uint32_t wx = nl_rd32(B, Bp), cnt = nl_rd32(B, at), ptr = nl_rd32(B, at + 12u), ea = ptr + (cnt << 3);
+        nl_sd_wr(B, ea, wx);
+        nl_sd_wr(B, ea + 4u, nl_rd32(B, Bp + 4));
+        nl_wr32(B, at, nl_rd32(B, at) + 1u);
+        const uint32_t n = po[0x10];
+        const int32_t e0 = (int32_t)nl_rd32(B, obj + 0xE0);
+        if (!(e0 < (int32_t)n)) { out[0] = obj; out[1] = n; return; }
+        const uint32_t e4 = nl_rd32(B, obj + 0xE4);
+        const uint32_t tv = nl_sd_rd(B, k->table + ((n - (uint32_t)e0) << 2));
+        nl_wr32(B, obj + 0xE4, tv + e4 - 1u);
+        out[0] = obj; out[1] = tv + e4;
+        return;
+    }
+split: {
+    const uint32_t wz = nl_rd32(B, s->r2 + (uint32_t)k->zero);
+    const double sum = to_single(tA + tB);
+    nl_bs_st(pf + 0x10, wz);
+    const double kh = ppc_lfs_value(nl_rd32(B, s->r2 + (uint32_t)k->half));  /* (0.5 at the outermost call; a point stored over it since: as the game) */
+    nl_bs_st(pf + 0x14, wz);
+    const double mid = to_single(kh * sum);
+    uint32_t r5 = 0, r7 = s->slot;
+    const uint32_t n = po[0x10];
+    if (d < (int32_t)n) {
+        r7 = nl_rd32(B, obj + 0x0C);
+        r5 = nl_rd32(B, obj + 0xE4);
+        r5 = r7 ? r7 + ((r5 + (uint32_t)po[0x11] * (s->span - 3u)) << 2) : 0;
+        nl_wr32(B, obj + 0xE4, nl_rd32(B, obj + 0xE4) + 1u);
+    }
+    const uint32_t flags = (((uint32_t)po[0x14] << 8) | po[0x15]) & 2u;
+    me.f[3][0] = me.f[3][1] = mid;
+    /* the registers as the game's code has them at the evaluator's call */
+    nl_sd_put(c, &me);
+    c->r[0] = flags; c->r[1] = sp; c->r[3] = obj; c->r[4] = s->span; c->r[5] = r5; c->r[6] = sp + 0x10u; c->r[7] = r7;
+    c->r[11] = sp + 0x30u;
+    c->f[0] = c->p[0] = ppc_lfs_value(wz);
+    c->f[1] = mid; c->p[1] = kh;
+    c->f[2] = c->p[2] = sum;
+    c->f[3] = w;
+    c->f[4] = c->p[4] = f4; c->f[5] = c->p[5] = f5; c->f[6] = c->p[6] = ax;
+    if (!flags) {
+        c->lr = k->self + NL_SD_LR_B;
+        k->ev_b(c);
+    } else {
+        const double z = ppc_lfs_value(nl_rd32(B, s->r2 + (uint32_t)k->zero));
+        c->f[0] = c->p[0] = z;
+        if (z == w) {
+            c->lr = k->self + NL_SD_LR_S;
+            if (s->bs_on && nl_bspline2_eval(c, k->bs[0], k->bs[1], k->bs[2], k->bs[3], k->bs[4], k->bs[5], k->bs[6], k->bs[7], k->bs + 8)) {
+                if (__builtin_expect(wii_nl_count, 0)) wii_nl_hit(k->bs_id);
+            } else
+                k->ev_s(c);  /* the spline row's wrapper: its word, its check, its body or the game's code */
+        } else {
+            c->f[2] = w;
+            c->lr = k->self + NL_SD_LR_A;
+            k->ev_a(c);
+        }
+    }
+    const uint32_t e0 = nl_rd32(B, obj + 0xE0);
+    nl_wr32(B, obj + 0xE0, e0 + 1u);
+    uint32_t o[2];
+    nl_sd_call(s, sp, k->self + NL_SD_LR_1, A, sp + 0x10u, tA, mid, w, &me, o, depth + 1, e0 + 1u);
+    nl_sd_call(s, sp, k->self + NL_SD_LR_2, sp + 0x10u, Bp, mid, tB, w, &me, o, depth + 1, e0 + 1u);
+    const uint32_t e0b = nl_rd32(B, obj + 0xE0);
+    nl_wr32(B, obj + 0xE0, e0b - 1u);
+    out[0] = e0b; out[1] = o[1];
+    }
+}
+static inline int nl_yarn_subdiv(Cpu* c, const NlSdK* k) {
+#if NL_SUBDIV
+    uint8_t* const B = GUEST_BASE;
+    const uint32_t sp0 = c->r[1], obj = c->r[3], A = c->r[4], Bp = c->r[5], r2 = c->r[2];
+    const double tA = c->f[1], tB = c->f[2];
+    if (!nl_gqr0_floats(c)) return 0;
+    if (!(__builtin_fabs(tA) <= 0x1p126) || !(__builtin_fabs(tB) <= 0x1p126)) return 0;
+    const uint32_t at = k->stage + (c->r[7] << 2), kz = r2 + (uint32_t)k->zero, kh = r2 + (uint32_t)k->half;
+    if (!nl_range_ok(sp0 - NL_SD_DEPTH * NL_SD_FRAME, NL_SD_DEPTH * NL_SD_FRAME + 8u) || !nl_range_ok(obj, 0xE8) ||
+        !nl_range_ok(A, 8) || !nl_range_ok(Bp, 8) || !nl_range_ok(at, 16) || !nl_range_ok(kz, 4) || !nl_range_ok(kh, 4)) return 0;
+    if (nl_rd32(B, kh) != 0x3F000000u) return 0;
+    NlSd s = {c, B, k, obj, c->r[6], c->r[7], r2, 0};
+    s.bs_on = k->bs_id >= 0 && !wii_nl_bs_check && (wii_nl_state[k->bs_id] == 1 || (wii_nl_state[k->bs_id] == 0 && wii_nl_on(k->bs_id)));
+    NlSdRegs in;
+    nl_sd_get(c, &in);
+    uint32_t out[2];
+    NL_SUBDIV_HIT();
+    nl_sd_node(&s, sp0, c->lr, A, Bp, tA, tB, c->f[3], &in, out, 0);
+    /* the epilogue: read back from the frame */
+    const uint8_t* const pf = B + ((sp0 - NL_SD_FRAME) & 0x3fffffffu);
+    for (int i = 0; i < 4; i++) {
+        uint32_t lo; memcpy(&lo, pf + 0x3C + 0x10 * i, 4);
+        uint64_t v; memcpy(&v, pf + 0x30 + 0x10 * i, 8);
+        c->p[28 + i] = ppc_lfs_value(__builtin_bswap32(lo));
+        c->f[28 + i] = u64_as_f64(__builtin_bswap64(v));
+    }
+    for (int i = 0; i < 5; i++) { uint32_t v; memcpy(&v, pf + 0x1C + 4 * i, 4); c->r[27 + i] = __builtin_bswap32(v); }
+    { uint32_t v; memcpy(&v, pf + 0x74, 4); c->lr = __builtin_bswap32(v); }
+    c->r[1] = sp0; c->r[3] = out[0]; c->r[4] = out[1];
+    return 1;
+#else
+    (void)c; (void)k;
+    return 0;
+#endif
+}
+/* WII_NATIVE_SUBDIV_CHECK=1 (dev runs; wii_nativelib.c): every outermost call of the row in the real game both ways,
+ * the game's code (its subtrees too: their calls of the row, made while a check runs, go to the game's code) and the
+ * body, from the same registers and memory, in turn first. Memory saved, put back and compared: the stack from r1 -
+ * 0x1000 to the return address at r1 + 4 (every frame of the recursion and the evaluators' frames below), obj's 0x100
+ * bytes, the staging slot's two words, its point buffer from the count on (1025 points), and the weights words from
+ * the call's first slot (0x4000 bytes from 0x40 below it). Registers: what a return leaves live (r1-r4, r13-r31, lr,
+ * f14-f31 both halves). The game's code's result is the one kept. Not compared: a call with an interrupt waiting,
+ * with any of those not plain memory, or during which a poll was answered (swhd_polls: the evaluators poll at their
+ * entries, the handler's frames land in the dead stack), or that the body hands back (counted as handed back). */
+#if NL_SUBDIV
+typedef struct { uint32_t r[23], lr; double f[18], p[18]; } NlSdSeen;
+typedef struct { uint32_t r[32], lr, ctr, ca, so, ov, pc; double f[32], p[32]; uint8_t crb[32], cr[8]; } NlSdAll;
+static void nl_sd_all_get(const Cpu* c, NlSdAll* k) {
+    memcpy(k->r, c->r, sizeof k->r); memcpy(k->f, c->f, sizeof k->f); memcpy(k->p, c->p, sizeof k->p);
+    memcpy(k->crb, c->crb, sizeof k->crb); memcpy(k->cr, c->cr, sizeof k->cr);
+    k->lr = c->lr; k->ctr = c->ctr; k->ca = c->ca; k->so = c->so; k->ov = c->ov; k->pc = c->pc;
+}
+static void nl_sd_all_put(Cpu* c, const NlSdAll* k) {  /* (not the whole Cpu: preempt is another thread's to set) */
+    memcpy(c->r, k->r, sizeof k->r); memcpy(c->f, k->f, sizeof k->f); memcpy(c->p, k->p, sizeof k->p);
+    memcpy(c->crb, k->crb, sizeof k->crb); memcpy(c->cr, k->cr, sizeof k->cr);
+    c->lr = k->lr; c->ctr = k->ctr; c->ca = k->ca; c->so = k->so; c->ov = k->ov; c->pc = k->pc;
+}
+#define NL_SD_REGIONS 5
+#define NL_SD_BYTES 0x7200u
+#ifdef __SWITCH__
+static inline uint64_t nl_sd_ticks(void) { uint64_t v; __asm__ volatile("mrs %0, cntpct_el0" : "=r"(v)); return v; }
+#else
+static inline uint64_t nl_sd_ticks(void) { uint64_t v; __asm__ volatile("mrs %0, cntvct_el0" : "=r"(v)); return v; }
+#endif
+static void nl_sd_seen(const Cpu* c, NlSdSeen* s) {
+    memset(s, 0, sizeof *s);
+    for (int i = 0; i < 4; i++) s->r[i] = c->r[1 + i];
+    for (int i = 13; i < 32; i++) s->r[i - 9] = c->r[i];
+    s->lr = c->lr;
+    for (int i = 14; i < 32; i++) { s->f[i - 14] = c->f[i]; s->p[i - 14] = c->p[i]; }
+}
+typedef struct { uint32_t at[NL_SD_REGIONS], n[NL_SD_REGIONS]; } NlSdSpans;
+static void nl_sd_copy_out(const NlSdSpans* m, uint8_t* to) {
+    for (int i = 0; i < NL_SD_REGIONS; i++) { memcpy(to, GUEST_BASE + (m->at[i] & 0x3fffffffu), m->n[i]); to += m->n[i]; }
+}
+static void nl_sd_copy_in(const NlSdSpans* m, const uint8_t* from) {  /* put back (last first: an overlap gets the first span's bytes, all the same ones) */
+    size_t off = 0;
+    for (int i = 0; i < NL_SD_REGIONS; i++) off += m->n[i];
+    for (int i = NL_SD_REGIONS - 1; i >= 0; i--) { off -= m->n[i]; memcpy(GUEST_BASE + (m->at[i] & 0x3fffffffu), from + off, m->n[i]); }
+}
+static __attribute__((noinline)) void nl_yarn_subdiv_checked(Cpu* c, const NlSdK* k, void (*game)(Cpu* __restrict)) {
+    static unsigned turn;
+    static int busy;  /* a check running: a call meanwhile (the game's code's subtrees, another thread) is the game's code's */
+    static uint8_t before[NL_SD_BYTES], ga[NL_SD_BYTES], ha[NL_SD_BYTES];
+    uint8_t* const B = GUEST_BASE;
+    const uint32_t sp = c->r[1], obj = c->r[3], at = k->stage + (c->r[7] << 2);
+    NlSdSpans m = {{sp - 0x1000u, obj, at, 0, 0}, {0x1008u, 0x100u, 0x10u, 0x2008u, 0x4000u}};
+    if (busy) { game(c); return; }
+    int plain = !c->preempt && nl_range_ok(m.at[0], m.n[0]) && nl_range_ok(obj, 0x100) && nl_range_ok(at, 16);
+    if (plain) {
+        m.at[3] = nl_rd32(B, at + 12u) + (nl_rd32(B, at) << 3);
+        const uint32_t wb = nl_rd32(B, obj + 0x0C);
+        if (wb) m.at[4] = wb + ((nl_rd32(B, obj + 0xE4) + (uint32_t)B[(obj + 0x11) & 0x3fffffffu] * (c->r[6] - 3u)) << 2) - 0x40u;
+        else m.n[4] = 0;
+        plain = nl_range_ok(m.at[3], m.n[3]) && nl_range_ok(m.at[4], m.n[4]);
+    }
+    if (!plain) { game(c); wii_nl_sd_note(4, 0, 0); return; }
+    busy = 1;
+    NlSdAll in, after;
+    NlSdSeen a, b;
+    nl_sd_all_get(c, &in);
+    nl_sd_copy_out(&m, before);
+    const unsigned long polls = swhd_polls;
+    uint64_t tg = 0, tr = 0, t0;
+    if (turn++ & 1) {
+        t0 = nl_sd_ticks();
+        const int took = nl_yarn_subdiv(c, k);
+        tr = nl_sd_ticks() - t0;
+        if (!took) { game(c); busy = 0; wii_nl_sd_note(3, 0, 0); return; }  /* (a body handing back has stored nothing) */
+        if (swhd_polls != polls) { busy = 0; wii_nl_sd_note(5, 0, 0); return; }  /* a poll answered: the body's run (an exact one) stays, with what the handler did */
+        nl_sd_seen(c, &b); nl_sd_copy_out(&m, ha);
+        nl_sd_all_put(c, &in); nl_sd_copy_in(&m, before);
+        t0 = nl_sd_ticks();
+        game(c);
+        tg = nl_sd_ticks() - t0;
+        nl_sd_seen(c, &a); nl_sd_copy_out(&m, ga);
+    } else {
+        t0 = nl_sd_ticks();
+        game(c);
+        tg = nl_sd_ticks() - t0;
+        if (swhd_polls != polls) { busy = 0; wii_nl_sd_note(5, 0, 0); return; }  /* a poll answered: the game's run stays, with what the handler did */
+        nl_sd_seen(c, &a); nl_sd_copy_out(&m, ga); nl_sd_all_get(c, &after);
+        nl_sd_all_put(c, &in); nl_sd_copy_in(&m, before);
+        t0 = nl_sd_ticks();
+        const int took = nl_yarn_subdiv(c, k);
+        tr = nl_sd_ticks() - t0;
+        if (took) { nl_sd_seen(c, &b); nl_sd_copy_out(&m, ha); }
+        nl_sd_all_put(c, &after); nl_sd_copy_in(&m, ga);                      /* the game's code's result stays */
+        if (!took) { busy = 0; wii_nl_sd_note(3, 0, 0); return; }
+    }
+    busy = 0;
+    if (swhd_polls != polls) { wii_nl_sd_note(5, 0, 0); return; }  /* (a poll in the second run: rolled back with it; the first run's state stays) */
+    size_t bytes = 0;
+    for (int i = 0; i < NL_SD_REGIONS; i++) bytes += m.n[i];
+    const int regs = memcmp(&a, &b, sizeof a) != 0, mem = memcmp(ga, ha, bytes) != 0;
+    if (regs) {
+        const uint32_t* const x = (const uint32_t*)&a; const uint32_t* const y = (const uint32_t*)&b;
+        for (uint32_t i = 0; i < sizeof a / 4; i++) if (x[i] != y[i]) { wii_nl_sd_detail((int)i, x[i], y[i]); break; }
+    } else if (mem) {
+        for (uint32_t i = 0; i + 4 <= bytes; i += 4) if (memcmp(ga + i, ha + i, 4)) {
+            uint32_t g, h; memcpy(&g, ga + i, 4); memcpy(&h, ha + i, 4);
+            wii_nl_sd_detail(0x1000 + (int)i, __builtin_bswap32(g), __builtin_bswap32(h)); break;
+        }
+    }
+    wii_nl_sd_note(regs ? 1 : mem ? 2 : 0, tg, tr);
+}
+#else
+static inline void nl_yarn_subdiv_checked(Cpu* c, const NlSdK* k, void (*game)(Cpu* __restrict)) { (void)k; game(c); }
+#endif

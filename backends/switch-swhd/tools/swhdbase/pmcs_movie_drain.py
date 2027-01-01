@@ -7,8 +7,16 @@ import tempfile
 
 OUTPUT = "194c7ea221cb15d4ec249bbd832a4d5f8ee9322f77f6a43b0dc737f5ec3552ee"
 BASE='c34da4bacf1b77b1d0cd7497966dd9f7c70ec1a2fead8bfaebf70f9c31f6ef11'
+# Both generators emit the same final flush function. Pin each entire unit.
+OUTPUTS = {
+    BASE: OUTPUT,
+    "73537eab09b4dc1be3093f1d525e918707b04b6339cc25e3f79048485da4cbd9":
+        "85a1d76cebbd82bbf29959dd1ed69aaaa2ea0916f817a6925632317fde667ef6",
+}
+
 def patch(s):
-    if hashlib.sha256(s.encode()).hexdigest()!=BASE: raise ValueError('wrong generated input')
+    expected = OUTPUTS.get(hashlib.sha256(s.encode()).hexdigest())
+    if expected is None: raise ValueError('wrong generated input')
     a=s.index('void f_02434E40(')
     b=s.index('\n}',a)
     body=s[a:b]
@@ -34,7 +42,7 @@ def patch(s):
     }
 """
     output = s.replace(point, guard + point).encode()
-    if hashlib.sha256(output).hexdigest() != OUTPUT:
+    if hashlib.sha256(output).hexdigest() != expected:
         raise ValueError('unexpected patched unit')
     return output
 
@@ -43,7 +51,7 @@ def apply(path):
     if path.is_symlink() or not path.is_file():
         raise ValueError("Expected a regular generated file")
     original = path.read_bytes()
-    if hashlib.sha256(original).hexdigest() == OUTPUT:
+    if hashlib.sha256(original).hexdigest() in OUTPUTS.values():
         return
     result = patch(original.decode())
     with tempfile.TemporaryDirectory(dir=path.parent) as tmp:

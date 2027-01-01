@@ -317,6 +317,18 @@ void CafeCoreinit::register_extra_handlers(CafeRuntime& runtime) {
             init_semaphore(cpu, 0);
             return HleAction::return_to_lr;
         });
+    // asa: OSGetSemaphoreCount (Unity's Mono threads).
+    runtime.register_handler(
+        "coreinit", "OSGetSemaphoreCount",
+        [this](CPUContext& cpu, GuestMemory&) {
+            const uint32_t address = cpu.gpr[3];
+            validate_range(address, kOsSemaphoreSize, cpu.pc, MemoryAccess::read);
+            if (!semaphores_.contains(address) ||
+                abi::read_u32(memory_, address, 0, cpu.pc) != kOsSemaphoreTag)
+                fault("invalid semaphore", address, kOsSemaphoreSize, cpu.pc);
+            cpu.gpr[3] = abi::read_u32(memory_, address, kSemaphoreCountOffset, cpu.pc);
+            return HleAction::return_to_lr;
+        });
     runtime.register_handler(
         "coreinit", "OSTryWaitSemaphore",
         [this](CPUContext& cpu, GuestMemory&) {
@@ -652,18 +664,13 @@ void CafeCoreinit::register_extra_handlers(CafeRuntime& runtime) {
             return HleAction::return_to_lr;
         });
 
-    // OSTicksToCalendarTime(OSTime ticks in r3:r4, OSCalendarTime* in r5):
-    // ten int32 fields: sec min hour mday mon year wday yday msec usec.
-    runtime.register_handler(
-        "coreinit", "OSTicksToCalendarTime",
-        [this](CPUContext& cpu, GuestMemory&) {
-            const int64_t ticks = static_cast<int64_t>(
-                (uint64_t{cpu.gpr[3]} << 32) | cpu.gpr[4]);
-            const uint32_t out = cpu.gpr[5];
+    // OSCalendarTime: ten int32 fields: sec min hour mday mon year wday yday msec usec.
+    // seconds since 2000-01-01 plus the sub-second part already split into
+    // milliseconds / microseconds (each caller splits in its own unit, so an
+    // FSTime keeps its exact microseconds).
+    const auto calendar = [this](CPUContext& cpu, int64_t seconds, int32_t msec,
+                                 int32_t usec, uint32_t out) {
             validate_range(out, 0x28, cpu.pc, MemoryAccess::write);
-            const int64_t tps = static_cast<int64_t>(kTicksPerSecond);
-            const int64_t seconds = floor_div(ticks, tps);
-            const int64_t rem = ticks - seconds * tps;
             const int64_t days = floor_div(seconds, 86400);
             const int64_t day_seconds = seconds - days * 86400;
             // 2000-01-01 is 10957 days after the Unix epoch.
@@ -687,12 +694,38 @@ void CafeCoreinit::register_extra_handlers(CafeRuntime& runtime) {
                 year,
                 wday,
                 yday,
-                static_cast<int32_t>(rem * 1000 / tps),
-                static_cast<int32_t>((rem * 1000000 / tps) % 1000)};
+                msec,
+                usec};
             for (uint32_t index = 0; index < fields.size(); ++index) {
                 abi::write_u32(memory_, out, index * 4,
                                static_cast<uint32_t>(fields[index]), cpu.pc);
             }
+    };
+    // OSTicksToCalendarTime(OSTime ticks in r3:r4, OSCalendarTime* in r5).
+    runtime.register_handler(
+        "coreinit", "OSTicksToCalendarTime",
+        [calendar](CPUContext& cpu, GuestMemory&) {
+            const int64_t ticks = static_cast<int64_t>((uint64_t{cpu.gpr[3]} << 32) | cpu.gpr[4]);
+            const int64_t tps = static_cast<int64_t>(kTicksPerSecond);
+            const int64_t seconds = floor_div(ticks, tps);
+            const int64_t rem = ticks - seconds * tps;
+            calendar(cpu, seconds, static_cast<int32_t>(rem * 1000 / tps),
+                     static_cast<int32_t>((rem * 1000000 / tps) % 1000), cpu.gpr[5]);
+            return HleAction::return_to_lr;
+        });
+    // pushmo 12-31: FSTimeToCalendarTime(FSTime in r3:r4, OSCalendarTime* r5).
+    // FSTime counts microseconds since 1980-01-01 (Cemu coreinit_Time.cpp,
+    // FS_DAY_EPOCH_OFFSET; remainder kept as msec/usec), the same calendar
+    // as OSTicksToCalendarTime once moved to its 2000-01-01 epoch.
+    runtime.register_handler(
+        "coreinit", "FSTimeToCalendarTime",
+        [calendar](CPUContext& cpu, GuestMemory&) {
+            const int64_t us = static_cast<int64_t>((uint64_t{cpu.gpr[3]} << 32) | cpu.gpr[4]);
+            constexpr int64_t kDays1980To2000 = 7305;
+            const int64_t seconds = floor_div(us, 1000000);
+            const int64_t rem_us = us - seconds * 1000000;
+            calendar(cpu, seconds - kDays1980To2000 * 86400, static_cast<int32_t>(rem_us / 1000),
+                     static_cast<int32_t>(rem_us % 1000), cpu.gpr[5]);
             return HleAction::return_to_lr;
         });
 }

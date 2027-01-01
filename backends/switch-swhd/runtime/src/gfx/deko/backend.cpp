@@ -36,6 +36,7 @@ namespace gx2 { uint32_t game_swap_interval(); }  // (yoshi-exp) gx2_core.cpp: t
 #include <stdexcept>
 #include <atomic>
 #include <chrono>
+#include <cctype>
 #include <cmath>
 #include <cstdarg>
 #include <cstddef>
@@ -49,6 +50,7 @@ namespace gx2 { uint32_t game_swap_interval(); }  // (yoshi-exp) gx2_core.cpp: t
 
 #include "audio_out.h"
 #include "gfx/renderer.h"
+#include "platform/pad_popup.h"
 #include "gfx/renderer_ext.h"
 #include "gx2/shader_key_dirty.h"
 #include "gfx/switch_renderer.h"
@@ -79,6 +81,8 @@ namespace gx2 { extern bool g_flush_forced; }  // (gx2_core.cpp)
 #include "imgui_fsh_dksh.h"
 #include "imgui_vsh_dksh.h"
 #include "present_fsh_dksh.h"
+#include "presentplain_fsh_dksh.h"  // (yoshi-post-1231) YEXP_PRESENT_PLAIN
+#include "postcut.h"                 // (yoshi-post-1231) YEXP_PAD_MIRROR, YEXP_PRESENT_PLAIN
 #include "present_vsh_dksh.h"
 #include "text_fsh_dksh.h"
 #include "text_vsh_dksh.h"
@@ -168,6 +172,14 @@ DkShader g_shaders[kShaderCount];
 bool g_shaderOk[kShaderCount] = {};
 DkShader g_presentShaders[2];  // the present pass of the game's picture (vertex, fragment)
 bool g_presentOk = false;
+// (yoshi-post-1231) YEXP_PRESENT_PLAIN=1: the plain fragment shader for pictures without FSR / sRGB / adjustments
+DkShader g_presentPlainFs;
+bool g_presentPlainOk = false;
+// (read at its first use, the renderer's start: after the env file and --set= words are in the environment)
+bool present_plain_word() {
+    static const bool on = postcut::word_on(getenv("YEXP_PRESENT_PLAIN"));
+    return on;
+}
 std::atomic<int> g_debugMessages{0};
 
 // deko3d's messages. Only the debug library (libdeko3dd, WWHD_DEKO3D_DEBUG_LIB) calls this: its checks of
@@ -219,6 +231,11 @@ void load_shaders() {
     g_presentOk = code_load(g_presentShaders[0], present_vsh_dksh, uint32_t(present_vsh_dksh_size), "present_vsh") &&
                   code_load(g_presentShaders[1], present_fsh_dksh, uint32_t(present_fsh_dksh_size), "present_fsh");
     bytes += present_vsh_dksh_size + present_fsh_dksh_size;
+    if (present_plain_word() && g_presentOk) {  // (yoshi-post-1231) loaded only with the word: off, nothing changes
+        g_presentPlainOk = code_load(g_presentPlainFs, presentplain_fsh_dksh, uint32_t(presentplain_fsh_dksh_size), "presentplain_fsh");
+        bytes += presentplain_fsh_dksh_size;
+        LOG("[dk] YEXP_PRESENT_PLAIN: the plain present shader %s", g_presentPlainOk ? "loaded" : "NOT loaded: present_fsh for every picture");
+    }
     LOG("[dk] embedded shaders: %d of %d loaded, present pass %s (%zu bytes of DKSH)", ok, int(kShaderCount),
         g_presentOk ? "loaded" : "NOT loaded: the game's picture cannot be shown", bytes);
 }
@@ -639,6 +656,15 @@ std::atomic<bool> g_fsr{[] {
     return !(e && *e && atoi(e) == 0);  // (on unless SCBL_FSR=0, 2026-12-01)
 }()};
 std::atomic<bool> g_gamepadPip{false};  // the GamePad picture in a corner of the TV's (gfxsw::gamepad_pip)
+// (asa-look) the GamePad picture popped up in the middle, 80 % (gfxsw::toggle_gamepad_popup; platform/pad_popup.h)
+std::atomic<bool> g_gamepadPopup{false};
+std::atomic<const char*> g_popupButton{nullptr};  // the toggle's button while the word is on (the hint names it)
+std::atomic<float> g_popupProgress{0.0f};          // how far a hold of it is
+std::atomic<uint64_t> g_popupToggles{0};           // toggles so far (the first-use hint goes once one happened)
+// (input-lib) the pointer's cursor and the last touch's dot over the GamePad panel (gfxsw::set_gamepad_pointer)
+std::atomic<bool> g_pointerShown{false};
+std::atomic<float> g_pointerPos[2] = {0.5f, 0.5f};
+std::atomic<float> g_touchMark[3] = {0.0f, 0.0f, 0.0f};  // alpha, u, v
 // FSR's taps expect values in 0..1 and the exposure after them (present_fsh.glsl): UNORM and sRGB pictures only.
 // (FormatInfo::FLOAT is the type the shader sees: UNORM, SNORM and float formats alike)
 bool unorm_picture(const Surface& s) {
@@ -649,16 +675,72 @@ bool unorm_picture(const Surface& s) {
     default: return true;
     }
 }
+// (asa-look) the GamePad pop-up's hint, bottom left over the TV picture: what the held button does, for the first 12 s
+// the TV picture is shown and until the first toggle; while the button is held (any time), how far the hold is.
+void draw_popup_hint(bool tvShown) {
+    const char* button = g_popupButton.load(std::memory_order_relaxed);
+    if (!button || !tvShown) return;
+    static uint64_t firstShown = 0;
+    const uint64_t now = now_ns();
+    if (!firstShown) firstShown = now;
+    const float progress = g_popupProgress.load(std::memory_order_relaxed);
+    const bool intro = g_popupToggles.load(std::memory_order_relaxed) == 0 && now - firstShown < 12'000'000'000ull;
+    if (!intro && progress <= 0.0f) return;
+    char b[64];
+    const bool popped = g_gamepadPopup.load(std::memory_order_relaxed);
+    if (progress > 0.0f)
+        snprintf(b, sizeof b, "%s GAMEPAD PANEL %.0f%%", popped ? "SMALLER" : "BIGGER", double(progress) * 100.0);
+    else
+        snprintf(b, sizeof b, "HOLD %s: BIG GAMEPAD PANEL", button);
+    std::string line = b;
+    for (char& c : line) c = char(toupper((unsigned char)c));
+    static const float fg[4] = {1.0f, 1.0f, 1.0f, 1.0f}, bg[4] = {0, 0, 0, 0.6f};
+    const int scale = std::max(2, int(g_winH) / 240), margin = std::max(4, int(g_winH) / 90);
+    draw_text(margin, int(g_winH) - margin - 7 * scale, scale, {line}, fg, bg);
+}
+
+// (input-lib) over the GamePad panel where it was drawn (g_padRect): the dot where the guest got its last touch
+// (fading), and the pointer's cursor on top of it. Glyphs of the overlay font (a cell is 4 x 6 font pixels).
+void draw_pad_pointer() {
+    const int rx = g_padRect[0], ry = g_padRect[1], rw = g_padRect[2], rh = g_padRect[3];
+    if (rw <= 0 || rh <= 0) return;
+    static const float none[4] = {0, 0, 0, 0};
+    const int scale = std::max(3, int(g_winH) / 180);
+    const auto glyph = [&](float u, float v, const char* g, const float fg[4]) {
+        const int x = rx + int(u * float(rw)) - (5 * scale) / 2, y = ry + int(v * float(rh)) - (7 * scale) / 2;
+        if (x < 0 || y < 0 || x + 5 * scale > int(g_winW) || y + 7 * scale > int(g_winH)) return;
+        draw_text(x, y, scale, {std::string(g)}, fg, none);
+    };
+    if (const float a = g_touchMark[0].load(std::memory_order_relaxed); a > 0.0f) {
+        const float fg[4] = {1.0f, 0.85f, 0.1f, std::min(a, 1.0f)};
+        glyph(g_touchMark[1].load(std::memory_order_relaxed), g_touchMark[2].load(std::memory_order_relaxed), "O", fg);
+    }
+    if (g_pointerShown.load(std::memory_order_relaxed)) {
+        static const float fg[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+        glyph(g_pointerPos[0].load(std::memory_order_relaxed), g_pointerPos[1].load(std::memory_order_relaxed), "+", fg);
+    }
+}
+
 // `corner`: the picture in the window's bottom right corner, a third of its width (the GamePad picture-in-picture)
 bool draw_picture(const PresentSource& src, bool capture, bool corner = false) {
     if (!g_presentOk || !src.surface || !src.width || !src.height) return false;
     commit_descriptors();  // present_source wrote the picture's view into kPresentImageId
     // (yexpgpucut) the place as before, computed by gpucut::picture_rect (present() asks it too: YEXP_PRESENT_TRIM)
-    const gpucut::Rect place = gpucut::picture_rect(src.width, src.height, g_winW, g_winH, corner);
+    gpucut::Rect place = gpucut::picture_rect(src.width, src.height, g_winW, g_winH, corner);
+    const bool popup = g_gamepadPopup.load(std::memory_order_relaxed);
+    if (corner && popup) {  // (asa-look) the popped-up GamePad panel instead of the corner
+        const padpopup::Rect r = padpopup::popped_rect(src.width, src.height, float(g_winW), float(g_winH));
+        place = {int(r.x), int(r.y), int(r.w), int(r.h)};
+    }
     const int x = place.x, y = place.y, w = place.w, h = place.h;
     const bool pad = src.imageId == kGamepadImageId;
-    g_padRect[0] = x, g_padRect[1] = y, g_padRect[3] = h;
-    g_padRect[2] = pad ? w : 0;
+    // (asa review) the TV picture under a GamePad corner leaves the corner's touch rectangle alone: the corner draw that
+    // follows sets it (the present clears it when no corner is drawn), so the input thread never reads a zero width
+    // for a frame and drops a corner touch (touchtv::route_corner latches the first sample)
+    if (pad || corner || !(g_gamepadPip.load(std::memory_order_relaxed) || popup)) {
+        g_padRect[0] = x, g_padRect[1] = y, g_padRect[3] = h;
+        g_padRect[2] = pad ? w : 0;
+    }
     constexpr uint32_t kUboSize = (sizeof(PresentUbo) + 255) & ~255u;
     StreamAlloc u = stream_alloc(kUboSize, DK_UNIFORM_BUF_ALIGNMENT);
     if (!u) return false;
@@ -691,7 +773,15 @@ bool draw_picture(const PresentSource& src, bool capture, bool corner = false) {
         dkMakeTextureHandle(src.imageId, exact || integer ? kPresentNearestSamplerId : kPresentLinearSamplerId);
     bind_pass_state(false, false);
     set_view(uint32_t(x), uint32_t(y), uint32_t(w), uint32_t(h));
-    const DkShader* sh[] = {&g_presentShaders[0], &g_presentShaders[1]};
+    // (yoshi-post-1231) YEXP_PRESENT_PLAIN: the same pixels from the small shader when nothing but the exposure applies
+    const float gradeV[4] = {g.exposure, g.contrast, g.saturation, g.gamma};
+    const bool plain = g_presentPlainOk && postcut::present_plain(true, fsr, encode, src.srgb, gradeV);
+    static int plainLogged = -1;
+    if (g_presentPlainOk && int(plain) != plainLogged) {
+        plainLogged = int(plain);
+        LOG("[dk] present: %s shader (%s picture)", plain ? "the plain" : "the full", pad ? "GamePad" : "TV");
+    }
+    const DkShader* sh[] = {&g_presentShaders[0], plain ? &g_presentPlainFs : &g_presentShaders[1]};
     dkCmdBufBindShaders(R.cmd, DkStageFlag_GraphicsMask, sh, 2);
     const DkBufExtents ubo = {u.gpu, kUboSize};
     dkCmdBufBindUniformBuffers(R.cmd, DkStage_Fragment, 0, &ubo, 1);
@@ -903,7 +993,7 @@ bool capturing() { return R.frame + 1 == g_captureFrame; }
 bool dynamic_res_requested() {
     static const bool on = [] {
         // (scbl-nx) on unless WWHD_DYNAMIC_RES=0 (with FSR 1 for its upscale, both the defaults since 2026-12-01)
-        return yexpwords::dynres_on(getenv("WWHD_DYNAMIC_RES"));  // (base/p6: default 0.6 in the Yoshi build)
+        return yexpwords::dynres_on(getenv("WWHD_DYNAMIC_RES"));  // (base/p6: default 0.55 in the Yoshi build since 12-31)
     }();
     return on;
 }
@@ -1899,9 +1989,8 @@ void present() {
         // gamepad_source decides, without its descriptor write), else the TV's (as present_source)
         Surface* heldPicture = nullptr;
         if (lockstep::armed()) {
-            Surface* const pad = S.drcScan.get();
-            const bool padShown = g_gamepadView.load(std::memory_order_relaxed) && gfxsw::gamepad_picture_drawn() && pad &&
-                                  pad->img.valid && pad->drcCopyFrame && R.frame - pad->drcCopyFrame <= 30;
+            Surface* const pad = gamepad_picture();  // (yoshi-post-1231) gamepad_source's choice (YEXP_PAD_MIRROR too)
+            const bool padShown = g_gamepadView.load(std::memory_order_relaxed) && pad;
             heldPicture = padShown ? pad : S.scanSrc ? S.scanSrc : S.tvScan.get();
         }
         S.scanSrc = nullptr;
@@ -2003,8 +2092,10 @@ void present() {
         shown = 1;
         // the GamePad picture in the corner, over the TV's (its touch area: g_padRect, set by draw_picture)
         static int pipShown = -1;
-        const PresentSource corner = g_gamepadPip.load(std::memory_order_relaxed) ? gamepad_source() : PresentSource{};
+        const bool cornerOn = g_gamepadPip.load(std::memory_order_relaxed) || g_gamepadPopup.load(std::memory_order_relaxed);
+        const PresentSource corner = cornerOn ? gamepad_source() : PresentSource{};
         const bool pip = corner.surface && draw_picture(corner, capture, true);
+        if (!pip) g_padRect[2] = 0;  // no corner this frame: no touch area
         if (int(pip) != pipShown) {
             pipShown = pip;
             LOG("[dk] frame %llu: GamePad picture in the corner %s", (unsigned long long)frame, pip ? "shown" : "not shown");
@@ -2025,7 +2116,10 @@ void present() {
     S.scanSrc = nullptr;
     if (S.tvSource) S.tvSource->hudFull = false;
     if (S.drcSource) S.drcSource->hudFull = false;
+    if (present_plain_word()) gpu_pass_mark("window text", nullptr, nullptr);  // (yoshi-post-1231) the census splits it off
     draw_fps();
+    draw_popup_hint(shownPicture != nullptr && shownPicture != pad.surface);
+    draw_pad_pointer();  // (input-lib)
     // the settings overlay (Minus held, overlay/overlay.h), over the picture and the FPS counter
     // (the window's real size: the UI grows with it, overlay.cpp)
     if (ImDrawData* ui = overlay::frame(float(g_winW), float(g_winH), overlay_renderer_init)) overlay_draw(ui, int(g_winW), int(g_winH));
@@ -2344,6 +2438,11 @@ void shader_cache_progress(size_t done, size_t total) {
 
 void init() {
     log_heap("before the deko3d setup");
+    // (asa) YEXP_GAMEPAD_PIP=1 (a title's word table): the GamePad picture in the corner from the start. yexp builds do
+    // not build platform/settings_switch.cpp, whose saved Switch-tab choice would otherwise apply it
+#ifdef YEXP_HOME  // (asa review) yexp builds only: elsewhere settings_switch.cpp applies the saved choice first
+    if (const char* w = getenv("YEXP_GAMEPAD_PIP"); w && w[0] == '1' && !w[1]) g_gamepadPip.store(true), LOG("[dk] window: GamePad picture in the corner on (YEXP_GAMEPAD_PIP=1)");
+#endif
     DkDeviceMaker dm;
     dkDeviceMakerDefaults(&dm);
     dm.cbDebug = debug_message;
@@ -2464,6 +2563,23 @@ void set_fsr(bool on) {
 bool gamepad_pip() { return gfxdk::g_gamepadPip.load(std::memory_order_relaxed); }
 void set_gamepad_pip(bool on) {
     if (gfxdk::g_gamepadPip.exchange(on) != on) LOG("[dk] window: GamePad picture in the corner %s", on ? "on" : "off");
+}
+bool gamepad_popup() { return gfxdk::g_gamepadPopup.load(std::memory_order_relaxed); }
+void toggle_gamepad_popup() {
+    const bool on = !gfxdk::g_gamepadPopup.load(std::memory_order_relaxed);
+    gfxdk::g_gamepadPopup.store(on, std::memory_order_relaxed);
+    gfxdk::g_popupToggles.fetch_add(1, std::memory_order_relaxed);
+    LOG("[dk] window: GamePad panel %s", on ? "popped up (80 %, centred)" : "back to its place");
+}
+void set_gamepad_popup_hint(const char* button, float hold_progress) {
+    gfxdk::g_popupButton.store(button, std::memory_order_relaxed);
+    gfxdk::g_popupProgress.store(hold_progress, std::memory_order_relaxed);
+}
+void set_gamepad_pointer(bool cursor, float u, float v, float mark_alpha, float mark_u, float mark_v) {
+    gfxdk::g_pointerShown.store(cursor, std::memory_order_relaxed);
+    gfxdk::g_pointerPos[0].store(u, std::memory_order_relaxed), gfxdk::g_pointerPos[1].store(v, std::memory_order_relaxed);
+    gfxdk::g_touchMark[0].store(mark_alpha, std::memory_order_relaxed);
+    gfxdk::g_touchMark[1].store(mark_u, std::memory_order_relaxed), gfxdk::g_touchMark[2].store(mark_v, std::memory_order_relaxed);
 }
 bool gamepad_touch(float x, float y, float& tx, float& ty) {
     const int rx = gfxdk::g_padRect[0], ry = gfxdk::g_padRect[1], rw = gfxdk::g_padRect[2], rh = gfxdk::g_padRect[3];

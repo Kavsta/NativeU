@@ -157,6 +157,20 @@ class Recipes(Folder):
             torn.write(b"half a record")
         run("torn", 4, 4)  # Written again without it.
         run("other-title", 4, 4)  # Recipes for another title are left out.
+        run("seed", 5, 5)  # A packaged list adds what's new in it, and the file keeps it.
+        run("again", 5, 5)
+
+    def test_recipes_written_later_by_the_platform_thread(self):
+        """kirbyhitch-1231: WII_RECOMP_RECIPES_LATER=1 + a pump keeps new recipes off the drawing thread's file writes."""
+        program = self.folder / "program"
+        subprocess.run(["clang", str(HERE / "c/test_recipes.c"), str(RUNTIME / "gx_recipes.c"), str(RUNTIME / "profile.c"), "-w", "-O1",
+                        f"-I{RUNTIME}", f"-I{HERE}", "-lpthread", "-o", str(program)], check=True, capture_output=True)
+        for stage in ("later", "later-full", "later-nopump", "later-word2"):
+            data = self.folder / ("data-" + stage)
+            result = subprocess.run([str(program), stage], capture_output=True, text=True, timeout=20,
+                                    env={**os.environ, "WII_RECOMP_TITLE_DATA": str(data)})
+            self.assertEqual(result.stdout, "ok\n", stage + ": " + result.stdout + result.stderr)
+
 
 
 class SwapNative(Folder):
@@ -185,6 +199,13 @@ class SwapNative(Folder):
         self.assertTrue(make_disc.replace_native(image, [("linux-aarch64", first)]))  # Smaller again.
         self.assertEqual(self.native(image), ("linux-aarch64", b"A" * 100))
         self.assertEqual(image.stat().st_size % 32, 0)
+
+    def test_the_compile_card_shows_how_far_the_build_has_got(self):
+        program = self.folder / "card"
+        subprocess.run(["clang", str(HERE / "c/test_card.c"), str(RUNTIME / "card.c"), "-w", "-O1", f"-I{RUNTIME}", f"-I{HERE}",
+                        "-o", str(program)], check=True, capture_output=True)
+        result = subprocess.run([str(program)], capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.stdout, "ok\n", result.stdout + result.stderr)
 
     def test_shader_recipes_ride_along_and_are_kept_when_not_replaced(self):
         library = self.folder / "game.so"

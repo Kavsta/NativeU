@@ -149,6 +149,11 @@ int main() {
     test::require(check_relocation_type(253) ==
                       nwiiu::analyzer::kRppcRel16Lo,
                   "REL16_LO relocation parsed");
+    // asa: Cafe TLS relocations (Unity's __thread data) are 32-bit data words.
+    test::require(check_relocation_type(68) == nwiiu::analyzer::kRppcDtpmod32,
+                  "DTPMOD32 TLS relocation parsed (Cemu R_PPC_DTPMOD32 = 68)");
+    test::require(check_relocation_type(78) == nwiiu::analyzer::kRppcDtprel32,
+                  "DTPREL32 TLS relocation parsed (Cemu R_PPC_DTPREL32 = 78)");
     auto short_file_info = test::build_test_rpx();
     test::put_be32(short_file_info, file_info_header + 20, 60);
     expect_failure(temp, std::move(short_file_info), "RPX validation error",

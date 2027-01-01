@@ -69,6 +69,8 @@ static void say_table(uint32_t r13) {
 
 static void hook(Cpu *c, uint32_t address) {
   if (state.done) return;
+  // (kirby3p) other modules' entries arrive here too (--entry-hooks-extra), some many times a frame.
+  if (address != profile.enter_code && address != profile.start_config) return;
   uint32_t r13 = c->r[13];
   say_table(r13);
   NxGotoRow to, asked;

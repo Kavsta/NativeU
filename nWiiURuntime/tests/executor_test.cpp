@@ -1328,11 +1328,12 @@ void test_startup_opcode31() {
     }
 
 
-    auto reserved_addco = make_image({x_form(31, 4, 4, 11, 522)});
+    // addco is implemented now (asa OE forms); mulhwu has no OE form (bit 21 set = invalid).
+    auto reserved_addco = make_image({x_form(31, 4, 4, 11, 512 + 11)});
     CPUContext reserved_addco_cpu;
     reserved_addco_cpu.pc = kCode;
     require_guest_fault(Executor(reserved_addco).run(reserved_addco_cpu, 1),
-                        "unimplemented addco form rejects");
+                        "mulhwu with the OE bit rejects");
 
     constexpr std::array reserved_rb_cases{
         x_form(31, 4, 3, 1, 26),
@@ -2115,6 +2116,12 @@ void test_startup_float_forms() {
                   "fneg toggles only the raw sign bit");
     step_word(x_form(63, 8, 6, 7, 0), cpu, image);
     test::require(cpu.cr[2] == 0x1, "fcmpu unordered CR field");
+    step_word(x_form(63, 12, 6, 7, 32), cpu, image);
+    test::require(cpu.cr[3] == 0x1, "fcmpo unordered CR field");
+    step_word(x_form(63, 12, 7, 7, 32), cpu, image);
+    test::require(cpu.cr[3] == 0x2, "fcmpo equal");
+    step_word(x_form(63, 12, 7, 10, 32), cpu, image);
+    test::require(cpu.cr[3] == 0x8, "fcmpo less than (2.0 < 5.25)");
 
     cpu.fpr[13] = {0x1111111111111111, 0x2222222222222222};
     cpu.fpr[14] = {0x3333333333333333, 0x4444444444444444};
@@ -2301,6 +2308,81 @@ void test_startup_control_and_faults() {
         Executor(image).step(cpu);
         test::require(cpu.pc == kCode + 4 && cpu.gpr[3] == 123,
                       "sync, lwsync and eieio advance without modifying registers");
+    }
+    // asa: XO-form OE variants (Mono checked arithmetic) set XER[OV] and sticky SO; Rc copies SO.
+    {
+        constexpr uint32_t kOv = 1u << 30, kSo = 1u << 31, kCa = 1u << 29;
+        const auto run = [&](uint32_t word, uint32_t a, uint32_t b, uint32_t xer) {
+            auto image = make_image({word});
+            CPUContext cpu{};
+            cpu.pc = kCode;
+            cpu.gpr[4] = a;
+            cpu.gpr[5] = b;
+            cpu.xer = xer;
+            Executor(image).step(cpu);
+            if (cpu.pc != kCode + 4) std::fprintf(stderr, "OE form %08X pc=%08X\n", word, cpu.pc);
+            test::require(cpu.pc == kCode + 4, "OE form advances");
+            return cpu;
+        };
+        auto c = run(x_form(31, 3, 4, 5, 512 + 266), 0x7FFFFFFF, 1, 0);
+        test::require(c.gpr[3] == 0x80000000u && (c.xer & (kOv | kSo)) == (kOv | kSo), "addo overflows");
+        c = run(x_form(31, 3, 4, 5, 512 + 266), 5, 6, kSo);
+        test::require(c.gpr[3] == 11 && (c.xer & kOv) == 0 && (c.xer & kSo) != 0, "addo clears OV, SO sticks");
+        c = run(x_form(31, 3, 4, 5, 512 + 10), 0x80000000u, 0x80000000u, 0);
+        test::require(c.gpr[3] == 0 && (c.xer & kOv) && (c.xer & kCa), "addco: OV and CA");
+        c = run(x_form(31, 3, 4, 5, 512 + 138), 0x7FFFFFFE, 1, kCa);
+        test::require(c.gpr[3] == 0x80000000u && (c.xer & kOv), "addeo counts the carry in");
+        c = run(x_form(31, 3, 4, 5, 512 + 40), 1, 0x80000000u, 0);
+        test::require(c.gpr[3] == 0x7FFFFFFF && (c.xer & kOv), "subfo: INT_MIN - 1 overflows");
+        c = run(x_form(31, 3, 4, 5, 512 + 40), 1, 5, 0);
+        test::require(c.gpr[3] == 4 && !(c.xer & kOv), "subfo in range");
+        c = run(x_form(31, 3, 4, 5, 512 + 8), 1, 0x80000000u, 0);
+        test::require(c.gpr[3] == 0x7FFFFFFF && (c.xer & kOv) && (c.xer & kCa), "subfco: OV and CA");
+        c = run(x_form(31, 3, 4, 5, 512 + 136), 0, 0x80000000u, 0);
+        test::require(c.gpr[3] == 0x7FFFFFFF && (c.xer & kOv), "subfeo without carry in subtracts one more");
+        c = run(x_form(31, 3, 4, 0, 512 + 104), 0x80000000u, 0, 0);
+        test::require(c.gpr[3] == 0x80000000u && (c.xer & kOv), "nego of INT_MIN overflows");
+        c = run(x_form(31, 3, 4, 5, 512 + 235), 0x10000, 0x10000, 0);
+        test::require(c.gpr[3] == 0 && (c.xer & kOv), "mullwo overflows");
+        c = run(x_form(31, 3, 4, 5, 512 + 235), 0xFFFFFFFFu, 7, 0);
+        test::require(c.gpr[3] == 0xFFFFFFF9u && !(c.xer & kOv), "mullwo signed in range");
+        c = run(x_form(31, 3, 4, 5, 512 + 459, true), 7, 0, 0);
+        test::require(c.gpr[3] == 0 && (c.xer & kOv) && (c.cr[0] & 1) != 0, "divwuo. by zero: OV, CR0.SO");
+        // mfxer r6 / mtxer r4 (spr 1, split field 0x020): Mono reads OV after a checked op.
+        c = run(x_form(31, 6, 1, 0, 339), 0, 0, kOv | kSo | kCa | 0x12);
+        test::require(c.gpr[6] == (kOv | kSo | kCa | 0x12), "mfxer reads XER");
+        c = run(x_form(31, 4, 1, 0, 467), 0x2000FF05u, 0, kOv | kSo);
+        test::require(c.xer == (kCa | 0x05), "mtxer writes the defined XER bits");
+        // addo. r4,r4,r5 (rt == ra): CR0 = LT|SO from the new SO.
+        {
+            auto image = make_image({x_form(31, 4, 4, 5, 512 + 266, true)});
+            CPUContext cpu{};
+            cpu.pc = kCode;
+            cpu.gpr[4] = 0x7FFFFFFF;
+            cpu.gpr[5] = 1;
+            Executor(image).step(cpu);
+            test::require(cpu.gpr[4] == 0x80000000u && (cpu.xer & kOv) && cpu.cr[0] == 0x9,
+                          "addo. aliasing rt == ra: OV from the old operands, CR0 LT|SO");
+        }
+        c = run(x_form(31, 3, 4, 5, 512 + 40), 0x80000000u, 0, 0);
+        test::require(c.gpr[3] == 0x80000000u && (c.xer & kOv), "subfo: 0 - INT_MIN overflows (needs the +1)");
+        c = run(x_form(31, 3, 4, 0, 512 + 104), 0x80000001u, 0, 0);
+        test::require(c.gpr[3] == 0x7FFFFFFFu && !(c.xer & kOv), "nego of INT_MIN+1 is in range");
+        c = run(x_form(31, 3, 4, 5, 512 + 459, true), 7, 2, 0);
+        test::require(c.gpr[3] == 3 && !(c.xer & kOv) && c.cr[0] == 0x4, "divwuo. in range: CR0 GT");
+    }
+    // asa: icbi (Unity Mono's icache flush) is a pc-advancing no-op; the Rc form is reserved.
+    {
+        auto image = make_image({0x7C001FACu});
+        CPUContext cpu{};
+        cpu.pc = kCode;
+        cpu.gpr[3] = 0x10000000;
+        Executor(image).step(cpu);
+        test::require(cpu.pc == kCode + 4 && cpu.gpr[3] == 0x10000000, "icbi advances without side effects");
+        auto reserved = make_image({0x7C001FADu});
+        CPUContext rc_cpu{};
+        rc_cpu.pc = kCode;
+        test::require_throws([&] { Executor(reserved).step(rc_cpu); }, "", "icbi. (Rc=1) is rejected");
     }
     {
         auto image = make_image({xl_form(0, 0, 150)});
@@ -2568,7 +2650,46 @@ void test_ps_sum1_operand_lanes() {
 } // namespace
 
 
+// pushmo 12-31: lhbrx / sthbrx (Pushmo World's Cotton3.rpx stores with sthbrx).
+void test_halfword_byte_reversed_forms() {
+    auto image = make_image({0});
+    CPUContext cpu;
+    cpu.gpr[4] = kData;         // base
+    cpu.gpr[8] = 0x10;          // index
+    cpu.gpr[27] = 0xDEADA1B2;   // only the low halfword is stored
+    step_word(0x7F64472C, cpu, image); // sthbrx r27,r4,r8
+    test::require(image.memory.read8(kData + 0x10, 0) == 0xB2 &&
+                      image.memory.read8(kData + 0x11, 0) == 0xA1 &&
+                      image.memory.read8(kData + 0x12, 0) == 0x00 &&
+                      cpu.pc == kCode + 4,
+                  "sthbrx stores the low halfword little-endian at ra+rb");
+    cpu.gpr[3] = 0xFFFFFFFF;
+    step_word(0x7C64462C, cpu, image); // lhbrx r3,r4,r8
+    test::require(cpu.gpr[3] == 0x0000A1B2 && cpu.pc == kCode + 4,
+                  "lhbrx zero-extends the byte-reversed halfword");
+    // ra = 0 means a zero base, not r0's value.
+    cpu.gpr[0] = 0x100;
+    cpu.gpr[8] = kData + 0x20;
+    cpu.gpr[27] = 0x00003456;
+    step_word(0x7F60472C, cpu, image); // sthbrx r27,0,r8 (the Pushmo word)
+    test::require(image.memory.read16(kData + 0x20, 0) == 0x5634,
+                  "sthbrx with ra=0 uses rb alone");
+    step_word(0x7CA0462C, cpu, image); // lhbrx r5,0,r8
+    test::require(cpu.gpr[5] == 0x3456, "lhbrx with ra=0 uses rb alone");
+    for (const uint32_t word : {0x7F60472Du, 0x7CA0462Du}) { // Rc=1 is reserved
+        auto invalid_image = make_image({word});
+        CPUContext invalid_cpu;
+        invalid_cpu.pc = kCode;
+        invalid_cpu.gpr[5] = 0xA5A5A5A5;
+        const auto stop = Executor(invalid_image).run(invalid_cpu, 10);
+        require_guest_fault(stop, "low-bit byte-reversed halfword");
+        test::require(stop.pc == kCode && invalid_cpu.gpr[5] == 0xA5A5A5A5,
+                      "lhbrx./sthbrx. are rejected without mutation");
+    }
+}
+
 int main() {
+    test_halfword_byte_reversed_forms();
     test_guarded_first_entry();
     test_decoder_fields();
     test_integer_memory_and_spr_instructions();

@@ -213,6 +213,7 @@ The console recognises the game's audio program by a checksum of its code and ru
 - `WII_RECOMP_DSP=lle` runs every audio program on the interpreter, from the boot ROM, even one with a C version. This is the real program, and what the C versions are checked against.
 - `WII_RECOMP_AUDIO_WAV=<file>` keeps everything the speakers get as a WAV file, silence included, like Dolphin's `dspdump.wav`.
 - `WII_RECOMP_MUTE=1` plays nothing; the game's sound still runs with the same timing.
+- `WII_RECOMP_AUDIO_LATENCY_MS` (Mac) sets the latency by output: `auto` by default, which holds more on HDMI, DisplayPort, AirPlay and Bluetooth; `off` or a number of milliseconds otherwise. See `recomp/README.md`.
 - **Sound recordings.** With `WII_RECOMP_DSP=lle`, send `record-sound <frames> <file>` through the control pipe (`WII_RECOMP_CONTROL`), or start with `WII_RECOMP_SOUND_RECORD=<frame>:<frames>:<file>`, where frames are sixtieths of a second and frame 0 records from power-on. `python3 recomp/tools/sound_bench.py <folder>` then plays every `.wsr` in a folder through the interpreter and through the C version, with no game running, and prints where they first differ and how fast each is. Recordings hold the game's own data: keep them outside the repository.
 
 ### What doesn't work yet

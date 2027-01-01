@@ -15,7 +15,9 @@ TITLES_DIR = Path(__file__).resolve().parents[1] / "titles"
 TOP = {"schema", "name", "platform", "known", "target"}
 KNOWN = {"wiiu": {"label", "title_id", "product", "file", "sha256", "version", "needs"},
          "wii": {"label", "disc_id", "revision", "dol_sha256"}}
-TARGET = {"via", "config", "pass_config", "flags", "level"}
+TARGET = {"via", "config", "pass_config", "flags", "level", "players3"}
+# players3: the words that turn a title's 3-player mod on (off unless the player asks: nu run --players 3).
+PLAYERS3_WORD = re.compile(r"[A-Z][A-Z0-9_]*")
 LEVELS = ("builds", "boots", "ingame", "playable")
 
 
@@ -30,6 +32,7 @@ class Target:
     config: str | None = None
     pass_config: bool = False
     flags: tuple = ()
+    players3: tuple = ()   # (KEY, VALUE) pairs; empty = the title has no 3-player mod
 
 
 @dataclasses.dataclass(frozen=True)
@@ -80,8 +83,13 @@ def parse(path):
         _require(table.get("via") == "native_build", path, "via must be native_build")
         _require(table.get("level") in LEVELS, path, f"level must be one of {LEVELS}")
         _require(not table.get("pass_config") or table.get("config"), path, "pass_config needs config")
+        players3 = table.get("players3", {})
+        _require(isinstance(players3, dict) and all(PLAYERS3_WORD.fullmatch(k) and isinstance(v, str)
+                                                    for k, v in players3.items()),
+                 path, "players3 is a table of WORD = \"value\" strings")
         targets[target_name] = Target(table["via"], table["level"], table.get("config"),
-                                      table.get("pass_config", False), tuple(table.get("flags", ())))
+                                      table.get("pass_config", False), tuple(table.get("flags", ())),
+                                      tuple(sorted(players3.items())))
     _require(targets, path, "no target")
     return Title(name, platform, tuple(known), targets, path, hidden)
 

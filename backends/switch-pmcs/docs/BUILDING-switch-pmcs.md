@@ -13,7 +13,7 @@ Start with the [source preparation command](../README.md#prepare-a-local-source-
 
 These commands build the **lab**. Set `YEXP_DEV_TOOLS=ON` for scripted routes, the remote launcher and frame measurements. For normal play, use the [single-screen player instructions](PLAYER.md) in a separate build directory and leave developer tools off.
 
-The three optional hooks edit fresh generated units in place. Their SHA-256 guards reject unexpected code. Run each once after generating the matching units. Stop if the layout differs.
+For the fixed player or lab, include `--fountain` at source preparation. The three optional hooks edit fresh generated units in place. The EU checks accept the original generator and the default fused generator from `best-0101`. Other generator options may produce different hashes. Their SHA-256 guards reject unexpected code. Run each once after generating the matching units. Stop if the layout differs.
 
 ```sh
 set -eu

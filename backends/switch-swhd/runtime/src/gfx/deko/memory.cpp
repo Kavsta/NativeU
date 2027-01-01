@@ -5,6 +5,7 @@
 #include "dk.h"
 #include "drawcpu.h"  // (swhd-base drawcpu) YEXP_VTX_PERSIST
 #include "dk_draw.h"  // (yexpshopt) shader_census_requested
+#include "image_chunks_start.h"  // (yoshi-imgheap-1231) WWHD_DK_IMAGE_CHUNKS_START
 #include "render_prof.h"
 #include "../../platform/cores_switch.h"
 #include "../../yexp/yexp_word_defaults.h"  // (base/p6) the word rules
@@ -13,6 +14,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -34,8 +36,11 @@ DkMemBlock make_block(uint32_t size, uint32_t flags, const char* what, void* sto
     dkMemBlockMakerDefaults(&m, R.device, size);
     m.flags = flags;
     m.storage = storage;
+    const auto t0 = std::chrono::steady_clock::now();  // (yoshi-imgheap-1231) the creation alone, without the log I/O
     DkMemBlock b = dkMemBlockCreate(&m);
-    LOG("[dk] memory block: %s at GPU address 0x%llX", what, (unsigned long long)dkMemBlockGetGpuAddr(b));
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    LOG("[dk] memory block: %s at GPU address 0x%llX (dkMemBlockCreate %.1f ms)", what,
+        (unsigned long long)dkMemBlockGetGpuAddr(b), ms);
     return b;
 }
 
@@ -161,6 +166,7 @@ bool add_chunk(uint32_t size) {
 #else
     const bool reserveHit = false;
 #endif
+    const auto t0 = std::chrono::steady_clock::now();  // (yoshi-imgheap-1231) the chunk's cost, in the log
     void* storage = g_chunks.size() < maxChunks && !reserveHit ? aligned_alloc(DK_MEMBLOCK_ALIGNMENT, size) : nullptr;
     if (!storage) {
         static int logged = 0;
@@ -173,8 +179,13 @@ bool add_chunk(uint32_t size) {
     }
     char what[64];
     snprintf(what, sizeof what, "image heap chunk %zu", g_chunks.size());
+    const auto t1 = std::chrono::steady_clock::now();
     g_chunks.push_back({make_block(size, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, what, storage), size, {{0, size}}});
     g_stats.imageChunks = g_chunks.size();
+    const auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+    const auto t2 = std::chrono::steady_clock::now();
+    // (memory block = make_block: dkMemBlockCreate, its own line, plus two log lines and a log flush to the SD card)
+    LOG("[dk] %s made in %.1f ms (storage %.1f ms, memory block + its log %.1f ms)", what, ms(t0, t2), ms(t0, t1), ms(t1, t2));
     if (g_trace.on) trace(TraceEvent::NewChunk, uint32_t(g_chunks.size() - 1), size);
     return true;
 }
@@ -230,6 +241,22 @@ void memory_init() {
     g_queries = make_block(kQuerySize + kOcclusionQuerySize + kHudQuerySize + censusBytes, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached, "queries");
     if (!add_chunk(kImageChunkSize))  // the first image heap chunk now: its size shows in the start-up memory figures
         fatal("[dk] image heap: no memory for its first chunk");
+    // (yoshi-imgheap-1231) WWHD_DK_IMAGE_CHUNKS_START=n: the chunks the run will need, now (image_chunks_start.h)
+    if (const char* e = getenv("WWHD_DK_IMAGE_CHUNKS_START"); e && *e) {
+        const uint32_t want = chunks_start::parse(e);
+        const auto t0 = std::chrono::steady_clock::now();
+        const uint32_t made = chunks_start::fill(want, g_chunks.size(), [] { return add_chunk(kImageChunkSize); });
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        const ImageHeapFigures f = image_heap_figures();
+#ifdef __SWITCH__
+        const size_t neverUsed = heap_never_used_mib();
+#else
+        const size_t neverUsed = 0;
+#endif
+        LOG("[dk] image heap at start (WWHD_DK_IMAGE_CHUNKS_START=%s -> %u): %u chunks made in %.1f ms, %zu chunks = %llu "
+            "MiB in all%s; heap never used %zu MiB", e, want, made, ms, size_t(f.chunks),
+            (unsigned long long)(f.total >> 20), want && g_chunks.size() < want ? " (fewer: a limit said no)" : "", neverUsed);
+    }
 }
 
 // (scbl-nx) SCBL_DK_FRAMES_AHEAD=n (1-3; unset: kFrames): how many frames the render thread may record before the GPU

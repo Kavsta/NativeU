@@ -13,6 +13,13 @@
 //                                      "a-" = from a on). Any route, warp or save state: the window picks the scene
 //   YEXP_SHADER_CAPTURE_EVERY=30       a capture frame every this many frames inside the window (1..100000)
 //   YEXP_SHADER_CAPTURE_MAX_MB=512     stop once the file holds this many MiB
+//   YEXP_SHADER_CAPTURE_SKIP=<file>    (yshgather2) the corpus index: text lines "<16 hex shape key> [records]" ('#'
+//                                      comments) of what earlier captures hold; a draw is captured only while its shape
+//                                      key (shape_key: vs, ps, state blob, target formats, prim; NOT the uniforms) has
+//                                      fewer than SHAPE_N records in the index plus this run. An unreadable or bad
+//                                      file turns the capture off (never a silent full capture)
+//   YEXP_SHADER_CAPTURE_SHAPE_N=2      (yshgather2) records per shape key across the corpus, 1..64 (default 2; only
+//                                      with _SKIP or when given)
 //
 // A record is one real draw at the deko3d level: the DKSH bytes of both stages as executed, every bound state struct,
 // the uniform buffer bytes per (stage, slot), the vertex and index bytes, each texture as its raw image memory with
@@ -218,6 +225,94 @@ public:
 private:
     uint32_t n_;
     std::unordered_map<uint64_t, uint32_t> count_;
+};
+
+// (yshgather2) the corpus-wide quota by shape key (YEXP_SHADER_CAPTURE_SKIP / _SHAPE_N)
+inline uint64_t shape_key(uint64_t vs, uint64_t ps, uint64_t state_blob, const uint32_t color_fmt[8], uint32_t depth_fmt,
+                          uint32_t prim, uint32_t flip_y) {
+    const uint64_t k[5] = {vs, ps, state_blob, xxh64(color_fmt, 8 * sizeof(uint32_t)) ^ depth_fmt,
+                           uint64_t(prim) << 32 | flip_y};
+    return xxh64(k, sizeof k, 2);
+}
+class ShapeQuota {
+public:
+    bool on() const { return on_; }
+    uint32_t n() const { return n_; }
+    size_t known() const { return known_; }
+    // text "<16 hex> [count]" lines; false + err on the first bad line (the caller turns the capture off)
+    bool load(const char* text, size_t len, uint32_t n, std::string& err) {
+        on_ = true;
+        n_ = n;
+        size_t i = 0, line = 0;
+        while (i < len) {
+            size_t j = i;
+            while (j < len && text[j] != '\n') ++j;
+            ++line;
+            std::string l(text + i, j - i);
+            i = j + 1;
+            if (const size_t h = l.find('#'); h != std::string::npos) l.resize(h);
+            while (!l.empty() && (l.back() == ' ' || l.back() == '\t' || l.back() == '\r')) l.pop_back();
+            size_t a = 0;
+            while (a < l.size() && (l[a] == ' ' || l[a] == '\t')) ++a;
+            if (a == l.size()) continue;
+            uint64_t key = 0;
+            size_t b = a;
+            for (; b < l.size() && hex_digit(l[b]) >= 0; ++b) key = key << 4 | uint64_t(hex_digit(l[b]));
+            uint64_t cnt = 1;
+            bool ok = b - a == 16;
+            if (ok && b < l.size()) {
+                ok = l[b] == ' ' || l[b] == '\t';
+                size_t c = b;
+                while (c < l.size() && (l[c] == ' ' || l[c] == '\t')) ++c;
+                ok = ok && parse_u64(l.data() + c, l.data() + l.size(), cnt) && cnt <= 1000000;
+            }
+            if (!ok) {
+                err = "bad line " + std::to_string(line) + " in YEXP_SHADER_CAPTURE_SKIP";
+                count_.clear();
+                known_ = 0;
+                return false;
+            }
+            uint32_t& c = count_[key];
+            if (c == 0) ++known_;
+            c = uint32_t(std::min<uint64_t>(uint64_t(c) + cnt, 1000000));
+        }
+        return true;
+    }
+    void enable(uint32_t n) { on_ = true, n_ = n; }
+    bool want(uint64_t k) const {
+        if (!on_) return true;
+        const auto it = count_.find(k);
+        return it == count_.end() || it->second < n_;
+    }
+    bool take(uint64_t k) {
+        if (!on_) return true;
+        uint32_t& c = count_[k];
+        if (c >= n_) return false;
+        ++c;
+        return true;
+    }
+    void give_back(uint64_t k) {
+        if (!on_) return;
+        const auto it = count_.find(k);
+        if (it != count_.end() && it->second > 0) --it->second;
+    }
+
+private:
+    bool on_{false};
+    uint32_t n_{2};
+    size_t known_{0};
+    std::unordered_map<uint64_t, uint32_t> count_;
+};
+
+// (yshgather2) the goal counter shcap_quiet: capture frames in a row (up to now) that added no record; a frame that adds
+// one resets it. Read by YEXP_EXIT_WHEN (yexp_goal.h) to end a harvest once a level stops giving new keys.
+struct Quiet {
+    uint64_t frames{0};  // capture frames since the last one with a new record
+    uint64_t total{0};   // records written by this run
+    void frame_done(uint64_t added) {
+        total += added;
+        frames = added ? 0 : frames + 1;
+    }
 };
 
 // ------------------------------------------------------------------ blobs and records

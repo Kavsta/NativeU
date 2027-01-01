@@ -1005,6 +1005,169 @@ std::string read_signatures(const std::filesystem::path& file, std::vector<SigRe
     return parse_signatures(bytes, out);
 }
 
+// ------------------------------------------------------ translate-only records
+
+namespace {
+bool tr_less(const TranslateRecord& a, const TranslateRecord& b) {
+    return std::tie(a.vs_id, a.ps_full, a.ps_cube) < std::tie(b.vs_id, b.ps_full, b.ps_cube);
+}
+using PairKey = std::tuple<ShaderKey, ShaderKey, uint32_t>;
+PairKey pair_of(const TranslateRecord& t) { return {t.vs_id, t.ps_full, t.ps_cube}; }
+std::set<PairKey> pipeline_pairs(const std::vector<PipelineRecord>& pipelines) {
+    std::set<PairKey> out;
+    for (const auto& r : pipelines) {
+        if (!zero(r.vs_id) && !zero(r.ps_full)) out.insert({r.vs_id, r.ps_full, r.ps_cube});
+    }
+    return out;
+}
+}  // namespace
+
+std::string serialize_translate_only(std::vector<TranslateRecord> records) {
+    std::stable_sort(records.begin(), records.end(), tr_less);
+    records.erase(std::unique(records.begin(), records.end(),
+                              [](const TranslateRecord& a, const TranslateRecord& b) { return a.same_pair(b); }),
+                  records.end());
+    std::string out = "NWTR 1\n";
+    char buf[16];
+    for (const auto& r : records) {
+        std::snprintf(buf, sizeof buf, "%08x", static_cast<unsigned>(r.ps_cube));
+        out += "R " + r.key.hex() + " " + r.vs_id.hex() + " " + r.ps_id.hex() + " " + r.ps_full.hex() + " " + buf +
+               "\n";
+    }
+    return out;
+}
+
+std::string parse_translate_only(std::string_view text, std::vector<TranslateRecord>& out) {
+    out.clear();
+    std::vector<TranslateRecord> recs;
+    size_t pos = 0;
+    bool header = false;
+    while (pos < text.size()) {
+        size_t end = text.find('\n', pos);
+        if (end == std::string_view::npos) end = text.size();
+        std::string_view line = text.substr(pos, end - pos);
+        pos = end + 1;
+        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+        if (line.empty()) continue;
+        if (!header) {
+            if (line != "NWTR 1") return "not a translate-only file (header NWTR 1)";
+            header = true;
+            continue;
+        }
+        // R + 4 keys of 32 hex + cube of 8 hex, single spaces
+        if (line.size() != 2 + 4 * 33 + 8 || line[0] != 'R' || line[1] != ' ') {
+            return "bad record line";
+        }
+        TranslateRecord r;
+        ShaderKey* keys[4] = {&r.key, &r.vs_id, &r.ps_id, &r.ps_full};
+        for (int k = 0; k < 4; ++k) {
+            const size_t at = 2 + static_cast<size_t>(k) * 33;
+            if (!parse_hex_key(line.substr(at, 32), *keys[k]) || line[at + 32] != ' ') return "bad record key";
+        }
+        const auto cube = line.substr(2 + 4 * 33, 8);
+        for (const char ch : cube) {
+            if (!std::isxdigit(static_cast<unsigned char>(ch))) return "bad record cube";
+        }
+        r.ps_cube = static_cast<uint32_t>(std::strtoul(std::string(cube).c_str(), nullptr, 16));
+        if (zero(r.vs_id) || zero(r.ps_full)) return "record without vs_id/ps_full";
+        recs.push_back(r);
+    }
+    if (!header) return "empty translate-only file";
+    out = std::move(recs);
+    return {};
+}
+
+std::string read_translate_only(const std::filesystem::path& file, std::vector<TranslateRecord>& out) {
+    std::vector<uint8_t> bytes;
+    if (!read_all(file, bytes)) {
+        out.clear();
+        return "cannot read " + file.string();
+    }
+    return parse_translate_only(std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()), out);
+}
+
+bool write_translate_only(const std::filesystem::path& file, const std::vector<TranslateRecord>& records) {
+    for (const auto& r : records) {
+        if (zero(r.vs_id) || zero(r.ps_full)) return false;  // the parser would refuse the file
+    }
+    const auto text = serialize_translate_only(records);
+    return write_atomic(file, std::vector<uint8_t>(text.begin(), text.end()));
+}
+
+std::filesystem::path translate_only_path(const std::filesystem::path& list) {
+    auto p = list;
+    p.replace_extension(".nwtr");
+    return p;
+}
+
+std::filesystem::path translate_only_file(const char* opt, const std::filesystem::path& list, std::string* why) {
+    const auto say = [&](const char* w) {
+        if (why != nullptr) *why = w;
+        return std::filesystem::path();
+    };
+    if (opt != nullptr && std::string_view(opt) == "0") return say("off");
+    if (opt != nullptr && opt[0] != '\0' && std::string_view(opt) != "1") return opt;
+    if (list.empty() || list == "0") return say("no list");
+    return translate_only_path(list);
+}
+
+PipelineRecord as_prewarm_record(const TranslateRecord& t) {
+    PipelineRecord r;
+    r.key = t.key;
+    r.vs_id = t.vs_id;
+    r.ps_id = t.ps_id;
+    r.ps_full = t.ps_full;
+    r.ps_cube = t.ps_cube;
+    return r;
+}
+
+TranslateOnlyScan translate_only_from_cache(const std::vector<std::filesystem::path>& dirs,
+                                            const std::vector<PipelineRecord>& pipelines) {
+    TranslateOnlyScan s;
+    auto known = pipeline_pairs(pipelines);
+    for (const auto& dir : dirs) {
+        std::vector<ShaderKey> keys;
+        std::error_code ec;
+        for (std::filesystem::directory_iterator it(dir / "src", ec), end; !ec && it != end; it.increment(ec)) {
+            ShaderKey key;
+            if (it->path().extension() == ".nwsrc" && parse_hex_key(it->path().stem().string(), key)) {
+                keys.push_back(key);
+            }
+        }
+        std::sort(keys.begin(), keys.end());
+        for (const auto& key : keys) {
+            ++s.blobs;
+            PipelineRecord probe;
+            probe.key = key;
+            if (!fill_ids(dir, probe, true) || zero(probe.vs_id) || zero(probe.ps_full)) {
+                ++s.no_ids;
+                continue;
+            }
+            TranslateRecord t{key, probe.vs_id, probe.ps_id, probe.ps_full, probe.ps_cube};
+            if (!known.insert(pair_of(t)).second) {
+                ++s.covered;  // a pipeline record (or an earlier blob) has this pair
+                continue;
+            }
+            s.records.push_back(t);
+        }
+    }
+    return s;
+}
+
+std::vector<TranslateRecord> merge_translate_only(const std::vector<std::vector<TranslateRecord>>& sources,
+                                                  const std::vector<PipelineRecord>& pipelines) {
+    auto known = pipeline_pairs(pipelines);
+    std::vector<TranslateRecord> out;
+    for (const auto& src : sources) {
+        for (const auto& t : src) {
+            if (zero(t.vs_id) || zero(t.ps_full)) continue;
+            if (known.insert(pair_of(t)).second) out.push_back(t);
+        }
+    }
+    std::stable_sort(out.begin(), out.end(), tr_less);
+    return out;
+}
+
 // ---------------------------------------------------------------- variants
 
 namespace {

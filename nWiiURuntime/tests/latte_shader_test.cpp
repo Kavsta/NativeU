@@ -297,6 +297,41 @@ std::vector<uint8_t> two_clause_fetch_program(uint32_t second = 2) {
     return bytes;
 }
 
+// Pushmo World's block fetch shader lists semantics 11-14 twice: one attribute
+// per semantic, the later fetch wins (inputs and rates).
+void test_fetch_duplicate_semantic_last_wins() {
+    std::vector<uint8_t> bytes(32 + 3 * 16);
+    put_word(bytes, 0, 4);
+    put_word(bytes, 4, cf_normal(2, 3, 3));
+    put_word(bytes, 8, 0);
+    put_word(bytes, 12, cf_normal(0, 0x14, 1));
+    const auto entry = [&](size_t i, uint32_t semantic, uint32_t offset, bool instance) {
+        const size_t at = 32 + i * 16;
+        put_word(bytes, at, 0x1C00A001u | (instance ? (1u << 5) | (3u << 24) : 0u));
+        put_word(bytes, at + 4, 0x27961000u | semantic);
+        put_word(bytes, at + 8, 0x000A0000u | offset);
+    };
+    entry(0, 11, 0, false);
+    entry(1, 12, 16, false);
+    entry(2, 11, 32, true);
+    const auto inputs = nwii::runtime::latte_vertex_inputs(bytes, {});
+    test::require(inputs.size() == 2 && inputs[0].semantic == 12 && inputs[0].offset == 16 &&
+                      inputs[1].semantic == 11 && inputs[1].offset == 32,
+                  "one input per semantic, the last fetch wins");
+    const auto rates = nwii::runtime::latte_fetch_rates(bytes);
+    test::require(rates.size() == 2 && rates[1].semantic == 11 && rates[1].instance,
+                  "the rate of the semantic is the last fetch's too");
+    // the failure the dedupe fixes: the GLSL declared the same attribute twice and did not compile
+    const auto vs = vertex_program();
+    const auto ps = pixel_program();
+    const std::array<uint32_t, 1> no_registers{};
+    const auto glsl = nwii::runtime::translate_latte(nwii::runtime::LatteShaderInput{
+                          no_registers, vs, no_registers, ps, bytes}).vertex_glsl;
+    const auto first = glsl.find(" a11;");
+    test::require(first != std::string::npos && glsl.find(" a11;", first + 1) == std::string::npos,
+                  "a repeated semantic is declared once");
+}
+
 void test_fetch_clauses_gate() {
     const auto fs = two_clause_fetch_program();
     test::require(nwii::runtime::latte_fetch_clause_count(fs) == 2, "two VTX clauses counted");
@@ -2203,4 +2238,6 @@ int main() {
     test_unmapped_fetch_semantics_are_ignored();
     test_vertex_fetch_endian_modes_match_cemu();
     test_alpha_test_gate_adds_uniform_and_discard();
+    // last: it translates, and translator gates latch on first use
+    test_fetch_duplicate_semantic_last_wins();
 }

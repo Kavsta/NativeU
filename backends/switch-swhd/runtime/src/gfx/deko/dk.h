@@ -181,6 +181,7 @@ struct Renderer {
         uint64_t uploadNs = 0, uploads = 0, uploadBytes = 0;
         uint64_t clearNs = 0, clears = 0, surfaceCopyNs = 0, surfaceCopies = 0, cpuSurfaceCopies = 0, cpuSurfaceCopiesFast = 0;
         uint64_t invalidateNs = 0, invalidates = 0, scanNs = 0, scans = 0, scanBlits = 0, feedbackCopies = 0;
+        uint64_t padMirrors = 0;   // (yoshi-post-1231) GamePad scan copies left out: the TV picture (YEXP_PAD_MIRROR)
         uint64_t writebacks = 0;   // surfaces written back to guest memory for the CPU (guest_writeback)
         uint64_t rescales = 0, imageDescriptorWrites = 0, samplerDescriptorWrites = 0;
         uint64_t poolHits = 0;     // rescales that reused a kept image (internal resolution)

@@ -60,9 +60,31 @@ void test_stub_returns_zero_through_lr() {
                   "NWIIU_STUB_MISSING_HLE=0 keeps the stop");
     unsetenv("NWIIU_STUB_MISSING_HLE");
 }
+// asa-mac-swhdcpu: an import the executor already has a handler for (the SWHD tier's stop addresses) gets no stub
+// (register_hle would throw "HLE address already registered") and keeps its handler.
+void test_served_import_keeps_its_handler() {
+    setenv("NWIIU_STUB_MISSING_HLE", "1", 1);
+    auto image = make_image();
+    CafeRuntime cafe(image);
+    Executor executor(image);
+    bool ran = false;
+    executor.register_hle(kImport, [&ran](CPUContext& cpu, nwii::runtime::GuestMemory&) {
+        ran = true;
+        cpu.gpr[3] = 7;
+        return nwii::runtime::HleAction::return_to_lr;
+    });
+    cafe.register_imports(executor);  // must not throw
+    CPUContext cpu;
+    cpu.pc = kImport;
+    cpu.lr = kReturn;
+    executor.run(cpu, cpu.instruction_count + 1);
+    test::require(ran, "the executor's own handler still runs");
+    unsetenv("NWIIU_STUB_MISSING_HLE");
+}
 } // namespace
 
 int main() {
     test_missing_import_stops_by_default();
     test_stub_returns_zero_through_lr();
+    test_served_import_keeps_its_handler();
 }

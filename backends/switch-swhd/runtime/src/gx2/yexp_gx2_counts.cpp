@@ -3,6 +3,7 @@
 //
 // (yoshi-exp) definitions of the counters in yexp_gx2_counts.h
 #include "yexp_gx2_counts.h"
+#include "../gfx/deko/latte_exact.h"  // (stubaudit) the census names
 
 void log_msg(const char* fmt, ...) __attribute__((format(printf, 1, 2)));  // runtime.h
 
@@ -19,6 +20,9 @@ std::atomic<uint64_t> g_yexp_gx2_shader_compiles_fg{0}, g_yexp_gx2_shader_compil
     g_yexp_gx2_shader_sync_waits{0}, g_yexp_gx2_shader_sync_wait_ns{0};
 std::atomic<uint64_t> g_yexp_gx2_stub[kYexpStubCount];
 std::atomic<uint64_t> g_yexp_gx2_stub_total{0};
+uint64_t g_yexp_state_census[14];
+static_assert(sizeof g_yexp_state_census / sizeof g_yexp_state_census[0] == gfxdk::latte_exact::kCensusCount,
+              "census rows");
 
 const char* const g_yexp_gx2_stub_names[kYexpStubCount] = {
     "GX2SetAAMode",          "GX2SetHiStencilInfo",  "GX2SetComputeShader",      "GX2SetDebugMode",
@@ -34,6 +38,13 @@ void yexp_gx2_stub_report() {
     for (uint32_t i = 0; i < kYexpStubCount; i++)
         if (const uint64_t v = g_yexp_gx2_stub[i].load(std::memory_order_relaxed))
             log_msg("[gx2-stub-table] %-40s %12llu", g_yexp_gx2_stub_names[i], (unsigned long long)v);
+    // (stubaudit) the state census (YEXP_STATE_CENSUS=1): every row, zeros included, once it counted a draw
+    if (g_yexp_state_census[gfxdk::latte_exact::kCensusDraws]) {
+        log_msg("[gx2-state-census] %u rows (draws / sampler_binds = denominators)", unsigned(gfxdk::latte_exact::kCensusCount));
+        for (uint32_t i = 0; i < gfxdk::latte_exact::kCensusCount; i++)
+            log_msg("[gx2-state-census] %-40s %12llu", gfxdk::latte_exact::kCensusNames[i],
+                    (unsigned long long)g_yexp_state_census[i]);
+    }
 }
 
 // The stats line (runtime/src/yexp) prints registered counters per frame. Weak: this file links without

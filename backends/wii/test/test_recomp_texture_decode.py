@@ -10,7 +10,7 @@ from pathlib import Path
 
 from test_recomp_io_worker import HERE, RUNTIME, SANITIZERS, runtime_for_asan
 
-SOURCES = ["gx_hash.c", "worker.c", "tex_worker.c"]
+SOURCES = ["gx_hash.c", "worker.c", "tex_worker.c", "gx_tint.c"]
 FAST = platform.machine() in ("arm64", "aarch64")
 
 

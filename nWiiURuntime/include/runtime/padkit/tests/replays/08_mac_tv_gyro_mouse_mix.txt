@@ -1,0 +1,32 @@
+# A Mac window on a TV (55"): the controller's gyro, its stick and the mouse all move the one cursor; whatever was
+# used last is where it is. On the laptop's own panel (14") the gyro is not used.
+words popup=X:2000 pointer=auto,smooth=0,dead=0
+window 1920 1080
+screen mouse=1 diag=14.2
+at 0 buttons=X hasgyro=1
+at 2100 buttons=none
+expect popped=1 cursor=1 gyro_used=0 pointer=0
+at 2200 gyro=0.05,0
+at 2400 gyro=0,0
+expect u=0.5
+# the window moves to the TV: after the settle the gyro is used
+run 2500
+screen diag=55
+run 3100
+expect gyro_used=1 pointer=1 u=0.5
+at 3200 gyro=0.05556,0
+at 3700 gyro=0,0
+expect u=0.75 tol=0.012
+# the mouse clicks elsewhere: the cursor is there now
+at 3800 screen_touch=576,755.8
+expect touch=1 u=0.25 v=0.75 from_cursor=0
+at 3900 screen_touch=up
+expect touch=0 u=0.25 v=0.75
+# the stick nudges it from there, then A clicks
+at 4000 stick=1,0
+at 4250 stick=0,0
+expect u=0.45 v=0.75 tol=0.02
+at 4300 buttons=A
+expect touch=1 from_cursor=1 u=0.45 v=0.75 tol=0.02 touches=2
+at 4400 buttons=none
+expect touch=0

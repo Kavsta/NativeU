@@ -45,6 +45,7 @@ typedef struct {
 // Depth runs from depth_near, for the chip's z of -w, to depth_far, for 0, within 0 to 1.
 typedef struct { float x, y, width, height, depth_near, depth_far; } GxViewport;
 typedef struct { int x, y, width, height; } GxRectangle;
+typedef struct { int x, y, width, height; uint32_t rgba; } GxFill;  // A rectangle of one color, red in the low byte.
 typedef struct { uint8_t red, green, blue, alpha; } GxChannels;  // Where each channel reads from when sampled.
 
 // Levels of detail count in 16ths. Anisotropy is 0, or 1 and 2 for up to 2 and 4 samples
@@ -96,6 +97,9 @@ typedef struct {
   void (*pipeline_prepare)(GxShader shader, const GxRenderState *state);
   // Many at once, side by side, where the backend can. Optional; pipeline_prepare otherwise.
   void (*pipelines_prepare)(int count, const GxShader *shaders, const GxRenderState *states);
+  // Optional: how far building ahead has got (gx_shader_prepare), before each batch and once
+  // at the end, so a backend can show it while the game is held.
+  void (*prepare_progress)(unsigned done, unsigned total);
   void (*shader_use)(GxShader shader);
   void (*constants_send)(int block, const void *data, size_t bytes);
 
@@ -152,6 +156,9 @@ typedef struct {
   // EFB pokes: `width` of the game's pixels along a row, from x, set to a color, red in the
   // low byte, or a depth.
   void (*poke)(int depth, int x, int y, int width, uint32_t rgba, float depth_value);
+  // Colors rectangles of the picture, in the game's pixels, as pokes would row by row, but
+  // all at once (the overlays of hud.h). Null where a backend has none: pokes stand in.
+  void (*fill)(const GxFill *fills, int count);
   // The bounding box, as four values from left, right, top, bottom: setting two of them
   // from `first` in order with the draws, and reading all four, waiting for the card.
   // Shaders written with their bounding box on widen it (gx_tev_write_shader). Null where
@@ -176,6 +183,10 @@ typedef struct {
   VertexKey vertex;
   GxRenderState state;
 } GxRecipe;
+// In a recipe's state.depth_write: its fragment stage is the one that widens the bounding box, which
+// the keys don't say. A bit of a field no key is read from, so that an older build takes such a recipe
+// as one of an ordinary pipeline.
+enum { GX_RECIPE_BOUNDING_BOX = 0x80 };
 
 // gx_shader.c: names a program and state by their recipe, or returns 0 for a program
 // it didn't build; and builds each recipe's program, and its pipeline if the backend has
@@ -187,9 +198,18 @@ void gx_shader_prepare(const GxRecipe *recipes, unsigned count);
 // each pipeline it builds; once the backend has started, everything kept is built.
 void gx_recipe_note(GxShader shader, const GxRenderState *state);
 void gx_recipes_start(void);
+// WII_RECOMP_RECIPES_LATER=1 with a platform thread that sets gx_recipes_later_pump and calls
+// gx_recipes_write_waiting (gx_recipes.c): new recipes are written by that thread, not at the draw.
+extern int gx_recipes_later_pump;
+int gx_recipes_later_on(void);
+unsigned gx_recipes_write_waiting(void);
+void gx_recipes_write_last(void);  // the end: what waits, then no more writes
 // Called with each recipe new to shaders.bin, and the file's header, as it is written (null: nothing). The
 // Switch sets it in nxremote runs so the agent can fetch what a session drew (nx_wii_recipe_harvest).
 extern void (*gx_recipe_harvest_hook)(const void *header, size_t header_bytes, const void *record, size_t record_bytes);
+// Set once the start has built what the recipes list (gx_draw.c): a backend that compiles
+// after that logs it as a live compile, a stall in play the warm list should have covered.
+extern int gx_shaders_live;
 
 extern const GxBackend *gx_backend;
 extern int gx_shows_held;  // Set once something calls show_held between commands, so a backend may hold pictures.

@@ -17,6 +17,7 @@
 #     (vs_id, ps_full) are computed under the profile's gates (NWIIU_SPI_MAP,
 #     NWIIU_CUBE, NWIIU_SHADER_MASK) exactly as the game computes them; ids
 #     harvested under other gates do not resolve on a player's machine.
+#   NWIIU_TITLE_CONFIG defaults to PM_SCAN_PROFILE (the profile rows live there).
 #   PM_TITLE_ROOT=<dump root> PM_SCAN_PROFILE=<toml with [shader_scan]> [PM_SCAN=<nwiiu_shader_scan>]
 #     also write <list>.nwvr: for every cache dir with src/ blobs, a vertex program the dump
 #     contains but the game submitted with other register words (semantic table, ...) becomes a
@@ -55,6 +56,9 @@ M=${PM_MERGE:-$HERE/build/nWiiURuntime/nwiiu_pipeline_merge}
 [ -x "$M" ] || { echo "no merge tool at $M (set PM_MERGE)"; exit 4; }
 [ -n "${PM_PROFILE:-}" ] || { echo "set PM_PROFILE=<title profile> (ids follow its gates)"; exit 5; }
 export NWIIU_PROFILE=$PM_PROFILE
+# A title profile's rows live in its config: without it the profile applies no gate and every id is wrong
+# (Pushmo World: all records unresolved on the first launch). The scan profile is that config.
+if [ -z "${NWIIU_TITLE_CONFIG:-}" ] && [ -n "${PM_SCAN_PROFILE:-}" ]; then export NWIIU_TITLE_CONFIG=$PM_SCAN_PROFILE; fi
 ADD=(); [ -s "$OUT" ] && ADD=(--add "$OUT")
 SIG=${OUT%.nwpl}.nwsg; SADD=(); [ -s "$SIG" ] && SADD=(--add "$SIG")
 TMP=$OUT.new.$$

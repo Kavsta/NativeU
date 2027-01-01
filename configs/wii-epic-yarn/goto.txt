@@ -1,4 +1,4 @@
-# Kirby's Epic Yarn (RK5E01): direct level entry for shader harvests (kirbygoto, 2026-12-30; dev builds only).
+# Kirby's Epic Yarn (RK5E01): direct level entry for shader harvests (dev builds only).
 # Translation: swhd_wii.py --entry-hooks configs/wii-epic-yarn/goto.txt (translate/entryhooks.py). Run time:
 # NATIVEU_WII_GOTO_STAGE / _LIST / _SECONDS (platform/switch/src/nx_goto_logic.h). Addresses and offsets only: no game code.
 #
@@ -13,12 +13,12 @@ stage_table -0x2388 0x5F8 51 0x30 0 4
 # start config: index +0x10, stage number +0x14, section +0x18, 0x20 bytes
 config 0x10 0x14 0x18 0x20
 level_from 100
-# (kirbysmooth, 2026-12-30; runtime/smooth_logic.h, default off: NATIVEU_WII_SMOOTH / NATIVEU_WII_CPU_BOOST)
+# Smoothness draw-skip and boss boost (runtime/smooth_logic.h, default off: NATIVEU_WII_SMOOTH / NATIVEU_WII_CPU_BOOST)
 # The draw task list's run function. The game itself leaves it at its entry with r3 = 0 on every 6th step when the
 # TV is 50 Hz (60 steps, 50 pictures a second): `skip` lets the runtime take that same exit on a late step.
 skip 80646850 draw_pass 0
 # the boss stages (stage numbers as in the stage table): where NATIVEU_WII_CPU_BOOST=stage asks for the boost clock.
-# All seven bosses (kirbyyarnfull 12-30, static): the table's 51 rows are SN01 (100), six levels a world (101-142),
+# All seven bosses: the table's 51 rows are SN01 (100), six levels a world (101-142),
 # SB10..SB70 = 301..307 and ROOM (0); stage/ on the disc holds 301-307 and no other boss stage. The eighth boss
 # figure's files load inside 307 (with stage401's map data, read beside 307's: no start of its own), so no other stage
 # number is started for a boss. Fights inside levels are not boss stages: NATIVEU_WII_CPU_BOOST=either adds a by-load boost.

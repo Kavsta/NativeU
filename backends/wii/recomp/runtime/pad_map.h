@@ -62,6 +62,17 @@ void pad_from_nx_sixaxis(const float nx_accel[3], const float nx_turns[3], float
 // pad_remote_axes with the remote's front at the controller's left when held sideways (front_left), as a
 // Wii Remote is held sideways with the D-pad under the left thumb; else the same as pad_remote_axes.
 void pad_remote_axes_front_left(const float pad[3], int sideways_held, int front_left, float remote[3]);
+// [motion] swing_gain and push_direction: a controller's motion in SDL's axes into the
+// remote's (as pad_remote_axes), with its motion less gravity made `gain` times bigger, and
+// the part of it towards the screen (the remote's +y, a push) turned to `push`, a direction
+// in the remote's axes. `rest` is gravity as a unit vector in SDL's axes, or 0 when it isn't
+// known yet, which leaves the motion as pad_remote_axes has it.
+void pad_swing_motion(const float accel[3], const float rest[3], float gain, const float push[3], int sideways, float remote[3]);
+// The gravity swing_gain goes around: slower than the pointer's, and only from samples
+// within a tenth of a g of 1 g, so a push doesn't become part of it. *known says whether
+// `rest` has a value yet.
+void pad_rest_update(float rest[3], int *known, const float accel[3], float seconds);
+enum { PAD_REST_MS = 400 };
 
 // The pointer from the gyro, and which way is down from the accelerometer.
 typedef struct {
@@ -72,6 +83,7 @@ typedef struct {
   float still_sum[3];   // Its readings while still, for the next bias.
   int still_samples;
   int has_gravity;
+  int invert_x, invert_y;  // (boomblox-meterzones-0102) the gyro's left-right / up-down turned round (gyro_prefs.h)
 } PadPointer;
 
 void pad_pointer_reset(PadPointer *pointer);

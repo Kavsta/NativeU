@@ -11,6 +11,8 @@ import unittest
 from pathlib import Path
 
 TOOL = Path(__file__).resolve().parent.parent / "nx_cpak.py"
+sys.path.insert(0, str(TOOL.parent))
+import nx_cpak  # noqa: E402
 
 
 def run(*args, ok=True):
@@ -215,6 +217,51 @@ class CpakZstdTest(unittest.TestCase):
             if reader:
                 r = subprocess.run([reader, str(t / "p" / "content.cpak"), str(t / "content")], capture_output=True, text=True)
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+
+class CpakLz4Test(unittest.TestCase):
+    """--lz4: LZ4-HC block chunks (method 2) in the same version-2 index."""
+    L = ("--lz4", "--chunk-kb", "64", "--threads", "3")
+
+    def test_lz4_pack_verify_determinism_methods(self):
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            files = tree2(t / "content")
+            run("pack", t / "content", t / "p1", *self.L, "--part-cap", 200000)
+            run("pack", t / "content", t / "p2", *self.L, "--part-cap", 200000)
+            for n in sorted(p.name for p in (t / "p1").iterdir()):
+                self.assertEqual((t / "p1" / n).read_bytes(), (t / "p2" / n).read_bytes(), n)
+            info = run("info", t / "p1" / "content.cpak").stdout
+            self.assertIn("2 chunked files (2 lz4)", info)
+            self.assertIn("OK", run("verify", t / "p1" / "content.cpak", "--src", t / "content").stdout)
+            idx = nx_cpak.read_index(str(t / "p1" / "content.cpak"))
+            self.assertEqual({f[7] for f in idx["files"] if f[7]}, {nx_cpak.METHOD_LZ4})
+            stored = sum(p.stat().st_size for p in (t / "p1").iterdir())
+            self.assertLess(stored, sum(len(v) for v in files.values()) * 0.8)
+            # zstd -> lz4 and back through compress: same content
+            run("compress", t / "p1" / "content.cpak", t / "z", "--level", "3", "--chunk-kb", "16", "--threads", "2")
+            self.assertIn("OK", run("verify", t / "z" / "content.cpak", "--src", t / "content").stdout)
+            self.assertIn("(0 lz4)", run("info", t / "z" / "content.cpak").stdout)
+            run("compress", t / "z" / "content.cpak", t / "l", "--lz4", "--threads", "2")
+            self.assertIn("OK", run("verify", t / "l" / "content.cpak", "--src", t / "content").stdout)
+
+    def test_lz4_damage_and_options(self):
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            tree2(t / "content")
+            run("pack", t / "content", t / "p", *self.L)
+            idx = nx_cpak.read_index(str(t / "p" / "content.cpak"))
+            entry = next(f for f in idx["files"] if f[0] == "Stage/Text.gfa")
+            part = t / "p" / f"content.cpak.{entry[1]:03d}"
+            data = bytearray(part.read_bytes())
+            data[entry[2]] ^= 0xF0                                         # the first block's first token
+            part.write_bytes(bytes(data))
+            r = run("verify", t / "p" / "content.cpak", ok=False)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("BAD", r.stdout)
+            r = run("pack", t / "content", t / "d", *self.L, "--dict", t / "content" / "a.txt", ok=False)
+            self.assertNotEqual(r.returncode, 0)                          # dictionaries are zstd only
+
 
 
 if __name__ == "__main__":

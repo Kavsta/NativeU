@@ -259,7 +259,7 @@ const char* scancode_name(unsigned short key) {
                            row.gamepad.empty() ? @"Set button…" : display_text(row.gamepad),
                            self, @selector(waitForGamepad:), index);
         pad.accessibilityLabel = [display_text(row.label) stringByAppendingString:@" Gamepad"];
-        pad.enabled = view.can_capture_gamepad;
+        pad.enabled = view.can_capture_gamepad && row.gamepad_allowed;
         auto* clearPad = button(rows, NSMakeRect(551, y, 65, 26), @"Clear",
                                 self, @selector(clearGamepad:), index);
         clearPad.accessibilityLabel = [@"Clear gamepad " stringByAppendingString:display_text(row.label)];
@@ -502,7 +502,8 @@ void MacMenuControls::attach(void* context, Action action, int layout, int scale
         controls.inputAction = input_action;
         controls.keyboardRow = -1;
         controls.gamepadRow = -1;
-        controls.gamepad = make_menu(@"GamePad", @[@"Corner Inset", @"Separate Window", @"Hidden"],
+        controls.gamepad = make_menu(@"GamePad", @[@"Corner Inset", @"Separate Window", @"Hidden",
+                                       @"TV Above GamePad", @"Side by Side"],
                                      0, controls, @selector(chooseGamePad:), true);
         controls.upscale = make_menu(@"Upscaler", @[@"Native (1×)", @"MetalFX (2×)",
                                                     @"MetalFX (3× / 4K for 720p)"],

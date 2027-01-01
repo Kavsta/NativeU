@@ -1,5 +1,6 @@
 """kirbysmooth: full game speed when over budget (runtime/smooth_logic.c, smooth.c), the `skip` entry lines
 (translate/entryhooks.py) and the CPU boost's wiring. Synthetic data only."""
+import re
 import shutil
 import subprocess
 import sys
@@ -73,6 +74,17 @@ class SmoothLogic(unittest.TestCase):
         self.assertLess(glue.index("if (!mode && when == SMOOTH_BOOST_OFF && !log_seconds) return;"), glue.index("*skip_at = skip_hook;"))
         self.assertLess(glue.index("if (mode && work_now() < 0) {"), glue.index("*skip_at = skip_hook;"))
         self.assertIn("c->r[3] = profile.skip_result;", glue)
+        # (lastround K3) the hold: its own word, "0"/"1" only, taken only by mode 1 (smooth_hold), after the mode is set,
+        # every change logged, and shown on the second lines
+        self.assertIn('const char *hold_word = word("SMOOTH_HOLD");', glue)
+        self.assertIn('int hold = !hold_word ? 0 : !strcmp(hold_word, "1") ? 1 : !strcmp(hold_word, "0") ? 0 : -1;', glue)
+        self.assertLess(glue.index("if (!smooth_init(&smooth, mode, most_n, 1.0 / 60.0)) {"), glue.index("smooth_hold(&smooth, hold)"))
+        self.assertIn('"smooth: SMOOTH_HOLD=%s refused: 0 or 1, with SMOOTH=1 only\\n"', glue)
+        self.assertIn('"hold: every other picture from here" : "hold ended: every picture again"', glue)
+        self.assertIn('smooth.locked ? " locked" : smooth.held ? " held" : ""', glue)
+        logic_h = (RUNTIME / "smooth_logic.h").read_text()
+        rate = re.search(r'#define SMOOTH_HOLD_RATE ([0-9.]+)', logic_h).group(1)
+        self.assertIn('#define SMOOTH_HOLD_RATE_TEXT "%d"' % float(rate), logic_h)
         # the test burn is not in a Switch build
         burn = glue.index('getenv("WII_RECOMP_SMOOTH_TEST_BURN")')
         self.assertEqual(glue.count('getenv("WII_RECOMP_SMOOTH_TEST_BURN")'), 1)
@@ -110,7 +122,10 @@ class SmoothLogic(unittest.TestCase):
         self.assertIn("if (cpu_boost && cpu_mhz * 1000000u >= CPU_BOOST_HZ) {", clocks)
         # every crash path asks the clock thread to put the clocks back, before the run's own way out
         remote = (PLATFORM / "nx_remote_nx.c").read_text()
-        self.assertEqual(remote.count("  nx_clocks_crash_put_back();\n  if (remote) nx_remote_leave(NX_END_"), 3)
+        # best-0101: the crash handler stops the pads (nxinput) between the two; each crash path still puts the clocks
+        # back first and then leaves.
+        self.assertEqual(len(re.findall(r"  nx_clocks_crash_put_back\(\);\n(?:  nx_pads_stop_quiet\(\);[^\n]*\n)?"
+                                        r"  if \(remote\) nx_remote_leave\(NX_END_", remote)), 3)
         self.assertEqual(remote.count('say("[crash] %s, picture %u", detail, nx_census_pictures());'), 3)
         crash = clocks[clocks.index("void nx_clocks_crash_put_back(void)"):clocks.index("void nx_clocks_start(void)")]
         self.assertIn("if (!running || atomic_exchange(&crash_asked, 1)) return;", crash)

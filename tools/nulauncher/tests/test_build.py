@@ -35,6 +35,8 @@ def test_caller_words_do_not_reach_the_builder(world, monkeypatch):
     monkeypatch.setenv("NWIIU_NATIVE_REGIONS", "1")
     monkeypatch.setenv("YEXP_TITLE", "x")
     monkeypatch.setenv("WII_RECOMP_CACHE", "x")
+    monkeypatch.setenv("NATIVEU_WII_ENGINE_NATIVELIB_BATCH", "gx1")  # = WII_RECOMP_NATIVELIB_BATCH (2cc311e5)
+    monkeypatch.setenv("WII_SWHD_WB_CLEAN", "1")
     assert world.build("alpha", world.rpx()) == 0
     assert json.loads((world.app("alpha") / "Contents/built.json").read_text())["env"] == []
 
@@ -406,3 +408,24 @@ def test_errors_outside_a_step_still_report(world, monkeypatch, error, code):
     monkeypatch.setattr(game, "inspect", boom)
     assert world.build("alpha", world.rpx()) == code
     assert world.events[-1]["code"] == code
+
+
+def test_run_players_3_adds_the_titles_words_and_is_off_by_default(world):
+    assert world.build("alpha", world.rpx()) == 0
+    launch = str(world.app("alpha") / "Contents/MacOS/Launch")
+    assert run(world) == 0 and world.events[-1]["next"] == launch  # default: no 3-player words
+    assert world.nu("run", "alpha", "--target", "mac", "--players", "3", "--events") == 2  # alpha has no mod
+    titles = manifest.TITLES_DIR / "alpha.toml"
+    titles.write_text(titles.read_text() + 'players3 = { NWIIU_SHADOW_PLAYERS = "1", NWIIU_PLAYERS = "3" }\n')
+    assert run(world) == 0 and world.events[-1]["next"] == launch
+    world.nu("run", "alpha", "--target", "mac", "--players", "3", "--events")
+    last = [json.loads(line) for line in world.out.splitlines()][-1]
+    assert last["next"] == f"env NWIIU_PLAYERS=3 NWIIU_SHADOW_PLAYERS=1 {launch}"
+
+
+def test_players3_words_are_checked(tmp_path):
+    bad = tmp_path / "bad.toml"
+    text = (manifest.TITLES_DIR / "yoshi.toml").read_text().replace('name     = "yoshi"', 'name     = "bad"')
+    bad.write_text(text.replace('NWIIU_PLAYERS = "3"', 'NWIIU_PLAYERS = 3'))
+    with pytest.raises(manifest.ManifestError, match="players3"):
+        manifest.parse(bad)

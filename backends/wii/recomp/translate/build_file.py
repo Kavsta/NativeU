@@ -53,7 +53,7 @@ METAL_LINK_FLAGS = f"-framework Metal -framework QuartzCore -framework Cocoa -l{
 # For each platform, what it always links, and what each backend adds. Every platform
 # draws at twice the Wii's size unless WII_RECOMP_SCALE asks otherwise (gx.h).
 PLATFORMS = {
-    "darwin": {"system": "-framework AudioToolbox -framework IOKit -framework CoreFoundation -lobjc", "opengl": "-framework OpenGL", "vulkan": VULKAN_LINK_FLAGS, "metal": METAL_LINK_FLAGS, "default": ["vulkan", "opengl", "metal"]},
+    "darwin": {"system": "-framework AudioToolbox -framework CoreAudio -framework IOKit -framework CoreFoundation -lobjc", "opengl": "-framework OpenGL", "vulkan": VULKAN_LINK_FLAGS, "metal": METAL_LINK_FLAGS, "default": ["vulkan", "opengl", "metal"]},
     "linux": {"system": "-lasound", "opengl": "-lGL", "vulkan": VULKAN_LINK_FLAGS, "default": ["vulkan"]},
     "win32": {"system": "-lws2_32 -lwinmm", "opengl": "-lopengl32", "vulkan": "-lvulkan-1.dll -lshaderc_shared", "default": ["vulkan"]},
 }
@@ -135,6 +135,13 @@ def interface_check(runtime):
 # continuous mode, where the counts live in the file as they change);
 # -fprofile-instr-use=<merged .profdata> builds the title laid out and inlined by them.
 # Unset, the build file is as before.
+# Absolute: a work-dir build (tools/native_build.py) links only recomp/runtime into its own tree.
+THIRD_PARTY = Path(__file__).resolve().parents[2] / "third_party"
+PACK_DECODER_SOURCES = ["zstd/zstddeclib.c", "lz4/lz4.c"]
+PACK_DECODER_FLAGS = ("-DWII_DISC_PACK_ZSTD -DWII_DISC_PACK_LZ4 " +
+                      " ".join("-I" + shlex.quote((THIRD_PARTY / name).as_posix()).replace("$", "$$") for name in ("zstd", "lz4")))
+
+
 def title_flags():
     return os.environ.get("WII_RECOMP_TITLE_FLAGS", "").strip()
 
@@ -163,6 +170,11 @@ def main():
     # (kirbyyoshicpu) WII_RECOMP_RUNTIME_FLAGS: extra flags for the console's own files (e.g. -DWII_CPU_LAYOUT_YOSHI,
     # which the title must be built with too: title.c refuses a title whose Cpu layout differs).
     runtime_flags = (runtime_flags + " " + os.environ.get("WII_RECOMP_RUNTIME_FLAGS", "")).strip()
+    # WII_RECOMP_DEV=1: the console's developer aids (goto_host.c's direct level entry). Off in release builds.
+    if os.environ.get("WII_RECOMP_DEV") == "1":
+        runtime_flags = (runtime_flags + " -DWII_RECOMP_DEV").strip()
+    # Disc packs with compressed chunks (disc_pack.c): the vendored zstd and LZ4 decoders (third_party/README.md).
+    runtime_flags += " " + PACK_DECODER_FLAGS
     title_inputs = ""  # The console is built first (add_game.py); its import library is in recomp/build.
     console_outputs = " | libconsole.a" if WINDOWS else ""
     lines = [f"cflags = {FLAGS}", "",
@@ -190,6 +202,11 @@ def main():
         target = f"obj/runtime_{source.stem}{'_m' if source.suffix == '.m' else ''}.o"
         objc = " -fobjc-arc" if source.suffix == ".m" else ""
         lines.append(f"build {target}: runtime_cc ../runtime/{source.name}\n  cflags = {RUNTIME_OPTIMIZATION} {FLAGS}{objc} {runtime_flags} {sdl_compile} {defines} {interface}")
+        objects.append(target)
+    for source in PACK_DECODER_SOURCES:
+        target = f"obj/third_party_{Path(source).stem}.o"
+        lines.append(f"build {target}: cc {(THIRD_PARTY / source).as_posix().replace('$', '$$').replace(' ', '$ ').replace(':', '$:')}\n"
+                     f"  cflags = {RUNTIME_OPTIMIZATION} {FLAGS} -w {PACK_DECODER_FLAGS}")
         objects.append(target)
     for data in sorted(Path(build / "../runtime/data").glob("*.bin")):
         symbol = f"data_{data.stem}"

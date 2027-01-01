@@ -1,0 +1,122 @@
+# Affordable Space Adventures (Wii U, EU, WUP-P-AFSP) game profile, v18 (title 00050000101A1200).
+#
+# Unity title: the engine is code/Unity_full.master.rpx; the game's C# code is Mono AOT
+# RPL modules in the same code/ folder (Assembly-CSharp_dll.rpl, mscorlib_dll.rpl, ...),
+# acquired at runtime through OSDynLoad and linked by NWIIU_CAFE_LIBS. The RPX uses Cafe TLS
+# (.thrbss + DTPMOD32/DTPREL32, runtime/cafe_tls.h).
+# Bring-up notes: work log asa-2026-12-31 (not in the repo). No game data, keys or saves here.
+project_name  = "Affordable Space Adventures"
+target_prefix = "asa"
+
+[target]
+product_code = "WUP-P-AFSP"
+title_id     = "00050000101A1200"
+sha256       = "9f77118e62392ab38010909f45e02f0cf31f9f956b7e148062ed98712ec8971d"
+
+[hle_hooks]
+# Only verified guest-address mappings for native replacements.
+
+[generator]
+# Chained code flavour (WWHD, TPHD, Color Splash, Yoshi): guarded block-to-block tail calls, per-block
+# pc/instruction accounting, one-global lean chain guard. Used with NWIIU_NATIVE_CHAIN=2 +
+# NWIIU_BLOCK_CHAIN=1 (both in nativeu-fast); on a plain runner they act as the plain output.
+chain_blocks     = true
+batch_accounting = true
+lean_guard       = true
+
+# Shaders: Unity keeps its GX2 pipelines inside the serialized files of content/Data (resources.assets,
+# sharedassets*.assets, Resources/unity default resources, ...): Shader objects' "!!CAFE" blobs, keyed from
+# the GX2 struct words (runtime/unity_assets.h). Dump scan: 2,444 pipelines, 1,040 VS / 1,969 PS unique.
+[shader_scan]
+containers = ["unity_assets"]
+roots = ["content/Data"]
+key_path = "gx2_struct"
+
+# Shipped pipeline list: keys + pipeline state only, no shader data (docs/games/bringup-shader-list.md).
+# Harvest: box8 level 1 route (boot, pad3, swap 7150), asa-unityscan-1231; grows with
+# tools/pm_harvest_pipelines.sh (PM_PROFILE=asa, PM_SCAN_PROFILE = this file). The first launch scans the
+# dump's Unity assets and builds the list behind the compile card.
+[shader_list]
+list       = "configs/asa-eu-v18/asa-eu-v18.nwpl"
+signatures = "configs/asa-eu-v18/asa-eu-v18.nwsg"
+gates      = "raster,formats"
+
+# Pad: the stick-emulation hold bits and the lock-free pad thread are runtime defaults
+# (NWIIU_STICK_EMU, NWIIU_PAD_THREAD) once the nu/pad PR (computerguy526/NativeU#4) is in the line;
+# no profile rows are needed. TODO: nothing to add here after that PR lands.
+
+# The title section: the template rows and nothing else yet. Add the title's own rows below the base
+# (rows that are only needed by this game, for example a pad route, a region fix, a saved-state switch),
+# one comment per row saying what it fixed and in which run it was measured.
+[env_profile.asa]
+base = "bringup-fast"
+# The GamePad is the ship's control console (engines, thrust, antigravity, mass generator, scanner,
+# landing gear, noise/heat/electricity meters): show it full size under the TV picture.
+NWIIU_DRC_LAYOUT = "stacked"
+# Hold X 2 s: the GamePad panel pops up centred over the TV picture at 80 % (mouse clicks go to it); hold
+# again: back to the layout it had. X is the heat-vent shortcut, which the game reads on release only
+# (InputHandler.GetHeatVentShortcut -> GetButtonXUp), so a short X still reaches it, after the release (pad_popup.h).
+NWIIU_PAD_POPUP = "X:2000"
+# USER 12-31 playtest: "no pointer for the gyro to pick buttons when the GamePad overlay was present". While the
+# panel is popped up: a cursor on it, moved by the controller's gyro (always, not only fullscreen), the right stick
+# (L = precise), the D-pad or the mouse; A = a GamePad touch at the cursor (held = drag), B = back (padkit pointer.h).
+NWIIU_PAD_POINTER = "on"
+# Unity's Mono AOT assemblies (code/*.rpl) are acquired through OSDynLoad: link them at boot.
+NWIIU_CAFE_LIBS = "code"
+# Unity's Mono heap reserves and maps virtual memory (OSAllocVirtAddr / OSMapMemory), boot run i3.
+NWIIU_COREINIT_VMEM = "1"
+# Unity polls OSGetSystemMessageQueue at boot (i3 stopped there; i4 "invalid message queue").
+NWIIU_SYSTEM_QUEUE = "1"
+# Level 1 is guest-CPU bound on one host thread (Unity main thread ~33 ms/frame on Cafe core 1, the Unity
+# render/GX2 thread 7.5 ms on core 0, core 2 5 ms; box8 profile asa-mac2-1231). Parallel Cafe cores (the
+# validated live-render-thread combination): box8 A-B-A level 1 swaps 6300-7100: 22.31 -> 26.38 -> 22.17 fps
+# (frame 44.8 -> 36.7 ms), 0 live shader stalls, same picture. `NWIIU_GUEST_CORES=1` = the cooperative scheduler.
+NWIIU_GUEST_CORES = "3"
+# The game's scripts are Mono AOT modules (code/*_dll.rpl) that ran on the interpreter: ~650k interpreted
+# instructions per frame = 19-20 ms of the Unity main thread's 34-38 ms (asa-unityperf-1231). Recompiled blocks for
+# their hot code (docs/wiiu-performance.md "Companion module blocks"; 3,504 blocks from a level 1 profile). box8
+# A-B-A level 1 swaps 6300-7100: 23.90 -> 44.42 -> 23.83 fps (main thread 38.6 -> 20.5 -> 38.9 ms), 0 live shader
+# stalls. Does nothing in a build without the generated unit (<export>.companion.cpp).
+NWIIU_COMPANION_NATIVE = "1"
+# What still runs on the interpreter (module code outside the blocks) chains through import-free spans instead of
+# the full dispatch per instruction. box8 A-B-A level 1 without the companion row: 25.82 -> 34.04 -> 26.80 fps.
+NWIIU_INTERP_CHAIN = "2"
+# The game imports system calls with no HLE yet and calls some of them in normal play (padscore::WPADEnableWBC at
+# boot stopped the installed app). "1" = each missing import is a stub returning 0 that logs its first call
+# ("STUB-HLE ...") instead of ending the game. It was only in the bring-up run scripts before.
+NWIIU_STUB_MISSING_HLE = "1"
+# Unity's deferred lights read a 1024x1 R16 attenuation ramp (CPU data, little-endian texels like every GPU
+# texture). The base row's "1" reads R16 big-endian: its low byte made a sawtooth = concentric rings round the
+# ship's lamp and light far past its range (level 1 too bright). "2" = little-endian (asa-light-1231, laptop l1d).
+NWIIU_TEX_R16 = "2"
+# asa-audio-1231 (USER 12-31: "audio jittery moving between screens, on clicking buttons"; "not sure about audio" in
+# level at 30-37 fps): the default swap clock queues 800 samples per swap, so audio is produced at the frame rate
+# (58 fps menus = 4 % short, 30 fps level = 50 % short) and not at all while a scene load stalls the Unity main thread
+# (0.5-1 s frames on every screen change). Device-paced AX with service points on the Cafe-0 worker (the Switch
+# nxaudiodirect words, generic): the host queue paces production and the AX callbacks keep running while the main
+# thread loads. box8 menu walk + level entry (pad3, swaps 0-4500, exe 5b240d29, same cache, n=1 per arm):
+# swap clock 1192 underruns / 7468 ms starved; wall clock + 60 ms cushion 149 / 3009 ms; these rows 0 / 0 ms
+# (queue 140-160 ms, at most 216 ms = the added latency). Frames unchanged (the load stalls stay, audio plays through).
+NWIIU_AUDIO_DEVICE_CLOCK = "1"
+NWIIU_AUDIO_DIRECT = "1"
+# One AUDIO-OUT line per second in latest.log (underruns, starved ms, queue, AX production gaps): logging only, so a
+# USER report of audio trouble comes with numbers. Remove for a release build if the line is unwanted.
+NWIIU_AUDIO_STATS = "0"   # best-0101 release-defaults gate: dev runs set 1 (the AUDIO-OUT line)
+# Shipped list + startup prewarm behind the compile card (needs NWIIU_TITLE_CONFIG; the app sets it).
+NWIIU_SHADER_LIST = "1"
+NWIIU_SHADER_OPT_CACHE = "1"
+NWIIU_SHADER_PREWARM = "1"
+NWIIU_SHADER_PREWARM_THREADS = "auto"
+
+# asa-mac-swhdcpu-0101 (opt-in; the default asa profile is unchanged): the SWHD CPU tier, serial. Needs the game module
+# swhd-game.dylib next to the exe (tools/swhd_lib.sh from a swhd-base translation; game-derived, local only, never
+# shipped); without it the tier logs "SWHD-CPU off" and the block path runs on one core. Level 1, pad3, same exe per
+# machine: box8 (8 GB M2) 59.7 fps at 12-16 process CPU ms/f vs 49-50 fps at 36-53 (asa, cores 3); b1 57-60 fps at
+# 10-12.5 vs 58 at 32; laptop 59.5 at 13.4 vs 58 at 39. RT: the guest idles ~half of each frame under the tier and
+# wakes late without a time-constraint policy on a Mac with few P-cores (b1 50-57 fps). Save states are refused while
+# the tier runs.
+[env_profile.asa-swhd]
+base = "asa"
+NWIIU_GUEST_CORES = "1"
+NWIIU_SWHD_CPU = "1"
+NWIIU_MAC_THREAD_RT = "rt"
