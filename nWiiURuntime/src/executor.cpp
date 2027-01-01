@@ -1953,7 +1953,17 @@ int Executor::swhd_step(CPUContext& cpu, std::optional<ExecutionStop>& stop, uin
     // Up to `budget` instructions of the normal path (shards, else the interpreter): code the module has no entry
     // for, e.g. the rest of a function a loaded state stopped in. It ends at a block boundary past the budget or at
     // a stop address (a tier sentinel). thread 0: the SWHD hook stays out. 1 ran, 2 reschedule, 3 terminal.
-    auto slice = run_slice(cpu, cpu.instruction_count + (budget == 0 ? 1 : budget), 0);
+    // A registered native block at pc (a native hook such as BpeLoop / TaskWait, or a native-TU block) must fit the
+    // step, or run_slice hands it to the interpreter: with one-block steps (NWIIU_SWHD_STEP=1) every hook on the
+    // normal path was skipped (w51: the loaded job poller decompressed through BpeLoop 02BBBB04 in the interpreter,
+    // 86 M steps, 570-600 ms frames; its TaskWait hook never parked). A block admitted by the wider budget still
+    // ends the slice right after it (run_slice: endpoint = count + that block).
+    uint64_t step = budget == 0 ? 1 : budget;
+    if ((cpu.pc & 3) == 0)
+        if (const auto* native = aligned_native(native_pages_, cpu.pc);
+            native != nullptr && native->instruction_count > step)
+            step = native->instruction_count;
+    auto slice = run_slice(cpu, cpu.instruction_count + step, 0);
     if (slice.category == SliceCategory::terminal) {
         stop = std::move(slice.terminal);
         if (!stop) stop = make_stop(StopCategory::guest_exit, "guest requested exit", cpu);

@@ -76,6 +76,7 @@ constexpr uint32_t kTaskTramp = 0xC0000080;
 constexpr uint32_t kTaskLoop = 0x02000D00;    // interpreter-only worker loop: bl +0x20 | hook: addi r8 ; cmpwi r9,5 ; blt
 constexpr uint32_t kTaskLoopHook = kTaskLoop + 4;
 constexpr uint32_t kTaskTramp2 = 0xC0000090;
+constexpr uint32_t kNatCode = 0x02000E00;  // interpreter-only: 10 x addi r14,r14,1 | +0x28: mtlr r10 ; blr (a native hook at +0)
 constexpr uint32_t kLrFn = 0x02000B00;    // module epilogue helper: pops the caller's frame, LR from its save slot
 constexpr uint32_t kLrCode = 0x02000C00;  // interpreter-only: b kLrFn | +4: mflr r9 ; mtlr r10 ; blr  // an import slot whose target is interpreter-only code: addi ; blr
 
@@ -314,6 +315,9 @@ struct World {
         const uint32_t loop[] = {0x48000021u, 0x39080001u, 0x2C090005u, 0x4180FFF4u, 0x7D4803A6u, 0x4E800020u,
                                  0, 0, 0x39290001u, 0x4E800020u};  // +0x20: addi r9,r9,1 ; blr
         for (uint32_t i = 0; i < 10; ++i) image.memory.write32(kTaskLoop + 4 * i, loop[i], 0);
+        for (uint32_t i = 0; i < 10; ++i) image.memory.write32(kNatCode + 4 * i, 0x39CE0001u, 0);
+        image.memory.write32(kNatCode + 0x28, 0x7D4803A6u, 0);
+        image.memory.write32(kNatCode + 0x2C, 0x4E800020u, 0);
         image.memory.write32(kLrCode, 0x4BFFFF00u, 0);      // b kLrFn
         image.memory.write32(kLrCode + 4, 0x7D2802A6u, 0);  // mflr r9
         image.memory.write32(kLrCode + 8, 0x7D4803A6u, 0);  // mtlr r10
@@ -805,6 +809,31 @@ void test_lr_after_module_call() {
     }
 }
 
+// A native block registered at normal-path code (a native hook: BpeLoop, TaskWait) runs with one-block steps
+// (the default): the step widens to the block's size instead of handing it to the interpreter.
+void nat_hook(CPUContext& cpu, GuestMemory&) {
+    cpu.gpr[14] = 77;
+    cpu.instruction_count += 10;
+    cpu.pc = kNatCode + 0x28;
+}
+void test_native_hook_on_normal_path() {
+    unsetenv("NWIIU_SWHD_STEP");
+    sw::test_reset();
+    nwii_swhd_register(&kModule);
+    sw::test_force_on(true);
+    World w;
+    w.executor->register_native(kNatCode, 10, &nat_hook);
+    CPUContext c;
+    c.pc = kNatCode;
+    c.gpr[1] = 0x0200D000;
+    c.gpr[10] = kExit;
+    bool done = false;
+    for (int t = 0; t < 1000 && !done; ++t)
+        done = w.executor->run_slice(c, c.instruction_count + 200000, 0x3300).category == SliceCategory::terminal;
+    test::require(done && w.exits_atomic.load() == 1, "native hook: the code returned into its exit");
+    test::require(c.gpr[14] == 77, "native hook: the registered block ran (not the interpreter's words)");
+}
+
 // Code patches under the tier: a bc on one CR bit made unconditional (or a nop) is honoured at a site hook.
 void test_code_patch_sites() {
     test::require(sw::forced_cr(0x02B38D7C, 0x41800020, 0x48000020).value().bit == 0 &&
@@ -879,6 +908,7 @@ int main() {
     test_code_patch_sites();
     test_task_site();
     test_lr_after_module_call();
+    test_native_hook_on_normal_path();
     std::printf("swhd_cpu_test: ok\n");
     return 0;
 }
