@@ -1626,6 +1626,40 @@ void test_int_settle_after_level_start() {
     s3.r.mem.write32(0x10000000, 0, 0);  // the level is gone
     u.on_frame(s3.r.mem, kBoth);
     test::require(!u.settling(), "a new level: not settling");
+// yoshi3p-panelfix: player 1 confirmed on a KPAD controller and player 2 on the other: with gamepad=1 the
+// shadow takes the GamePad (controller id 0), never without the word, never while player 1 is on the main pad.
+void test_gamepad_fallback() {
+    sh::Shadow off(sh::parse_spec(kSpec));
+    test::require(off.pick_device(0b11, 2, 1) == 0, "no word: nothing free");
+    sh::Shadow s(sh::parse_spec(std::string(kSpec) + ",gamepad=1"));
+    test::require(s.spec().gamepad == 1, "parsed");
+    test::require(s.pick_device(0b11, 2, 1) == sh::Shadow::kGamePad, "both on KPAD: the GamePad");
+    test::require(sh::Shadow::device_id(sh::Shadow::kGamePad) == 0 && sh::Shadow::device_id(2) == 2, "GamePad = id 0");
+    test::require(s.pick_device(0b111, 2, 1) == 3, "a free KPAD controller comes first");
+    test::require(s.pick_device(0b11, 1, 5) == 2, "player 1 on the main pad (5): the KPAD controller");
+    test::require(s.pick_device(0b01, 1, 5) == 0, "player 1 on the main pad, nothing free: none");
+    test::require(s.pick_device(0b11, 2, 0) == 1, "player 1 unknown (0): no GamePad guess");
+    test::require(s.pick_device(0b01, 1, 0) == 0, "player 1 on the GamePad itself: none");
+    test::require(s.pick_device(0b11, 5, 1) == 2, "player 2 on the main pad: the free KPAD");
+    test::require(s.pick_device(0b01, 5, 1) == 0, "player 2 on the main pad, nothing free: not the GamePad either");
+    test::require(s.pick_device(0, 2, 1) == 0, "declined / nothing connected: not the GamePad");
+    test::require(s.pick_device(0b01, 2, 1) == 0, "player 2's controller unplugged: not the GamePad");
+    test::require(s.pick_device(0b10, 2, 1) == 0, "player 1's controller unplugged: not the GamePad");
+    // the whole cycle: spawned body on controller id 0, kept there
+    Rig r;
+    r.add(0, 1);
+    const uint32_t p2 = r.add(1, 2);
+    sh::Shadow c(sh::parse_spec(std::string(kSpec) + ",gamepad=1"));
+    test::require(!c.on_frame(r.mem, kBoth).spawn && !c.on_frame(r.mem, kBoth).spawn, "delay");
+    const auto f = c.on_frame(r.mem, kBoth);
+    test::require(f.spawn && f.device == sh::Shadow::kGamePad && f.bodies.source == p2, "spawn for the GamePad");
+    const uint32_t body = r.add(1, 2);
+    r.mem.write32(0x10001000 + 0xF4, 3, 0);
+    test::require(c.after_spawn(r.mem, f.stage, body) && r.mem.read32(body + 0x574, 0) == 0, "controller id 0");
+    r.mem.write32(body + 0x574, 2, 0);  // the game resets it
+    const auto g = c.on_frame(r.mem, kBoth);
+    test::require(g.bodies.shadow == body && g.bodies.source == p2, "the remembered body stays the shadow");
+    test::require(r.mem.read32(body + 0x574, 0) == 0 && c.device_fixes() == 1, "back on the GamePad");
 }
 
 int main() {
@@ -1641,6 +1675,7 @@ int main() {
     test_after_spawn_count_floor();
     test_partner();
     test_pick_device();
+    test_gamepad_fallback();
     test_input_first_on_a_channel();
     test_partner_at_spawn();
     test_join_parse();

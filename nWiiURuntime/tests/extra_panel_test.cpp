@@ -1065,6 +1065,127 @@ void test_tint_game_panels() {
 
 }  // namespace
 
+// yoshi3p-panelfix: the screen opened from a menu (modes 0 and 1) with both extra controllers
+// already connected offers the third panel too, with the game's own context argument for that mode.
+void test_menu_modes() {
+    const std::string spec = std::string(kSpec) + ",ctx_args=6+7+7";
+    test::require(xp::parse_spec(spec).ctx_args.size() == 3 && xp::parse_spec(spec).ctx_args[0] == 6 &&
+                      xp::parse_spec(spec).ctx_args[2] == 7,
+                  "ctx_args parsed");
+    test::require(xp::parse_spec(kSpec).ctx_args.empty(), "ctx_args optional");
+    const std::string base = "root=1,screen=S,panel=P,ctor=2,ctx_fn=3,ctx_obj=4,claim_fn=5,press_fn=6";
+    test::require_throws([&] { xp::parse_spec(base + ",ctx_args="); }, "1..8", "empty ctx_args");
+    test::require_throws([&] { xp::parse_spec(base + ",ctx_args=1+2+3+4+5+6+7+8+9"); }, "1..8", "too many modes");
+    test::require_throws([&] { xp::parse_spec(base + ",ctx_args=6+Z"); }, "bad value", "bad ctx arg");
+    for (uint32_t mode : {0u, 1u, 2u}) {
+        Rig r;
+        r.open_screen(2, mode);
+        xp::Panel s(xp::parse_spec(spec));
+        const auto f = s.on_frame(r.mem, kThree);
+        test::require(f.fn == 0x02000200 && std::strcmp(f.what, "ctx") == 0, "menu mode: ctx");
+        test::require(f.a1 == (mode == 0 ? 6u : 7u), "the game's ctx arg for the mode");
+        test::require(f.mode == mode && f.state == 2 && f.p0 == r.p0() && f.p1 == r.p1(), "screen words reported");
+        s.after_call(r.mem, 0x30000000);
+        const auto c = s.on_frame(r.mem, kThree);
+        test::require(c.fn == 0x02000100 && c.a1 == 0x30000000, "menu mode: create");
+        test::require(r.x(r.p0()) == -416.0f, "the game's panels make room");
+    }
+    {
+        Rig r;
+        r.open_screen(2, 3);
+        xp::Panel s(xp::parse_spec(spec));
+        for (int i = 0; i < 3; ++i) test::require(s.on_frame(r.mem, kThree).fn == 0, "a mode past ctx_args: the game's screen");
+        test::require(r.x(r.p0()) == 123.0f, "untouched");
+    }
+    {   // without ctx_args only mode_is (old behaviour)
+        Rig r;
+        r.open_screen(2, 0);
+        xp::Panel s(xp::parse_spec(kSpec));
+        test::require(s.on_frame(r.mem, kThree).fn == 0, "no ctx_args: mode 0 stays the game's");
+    }
+    {   // a context fetched in one mode is not used in another
+        Rig r;
+        r.open_screen(2, 1);
+        xp::Panel s(xp::parse_spec(spec));
+        test::require(s.on_frame(r.mem, kThree).a1 == 7, "ctx for mode 1");
+        s.after_call(r.mem, 0x30000000);
+        r.mem.write32(Rig::kScreen + 0x38, 0, 0);
+        const auto f = s.on_frame(r.mem, kThree);
+        test::require(std::strcmp(f.what, "ctx") == 0 && f.a1 == 6, "mode 0 now: a fresh ctx with its own arg");
+    }
+    {   // both extra controllers there before the screen exists (boot), then the screen opens from the menu
+        Rig r;
+        xp::Panel s(xp::parse_spec(spec));
+        for (int i = 0; i < 5; ++i) test::require(s.on_frame(r.mem, kThree).fn == 0, "no screen yet");
+        r.open_screen(1, 0);
+        test::require(std::strcmp(s.on_frame(r.mem, kThree).what, "ctx") == 0, "opening with pads already there: offered");
+    }
+}
+
+// yoshi3p-panelfix: a screen task the game kept from an earlier open (another mode, done) comes first in the
+// task list; the live co-op screen after it still gets the third panel.
+void test_stale_screen_first() {
+    Rig r;
+    const uint32_t stale = 0x10018000;  // the earlier screen: menu mode 0, state 4 (done), its own two panels
+    r.add_task("Screen", stale);
+    r.mem.write32(stale + 0x24, 4, 0);
+    r.mem.write32(stale + 0x38, 0, 0);
+    r.mem.write32(stale + 0x70, r.make_panel(false), 0);
+    r.mem.write32(stale + 0x74, r.make_panel(false), 0);
+    xp::Panel s(xp::parse_spec(kSpec));
+    auto f = s.on_frame(r.mem, kThree);
+    test::require(f.fn == 0 && f.screen == stale && std::strcmp(f.why, "mode not offered") == 0, "only the stale one: refused with a reason");
+    r.open_screen();  // the level card's co-op screen, a later task
+    f = s.on_frame(r.mem, kThree);
+    test::require(f.screen == Rig::kScreen && std::strcmp(f.what, "ctx") == 0, "the live screen is found behind the stale one");
+    s.after_call(r.mem, 0x10007000);
+    test::require(std::strcmp(s.on_frame(r.mem, kThree).what, "create") == 0, "and gets its third panel");
+    // the live screen closes: it stays the one worked with (not the stale first one)
+    const uint32_t third = r.make_panel();
+    s.after_call(r.mem, third);
+    r.mem.write32(Rig::kScreen + 0x24, 3, 0);
+    f = s.on_frame(r.mem, kThree);
+    test::require(f.screen == Rig::kScreen && f.fn == kDtor, "closing: the live screen's third panel is destroyed");
+}
+
+// yoshi3p-panelfix: the reasons a screen gets no third panel are reported.
+void test_refusal_reasons() {
+    Rig r;
+    r.open_screen();
+    xp::Panel s(xp::parse_spec(kSpec));
+    test::require(std::strcmp(s.on_frame(r.mem, kTwo).why, "fewer than two extra controllers") == 0, "one extra controller");
+    r.mem.write32(Rig::kScreen + 0x74, 0, 0);
+    test::require(std::strcmp(s.on_frame(r.mem, kThree).why, "the game's panels not built yet") == 0, "loading");
+    Rig q;
+    q.open_screen();
+    xp::Panel t(xp::parse_spec(kSpec));
+    test::require(*t.on_frame(q.mem, kThree).why == '\0', "offered: no reason");
+}
+
+// yoshi3p-panelfix: the game's panels hold every connected controller (player 1 confirmed on a KPAD one): the
+// third panel could not be claimed, so closing it is not a "no" (the shadow may still come on the GamePad).
+void test_unclaimable_not_declined() {
+    Rig r;
+    r.open_screen();
+    xp::Panel s(xp::parse_spec(kSpec));
+    const uint32_t third = create_third(r, s);
+    r.claim(r.p0(), 1, 2);
+    r.claim(r.p1(), 2, 2);
+    r.mem.write32(Rig::kScreen + 0x24, 3, 0);
+    s.on_frame(r.mem, kThree);
+    test::require(s.decision() == xp::Decision::unknown, "nobody could claim it: unknown");
+    (void)third;
+    Rig q;
+    q.open_screen();
+    xp::Panel u(xp::parse_spec(kSpec));
+    create_third(q, u, 0b111);
+    q.claim(q.p0(), 1, 2);
+    q.claim(q.p1(), 2, 2);
+    q.mem.write32(Rig::kScreen + 0x24, 3, 0);
+    u.on_frame(q.mem, 0b111);
+    test::require(u.decision() == xp::Decision::declined, "a free controller was there: declined");
+}
+
 int main() {
     test_parse();
     test_enabled();
@@ -1093,6 +1214,10 @@ int main() {
     test_drop_on_mode_change();
     test_foreign_panel();
     test_tint_game_panels();
+    test_menu_modes();
+    test_stale_screen_first();
+    test_refusal_reasons();
+    test_unclaimable_not_declined();
     std::puts("extra_panel_test: ok");
     return 0;
 }
