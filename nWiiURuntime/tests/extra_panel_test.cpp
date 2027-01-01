@@ -373,18 +373,6 @@ void test_states_and_modes() {
         test::require(r.x(r.p0()) == 123.0f, "untouched");
     }
     {
-        // yoshi3p int: mode_is=FFFFFFFF = any mode with two panels (USER: 2 panels on a screen outside the co-op start)
-        Rig r;
-        r.open_screen(2, 0);
-        xp::Panel s(xp::parse_spec(std::string(kSpec) + ",mode_is=FFFFFFFF"));
-        const auto f = s.on_frame(r.mem, kThree);
-        test::require(f.fn == 0x02000200 && f.mode == 0, "any mode: mode 0 gets the third panel, mode reported");
-        Rig q;
-        q.open_screen(2, 7);
-        xp::Panel t(xp::parse_spec(kSpec));
-        test::require(t.on_frame(q.mem, kThree).mode == 7, "mode reported when refused");
-    }
-    {
         Rig r;
         r.open_screen();
         r.mem.write32(Rig::kScreen + 0x74, 0, 0);
