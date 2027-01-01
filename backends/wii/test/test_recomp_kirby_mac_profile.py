@@ -174,6 +174,26 @@ class LauncherControls(Launcher):
         self.launch(controls=self.APP, players_file=mine)
         self.assertEqual(sections(self.controllers)["player3"], ["attachment = none", "sideways = yes"])
 
+    def test_a_section_with_comments_only_gets_its_lines_once(self):
+        mine = self.OLD + "\n[player3]\n# sideways = no\n\n"
+        self.launch(controls=self.APP, players_file=mine, runs=2)
+        self.assertEqual(self.controllers.count("sideways = yes"), 4)  # player 1's, and 2 to 4 once each
+
+    def test_windows_line_ends_and_a_comment_after_the_header(self):
+        mine = self.OLD.replace("\n", "\r\n") + "\r\n[player2] # mine\r\nsideways = no\r\n"
+        self.launch(controls=self.APP, players_file=mine)
+        mine = mine.replace("\r\n", "\n")  # as read back
+        self.assertTrue(self.controllers.startswith(mine))
+        self.assertNotIn("\n[player1]\n", self.controllers[len(mine):])
+        self.assertNotIn("\n[player2]\n", self.controllers[len(mine):])
+        self.assertIn("\n[player3]\n", self.controllers[len(mine):])
+
+    def test_an_empty_file_gets_every_player(self):
+        self.launch(controls=self.APP, players_file="")
+        got = sections(self.controllers)
+        for player in (1, 2, 3, 4):
+            self.assertEqual(got["player%d" % player], ["attachment = none", "sideways = yes"])
+
     def test_no_app_file_leaves_the_players_file_alone(self):
         self.launch(players_file=self.OLD)
         self.assertEqual(self.controllers, self.OLD)

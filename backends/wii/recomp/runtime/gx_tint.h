@@ -58,6 +58,7 @@ int gx_tint_hide(int number, uint64_t key);
 // draw whose place (view space x of its first vertex) is within that of the centre of this frame's tinted draws (the
 // shadow's own body; 0: anywhere). Two players' crowns drawn together are told apart so.
 int gx_tint_hide_rule(int number, uint64_t key, int nth, float near);
+void gx_tint_hides_clear(int number);  // The game's thread, before the tint's first mark: none left out.
 void gx_tint_note_body(float x, unsigned frame);  // The commands side: a tinted draw's place, this frame.
 int gx_tint_hides_near(void);                      // A hide in force needs places.
 int gx_tint_hidden_at(uint64_t key, float x, unsigned frame);

@@ -462,8 +462,8 @@ static int tint_draw_hidden(unsigned maps, int primitive, int count) {
     float at[2] = {0, 0};
     if (count) view_place(&gx_reserved[0], at);
     if (told++ < 3000) {
-      fprintf(stderr, "tint place: frame %u tex %016llx at %.2f %.2f shadow body %.2f %.2f (%d)\n", frames, (unsigned long long)keys[0], at[0], at[1],
-              body_n ? body_sum[0] / body_n : 0, body_n ? body_sum[1] / body_n : 0, (int)body_n);
+      fprintf(stderr, "tint place: frame %u tex %016llx at %.2f %.2f shadow body %.2f %.2f (%d)%s\n", frames, (unsigned long long)keys[0], at[0], at[1],
+              body_n ? body_sum[0] / body_n : 0, body_n ? body_sum[1] / body_n : 0, (int)body_n, hidden ? " HIDDEN" : "");
     }
     if (gx_trace_now && told < 300) {
       GxTraceNote n = gx_trace_notes[gx_trace_now & (GX_TRACE_RING - 1)];

@@ -1320,6 +1320,135 @@ static void test_hide(void) {
   CHECK(parses(untinted, "hide_texture without a tint") == 0);
 }
 
+// What the mutants found untested (kirby3p2): z, a warp that fails, the push's reference player, the 8-frame flip, a
+// push that holds, parse boundaries.
+static void test_side_more(void) {
+  static SpSpec spec;
+  char why[160];
+  CHECK(sp_spec_parse(side_profile(), &spec, why, sizeof why));
+  SpState state;
+  sp_state_init(&state);
+  fresh_game();
+  put_float(P1 + 0xc, 10), put_float(P1 + 0x10, 20), put_float(P1 + 0x14, 0);
+  put_float(P2 + 0xc, 10.2f), put_float(P2 + 0x10, 21.6f), put_float(P2 + 0x14, 5);
+  CHECK(ticks(&state, &spec, 3) == SP_SPAWNED);
+  CHECK(near_value(flt(NEW_BODY + 0x14), 5));  // z: the player it stands beside's
+  // A placement resets the overlap count.
+  state.stacked = 3, state.place_try = 0;
+  put_float(NEW_BODY + 0xc, 40);
+  uint64_t leashes = state.leashes;
+  for (int i = 0; i < 20 && state.leashes == leashes; i++) ticks(&state, &spec, 1);
+  CHECK(state.leashes == leashes + 1 && state.stacked == 0);
+  after(&state, &spec, 6);
+
+  // On player 1 only, player 2 nearer in x but high above (not on it): pushed away from player 1 (rightwards).
+  put_float(NEW_BODY + 0xc, 10.6f), put_float(NEW_BODY + 0x10, 20.5f);
+  put_float(P2 + 0xc, 10.8f), put_float(P2 + 0x10, 30);
+  state.push_dir = 0, state.stacked = 0;
+  after(&state, &spec, 4);
+  CHECK(flt(NEW_BODY + 0xc) > 10.6f);
+  // The episode over (apart), the direction is forgotten: the next one starts from where it is.
+  put_float(NEW_BODY + 0xc, 20);
+  after(&state, &spec, 1);
+  CHECK(state.push_dir == 0 && state.stacked == 0 && state.stuck == 0);
+  // A wall on the left, each push undone: the 8th undone push turns it, not the 7th.
+  put_float(NEW_BODY + 0xc, 9.5f);
+  for (int i = 0; i < 4; i++) { after(&state, &spec, 1); put_float(NEW_BODY + 0xc, 9.5f); }
+  CHECK(state.push_dir == -1);
+  for (int i = 0; i < 7; i++) { after(&state, &spec, 1); put_float(NEW_BODY + 0xc, 9.5f); }
+  CHECK(state.push_dir == -1 && state.stuck == 7);
+  // One push that holds (the body stays where the last push put it): the count starts again.
+  put_float(NEW_BODY + 0xc, 9.4f);
+  after(&state, &spec, 1);
+  CHECK(state.stuck == 0 && state.push_dir == -1);
+  put_float(NEW_BODY + 0xc, 9.5f);
+  after(&state, &spec, 1);
+  CHECK(state.stuck == 1);
+  for (int i = 0; i < 7; i++) { put_float(NEW_BODY + 0xc, 9.5f); after(&state, &spec, 1); }
+  CHECK(state.push_dir == 1);
+
+  // A warp that isn't code: nothing placed, a fault, the body left where it was.
+  static char text[4096];
+  const char *base = side_profile();
+  const char *at = strstr(base, "sp leash place 0x80000108 body");
+  CHECK(at != 0);
+  snprintf(text, sizeof text, "%.*ssp leash place 0x80000109 body%s", (int)(at - base), base, at + strlen("sp leash place 0x80000108 body"));
+  static SpSpec broken;
+  CHECK(sp_spec_parse(text, &broken, why, sizeof why));
+  SpState s2;
+  sp_state_init(&s2);
+  fresh_game();
+  put_float(P1 + 0xc, 10), put_float(P1 + 0x10, 20), put_float(P2 + 0xc, 10.2f), put_float(P2 + 0x10, 21.6f);
+  CHECK(ticks(&s2, &broken, 3) == SP_SPAWNED);
+  uint64_t places = s2.places, faults = s2.faults;
+  put_float(NEW_BODY + 0xc, 40), put_float(NEW_BODY + 0x10, 21), put_float(NEW_BODY + 0x14, 0.5f);
+  for (int i = 0; i < 20 && s2.faults == faults; i++) ticks(&s2, &broken, 1);
+  CHECK(s2.faults > faults && s2.places == places);
+  CHECK(flt(NEW_BODY + 0xc) == 40 && flt(NEW_BODY + 0x10) == 21 && flt(NEW_BODY + 0x14) == 0.5f);
+
+  // Parse edges: RX == GAP == MOST and MOST == 100 are allowed, a hair over is not.
+  const char *good[] = {"sp side body+0xC p1+0xC p2+0xC 1.2 1.2 1.2 2.0\n", "sp side body+0xC p1+0xC p2+0xC 1.8 100 1.2 2.0\n"};
+  const char *bad[] = {"sp side body+0xC p1+0xC p2+0xC 1.8 100.01 1.2 2.0\n", "sp side body+0xC p1+0xC p2+0xC 1.19 3 1.2 2.0\n",
+                       "sp side body+0xC p1+0xC p2+0xC 1.8 1.79 1.2 2.0\n", "sp side arg+0xC p1+0xC p2+0xC 1.8 3 1.2 2.0\n",
+                       "sp side body+0xC p1+0xC arg 1.8 3 1.2 2.0\n", "sp side body+0xC p1+0xC p2+0xC 1.8 3 1.2 0\n"};
+  at = strstr(base, "sp side body");
+  for (size_t i = 0; i < sizeof good / sizeof *good; i++) {
+    snprintf(text, sizeof text, "%.*s%s%s", (int)(at - base), base, good[i], strchr(at, '\n') + 1);
+    CHECK(parses(text, 0) == 1);
+  }
+  for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
+    snprintf(text, sizeof text, "%.*s%s%s", (int)(at - base), base, bad[i], strchr(at, '\n') + 1);
+    CHECK(parses(text, "side") == 0);
+  }
+  snprintf(text, sizeof text, "%ssp apart 1 4\n", base); CHECK(parses(text, 0) == 1);
+  snprintf(text, sizeof text, "%ssp apart 1.01 4\n", base); CHECK(parses(text, "apart") == 0);
+  snprintf(text, sizeof text, "%ssp apart 0.1 600\n", base); CHECK(parses(text, 0) == 1);
+  snprintf(text, sizeof text, "%ssp side_check 5 0 3\n", base); CHECK(parses(text, "side_check") == 0);
+  snprintf(text, sizeof text, "%ssp side_check 5 0.5 0\n", base); CHECK(parses(text, "side_check") == 0);
+  snprintf(text, sizeof text, "%ssp side_check 600 0.5 3\n", base); CHECK(parses(text, 0) == 1);
+  snprintf(text, sizeof text, "%ssp side_check 601 0.5 3\n", base); CHECK(parses(text, "side_check") == 0);
+  // place only where a retry can redo it, and never with `arg` (0x80000108 has no name in it)
+  snprintf(text, sizeof text, "%ssp live place 0x80000108 body\n", base); CHECK(parses(text, "place only") == 0);
+  snprintf(text, sizeof text, "%ssp end place 0x80000108 body\n", base); CHECK(parses(text, "place only") == 0);
+  snprintf(text, sizeof text, "%ssp update place 0x80000108 body\n", base); CHECK(parses(text, 0) == 1);
+  snprintf(text, sizeof text, "%ssp spawn place 0x80000108 arg\n", base); CHECK(parses(text, "no `arg`") == 0);
+  snprintf(text, sizeof text, "%ssp spawn place 0x80000108 arg+4\n", base); CHECK(parses(text, "no `arg`") == 0);
+}
+
+// The hides' own edges.
+static void test_hide_edges(void) {
+  static const uint8_t a[32] = {1}, b[32] = {2}, c[32] = {3};
+  uint32_t image = 0x8f81f;
+  uint64_t ka = gx_tint_texture_key(image, a, sizeof a);
+  // every byte counts: the register's low byte (its top bit too), its second and third, the first texel, the last
+  CHECK(gx_tint_texture_key(image ^ 0x80, a, sizeof a) != ka && gx_tint_texture_key(image ^ 0x01, a, sizeof a) != ka);
+  CHECK(gx_tint_texture_key(image ^ 0x8000, a, sizeof a) != ka && gx_tint_texture_key(image ^ 0x800000, a, sizeof a) != ka);
+  uint8_t d[32] = {1};
+  d[31] = 9;
+  CHECK(gx_tint_texture_key(image, d, sizeof d) != ka && gx_tint_texture_key(image, b, sizeof b) != ka);
+  CHECK(gx_tint_texture_key(image, a, 31) != ka);
+  uint64_t kb = gx_tint_texture_key(image, b, sizeof b), kc = gx_tint_texture_key(image, c, sizeof c);
+  GxTint t = {170, 280, 135, 0.55f, 1};
+  CHECK(gx_tint_define(3, &t));
+  gx_tint_hides_clear(3);
+  gx_tint_marked(0), gx_tint_hide_marked(gx_tint_hide_mark_word(0) & 0xffffff);
+  CHECK(!gx_tint_hides_any() && !gx_tint_hides_near());
+  gx_tint_marked(3);  // tint 3 defined but with no hides of its own yet
+  CHECK(!gx_tint_hides_any() && !gx_tint_hides_near());
+  CHECK(gx_tint_hide_rule(3, kb, 2, 0));  // nth only: no places wanted
+  CHECK(gx_tint_hides_any() && !gx_tint_hides_near());
+  // the tint and the window both on, the same number: each draw counts once
+  gx_tint_hide_marked(gx_tint_hide_mark_word(3) & 0xffffff);
+  CHECK(!gx_tint_hidden_at(kb, 0, 1) && gx_tint_hidden_at(kb, 0, 1) && !gx_tint_hidden_at(kb, 0, 1));
+  // near: exactly D away is near
+  CHECK(gx_tint_hide_rule(3, kc, 0, 0.5f) && gx_tint_hides_near());
+  gx_tint_note_body(3.0f, 20);
+  CHECK(gx_tint_hidden_at(kc, 3.5f, 20) && gx_tint_hidden_at(kc, 2.5f, 20));
+  CHECK(!gx_tint_hidden_at(kc, 3.5625f, 20) && !gx_tint_hidden_at(kc, 2.4375f, 20));
+  gx_tint_marked(0), gx_tint_hide_marked(gx_tint_hide_mark_word(0) & 0xffffff);
+  CHECK(!gx_tint_hidden_at(ka, 0, 20) && !gx_tint_hidden_at(kc, 3.0f, 20));
+}
+
 int main(void) {
   test_parse();
   test_expressions();
@@ -1335,6 +1464,8 @@ int main(void) {
   test_side_parse();
   test_update_list();
   test_hide();
+  test_side_more();
+  test_hide_edges();
   if (failures) return printf("%d failures\n", failures), 1;
   puts("shadow player logic ok");
   return 0;

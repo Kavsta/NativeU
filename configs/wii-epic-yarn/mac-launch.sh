@@ -31,9 +31,9 @@ elif [[ -f "$res/controls.ini" && -f "$WII_RECOMP_CONTROLLERS" ]]; then
     # A [playerN] section of the app's file that the player's file sets nothing in (an older app copied player 1's
     # only) is added at its end; every line the player's file has stays as it is.
     add="$(awk '
-        FNR == 1 { file++; s = "" }
-        /^[ \t]*\[/ { s = $0; gsub(/[ \t\[\]]/, "", s); next }
-        file == 1 { if (s ~ /^player[0-9]+$/ && $0 !~ /^[ \t]*(#|$)/) set[s] = 1; next }
+        FILENAME != last { last = FILENAME; file = FILENAME == ARGV[1] ? 1 : 2; s = "" }
+        /^[ \t]*\[/ { s = $0; sub(/^[ \t]*\[/, "", s); sub(/\].*$/, "", s); gsub(/[ \t\r]/, "", s); next }
+        file == 1 { if (s ~ /^player[0-9]+$/ && $0 !~ /^[ \t\r]*([#;]|$)/) set[s] = 1; next }
         s ~ /^player[0-9]+$/ && !(s in set) { if (!(s in out)) { out[s] = 1; order[++n] = s } text[s] = text[s] $0 "\n" }
         END { for (i = 1; i <= n; i++) printf "\n[%s]\n%s", order[i], text[order[i]] }
     ' "$WII_RECOMP_CONTROLLERS" "$res/controls.ini")"

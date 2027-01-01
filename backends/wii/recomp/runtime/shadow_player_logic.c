@@ -134,6 +134,22 @@ static int take_expression(const SpSpec *spec, const char *word, SpExpr *out) {
   return 1;
 }
 
+// Whether an expression names `arg` (r3 at the hook): the side rule and the place retry run with none.
+static int names_arg(const char *text) {
+  for (const char *c = text; *c;) {
+    if (isalpha((unsigned char)*c) || *c == '_') {
+      const char *start = c;
+      while (isalnum((unsigned char)*c) || *c == '_') c++;
+      if (c - start == 3 && !strncmp(start, "arg", 3)) return 1;
+    } else if (isdigit((unsigned char)*c)) {
+      while (isalnum((unsigned char)*c)) c++;  // 0x80000108: no name inside a number
+    } else {
+      c++;
+    }
+  }
+  return 0;
+}
+
 static int add_name(SpSpec *spec, const char *word) {
   size_t length = strlen(word);
   if (!length || length >= SP_NAME_CHARS || spec->name_count >= SP_NAMES || !(isalpha((unsigned char)word[0]) || word[0] == '_')) return -1;
@@ -198,8 +214,11 @@ static int take_step(SpSpec *spec, SpList list, char **words, int count, char *w
     // The result's name exists from here on, not inside this step's own words.
     if (result && (step->result = add_name(spec, result)) < 0) return fail(why, size, "step: bad result name %s", result);
   } else if (!strcmp(kind, "place")) {
-    if (count != 2 || !take_expression(spec, words[0], &step->target) || !take_expression(spec, words[1], &step->value))
-      return fail(why, size, "step: want `place FUNCTION OBJECT`%s", "");
+    if (count != 2 || !take_expression(spec, words[0], &step->target) || !take_expression(spec, words[1], &step->value) ||
+        names_arg(words[0]) || names_arg(words[1]))
+      return fail(why, size, "step: want `place FUNCTION OBJECT` (no `arg`: a retry has none)%s", "");
+    if (list != SP_LIST_SPAWN && list != SP_LIST_LEASH && list != SP_LIST_UPDATE)
+      return fail(why, size, "step: place only in the spawn, leash or update list%s", "");
     step->kind = SP_STEP_PLACE;
   } else {
     return fail(why, size, "step: unknown kind %s", kind);
@@ -341,7 +360,8 @@ int sp_spec_parse(const char *text, SpSpec *spec, char *why, size_t size) {
       if (left != 7 || !take_expression(spec, rest[0], &spec->side_self) || !take_expression(spec, rest[1], &spec->side_a) ||
           !take_expression(spec, rest[2], &spec->side_b) || !real(rest[3], &spec->side_gap) || !real(rest[4], &spec->side_most) ||
           !real(rest[5], &spec->side_rx) || !real(rest[6], &spec->side_ry) || spec->side_rx <= 0 || spec->side_ry <= 0 ||
-          spec->side_gap < spec->side_rx || spec->side_most < spec->side_gap || spec->side_most > 100)
+          spec->side_gap < spec->side_rx || spec->side_most < spec->side_gap || spec->side_most > 100 || names_arg(rest[0]) ||
+          names_arg(rest[1]) || names_arg(rest[2]))
         return fail(why, size, "side: want `side SELF A B GAP MOST RX RY` (RX <= GAP <= MOST <= 100)%s", "");
       spec->has_side = 1;
     } else if (!strcmp(what, "side_check")) {
@@ -490,18 +510,18 @@ static int place(SpState *state, const SpSpec *spec, const SpMachine *machine, u
   float self_now[3];
   if (!read_vec(state, spec, machine, &spec->side_a, arg, a, 0) || !read_vec(state, spec, machine, &spec->side_self, arg, self_now, &self)) return 0;
   int b_known = read_vec(state, spec, machine, &spec->side_b, arg, b, 0);
-  // The first try that is on nobody (each is by construction; a second player far off can still be in the way).
+  // Every spot is on nobody by construction: at least GAP (>= RX) from the player it is measured from and twice that
+  // from the other. Whether the game keeps it is sp_after_update's check.
   int which = state->place_try;
-  for (; which < SP_SPOTS; which++) {
-    sp_side_spot(spec, a, b, b_known, which, spot);
-    if (!sp_side_overlaps(spec, spot[0], spot[1], a) && !(b_known && sp_side_overlaps(spec, spot[0], spot[1], b))) break;
-  }
-  if (which == SP_SPOTS) which = state->place_try, sp_side_spot(spec, a, b, b_known, which, spot);
+  sp_side_spot(spec, a, b, b_known, which, spot);
   for (int i = 0; i < 3; i++) {
     if (!machine->write(machine->context, self + 4 * (uint32_t)i, 4, as_bits(spot[i]))) return 0;
   }
   uint32_t arguments[2] = {object, self}, result;
-  if (!machine->call(machine->context, function, arguments, 2, &result)) return state->faults++, 0;
+  if (!machine->call(machine->context, function, arguments, 2, &result)) {
+    for (int i = 0; i < 3; i++) machine->write(machine->context, self + 4 * (uint32_t)i, 4, as_bits(self_now[i]));  // as it was
+    return state->faults++, 0;
+  }
   state->place_try = which;
   state->place_x = spot[0], state->place_y = spot[1];
   state->place_wait = spec->side_settle;
@@ -606,8 +626,8 @@ void sp_after_update(SpState *state, const SpSpec *spec, const SpMachine *machin
     if (!kept) state->place_misses++;
   }
   if (!spec->has_apart || state->place_wait > 0) return;
-  if (!on_a && !on_b) {
-    state->stacked = 0, state->stuck = 0;
+  if (!on_a && !on_b) {  // the episode is over: the next one starts without a direction
+    state->stacked = 0, state->stuck = 0, state->push_dir = 0;
     return;
   }
   if (++state->stacked < spec->apart_frames) return;

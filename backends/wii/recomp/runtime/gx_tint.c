@@ -54,6 +54,10 @@ int gx_tint_hide_rule(int number, uint64_t key, int nth, float near) {
 
 int gx_tint_hide(int number, uint64_t key) { return gx_tint_hide_rule(number, key, 0, 0); }
 
+void gx_tint_hides_clear(int number) {
+  if (number > 0 && number < GX_TINTS) hide_count[number] = 0;
+}
+
 void gx_tint_hide_marked(uint32_t data) {
   int number = (int)(data & 0xff);
   hiding = number > 0 && number < GX_TINTS ? number : 0;
