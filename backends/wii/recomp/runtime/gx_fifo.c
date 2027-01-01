@@ -428,8 +428,8 @@ static void write_bp(uint32_t value) {
     if (reg == BP_TOKEN_NOW && !atomic_load(&tokens_waiting) && !(pe_status & PE_TOKEN_DONE)) pe_token = data & 0xffff;
     TIMELINE_MOMENT("token read");
     if (reg == BP_TOKEN) signal_add(0, data & 0xffff);
-    if (reg == BP_TOKEN && (data & 0xffff)) stall_test((int)(data & 0xffff));
     interrupts_signal_sent();
+    if (reg == BP_TOKEN && (data & 0xffff)) stall_test((int)(data & 0xffff));
     if (reg == BP_TOKEN && paces_by_token) {
       held_at_token = 1;
       token_seen = retraces_held = 0;
@@ -636,17 +636,50 @@ static uint64_t ring_added;  // Every byte handed to the commands thread, for th
 #define EMPTY_SLEEP_NANOSECONDS 50000
 static uint8_t *ring;
 static _Atomic uint64_t ring_written, ring_parsed;
-// Where GXAbortFrame last reset the FIFO, in the ring's bytes. A command begun before it
-// but not finished there is dropped, as Dolphin's PI_FIFO_RESET resets the video thread's
-// buffer: what came after it is the game's fresh FIFO, not the rest of that command, and a
-// draw waiting for vertices that will never come stopped the picture for good.
-static _Atomic uint64_t ring_cut;
+// Where GXAbortFrame reset the FIFO, in the ring's bytes, oldest first. A command begun before a cut
+// but not finished there is dropped, as Dolphin's PI_FIFO_RESET resets the video thread's buffer:
+// what came after it is the game's fresh FIFO, not the rest of that command, and a draw waiting for
+// vertices that will never come stopped the picture for good. Every cut the commands thread hasn't
+// reached is kept (boomblox-abortfix-0101): with one place, a second reset while the thread was still
+// held up before the first moved it, the command cut short at the first ran on into the fresh FIFO,
+// and the parser lost its place ("unknown command", a token swallowed, the game's frame queue stuck:
+// Boom Blox's level card on the Switch and its rig). Added by the game's thread, passed by the
+// commands thread; a full queue moves its newest cut, as the one place did.
+enum { CUTS = 32 };
+static _Atomic uint64_t cut_at[CUTS];
+static _Atomic unsigned cuts_added, cuts_passed;
+static uint64_t cuts_merged;
+
+static void cut_add(uint64_t at) {
+  unsigned added = atomic_load_explicit(&cuts_added, memory_order_relaxed);
+  unsigned passed = atomic_load_explicit(&cuts_passed, memory_order_acquire);
+  if (added != passed && atomic_load_explicit(&cut_at[(added - 1) % CUTS], memory_order_relaxed) >= at) return;  // Nothing new since.
+  if (added - passed >= CUTS) {
+    cuts_merged++;
+    atomic_store_explicit(&cut_at[(added - 1) % CUTS], at, memory_order_release);
+    return;
+  }
+  atomic_store_explicit(&cut_at[added % CUTS], at, memory_order_relaxed);
+  atomic_store_explicit(&cuts_added, added + 1, memory_order_release);
+}
+
+// The commands thread: the first cut after `parsed`, or 0 with none; the ones it has passed are let go.
+static uint64_t cut_after(uint64_t parsed) {
+  unsigned passed = atomic_load_explicit(&cuts_passed, memory_order_relaxed), first = passed;
+  unsigned added = atomic_load_explicit(&cuts_added, memory_order_acquire);
+  while (passed != added && atomic_load_explicit(&cut_at[passed % CUTS], memory_order_acquire) <= parsed) passed++;
+  if (passed != first) atomic_store_explicit(&cuts_passed, passed, memory_order_release);
+  return passed != added ? atomic_load_explicit(&cut_at[passed % CUTS], memory_order_acquire) : 0;
+}
+// How long a reset waits for the commands thread to run what it was sent before it (ms):
+// WII_RECOMP_ABORT_WAIT_MS, default 2000; 20 is the old wait.
+static int abort_wait_ms = -1;
 // WII_RECOMP_ABORT_DROP_ALL=1 (default off; boomblox-opt-0101): a reset drops every byte the commands
 // thread hasn't parsed by the cut, whole commands too, as Dolphin's Fifo::ResetVideoBuffer empties the
 // video buffer (read, write and the preprocessor's pointers back to its start). Without it, whole
-// commands before the cut still run and only the one cut short is dropped. Boom Blox on the Switch rig:
-// a GPU stall on a level card made the game abort the frame five times with the same commands still
-// unparsed behind the stalled thread, and their late run ended in "unknown command" and no picture.
+// commands before the cut still run and only the one cut short is dropped. Not a cure for Boom Blox's
+// level-card freeze (boomblox-abortfix-0101): its "unknown command" was a cut moved while the thread was
+// held up (cut_add), and dropping the frame's end token leaves the game's frame queue stuck for good.
 // Read at the first reset: -1 unread, 0 off, 1 on.
 static int abort_drop_all = -1;
 #ifdef __SWITCH__
@@ -806,7 +839,7 @@ static uint32_t ring_parse(uint64_t parsed, uint32_t left) {
 // when the next command isn't all there yet. `written`: ring_written as the caller read it. Before a reset's cut, a command that doesn't
 // end by the cut is dropped whole.
 static uint32_t ring_step(uint64_t parsed, uint64_t written) {
-  uint64_t cut = atomic_load_explicit(&ring_cut, memory_order_acquire);
+  uint64_t cut = cut_after(parsed);
   if (cut > parsed) {
     uint32_t left = (uint32_t)(cut - parsed);
     if (abort_drop_all > 0) return left;  // Everything before the cut goes, whole commands too.
@@ -1704,8 +1737,16 @@ void gx_stream_report(void) {
 // not run are dropped, and the chip's FIFO control goes back to linked, with reads and
 // interrupts off and the marks at their limits. Whole commands already handed to the
 // commands thread count as drawn, as this chip is never behind by more; one it has only
-// part of is dropped there (ring_cut). WII_RECOMP_ABORT_DROP_ALL=1: every command not yet
-// parsed by the cut is dropped, whole ones too (Dolphin's ResetVideoBuffer).
+// part of is dropped there (cut_add). So the reset waits until the thread has run them
+// (boomblox-abortfix-0101): a real chip is never most of a second behind, but this one can
+// be, held up by a first shader compile, and Boom Blox aborts a frame whose end token hasn't
+// come after 10 retraces. Its frame queue moves on only at that token: run late, after the
+// game had gone on, the same tokens came while it aborted again and again, and its queue
+// fell out of step with the chip for good. Waiting, they come in the order the game sent
+// them, before it goes on. At most WII_RECOMP_ABORT_WAIT_MS (2000), then the cut stands and
+// the thread runs them when it can, as before. WII_RECOMP_ABORT_DROP_ALL=1: every command
+// not yet parsed by the cut is dropped, whole ones too (Dolphin's ResetVideoBuffer), without
+// a wait; Boom Blox's end token goes with them, so its queue never moves again.
 static void fifo_reset(void) {
   static int told;
   if (told++ < 8) {
@@ -1725,18 +1766,30 @@ static void fifo_reset(void) {
     abort_drop_all = word && !strcmp(word, "1");
     if (abort_drop_all) fprintf(stderr, "gx: a frame the game aborts drops every command not yet parsed (WII_RECOMP_ABORT_DROP_ALL=1)\n");
   }
+  if (abort_wait_ms < 0) {
+    const char *word = getenv("WII_RECOMP_ABORT_WAIT_MS");
+    char *end = 0;
+    long ms = word ? strtol(word, &end, 10) : 2000;
+    abort_wait_ms = (!word || (end != word && !*end)) && ms >= 0 && ms <= 60000 ? (int)ms : 2000;  // Else the default.
+  }
   if (threaded > 0) {
-    // A cut the commands thread hasn't reached yet must not move: the command cut short
-    // there would run on into the fresh commands. It is microseconds behind at most; a
-    // thread held up longer (a picture held for its field) gets some 20 ms, then the new cut.
-    uint64_t earlier = atomic_load_explicit(&ring_cut, memory_order_relaxed), waited = 0;
-    // Dropping everything, a later cut only drops more: no wait (a stalled thread cost each repeat abort 20 ms).
-    while (abort_drop_all <= 0 && atomic_load_explicit(&ring_parsed, memory_order_acquire) < earlier && waited++ < 400) {
-      wake_idle();
-      wait_briefly();
-    }
-    atomic_store_explicit(&ring_cut, atomic_load_explicit(&ring_written, memory_order_relaxed), memory_order_release);
+    uint64_t cut = atomic_load_explicit(&ring_written, memory_order_relaxed);
+    cut_add(cut);
     wake_idle();
+    // Dropping everything, the thread drops up to the cut at once: no wait.
+    if (abort_drop_all <= 0 && atomic_load_explicit(&ring_parsed, memory_order_acquire) < cut) {
+      uint64_t give_up = host_nanoseconds() + (uint64_t)abort_wait_ms * 1000000u, began = host_nanoseconds();
+      while (atomic_load_explicit(&ring_parsed, memory_order_acquire) < cut && host_nanoseconds() < give_up) {
+        wake_idle();
+        wait_briefly();
+      }
+      int gave_up = atomic_load_explicit(&ring_parsed, memory_order_acquire) < cut;
+      static int waits_told, give_ups_told;
+      if (gave_up ? give_ups_told++ < 20 : waits_told++ < 8) {
+        fprintf(stderr, "gx: the reset waited %.1f ms for the chip to run what it was sent before it%s\n",
+                (double)(host_nanoseconds() - began) / 1e6, gave_up ? ", and gave up (the cut stands)" : "");
+      }
+    }
   }
   at_breakpoint = 0;
   resume_state = RUNNING;
