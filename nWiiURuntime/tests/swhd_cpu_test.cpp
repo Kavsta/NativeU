@@ -25,6 +25,7 @@
 #include "runtime/code_patch.h"
 #include "test_support.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -36,6 +37,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <optional>
+#include <string>
 #include <vector>
 
 namespace sw = nwii::runtime::swhd;
@@ -680,12 +682,18 @@ void test_task_site() {
         done = w.executor->run_slice(c, c.instruction_count + 200000, 0x3101).category == SliceCategory::terminal;
     test::require(done && enters == 5 && tramp_calls == before && c.gpr[9] == 5, "task site: busy row skips the trampoline");
     // unsited rows: the module has no sites -> the registered row is reported; with the site listed -> nothing
-    test::require(sw::unsited_rows(&kModule).size() == 1, "unsited: a task row without a module site is reported");
-    static const uint32_t kSites[] = {kTaskHook};
+    const auto count = [](const std::vector<std::string>& v, const char* what) {
+        return std::count_if(v.begin(), v.end(), [&](const std::string& x) { return x.find(what) != std::string::npos; });
+    };
+    // (the code-patch test installed two words at 02100010 / 02100020)
+    const auto none = sw::unsited_rows(&kModule);
+    test::require(count(none, "task row at 02000A10") == 1 && count(none, "code patch word at 02100010") == 1,
+                  "unsited: task row and patch word without a module site are reported");
+    static const uint32_t kSites[] = {kTaskHook, 0x02100010u, 0x02100020u};
     NwiiSwhdModule m2 = kModule;
     m2.sites = kSites;
-    m2.site_count = 1;
-    test::require(sw::unsited_rows(&m2).empty(), "unsited: a listed site is not reported");
+    m2.site_count = 3;
+    test::require(sw::unsited_rows(&m2).empty(), "unsited: listed sites are not reported");
     sw::register_task_site(kTaskHook, 0);  // later tests: no row (a zero trampoline is never a site)
 }
 
