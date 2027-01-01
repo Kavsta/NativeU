@@ -2,7 +2,9 @@
 #include <math.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "input.h"
 #include "swing.h"
@@ -20,6 +22,9 @@ void motion_defaults(MotionSettings *settings) {
   settings->light_g = 3.35f;
   settings->medium_g = 3.75f;
   settings->strong_g = 5.2f;
+  settings->strong_from_g = 4.55f;  // Over the 4.5 g where Boom Blox's strong throws start.
+  settings->meter_zones[0] = METER_ZONE_LIGHT_DEFAULT;
+  settings->meter_zones[1] = METER_ZONE_MEDIUM_DEFAULT;
   settings->swing_seconds = 0.32f;
   settings->direction[2] = -1;  // A chop: the remote moving out of its back, as an overhand throw's end does.
   settings->push[1] = 1;
@@ -37,13 +42,67 @@ float throw_meter_strength(float position, float curve) {
   return 1 - powf(off, curve > 0 ? curve : 1);
 }
 
+int throw_meter_zones_valid(float light, float medium) {
+  return light >= METER_ZONE_SMALLEST && light <= 0.9f && medium >= METER_ZONE_SMALLEST && medium <= 0.9f &&
+         1 - light - medium >= METER_ZONE_SMALLEST - 1e-6f;
+}
+
+int throw_meter_zones_parse(const char *text, float zones[2]) {
+  if (!text) return 0;
+  char *end = 0;
+  float light = strtof(text, &end);
+  if (end == text) return 0;
+  const char *rest = end;
+  float medium = strtof(rest, &end);
+  if (end == rest) return 0;
+  while (*end == ' ' || *end == '\t') end++;
+  if (*end || !isfinite(light) || !isfinite(medium) || !throw_meter_zones_valid(light, medium)) return 0;
+  zones[0] = light, zones[1] = medium;
+  return 1;
+}
+
+void throw_meter_zone_starts(const float zones[2], float curve, float *medium_from, float *strong_from) {
+  float light = zones ? zones[0] : METER_ZONE_LIGHT_DEFAULT, medium = zones ? zones[1] : METER_ZONE_MEDIUM_DEFAULT;
+  if (!throw_meter_zones_valid(light, medium)) light = METER_ZONE_LIGHT_DEFAULT, medium = METER_ZONE_MEDIUM_DEFAULT;
+  // Both ends together take `light`, so each end is light / 2 of the bar's length and the
+  // medium part starts at |position| = 1 - light; red is |position| under 1 - light - medium.
+  float red = 1 - light - medium;
+  if (red < 0) red = 0;
+  *medium_from = throw_meter_strength(1 - light, curve);
+  *strong_from = throw_meter_strength(red, curve);
+}
+
+int throw_meter_zone(float strength, float medium_from, float strong_from) {
+  return strength >= strong_from ? METER_STRONG : strength >= medium_from ? METER_MEDIUM : METER_LIGHT;
+}
+
+static float between(float from, float to, float share) {
+  if (share < 0) share = 0;
+  if (share > 1) share = 1;
+  return from + (to - from) * share;
+}
+
 float throw_peak_g(const MotionSettings *settings, float strength) {
   if (strength < 0) strength = 0;
   if (strength > 1) strength = 1;
-  // Light to medium over the bar's outer thirds, as it's drawn, then medium to strong
-  // through the rest, so the middle of the medium part lands half way.
-  if (strength < 1.0f / 3) return settings->light_g + (settings->medium_g - settings->light_g) * strength * 3;
-  return settings->medium_g + (settings->strong_g - settings->medium_g) * (strength - 1.0f / 3) * 1.5f;
+  float medium_from, strong_from;
+  throw_meter_zone_starts(settings->meter_zones, settings->meter_curve, &medium_from, &strong_from);
+  // Each part's peaks stay inside the part, so what the bar shows is what the game is sent.
+  // Never weaker for a stronger place, whatever an old controllers.ini says (strong_g under strong_from_g, review):
+  // each part's range is clamped to start no lower than the part before it ends.
+  float light_top = fmaxf(settings->light_g, settings->medium_g - METER_ZONE_GAP_G);
+  float medium_from_g = fmaxf(settings->medium_g, light_top);
+  float strong_from_g = fmaxf(fminf(settings->strong_from_g, settings->strong_g), medium_from_g);
+  float medium_top = fmaxf(medium_from_g, strong_from_g - METER_ZONE_GAP_G);
+  float strong_g = fmaxf(settings->strong_g, strong_from_g);
+  switch (throw_meter_zone(strength, medium_from, strong_from)) {
+  case METER_LIGHT:
+    return between(settings->light_g, light_top, strength / medium_from);
+  case METER_MEDIUM:
+    return between(medium_from_g, medium_top, (strength - medium_from) / (strong_from - medium_from));
+  default:
+    return strong_from < 1 ? between(strong_from_g, strong_g, (strength - strong_from) / (1 - strong_from)) : strong_g;
+  }
 }
 
 // The swing's parts, as shares of its time: back, forward, stop; and each one's size
@@ -86,6 +145,10 @@ int throw_meter_step(ThrowMeter *meter, const MotionSettings *settings, int butt
   } else if (button_down) {
     meter->seconds += seconds;
   } else if (meter->held) {
+    // The release poll's own time counts (review): the throw is where the marker is now, as drawn.
+    meter->seconds += seconds;
+    meter->position = throw_meter_position(meter->seconds, settings->meter_seconds);
+    meter->strength = throw_meter_strength(meter->position, settings->meter_curve);
     meter->held = 0;
     meter->shown_for = THROW_METER_LINGER;
     *peak_g = throw_peak_g(settings, meter->strength);
@@ -98,6 +161,15 @@ int throw_meter_step(ThrowMeter *meter, const MotionSettings *settings, int butt
     meter->strength = throw_meter_strength(meter->position, settings->meter_curve);
   }
   return 0;
+}
+
+static double (*test_clock)(void);
+void throw_meter_set_clock(double (*clock)(void)) { test_clock = clock; }
+double throw_meter_clock(void) {
+  if (test_clock) return test_clock();
+  struct timespec now;
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  return (double)now.tv_sec + (double)now.tv_nsec / 1e9;
 }
 
 static pthread_mutex_t view_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -125,22 +197,40 @@ void throw_meter_hint_tick(float seconds) {
   pthread_mutex_unlock(&view_lock);
 }
 
-void throw_meter_publish(int player, const ThrowMeter *meter, float curve) {
+void throw_meter_publish(int player, const ThrowMeter *meter, const MotionSettings *settings) {
   int visible = meter->held || meter->shown_for > 0;
+  float curve = settings ? settings->meter_curve : 1, medium_from, strong_from;
+  double now = throw_meter_clock();
+  throw_meter_zone_starts(settings ? settings->meter_zones : 0, curve, &medium_from, &strong_from);
   pthread_mutex_lock(&view_lock);
   if (meter->held) meter_used = 1;
   // A player's meter that isn't showing only clears the view if the view is theirs.
   int covers = !view.visible || view.player == player || meter->held || !view.held;
-  if (visible && covers) view = (ThrowMeterView){1, player, meter->held, meter->position, meter->strength, curve};
+  if (visible && covers) {
+    view = (ThrowMeterView){.visible = 1, .player = player, .held = meter->held, .position = meter->position,
+                            .strength = meter->strength, .curve = curve, .medium_from = medium_from, .strong_from = strong_from,
+                            .seconds = meter->seconds, .sweep = settings ? settings->meter_seconds : 1.2f, .published_at = now};
+  }
   else if (view.player == player) view.visible = 0;
   pthread_mutex_unlock(&view_lock);
 }
 
-ThrowMeterView throw_meter_view(void) {
+ThrowMeterView throw_meter_view_at(double now) {
   pthread_mutex_lock(&view_lock);
   ThrowMeterView copy = view;
   copy.hint = hint_offered && !meter_used && hint_left > 0;
   memcpy(copy.button, hint_button, sizeof copy.button);
   pthread_mutex_unlock(&view_lock);
+  // Only the picture moves on: a held meter's marker where the meter is at `now`, by the same sweep as
+  // throw_meter_step, so it glides at any frame rate; once let go it stays where the throw was.
+  if (copy.visible && copy.held && copy.sweep > 0 && copy.seconds > 0) {  // seconds 0: just pressed (or a made-up view)
+    double ahead = now - copy.published_at;
+    if (!(ahead > 0)) ahead = 0;
+    if (ahead > THROW_METER_AHEAD) ahead = THROW_METER_AHEAD;
+    copy.position = throw_meter_position(copy.seconds + (float)ahead, copy.sweep);
+    copy.strength = throw_meter_strength(copy.position, copy.curve);
+  }
   return copy;
 }
+
+ThrowMeterView throw_meter_view(void) { return throw_meter_view_at(throw_meter_clock()); }

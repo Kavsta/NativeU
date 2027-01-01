@@ -258,7 +258,7 @@ class ThreeControllers(unittest.TestCase):
             compile_flags, link_flags = build_file.sdl3_flags()
         except SystemExit:
             self.skipTest("needs SDL3")
-        sources = [HERE / "c/test_pads_three.c"] + [RUNTIME / name for name in ("pads.c", "pad_map.c", "input.c", "controllers.c", "settings_file.c", "swing.c")]
+        sources = [HERE / "c/test_pads_three.c"] + [RUNTIME / name for name in ("pads.c", "pad_map.c", "input.c", "controllers.c", "settings_file.c", "swing.c", "settings_menu.c", "gyro_prefs.c")]
         with tempfile.TemporaryDirectory() as folder:
             program = Path(folder) / "program"
             subprocess.run(["clang", *map(str, sources), "-w", "-O1", "-fwrapv", f"-I{RUNTIME}", f"-I{HERE}", f"-I{HERE / 'c'}", "-I/usr/local/include",
@@ -293,7 +293,7 @@ class ThreeControllers(unittest.TestCase):
             compile_flags, link_flags = build_file.sdl3_flags()
         except SystemExit:
             self.skipTest("needs SDL3")
-        sources = [HERE / "c/test_pads_sticks.c"] + [RUNTIME / name for name in ("pads.c", "pad_map.c", "input.c", "controllers.c", "settings_file.c", "swing.c")]
+        sources = [HERE / "c/test_pads_sticks.c"] + [RUNTIME / name for name in ("pads.c", "pad_map.c", "input.c", "controllers.c", "settings_file.c", "swing.c", "settings_menu.c", "gyro_prefs.c")]
         with tempfile.TemporaryDirectory() as folder:
             program = Path(folder) / "program"
             ini = Path(folder) / "controls.ini"

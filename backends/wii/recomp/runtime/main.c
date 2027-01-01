@@ -266,6 +266,8 @@ int main(int count, char **arguments) {
   pthread_attr_init(&attributes);
   pthread_attr_setstacksize(&attributes, STACK_BYTES);
   controllers_start();
+  // (boomblox-meterzones-0102) the settings screen's hint at the title: the title's file tells it
+  if (settings_menu_enabled() && controllers_menu()->title_file[0]) drive_menu_read_hook = settings_menu_file_read;
   // In GameCube mode a controller maps as a Classic Controller, whose buttons sit where a
   // GameCube controller's do, and si.c reads player 1 as one.
   if (gamecube_mode) input_attach(0, ATTACHMENT_CLASSIC);

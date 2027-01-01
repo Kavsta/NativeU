@@ -16,6 +16,8 @@
 #include "pad_map.h"
 #include "pads.h"
 #include "swing.h"
+#include "gyro_prefs.h"
+#include "settings_menu.h"
 
 enum { PADS = 8, VIRTUAL_PADS = 4, COMMANDS = 64, RUMBLE_REFRESH_MS = 100, RUMBLE_FOR_MS = 250, BATTERY_EVERY_MS = 5000,
        STATS_EVERY_MS = 5000 };
@@ -214,7 +216,8 @@ static void pad_removed(SDL_JoystickID id) {
   // The player's remote lets go of everything, and leaves unless a keyboard or mouse keeps it.
   input_pad_buttons(player, 0);
   pad->meter = (ThrowMeter){0};
-  throw_meter_publish(player, &pad->meter, 1);
+  throw_meter_publish(player, &pad->meter, controllers_motion());
+  settings_menu_leave(player);
   if (!(controllers_player(player)->sources & (SOURCE_KEYBOARD | SOURCE_MOUSE))) input_connect(player, 0);
   fprintf(stderr, "controllers: player %d's %s disconnected\n", player + 1, pad->name);
 }
@@ -247,10 +250,17 @@ static void sensor_sample(const SDL_GamepadSensorEvent *event) {
   pad->last_gyro_ns = event->sensor_timestamp;
   // A waiting controller learns its gyro's zero and which way is down, at speed 1; the
   // pointer it moves is centred when it joins.
-  const PlayerSettings *settings = controllers_player(pad->player < 0 ? 0 : pad->player);
-  float speed = pad->player < 0 ? 1 : settings->gyro_speed;
-  int sideways = pad->single_joycon || (pad->player >= 0 && settings->sideways);
-  pad_pointer_update(&pad->pointer, pad->accel, pad->gyro, seconds, speed, sideways);
+  if (pad->player < 0) {
+    pad_pointer_update(&pad->pointer, pad->accel, pad->gyro, seconds, 1, pad->single_joycon);
+  } else {
+    const PlayerSettings *settings = controllers_player(pad->player);
+    // (boomblox-meterzones-0102) the player's own choices (gyro_prefs.h): off keeps gravity and the gyro's zero
+    // following, but the turn moves nothing; the speed step scales gyro_speed; inverted axes.
+    GyroPref pref = gyro_prefs_player(pad->player);
+    pad->pointer.invert_x = pref.invert_x, pad->pointer.invert_y = pref.invert_y;
+    pad_pointer_update(&pad->pointer, pad->accel, pad->gyro, seconds, pref.on ? settings->gyro_speed * gyro_prefs_scale(pref.sensitivity) : 0,
+                       pad->single_joycon || settings->sideways);
+  }
   pad->samples++;
 }
 
@@ -325,6 +335,12 @@ static void pass_to_player(Pad *pad, float seconds, uint64_t now_ms) {
     if (!state.buttons) pad->swallow = 0;
     state.buttons = 0;  // The joining press isn't the game's.
   }
+  // (boomblox-meterzones-0102) the settings screen: the menu button held opens it; while open the game gets nothing
+  // While the screen is open a meter being charged is dropped, never thrown (its button reads as let go) (review).
+  if (settings_menu_filter_pad(player, &state, seconds, pad->has_gyro) && (pad->meter.held || pad->meter.shown_for > 0)) {
+    pad->meter = (ThrowMeter){0};
+    throw_meter_publish(player, &pad->meter, controllers_motion());
+  }
   uint32_t pressed = state.buttons & ~pad->last_buttons, old_stick = pad->traced_stick;
   int changed = state.buttons != pad->last_buttons || state.stick != old_stick;
   pad->last_buttons = state.buttons, pad->traced_stick = state.stick;
@@ -352,10 +368,10 @@ static void pass_to_player(Pad *pad, float seconds, uint64_t now_ms) {
     throw_meter_offer(motion->throw_button, (wii & ~pad->last_wii & motion->throw_hold) != 0);
     pad->last_wii = wii;
     if (pad->meter.held) wii |= motion->throw_hold;
-    throw_meter_publish(player, &pad->meter, motion->meter_curve);
+    throw_meter_publish(player, &pad->meter, motion);
   } else if (pad->meter.held || pad->meter.shown_for > 0) {
     pad->meter = (ThrowMeter){0};  // No meter any more, as with a Classic Controller plugged in: none shows.
-    throw_meter_publish(player, &pad->meter, motion->meter_curve);
+    throw_meter_publish(player, &pad->meter, motion);
   }
   input_pad_buttons(player, wii);
   if (layout == PAD_AS_CLASSIC) input_classic_sticks(player, state.left, state.right);
@@ -364,7 +380,11 @@ static void pass_to_player(Pad *pad, float seconds, uint64_t now_ms) {
   if (pressed & pad_shake_buttons(layout, &settings->buttons) & ~throw_button) input_shake(player);
   uint32_t recenter = pad_button_named(settings->recenter);
   if (recenter && (pressed & recenter)) pad_pointer_centre(&pad->pointer);
-  if ((settings->pointer & POINTER_STICK) && layout == PAD_AS_REMOTE) pad_pointer_stick(&pad->pointer, state.right, seconds, settings->gyro_speed);
+  // The right stick aims when the player's pointer has it, and also for a gyro pointer whose controller has no gyro
+  // or whose player turned gyro aiming off (boomblox-meterzones-0102): it can always be reached.
+  GyroPref pref = gyro_prefs_player(player);
+  int stick_aims = (settings->pointer & POINTER_STICK) || ((settings->pointer & POINTER_GYRO) && (!pad->has_gyro || !pref.on));
+  if (stick_aims && layout == PAD_AS_REMOTE) pad_pointer_stick(&pad->pointer, state.right, seconds, settings->gyro_speed);
   if (settings->pointer & (POINTER_GYRO | POINTER_STICK)) input_pointer(player, pad->pointer.x, pad->pointer.y);
   if (pad->has_gyro || SDL_GamepadHasSensor(pad->gamepad, pad->motion_accel)) {
     float remote[3], nunchuk[3], turn[3], turn_remote[3];
@@ -619,5 +639,6 @@ void pads_poll(void) {
     if (pad->gamepad && pad->player >= 0) pass_to_player(pad, seconds, now_ms);
   }
   throw_meter_hint_tick(seconds);  // Once a poll, after every controller offered the meter or didn't.
+  settings_menu_tick(seconds);
   if (stats_on && now_ms - stats_ms >= STATS_EVERY_MS) print_stats(now_ms);
 }

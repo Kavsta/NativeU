@@ -7,6 +7,7 @@
 #include "input.h"
 #include "pad_map.h"
 #include "swing.h"
+#include "settings_menu.h"
 
 enum { SOURCE_KEYBOARD = 1, SOURCE_MOUSE = 2, SOURCE_PAD = 4 };
 enum { POINTER_MOUSE = 1, POINTER_GYRO = 2, POINTER_STICK = 4 };
@@ -54,6 +55,11 @@ int controllers_board(void);  // Whether the simulated board is there, in games 
 const MotionSettings *controllers_motion(void);
 // [pads] join = press: a controller takes a player at its first button press, not when it connects.
 int controllers_join_on_press(void);
+// [menu]: the settings screen (settings_menu.h).
+const MenuSettings *controllers_menu(void);
+// The WII_RECOMP_METER_ZONES word (controllers_start passes getenv's) over [motion] meter_zones: 1 taken, 0 unset,
+// -1 not two valid shares (logged, the setting kept). For tests too.
+int controllers_zones_word(MotionSettings *motion, const char *word);
 // The controls a key works (GLFW key codes), into `controls`; returns how many.
 int controllers_controls_for(int key, KeyControl controls[], int most);
 const char *controllers_control_name(KeyControl control);

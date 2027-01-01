@@ -2541,7 +2541,7 @@ static void poke(int depth, int x, int y, int pixels, uint32_t rgba, float depth
 // copy between one pair of barriers, so a few hundred cost about what one poke does. The
 // rectangles must be inside the picture buffer already (hud_canvas_fills clips them).
 static void fill(const GxFill *fills, int count) {
-  enum { REGIONS_MOST = 1024 };
+  enum { REGIONS_MOST = 2048 };  // hud.c's FILLS_MOST
   static VkBufferImageCopy regions[REGIONS_MOST];
   if (count > REGIONS_MOST) count = REGIONS_MOST;
   if (count <= 0) return;

@@ -47,6 +47,7 @@ void *drive_shaders(size_t *bytes);
 const char *drive_platform(void);
 // Set by a platform to hear each disc file the game starts reading (its name in the disc folder or pack).
 extern void (*drive_file_read_hook)(const char *name);
+extern void (*drive_menu_read_hook)(const char *name);  // the settings screen's title hint (settings_menu.h)
 
 // For the I/O worker (io_worker.c), which reads the disc on a thread of its own.
 // Called once before it starts: from then on the files are read under a lock.

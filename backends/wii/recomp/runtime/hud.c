@@ -33,6 +33,19 @@ static const struct { char letter; uint8_t rows[GLYPH_ROWS]; } glyphs[] = {
   {'o', {0x00, 0x00, 0x0e, 0x11, 0x11, 0x11, 0x0e}}, {'r', {0x00, 0x00, 0x16, 0x19, 0x10, 0x10, 0x10}},
   {'s', {0x00, 0x00, 0x0f, 0x10, 0x0e, 0x01, 0x1e}}, {'t', {0x08, 0x08, 0x1c, 0x08, 0x08, 0x09, 0x06}},
   {'u', {0x00, 0x00, 0x11, 0x11, 0x11, 0x13, 0x0d}}, {'w', {0x00, 0x00, 0x11, 0x11, 0x15, 0x15, 0x0a}},
+  // (boomblox-meterzones-0102) the settings screen's letters, digits and marks
+  {'a', {0x00, 0x00, 0x0e, 0x01, 0x0f, 0x11, 0x0f}}, {'b', {0x10, 0x10, 0x16, 0x19, 0x11, 0x11, 0x1e}},
+  {'c', {0x00, 0x00, 0x0e, 0x10, 0x10, 0x11, 0x0e}}, {'f', {0x06, 0x09, 0x08, 0x1c, 0x08, 0x08, 0x08}},
+  {'k', {0x10, 0x10, 0x12, 0x14, 0x18, 0x14, 0x12}}, {'p', {0x00, 0x00, 0x1e, 0x11, 0x11, 0x11, 0x1e, 0x10, 0x10}},
+  {'v', {0x00, 0x00, 0x11, 0x11, 0x11, 0x0a, 0x04}}, {'x', {0x00, 0x00, 0x11, 0x0a, 0x04, 0x0a, 0x11}},
+  {'y', {0x00, 0x00, 0x11, 0x11, 0x11, 0x11, 0x0f, 0x01, 0x0e}},
+  {'0', {0x0e, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0e}}, {'1', {0x04, 0x0c, 0x04, 0x04, 0x04, 0x04, 0x0e}},
+  {'2', {0x0e, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1f}}, {'3', {0x1f, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0e}},
+  {'4', {0x02, 0x06, 0x0a, 0x12, 0x1f, 0x02, 0x02}}, {'5', {0x1f, 0x10, 0x1e, 0x01, 0x01, 0x11, 0x0e}},
+  {'6', {0x06, 0x08, 0x10, 0x1e, 0x11, 0x11, 0x0e}}, {'7', {0x1f, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08}},
+  {'8', {0x0e, 0x11, 0x11, 0x0e, 0x11, 0x11, 0x0e}}, {'9', {0x0e, 0x11, 0x11, 0x0f, 0x01, 0x02, 0x0c}},
+  {':', {0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00}}, {'-', {0x00, 0x00, 0x00, 0x1f, 0x00, 0x00, 0x00}},
+  {'<', {0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02}}, {'>', {0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08}},
 };
 
 static const uint8_t *glyph(char letter) {
@@ -86,12 +99,21 @@ static GxRectangle visible(const GxRectangle *from) {
   return (GxRectangle){left, top, right - left, bottom - top};
 }
 
-const char *hud_strength_name(float strength) {
-  return strength >= 2.0f / 3 ? "Strong" : strength >= 1.0f / 3 ? "Medium" : "Light";
+// The view's zone starts, or the default parts' for a view made without them (both 0).
+static int zone_of(const ThrowMeterView *view, float strength) {
+  float medium_from = view->medium_from, strong_from = view->strong_from;
+  if (!(medium_from > 0 && strong_from > medium_from)) throw_meter_zone_starts(0, view->curve, &medium_from, &strong_from);
+  return throw_meter_zone(strength, medium_from, strong_from);
 }
 
-static uint32_t strength_color(float strength) {
-  return strength >= 2.0f / 3 ? STRONG : strength >= 1.0f / 3 ? MEDIUM : LIGHT;
+const char *hud_strength_name(const ThrowMeterView *view, float strength) {
+  static const char *const names[] = {"Light", "Medium", "Strong"};
+  return names[zone_of(view, strength)];
+}
+
+static uint32_t strength_color(const ThrowMeterView *view, float strength) {
+  static const uint32_t colors[] = {LIGHT, MEDIUM, STRONG};
+  return colors[zone_of(view, strength)];
 }
 
 // Sizes in the game's pixels, for a picture `height` tall: the bar's unit and the text's.
@@ -117,7 +139,7 @@ int hud_meter_canvas(const ThrowMeterView *view, const GxRectangle *from, HudCan
   rectangle(canvas, bar_left, bar_top, bar_width + 2, bar_height + 2, EDGE);
   for (int row = 0; row < bar_height; row++) {
     float position = 1 - 2 * (row + 0.5f) / bar_height;  // 1 at the top, -1 at the bottom.
-    rectangle(canvas, bar_left + 1, bar_top + 1 + row, bar_width, 1, strength_color(throw_meter_strength(position, view->curve)));
+    rectangle(canvas, bar_left + 1, bar_top + 1 + row, bar_width, 1, strength_color(view, throw_meter_strength(position, view->curve)));
   }
   // The marker: -1 (where it starts) at the bottom, 1 at the top.
   float position = view->position < -1 ? -1 : view->position > 1 ? 1 : view->position;
@@ -128,8 +150,8 @@ int hud_meter_canvas(const ThrowMeterView *view, const GxRectangle *from, HudCan
   // The label: the strength the marker is on, which is the throw's once let go.
   int label_top = height - label_height, label_left = (width - label_width) / 2;
   rectangle(canvas, label_left, label_top, label_width, label_height, EDGE);
-  const char *name = hud_strength_name(view->strength);
-  text(canvas, (width - text_width(name, size)) / 2, label_top + size, name, size, strength_color(view->strength));
+  const char *name = hud_strength_name(view, view->strength);
+  text(canvas, (width - text_width(name, size)) / 2, label_top + size, name, size, strength_color(view, view->strength));
   return 1;
 }
 
@@ -195,7 +217,7 @@ int hud_canvas_fills(const HudCanvas *canvas, const GxRectangle *from, GxFill *f
   return count;
 }
 
-enum { FILLS_MOST = 1024 };
+enum { FILLS_MOST = 2048 };  // the settings screen's text takes ~1050 (boomblox-meterzones-0102)
 
 static void draw(const HudCanvas *canvas, const GxRectangle *from) {
   static GxFill fills[FILLS_MOST];
@@ -209,9 +231,74 @@ static void draw(const HudCanvas *canvas, const GxRectangle *from) {
   }
 }
 
+// ---- The settings screen (settings_menu.h) and its title hint ----
+
+static const uint32_t PANEL = 0xff202020u, CHOSEN = 0xff30d0f0u, DIM = 0xff909090u, OFF_CELL = 0xff505050u;
+
+int hud_menu_canvas(const SettingsMenuView *view, const GxRectangle *from, HudCanvas *canvas) {
+  if (!view->open) return 0;
+  GxRectangle area = visible(from);
+  if (area.width < 200 || area.height < 160) return 0;
+  int size = unit_of(area.height), line = GLYPH_ROWS * size + 2 * size, pad = 4 * size;
+  int label_x = pad + GLYPH_ADVANCE * size * 2, value_x = label_x + GLYPH_ADVANCE * size * 10;
+  int width = pad * 2 + text_width("No gyro: R stick aims", size) + GLYPH_ADVANCE * size, height = pad * 2 + line * 9;
+  int x = area.x + (area.width - width) / 2, y = area.y + (area.height - height) / 2;
+  if (!place(canvas, &area, width, height, x, y)) return 0;
+  rectangle(canvas, 0, 0, width, height, EDGE);
+  rectangle(canvas, size, size, width - 2 * size, height - 2 * size, PANEL);
+  text(canvas, (width - text_width("GYRO SETTINGS", size)) / 2, pad, "GYRO SETTINGS", size, TEXT);
+  const GyroPref *p = &view->pref;
+  char player[8], speed[4];
+  snprintf(player, sizeof player, "< %d >", view->player + 1);
+  snprintf(speed, sizeof speed, "%d", p->sensitivity);
+  const char *labels[MENU_ROWS] = {"Player", "Gyro", "Speed", "Invert X", "Invert Y", "Done"};
+  const char *values[MENU_ROWS] = {player, p->on ? "On" : "Off", speed, p->invert_x ? "Yes" : "No", p->invert_y ? "Yes" : "No", ""};
+  for (int row = 0; row < MENU_ROWS; row++) {
+    int top = pad + line * (row + 1);
+    uint32_t color = row == view->row ? CHOSEN : TEXT;
+    if (row == view->row) text(canvas, pad, top, ">", size, CHOSEN);
+    text(canvas, label_x, top, labels[row], size, color);
+    text(canvas, value_x, top, values[row], size, row == MENU_ROW_GYRO && !p->on ? DIM : color);
+    if (row == MENU_ROW_SPEED) {  // ten cells, lit up to the step
+      int cell = 2 * size, left = value_x + GLYPH_ADVANCE * size * 3;
+      for (int i = 0; i < GYRO_SENSITIVITY_MAX; i++)
+        rectangle(canvas, left + i * (cell + size), top + size, cell, GLYPH_ROWS * size - 3 * size, i < p->sensitivity ? color : OFF_CELL);
+    }
+  }
+  text(canvas, pad, pad + line * 7, view->has_gyro ? "R stick: recentre" : "No gyro: R stick aims", size, DIM);
+  text(canvas, pad, pad + line * 8, "A change  B close", size, DIM);
+  return 1;
+}
+
+int hud_menu_hint_canvas(const SettingsMenuView *view, const GxRectangle *from, HudCanvas *canvas) {
+  if (!view->hint || view->open || !view->button[0]) return 0;
+  GxRectangle area = visible(from);
+  if (area.width < 128 || area.height < 96) return 0;
+  char first[32];
+  int length = snprintf(first, sizeof first, "Hold ");
+  for (const char *c = view->button; *c && length < (int)sizeof first - 1; c++) first[length++] = (char)toupper((unsigned char)*c);
+  first[length] = 0;
+  const char *second = "gyro settings";
+  int size = unit_of(area.height), line = GLYPH_ROWS * size + size;
+  int first_width = text_width(first, size), second_width = text_width(second, size);
+  int width = (first_width > second_width ? first_width : second_width) + 6 * size, height = 2 * line + 3 * size;
+  int x = area.x + (area.width - width) / 2, y = area.y + area.height - area.height / 12 - height;  // low in the middle
+  if (!place(canvas, &area, width, height, x, y)) return 0;
+  rectangle(canvas, 0, 0, width, height, EDGE);
+  text(canvas, (width - first_width) / 2, 2 * size, first, size, TEXT);
+  text(canvas, (width - second_width) / 2, 2 * size + line, second, size, TEXT);
+  return 1;
+}
+
 void hud_draw(const GxRectangle *from) {
-  ThrowMeterView view = throw_meter_view();
-  if ((!view.visible && !view.hint) || !gx_backend || (!gx_backend->poke && !gx_backend->fill)) return;
+  if (!gx_backend || (!gx_backend->poke && !gx_backend->fill)) return;
   static HudCanvas canvas;  // Only the thread that presents draws.
-  if (hud_meter_canvas(&view, from, &canvas) || hud_hint_canvas(&view, from, &canvas)) draw(&canvas, from);
+  SettingsMenuView menu = settings_menu_view();
+  if (menu.open) {  // the screen covers the meter: nothing is thrown while it is open
+    if (hud_menu_canvas(&menu, from, &canvas)) draw(&canvas, from);
+    return;
+  }
+  ThrowMeterView view = throw_meter_view();
+  if ((view.visible || view.hint) && (hud_meter_canvas(&view, from, &canvas) || hud_hint_canvas(&view, from, &canvas))) draw(&canvas, from);
+  if (menu.hint && hud_menu_hint_canvas(&menu, from, &canvas)) draw(&canvas, from);
 }

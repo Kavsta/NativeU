@@ -56,11 +56,11 @@ static inline uint32_t nxmeter_poll(NxMeter *m, int player, const MotionSettings
     throw_meter_offer(motion->throw_button, (wii & ~m->last_wii & motion->throw_hold) != 0);
     m->last_wii = wii;
     if (m->meter.held) wii |= motion->throw_hold;
-    throw_meter_publish(player, &m->meter, motion->meter_curve);
+    throw_meter_publish(player, &m->meter, motion);
   } else if (m->meter.held || m->meter.shown_for > 0) {
     m->meter = (ThrowMeter){0};  // no meter any more (a Classic Controller plugged in): none shows
     m->last_wii = 0;
-    throw_meter_publish(player, &m->meter, motion ? motion->meter_curve : 1);
+    throw_meter_publish(player, &m->meter, motion);
   }
   return wii;
 }
@@ -69,7 +69,7 @@ static inline uint32_t nxmeter_poll(NxMeter *m, int player, const MotionSettings
 static inline void nxmeter_leave(NxMeter *m, int player) {
   m->meter = (ThrowMeter){0};
   m->last_wii = 0;
-  throw_meter_publish(player, &m->meter, 1);
+  throw_meter_publish(player, &m->meter, 0);
 }
 
 // The join line, as pads.c logs it, when the meter is on.

@@ -17,7 +17,8 @@
 //   NX_POINTER_RECENTRE=<button>     the controller button that brings it back to the middle (default the player's
 //                                    recenter: right_stick; `none` = no button)
 // The right stick moves the pointer when the mode has `stick`, and also whenever this poll has no six-axis sample
-// (no sensor: an emulator, a controller without one, motion off), so it can always be reached.
+// (no sensor: an emulator, a controller without one, motion off) or the player turned gyro aiming off on the
+// settings screen (nxpointer_prefs), so it can always be reached.
 #pragma once
 #include <math.h>
 #include <stdint.h>
@@ -35,6 +36,12 @@ typedef struct {
   float smooth;        // kept share every 1/60 s
   uint32_t recentre;   // PAD_* button(s); 0 = none
   float stick_dead;    // the right stick's own dead zone (radial, 0..1)
+  // (boomblox-meterzones-0102) the player's own choices from the settings screen (gyro_prefs.h), put in each poll by
+  // nxpointer_prefs: gyro aiming off (the right stick aims then, as without a sensor), the speed step's factor on
+  // `speed`, inverted axes. Zeroed by nxpointer_config = on, factor 1 after nxpointer_prefs(c, 1, 1, 0, 0).
+  int gyro_off;
+  float scale;
+  int invert_x, invert_y;
 } NxPointerConfig;
 
 typedef struct {
@@ -88,6 +95,14 @@ static inline void nxpointer_config(NxPointerConfig *c, int ini_pointer, float i
     else if (named) c->recentre = named;
   }
   c->stick_dead = NXPTR_STICK_DEAD;
+  c->gyro_off = 0, c->scale = 1, c->invert_x = c->invert_y = 0;
+}
+
+// The player's settings-screen choices over the config (each poll: they may change while the game runs).
+static inline void nxpointer_prefs(NxPointerConfig *c, int gyro_on, float scale, int invert_x, int invert_y) {
+  c->gyro_off = !gyro_on;
+  c->scale = scale > 0 ? scale : 1;
+  c->invert_x = invert_x, c->invert_y = invert_y;
 }
 
 // The speed for this sample: 0 inside the dead zone, then growing from 0 (turn - dead zone, as a share of the turn),
@@ -110,10 +125,11 @@ static inline int nxpointer_step(NxPointer *p, const NxPointerConfig *c, const f
   int sample = accel && gyro;
   if (sample) {
     // Gravity and the gyro's zero always follow the controller; only the speed says whether the pointer moves.
-    float speed = (c->mode & NXPTR_GYRO) ? nxpointer_turn_speed(c, &p->pad, gyro) : 0;
+    float speed = (c->mode & NXPTR_GYRO) && !c->gyro_off ? nxpointer_turn_speed(c, &p->pad, gyro) * c->scale : 0;
+    p->pad.invert_x = c->invert_x, p->pad.invert_y = c->invert_y;
     pad_pointer_update(&p->pad, accel, gyro, seconds, speed, sideways);
   }
-  if ((c->mode & NXPTR_STICK) || !sample) {
+  if ((c->mode & NXPTR_STICK) || !sample || c->gyro_off) {
     float sx = stick[0], sy = stick[1], length = sqrtf(sx * sx + sy * sy);
     if (length > c->stick_dead) {
       float keep = (length - c->stick_dead) / ((1 - c->stick_dead) * length);

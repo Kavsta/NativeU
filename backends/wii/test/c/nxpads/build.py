@@ -9,7 +9,7 @@ HERE = Path(__file__).resolve().parent
 WII = HERE.parents[2]
 SRC = WII / "platform/switch/src"
 RUNTIME = WII / "recomp/runtime"
-REAL = [RUNTIME / "pad_map.c", RUNTIME / "swing.c", SRC / "nx_portable.c", SRC / "nx_remote_logic.c"]
+REAL = [RUNTIME / "pad_map.c", RUNTIME / "swing.c", RUNTIME / "gyro_prefs.c", RUNTIME / "settings_menu.c", SRC / "nx_portable.c", SRC / "nx_remote_logic.c"]
 # -DNX_WII_DEV=1 (best-0101): a dev build, as the golden runs before nx_dev.h read the shot chord with getenv.
 FLAGS = ["clang", "-std=gnu11", "-O0", "-DNX_WII_DEV=1", "-w", "-Werror=implicit-function-declaration", "-Werror=incompatible-pointer-types"]
 

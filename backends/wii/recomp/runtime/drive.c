@@ -444,13 +444,16 @@ static void choose_bounce(void) {
 // A platform that wants to know which disc file the game reads (the Switch's run markers and
 // timed exits, platform/switch/src/nx_remote_nx.c) sets this; told once each time the file changes.
 void (*drive_file_read_hook)(const char *name);
+// The settings screen's title hint (settings_menu.h), told the same way.
+void (*drive_menu_read_hook)(const char *name);
 
 static void tell_source(int source) {
   static int told = -1;
-  if (drive_file_read_hook && source != told) {
+  if ((drive_file_read_hook || drive_menu_read_hook) && source != told) {
     told = source;
     const char *name = pack ? disc_pack_name(pack, source) : source >= 0 && source < source_count ? sources[source] : 0;
-    if (name) drive_file_read_hook(name);
+    if (name && drive_file_read_hook) drive_file_read_hook(name);
+    if (name && drive_menu_read_hook) drive_menu_read_hook(name);
   }
 }
 

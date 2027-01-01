@@ -83,6 +83,7 @@ typedef struct {
   float still_sum[3];   // Its readings while still, for the next bias.
   int still_samples;
   int has_gravity;
+  int invert_x, invert_y;  // (boomblox-meterzones-0102) the gyro's left-right / up-down turned round (gyro_prefs.h)
 } PadPointer;
 
 void pad_pointer_reset(PadPointer *pointer);

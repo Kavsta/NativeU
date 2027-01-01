@@ -1124,7 +1124,7 @@ static void poke(int depth, int x, int y, int width, uint32_t rgba, float depth_
 static void fill(const GxFill *fills, int count) {
   TRACE("fill");
   if (!started || count <= 0) return;
-  enum { FILLS_MOST = 1024 };
+  enum { FILLS_MOST = 2048 };  // the settings screen's text takes ~1050 (boomblox-meterzones-0102)
   static DkScissor areas[FILLS_MOST];
   static float colors[FILLS_MOST][4];
   int n = deko_fill_rects(fills, count, gx_scale_numerator, gx_scale_denominator, efb_width, efb_height, areas, colors, FILLS_MOST);
