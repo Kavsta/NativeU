@@ -54,7 +54,7 @@ def parse_hooks(funcs_text):
 
 SITE = re.compile(r"^void site_([0-9A-Fa-f]{8})\(Cpu\* c\);", re.M)
 TASK_ROW = re.compile(r'^\s*"([0-9A-Fa-f]{8})"\s*=\s*"(TaskWait|TaskSignal)\(', re.M)
-PATCH_ROW = re.compile(r'^\s*NWIIU_CODE_PATCH_([A-Za-z0-9_]+)\s*=\s*"([^"]*)"', re.M)
+PATCH_ROW = re.compile(r'^\s*NWIIU_CODE_PATCH_([A-Za-z0-9_]+)\s*=\s*(?:"([^"]*)"|\'([^\']*)\')', re.M)
 
 
 def parse_sites(funcs_h_text):
@@ -68,6 +68,8 @@ def forced_cr(address, old, new):
         return None
     bo, bi = (old >> 21) & 31, (old >> 16) & 31
     if not bo & 0x04 or bo & 0x10:
+        return None
+    if 8 <= bi < 20:  # cr2-cr4 are nonvolatile: a forced bit could be read later
         return None
     if_true = bool(bo & 0x08)
     if new == 0x60000000:
@@ -88,7 +90,7 @@ def config_sites(toml_text):
     out = []
     for m in PATCH_ROW.finditer(toml_text):
         name = m.group(1).lower()
-        for word in re.split(r"[;,]", m.group(2)):
+        for word in re.split(r"[;,]", m.group(2) if m.group(2) is not None else m.group(3)):
             word = word.strip()
             if not word:
                 continue
@@ -126,6 +128,8 @@ def glue(rows, hooks=(), sites=()):
     out += ["", "static const uint32_t g_nwii_swhd_slots[%d] = {" % max(1, len(funcs))]
     out += ["    0x%08Xu," % r[0] for r in funcs] or ["    0u,"]
     data = [r for r in rows if not r[4]]
+    out += ["};", "", "static const uint32_t g_nwii_swhd_sites[%d] = {" % max(1, len(sites))]
+    out += ["    0x%08Xu," % a for a in sites] or ["    0u,"]
     out += ["};", "",
             "/* data imports: (NativeU slot, the address the generated code reads) pairs */",
             "static const uint32_t g_nwii_swhd_data[%d] = {" % max(2, 2 * len(data))]
@@ -134,7 +138,8 @@ def glue(rows, hooks=(), sites=()):
             "struct NwiiSwhdModule {", "    const RecompEntry* funcs;", "    unsigned func_count;",
             "    const char* variant;", "    const char* rpx_sha256;", "    unsigned import_count;",
             "    const uint32_t* import_slots;", "    uint8_t** mem_base;",
-            "    const uint32_t* data_imports;", "    unsigned data_count;", "};",
+            "    const uint32_t* data_imports;", "    unsigned data_count;",
+            "    const uint32_t* sites;", "    unsigned site_count;", "};",
             "extern uint8_t* ppc_mem_base_var; /* swhd_rt.c */",
             "void nwii_swhd_register(const struct NwiiSwhdModule* module);", "",
             "static struct NwiiSwhdModule g_nwii_swhd_module;",
@@ -148,6 +153,8 @@ def glue(rows, hooks=(), sites=()):
             "    g_nwii_swhd_module.mem_base = &ppc_mem_base_var;",
             "    g_nwii_swhd_module.data_imports = g_nwii_swhd_data;",
             "    g_nwii_swhd_module.data_count = %du;" % len(data),
+            "    g_nwii_swhd_module.sites = g_nwii_swhd_sites;",
+            "    g_nwii_swhd_module.site_count = %du;" % len(sites),
             "    nwii_swhd_register(&g_nwii_swhd_module);", "}", ""]
     return "\n".join(out)
 

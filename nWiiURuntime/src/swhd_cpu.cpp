@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -592,22 +593,48 @@ bool linked() { return st().module != nullptr; }
 bool active() { return g_decided.load(std::memory_order_acquire) == 1; }
 
 // Task sites (register_task_site): hook -> trampoline, filled at machine construction, read-only afterwards.
-std::vector<std::pair<uint32_t, uint32_t>>& task_sites() {
-    static auto* v = new std::vector<std::pair<uint32_t, uint32_t>>;
+struct TaskSite {
+    uint32_t hook;
+    uint32_t trampoline;
+    std::function<bool(const CPUContext&)> enter;
+};
+std::vector<TaskSite>& task_sites() {
+    static auto* v = new std::vector<TaskSite>;
     return *v;
 }
 std::atomic<uint64_t> g_task_site_runs{0};
 
 void prepare_executor(Executor& executor) { add_stops(executor); }
 
-void register_task_site(uint32_t hook, uint32_t trampoline) {
+std::vector<std::string> unsited_rows(const NwiiSwhdModule* module) {
+    std::vector<uint32_t> have;
+    if (module != nullptr && module->sites != nullptr) have.assign(module->sites, module->sites + module->site_count);
+    const auto has = [&](uint32_t a) { return std::find(have.begin(), have.end(), a) != have.end(); };
+    std::vector<std::string> out;
+    char buf[160];
+    for (const code_patch::Word& w : code_patch::installed())
+        if (!has(w.address)) {
+            std::snprintf(buf, sizeof buf, "code patch word at %08X (the module has no site there: swhd_glue.py --sites)",
+                          w.address);
+            out.emplace_back(buf);
+        }
+    for (const TaskSite& t : task_sites())
+        if (t.trampoline != 0 && !has(t.hook)) {
+            std::snprintf(buf, sizeof buf, "task row at %08X (the module has no site there: swhd_glue.py --sites)", t.hook);
+            out.emplace_back(buf);
+        }
+    return out;
+}
+
+void register_task_site(uint32_t hook, uint32_t trampoline, std::function<bool(const CPUContext&)> enter) {
     auto& v = task_sites();
-    for (auto& [h, t] : v)
-        if (h == hook) {
-            t = trampoline;
+    for (auto& t : v)
+        if (t.hook == hook) {
+            t.trampoline = trampoline;
+            t.enter = std::move(enter);
             return;
         }
-    v.emplace_back(hook, trampoline);
+    v.push_back(TaskSite{hook, trampoline, std::move(enter)});
 }
 
 bool on(Executor& executor, GuestMemory& memory) {
@@ -717,6 +744,7 @@ bool on(Executor& executor, GuestMemory& memory) {
     // here only checks (no map change once present).
     add_stops(executor);
     start_ticker();
+    for (const std::string& w : unsited_rows(s.module)) std::fprintf(stderr, "SWHD-CPU not honoured: %s\n", w.c_str());
     g_decided.store(1, std::memory_order_release);
     std::fprintf(stderr,
                  "SWHD-CPU on (%s): %zu functions %08X-%08X, variant \"%s\", rpx %.16s, ipns %.2f, stack %zu KB, "
@@ -849,6 +877,7 @@ void test_reset() {
     }
     s.table.clear();
     s.module = nullptr;
+    task_sites().clear();
     s.lo = s.hi = 0;
     s.executor = nullptr;
     s.parallel = false;
@@ -924,7 +953,8 @@ NWII_SWHD_EXPORT void nwii_swhd_rt_yield(Cpu* c, int loop) { preempt_yield(c, lo
 // Site hooks: the installed code-patch words the tier can honour (forced_cr), built at the first site call (patches
 // install at boot, before guest code; save states, which revert / reapply them, are refused while the tier runs).
 NWII_SWHD_EXPORT void nwii_swhd_site(Cpu* c, uint32_t addr) {
-    for (const auto& [hook, tramp] : task_sites()) {
+    for (const TaskSite& t : task_sites()) {
+        const uint32_t hook = t.hook, tramp = t.trampoline;
         if (hook != addr || tramp == 0) continue;
         // The row's trampoline on this thread's context (registers as the generated code last wrote them back;
         // the rows read memory): it parks (reschedule, pc stays on it) or signals, and ends by setting pc = hook.
@@ -932,6 +962,7 @@ NWII_SWHD_EXPORT void nwii_swhd_site(Cpu* c, uint32_t addr) {
         if (tf == nullptr) return;
         CPUContext& ctx = *tf->ctx;
         from_cpu(c, ctx);
+        if (t.enter && !t.enter(ctx)) return;  // work queued: the generated code goes on (no turn given up)
         ctx.pc = tramp;
         ++tf->depth;
         run_until(tf, hook);
