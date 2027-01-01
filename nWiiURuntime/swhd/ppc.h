@@ -214,7 +214,11 @@ void ppc_keep_failed(Cpu* c, int reg, uint32_t fn);
  * (tools/recomp/leaflocal.py ELIDE_SAVED_REGS): such a callee only saves and restores it, and the caller keeps
  * its own copy (PPC_KEEP_R above), so the Switch leaves the store out. Desktop builds read the registers again
  * after a call and keep it; so does the checking build. PPC_ELIDE_SAVED_WB: a desktop test of the Switch's form. */
-#if (defined(__SWITCH__) || defined(PPC_ELIDE_SAVED_WB)) && !defined(PPC_NONLEAF_CHECK)
+/* asa-mac-swhdcpu (review): NativeU keeps the store. A caller's r14-r31 otherwise live only in C locals on the host
+ * fiber stack across direct calls, invisible to guest code that scans registers and stacks: Mono's Boehm GC reads
+ * the OSContext (from Cpu) and the guest stack, where a callee's prologue would save a stale Cpu value, and frees
+ * objects held only there. With the store, Cpu and the callee's guest-stack save slot hold the live value. */
+#if (defined(__SWITCH__) || defined(PPC_ELIDE_SAVED_WB)) && !defined(PPC_NONLEAF_CHECK) && !defined(NWIIU_SWHD)
 #define PPC_WB_SAVED(x) ((void)0)
 #else
 #define PPC_WB_SAVED(x) ((void)(x))

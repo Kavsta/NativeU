@@ -165,6 +165,9 @@ def main(argv):
     if os.path.exists(gen + "/funcs.h"):
         with open(gen + "/funcs.h") as f:
             hooks = parse_hooks(f.read())
+    if hooks:
+        sys.stderr.write("swhd_glue: %d runtime hooks run the game's own code (no Switch-side body): %s\n"
+                         % (len(hooks), " ".join("%08X" % a for a in hooks)))
     text = glue(rows, hooks)
     try:
         with open(out_c) as f:
