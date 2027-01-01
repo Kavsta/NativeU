@@ -73,6 +73,15 @@ int main(void) {
           (1u << DEQUANTIZE_BIT) | ((next() & 31) << 4) | ((next() & 31) << 25);
     }
     gx.cp[CP_MATRIX_INDEX] = next(), gx.cp[CP_MATRIX_INDEX + 0x10] = next();
+    if (draw % 8 == 4) {
+      int pos = 1 + (int)(next() % 3);
+      int normal = (int)(next() % 4), color = (int)(next() % 4), uv = 1 + (int)(next() % 3);
+      gx.cp[CP_DESCRIPTOR_LOW] = (pos << 9) | (normal << 11) | (color << 13) | (next() & 0x1ff);
+      gx.cp[CP_DESCRIPTOR_HIGH] = (uint32_t)uv;
+      gx.cp[CP_FORMAT_A + format] = 1u | ((draw & 32 ? COMPONENT_FLOAT : COMPONENT_S16) << 1) |
+          ((next() % 5) << 10) | (COLOR_RGBA8 << 14) | (1u << 21) |
+          ((draw & 128 ? COMPONENT_FLOAT : COMPONENT_S16) << 22) | (1u << DEQUANTIZE_BIT);
+    }
     for (int a = 0; a < ARRAYS; a++) some_array(a);
     gx_cp_written++;
     int count = 1 + (int)(next() % MOST);
@@ -86,6 +95,7 @@ int main(void) {
     float normals[CACHED_NORMALS][4];
     int kept_planned = gx_read_vertices(stream, format, count, planned);
     if (draw % 8 == 0) CHECK(plans[format].indexed_mesh);
+    if (draw % 8 == 4) CHECK(plans[format].mesh_wide);
     memcpy(normals, gx_cached_normals, sizeof normals);
     int kept_general = read_vertices_general(stream, format, count, general);
     fast_draws += plans[format].ready;

@@ -16,6 +16,7 @@ Build native macOS apps from your own **Wii and Wii U games** on Apple silicon. 
 
 - **[December integration](docs/handoff/december-integration.md)** covers all 15 contributor PRs, including the shared Switch backend, [Wi-Fi diagnostics](docs/handoff/nx-wifi-debug-tools.md) and [Metal developer tools](docs/handoff/macos-tools.md).
 - **Wii on Mac** now offers [native Metal rendering](docs/dual-native-build.md#wii-metal), a persistent shader cache and a frame pacing log. Vulkan remains the default when available.
+- **[Sonic and the Black Knight USA](docs/games/sonic-black-knight.md)** reached Misty Lake and cleared its first mission on native macOS. The general Wii runtime now binds translated MEM2 modules and exports diagnostic timelines off the graphics thread. The latest partial opening sample averaged 30 FPS; full qualification and known defects remain documented.
 - **[Yoshi’s Woolly World EU v16](docs/games/yoshi.md)** reached World 1-1 in contributor testing. The profile includes stick input and 2,995 pipeline records.
 - **[Switch 1 development](docs/switch.md)** covers two separate backends. The [independent backend](backends/switch-swhd/) includes the Woolly World and Color Splash sources. The Color Splash EU opening route has been measured on hardware. The [shared runtime](docs/switch-color-splash.md) retains its own controller, save, movie and Wi-Fi diagnostics. Its hardware gameplay performance is still unverified.
 

@@ -1,6 +1,7 @@
 // Vertices: decodes each format the game declares into a buffer for the vertex
 // shader, which applies the matrices (gx_transform.c) and lights (gx_light.c).
 #include <stddef.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -397,7 +398,8 @@ typedef struct {
   float scale;
 } Step;
 typedef struct {
-  int ready, steps_count, indexed_mesh;
+  int ready, steps_count, indexed_mesh, mesh_wide;
+  int mesh_normal, mesh_color, mesh_uv;
   uint32_t bytes;
   Step steps[MOST_STEPS];
 } Plan;
@@ -455,6 +457,21 @@ static const Plan *plan_for(int format) {
       t[1].array == ARRAY_NORMAL && t[1].kind == KIND_INDEX16 && t[1].read == read_s16_3 &&
       t[2].array == ARRAY_COLOR && t[2].kind == KIND_INDEX8 && t[2].read == read_rgba8 &&
       t[3].array == ARRAY_TEXTURE && (t[3].kind == KIND_INDEX16 || t[3].kind == KIND_INDEX8) && t[3].read == read_s16_2;
+  // A format-based extension of that mesh reader: matrix selectors, float normals,
+  // direct positions, other index widths and direct colors/UVs do not need per-attribute indirect calls.
+  plan->mesh_normal = plan->mesh_color = plan->mesh_uv = -1;
+  plan->mesh_wide = plan->ready && plan->steps_count >= 2 && plan->steps_count <= 4 &&
+      t[0].array == ARRAY_POSITION && (t[0].kind == KIND_DIRECT || t[0].kind == KIND_INDEX8 || t[0].kind == KIND_INDEX16) &&
+      (t[0].read == read_float_3 || t[0].read == read_s16_3);
+  for (int k = 1; plan->mesh_wide && k < plan->steps_count; k++) {
+    if (t[k].array == ARRAY_NORMAL && plan->mesh_normal < 0 && (t[k].read == read_float_3 || t[k].read == read_s16_3 || t[k].read == read_s8_3 || t[k].read == read_u8_3 || t[k].read == read_u16_3))
+      plan->mesh_normal = k;
+    else if ((t[k].array == ARRAY_COLOR || t[k].array == ARRAY_COLOR + 1) && plan->mesh_color < 0 &&
+             t[k].out == offsetof(Vertex, color) && t[k].read == read_rgba8) plan->mesh_color = k;
+    else if (t[k].array == ARRAY_TEXTURE && plan->mesh_uv < 0 && (t[k].read == read_s16_2 || t[k].read == read_float_2))
+      plan->mesh_uv = k;
+    else plan->mesh_wide = 0;
+  }
   return plan;
 }
 
@@ -547,7 +564,78 @@ static int read_indexed_mesh(const Plan *plan, const Prepared *ready, const uint
   return kept;
 }
 
+// Address checks match the planned decoder, including arrays outside mapped RAM.
+static inline const uint8_t *mesh_source(const Step *step, const Array *array, const uint8_t *vertex) {
+  const uint8_t *at = vertex + step->at;
+  if (step->kind == KIND_DIRECT) return at;
+  return element(array, step->array, step->kind == KIND_INDEX16 ? big16(at) : at[0]);
+}
+
+static int read_mesh_wide(const Plan *plan, const Prepared *ready, const uint8_t *data, int count, Vertex *out, const Format *f) {
+  const Step *t = plan->steps;
+  const Array *a = ready->arrays;
+  const Step *normal_step = plan->mesh_normal < 0 ? 0 : t + plan->mesh_normal;
+  const Step *uv_step = plan->mesh_uv < 0 ? 0 : t + plan->mesh_uv;
+  int kept = 0;
+  for (int n = 0; n < count; n++, data += plan->bytes) {
+    Vertex *v = out + kept;
+    *v = ready->start;
+    uint32_t matrix_at = 0;
+    if (f->position_index) v->matrix[VERTEX_MATRIX_POSITION] = data[matrix_at++] & MATRIX_INDEX_MASK;
+    for (int k = 0; k < ready->coordinate_matrix_count; k++)
+      v->matrix[VERTEX_MATRIX_COORDINATE + ready->coordinate_matrices[k]] = data[matrix_at++] & MATRIX_INDEX_MASK;
+    uint32_t index = t[0].kind == KIND_DIRECT ? 0 : t[0].kind == KIND_INDEX16 ? big16(data + t[0].at) : data[t[0].at];
+    const uint8_t *pos = mesh_source(t, a, data);
+    if (pos) {
+      if (t[0].read == read_float_3) read_float_3(pos, v->position, t[0].scale);
+      else read_s16_3(pos, v->position, t[0].scale);
+    }
+    if (normal_step) {
+      const uint8_t *normal = mesh_source(normal_step, a + plan->mesh_normal, data);
+      if (normal) {
+        if (normal_step->read == read_s8_3) read_s8_3(normal, v->normal, normal_step->scale);
+        else if (normal_step->read == read_float_3) read_float_3(normal, v->normal, normal_step->scale);
+        else if (normal_step->read == read_u8_3) read_u8_3(normal, v->normal, normal_step->scale);
+        else if (normal_step->read == read_u16_3) read_u16_3(normal, v->normal, normal_step->scale);
+        else read_s16_3(normal, v->normal, normal_step->scale);
+      }
+    }
+    if (plan->mesh_color >= 0) {
+      const uint8_t *color = mesh_source(t + plan->mesh_color, a + plan->mesh_color, data);
+      if (color) read_rgba8(color, v->color[0], 0);
+    }
+    if (uv_step) {
+      const uint8_t *uv = mesh_source(uv_step, a + plan->mesh_uv, data);
+      if (uv) {
+        if (uv_step->read == read_float_2) read_float_2(uv, v->uv[0], uv_step->scale);
+        else read_s16_2(uv, v->uv[0], uv_step->scale);
+      }
+    }
+    // Even null positions read their attributes and preserve the last normal.
+    if (n == count - 1) keep_last_normals(f, v);
+    kept += t[0].kind == KIND_DIRECT || index != (t[0].kind == KIND_INDEX16 ? NULL_INDEX16 : NULL_INDEX8);
+  }
+  return kept;
+}
+
 static int read_vertices_planned(const Plan *plan, const Prepared *ready, const uint8_t *data, int count, Vertex *out, const Format *f) {
+  static int wide_on = -1;
+  if (wide_on < 0) { const char *v = getenv("WII_RECOMP_VERTEX_MESH_WIDE"); wide_on = v && !strcmp(v, "1"); }
+  if (wide_on && plan->mesh_wide) {
+    static uint64_t draws, vertices;
+    vertices += (unsigned)count;
+    if (!(draws++ & 0xfffff)) fprintf(stderr, "vertex: wide mesh decoder %llu draws %llu vertices\n", (unsigned long long)draws, (unsigned long long)vertices);
+    return read_mesh_wide(plan, ready, data, count, out, f);
+  }
+  if (wide_on) {
+    static uint64_t generic_draws, generic_vertices;
+    generic_vertices += (unsigned)count;
+    if (!(generic_draws++ & 0xfffff)) fprintf(stderr,
+        "vertex: general path %llu draws %llu vertices, descriptor %05x %04x VAT %08x %08x %08x steps %d\n",
+        (unsigned long long)generic_draws, (unsigned long long)generic_vertices,
+        gx.cp[CP_DESCRIPTOR_LOW], gx.cp[CP_DESCRIPTOR_HIGH], gx.cp[CP_FORMAT_A + (f - formats)],
+        gx.cp[CP_FORMAT_B + (f - formats)], gx.cp[CP_FORMAT_C + (f - formats)], plan->steps_count);
+  }
   if (plan->indexed_mesh) return read_indexed_mesh(plan, ready, data, count, out, f);
   const Step *steps = plan->steps;
   const int steps_count = plan->steps_count, position_index = f->position_index, coordinate_matrix_count = ready->coordinate_matrix_count;

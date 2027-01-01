@@ -2,7 +2,7 @@
 
 [NativeU](../README.md) · [Build guide](dual-native-build.md) · [Wii U performance](wiiu-performance.md)
 
-**Updated 31 December 2026** · [Wii](#wii) · [Wii U](#wii-u) · [Related projects](#related-projects) · [Report a result](#report-a-result)
+**Updated 1 January 2027** · [Wii](#wii) · [Wii U](#wii-u) · [Related projects](#related-projects) · [Report a result](#report-a-result)
 
 These results cover macOS. [Switch 1 development](switch.md) has separate validation requirements. Each entry records the furthest point demonstrated for that version. **Playable** and **Gameplay** mean controls worked during play. **Opening** means the game reached its intro or initial controls. **Startup only** means there is still a blocker before play. No entry certifies a complete playthrough. Unlisted games have no documented result here.
 
@@ -13,6 +13,7 @@ The [December integration](handoff/december-integration.md) updates Yoshi’s pi
 | Game and edition | Status | What worked and what remains |
 | --- | --- | --- |
 | **New Super Mario Bros. Wii** · USA rev. 2 · `SMNE01` | Gameplay | The RVZ build reached the World 1 map and entered 1-1. Mario moved, jumped onto blocks and collected coins. Level completion, multiplayer and later worlds are unverified. |
+| **[Sonic and the Black Knight](games/sonic-black-knight.md)** · USA rev. 0 · `RENE8P` | Gameplay | Native Metal cleared the first Misty Lake mission and reloaded a player profile. A short gameplay sample held the 30 FPS target. General MEM2 dispatch fixed interpreted movie code; asynchronous trace export removed a diagnostic stall. Water/menu defects, sword gestures, completed-mission saves and full latest-build qualification remain open. Switch hardware is separate and remains around 10 FPS. |
 
 Build with [`--sideways`](dual-native-build.md#wii) for this game. Use the arrows to move, **2** to jump, **1** to run and **Q** to shake. The bundled Wii backend includes a [terrain lighting fix](../backends/wii/INTEGRATION.md) for World 1.
 

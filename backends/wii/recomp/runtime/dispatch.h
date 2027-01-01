@@ -7,3 +7,4 @@ void fill_code_slots(void);
 void dispatch_register_module(uint32_t address, GuestFunction run, int module);
 void dispatch_forget_module(uint32_t address, int module);  // Only if that module still owns it.
 int modules_still_bound(int module);  // 0 once another module has taken its place; it's then forgotten.
+uint32_t dispatch_trampoline_target(uint32_t address);  // Exact absolute import stub, or 0.

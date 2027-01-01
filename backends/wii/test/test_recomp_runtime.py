@@ -1,5 +1,6 @@
 """Compiles small C harnesses around the hand-written runtime and runs them."""
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -50,7 +51,12 @@ class Runtime(unittest.TestCase):
         self.build_and_run(INTERPRETER)
 
     def test_planned_vertex_decoding_matches_the_general(self):
-        self.build_and_run([HERE / "c/test_vertex_decode.c"])
+        program = self.compile([HERE / "c/test_vertex_decode.c"])
+        for wide in ("0", "1"):
+            result = subprocess.run([str(program)], capture_output=True, text=True, timeout=30,
+                                    env={**os.environ, "WII_RECOMP_VERTEX_MESH_WIDE": wide})
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertTrue(result.stdout.endswith("ok\n"), result.stdout)
 
     def test_graphics_hashes(self):
         """gx_hash.c: the eight-byte texture hash sees all the one-byte one sees and reads nothing past the end."""
@@ -74,6 +80,19 @@ class Runtime(unittest.TestCase):
 
     def test_guest_memory_window(self):
         self.build_and_run([HERE / "c/test_guest_memory.c", RUNTIME / "guest_memory.c", RUNTIME / "memory_watch.c"])
+
+    @unittest.skipIf(sys.platform == "win32", "uses a FIFO to block only the writer")
+    def test_timeline_export_does_not_block_frames(self):
+        program = self.compile([HERE / "c/test_timeline.c"], flags=["-pthread", "-fsanitize=undefined", "-fno-sanitize-recover=all"])
+        result = subprocess.run([str(program)], cwd=self.folder, capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(result.stdout.endswith("ok\n"))
+        for name in ("parallel.json", "retry.json"):
+            events = json.loads((self.folder / name).read_text())["traceEvents"]
+            self.assertTrue(events)
+            self.assertTrue(all(e["name"] and e["ph"] in "BEi" and e["tid"] > 0 for e in events))
+            self.assertTrue(all(0 <= e["ts"] < 20000000 for e in events))
+        self.assertGreaterEqual(len(json.loads((self.folder / "parallel.json").read_text())["traceEvents"]), 20003)
 
     def test_cpu_time_log(self):
         program = self.compile([HERE / "c/test_cpu_log.c", RUNTIME / "cpu_log.c", RUNTIME / "gx_zones.c"])
@@ -237,6 +256,9 @@ class Runtime(unittest.TestCase):
         self.build_and_run(sources, "match")
         program = self.compile(sources)
         self.build_and_run(sources, "rel")
+        for mode in ("mem2", "mem2-internal", "mem2-predicted"):
+            result = subprocess.run([str(program), mode], capture_output=True, text=True, timeout=20)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         for mode, message in (("changed", "isn't what was translated"), ("no-native-import", "has no native code"),
                               ("rel-elsewhere", "where it was translated to call"), ("other-module", "no native code at")):
             result = subprocess.run([str(program), mode], capture_output=True, text=True, timeout=20)

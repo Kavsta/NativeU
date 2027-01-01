@@ -124,6 +124,10 @@ Each round of play and rebuild covers more of the game. Keep the pack private li
 
 `-DNATIVEU_WII_DEV=ON` is for your own testing builds only. It reads the dev words listed in `nx_dev.h` (lifting the 60 fps cap, profiling lines, missing-shader reports, a picture chord, forced crash and hang checks, and `NATIVEU_WII_GOTO_*`: starting a chosen level directly for recipe harvests, with a translation built with `swhd_wii.py --entry-hooks configs/wii-epic-yarn/goto.txt`) and the launch words of an unattended test agent: its run folders, end records, fresh way home, pristine-home copy and the per-run recipe files (`recipes-harvest-NN.txt`, merged with `wii_recipe_harvest.py`). None of these is read in a player build. A few test settings (timed exits, a watchdog, scripted input, sampling, per-frame pictures) are read in every build but do nothing unless set; leave them out of a player's `env.txt` (the list is in `nx_dev.h`).
 
+## Sonic and the Black Knight USA revision 0
+
+`RENE8P` has a [draft controller profile](../../../configs/wii-rene8p/) and [separate Mac/physical results](../../../docs/games/sonic-black-knight.md). The shared MEM2 module fix reached Misty Lake without interpreter destinations. Matched stock hardware samples were approximately 9.8–10.0 FPS, with a magenta sky defect not seen in the corresponding Ryujinx scene. The original target is 30 FPS; this is not a finished player release. A general optional mesh decoder did not demonstrate a full-frame gain and remains off. Switch development is paused, and newer Mac timeline-export changes are not yet Switch-qualified.
+
 ## Licence
 
 The Switch platform files (`platform/switch`) and the SwitchWakerHD-route files marked `SPDX-License-Identifier: MPL-2.0` are under the Mozilla Public License 2.0. The rest of the Wii backend stays under its [GPL-3.0 licence](../LICENSE).

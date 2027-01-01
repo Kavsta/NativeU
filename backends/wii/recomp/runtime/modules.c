@@ -9,7 +9,10 @@
 #include "dispatch.h"
 #include "title.h"
 
-static int is_guest(uint32_t address) { return address >= 0x80000000u && address < 0x81800000u; }
+static int is_guest(uint32_t address) {
+  return (address >= 0x80000000u && address < 0x81800000u) ||
+         (address >= 0x90000000u && address < 0x94000000u);
+}
 
 static uint64_t code_check(const Module *module, uint32_t code) {
   uint64_t value = 0xcbf29ce484222325ull;
@@ -88,14 +91,22 @@ static void bind(const Module *module, uint32_t code, uint32_t header) {
               module->import_addresses[i], site->first, site->expected);
       exit(4);
     }
-    if (site->kind == 1 && !translated_at(module->import_addresses[i])) {
+    uint32_t resolved = module->import_addresses[i];
+    if (site->kind == 1 && !translated_at(resolved)) {
+      uint32_t target = dispatch_trampoline_target(resolved);
+      if (target && translated_at(target)) resolved = target;
+    }
+    if (site->kind == 1 && !translated_at(resolved)) {
       fprintf(stderr, "stop: module %s calls %08x, which has no native code\n", module->name, module->import_addresses[i]);
       exit(4);
     }
-    if (site->kind == 1 && site->expected && module->import_addresses[i] != site->expected) {
-      fprintf(stderr, "stop: module %s's import %d is linked to %08x, but the build placed it at %08x\n", module->name, i,
-              module->import_addresses[i], site->expected);
-      exit(4);
+    if (site->kind == 1 && site->expected && resolved != site->expected) {
+      // RSO calls dispatch through import_addresses; the linked address is
+      // authoritative. Export lists may name a different native implementation
+      // (e.g. several SDK copies of vsprintf). Unlike kind 3's fixed REL call,
+      // no generated direct call assumes this predicted address.
+      fprintf(stderr, "module %s: import %d uses native %08x (export list predicted %08x)\n",
+              module->name, i, resolved, site->expected);
     }
   }
   fprintf(stderr, "module %s: linked at %08x, %d native functions ready\n", module->name, header, module->function_count);

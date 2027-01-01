@@ -24,11 +24,12 @@ void decrementer_set(uint32_t value) {}
 uint32_t decrementer_get(void) { return 0; }
 
 enum { HEADER = 0x80100000u, CODE = HEADER + 0xe0, IMPORTED = 0x80200000u, NOT_NATIVE = 0x80300000u };
+enum { MEM2_HEADER = 0x90100000u, MEM2_CODE = MEM2_HEADER + 0xe0, MEM2_IMPORTED = 0x90200000u };
 static int ran_module, ran_import;
 static void module_function(void) { ran_module++; }
 static void imported(void) { ran_import++; }
 
-static const TitleFunction functions_table[] = {{IMPORTED, imported}};
+static const TitleFunction functions_table[] = {{IMPORTED, imported}, {MEM2_IMPORTED, imported}};
 
 static uint32_t code_value, section_values[2], import_values[1];
 static const ModuleFunction functions[] = {{0, module_function}, {8, module_function}};
@@ -47,7 +48,7 @@ static Module rel_module = {"rel", 0xe0, 16, 2, 1, 0x0c, 0x10, 0x4c, 7, function
 static const Module *const test_modules[] = {&test_module, &rel_module};
 int apploader_bind(uint32_t address) { return 0; }
 void console_hand_over(uint32_t address) {}
-const Title *title = &(Title){.functions = functions_table, .function_count = 1, .modules = test_modules, .module_count = 2};
+const Title *title = &(Title){.functions = functions_table, .function_count = 2, .modules = test_modules, .module_count = 2};
 
 static const uint32_t words[4] = {0x7c0802a6, 0, 0x38600001, 0x4e800020};
 
@@ -84,9 +85,79 @@ static int run_rel(const char *mode) {
   return finish();
 }
 
+static int run_mem2(int first_internal) {
+  const uint32_t stub = MEM2_CODE + 0x100;
+  wr32(MEM2_HEADER + 8, 2);
+  wr32(MEM2_HEADER + 0xc, MEM2_HEADER + 0x58);
+  wr32(MEM2_HEADER + 0x60, MEM2_CODE);
+  wr32(MEM2_HEADER + 0x64, 16);
+  for (int i = 0; i < 4; i++) wr32(MEM2_CODE + i * 4, words[i]);
+  // A MEM2 RSO imports a MEM1 function through a register-preserving jump stub.
+  const uint32_t stub_words[] = {0x91810004, 0x3d808020, 0x398c0000, 0x7d8903a6, 0x81810004, 0x4e800420};
+  for (int i = 0; i < 6; i++) wr32(stub + i * 4, stub_words[i]);
+  wr32(MEM2_CODE + 4, 0x48000001u | ((stub - (MEM2_CODE + 4)) & 0x3fffffcu));
+  static const ImportSite far_sites[] = {{1, 4, 0, 0, IMPORTED}};
+  test_module.imports = far_sites;
+  if (first_internal == 2) {
+    // An RSO's export-list prediction is not a generated direct-call target.
+    static const ImportSite predicted_sites[] = {{1, 4, 0, 0, MEM2_IMPORTED}};
+    test_module.imports = predicted_sites;
+  }
+  test_module.check = code_check(&test_module, MEM2_CODE);
+  setenv("WII_RECOMP_NATIVE_ONLY", "1", 1);
+  dispatch(MEM2_CODE + (first_internal == 1 ? 0 : 8));
+  CHECK_EQ(ran_module, 1);
+  CHECK_EQ(code_value, MEM2_CODE);
+  CHECK_EQ(section_values[1], MEM2_CODE);
+  CHECK_EQ(import_values[0], stub);
+  dispatch(MEM2_CODE);
+  CHECK_EQ(ran_module, 2);
+  dispatch(MEM2_IMPORTED);
+  CHECK_EQ(ran_import, 1);
+  cpu.r[1] = 0x90180000;
+  cpu.r[12] = 0x12345678;
+  cpu.lr = 0x80001234;
+  CHECK_EQ(dispatch_trampoline_target(stub), IMPORTED);
+  dispatch(stub);
+  CHECK_EQ(ran_import, 2);
+  CHECK_EQ(cpu.r[12], 0x12345678);
+  CHECK_EQ(rd32(cpu.r[1] + 4), 0x12345678);
+  CHECK_EQ(cpu.ctr, IMPORTED);
+  CHECK_EQ(cpu.lr, 0x80001234);
+  // The four-instruction form leaves r12 holding the target.
+  const uint32_t short_stub = stub + 0x20;
+  for (int i = 0; i < 3; i++) wr32(short_stub + i * 4, stub_words[i + 1]);
+  wr32(short_stub + 12, 0x4e800420);
+  dispatch(short_stub);
+  CHECK_EQ(ran_import, 3);
+  CHECK_EQ(cpu.r[12], IMPORTED);
+  wr32(short_stub + 12, 0x4e800421);  // bctrl is not a tail-call stub.
+  CHECK_EQ(dispatch_trampoline_target(short_stub), 0);
+  CHECK_EQ(dispatch_trampoline_target(0xcc000000), 0);
+  // An unlinked module must release every MEM2 slot before it can be reused.
+  wr32(MEM2_HEADER + 8, 0);
+  CHECK(!translated_at(MEM2_CODE));
+  CHECK(!translated_at(MEM2_CODE + 8));
+  wr32(MEM2_HEADER + 8, 2);
+  dispatch(MEM2_CODE + 8);
+  CHECK_EQ(ran_module, 3);
+  // Forgetting a different module cannot remove a registered function.
+  dispatch_forget_module(MEM2_CODE, 1);
+  CHECK(translated_at(MEM2_CODE) == module_function);
+  dispatch_register(0x93fffffcu, imported);
+  dispatch(0x93fffffcu);
+  CHECK_EQ(ran_import, 4);
+  CHECK(!translated_at(0x94000000u));
+  CHECK(!translated_at(MEM2_CODE + 1));
+  dispatch(IMPORTED);  // The original MEM1 table is still intact.
+  CHECK_EQ(ran_import, 5);
+  return finish();
+}
+
 int main(int count, char **arguments) {
   memory_start();
   fill_code_slots();
+  if (!strncmp(arguments[1], "mem2", 4)) return run_mem2(!strcmp(arguments[1], "mem2-predicted") ? 2 : !strcmp(arguments[1], "mem2-internal"));
   if (!strncmp(arguments[1], "rel", 3)) return run_rel(arguments[1]);
   link(IMPORTED);
   test_module.check = code_check(&test_module, CODE);

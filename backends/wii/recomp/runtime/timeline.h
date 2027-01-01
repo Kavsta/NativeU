@@ -4,9 +4,10 @@
 // branch when off.
 #pragma once
 #include <stdint.h>
+#include <stdatomic.h>
 #include <time.h>
 
-extern int timeline_on;
+extern _Atomic int timeline_on;
 void timeline_mark(const char *what, char phase);  // 'B' begins a span, 'E' ends it, 'i' is a moment.
 // The same, with the game's callers at that moment (zero ends the list early), written
 // with the mark as "calls": which of the game's waits a span of its thread belongs to.
