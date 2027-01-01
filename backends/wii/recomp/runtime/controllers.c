@@ -264,7 +264,7 @@ static int motion_key(MotionSettings *motion, const char *key, const char *value
   if (!strcmp(key, "meter_zones")) {
     if (throw_meter_zones_parse(value, motion->meter_zones)) return 1;
     snprintf(why, why_bytes, "meter_zones is two shares of the bar, light (green) then medium (yellow), each 0.05 to 0.9, "
-             "leaving at least 0.05 for strong (red): 0.4333 0.4333");
+             "leaving at least 0.05 for strong (red): 0.56 0.30");
     return 0;
   }
   if (!strcmp(key, "swing_seconds")) return number_in(value, 0.05f, 0.6f, &motion->swing_seconds, key, why, why_bytes);
@@ -444,7 +444,7 @@ const char *controllers_default_text(void) {
       "# How much of the bar is light (green, the two ends together) and medium (yellow, both\n"
       "# sides together); strong (red, the middle) is the rest. The word WII_RECOMP_METER_ZONES\n"
       "# (the same two numbers) wins over this line.\n"
-      "# meter_zones = 0.4333 0.4333\n"
+      "# meter_zones = 0.56 0.30\n"
       "# The swing it makes: its peak in g (0 to 6) at the ends, where the medium part starts and in\n"
       "# the middle, its length in seconds, and its way in the remote's axes (x right, y towards the\n"
       "# screen, z out of its face).\n"
@@ -541,7 +541,7 @@ int controllers_zones_word(MotionSettings *motion, const char *word) {
             (double)motion->meter_zones[0], (double)motion->meter_zones[1], (double)(1 - motion->meter_zones[0] - motion->meter_zones[1]));
     return 1;
   }
-  fprintf(stderr, "controllers: WII_RECOMP_METER_ZONES is two shares of the bar (light medium, e.g. 0.4333 0.4333), not \"%s\": "
+  fprintf(stderr, "controllers: WII_RECOMP_METER_ZONES is two shares of the bar (light medium, e.g. 0.56 0.30), not \"%s\": "
           "kept light %.3f, medium %.3f\n", word, (double)motion->meter_zones[0], (double)motion->meter_zones[1]);
   return -1;
 }

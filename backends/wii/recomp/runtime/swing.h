@@ -43,9 +43,9 @@ typedef struct {
 
 void motion_defaults(MotionSettings *settings);
 
-// Bar shares for the light and medium parts: the old thirds each made 30 % bigger; red keeps the rest (13 %).
-#define METER_ZONE_LIGHT_DEFAULT 0.4333f
-#define METER_ZONE_MEDIUM_DEFAULT 0.4333f
+// Bar shares for the light and medium parts (USER 01-01): green 56 %, yellow 30 %; red keeps the rest (14 %).
+#define METER_ZONE_LIGHT_DEFAULT 0.56f
+#define METER_ZONE_MEDIUM_DEFAULT 0.30f
 #define METER_ZONE_SMALLEST 0.05f
 static const float METER_ZONE_GAP_G = 0.15f;
 // 1 when light and medium are shares the bar can take (each METER_ZONE_SMALLEST to 0.9, red at least
