@@ -320,9 +320,22 @@ int sp_spec_parse(const char *text, SpSpec *spec, char *why, size_t size) {
       if (names_word(rest[0], "arg") || names_word(rest[1], "arg")) return fail(why, size, "alias: `arg` has no meaning here%s", "");
       spec->aliases[spec->alias_count++].bytes = (uint32_t)v;
     } else if (!strcmp(what, "hide_texture")) {
-      char *end;
-      unsigned long long key = left == 1 ? strtoull(rest[0], &end, 16) : 0;
-      if (left != 1 || *end || !key || strlen(rest[0]) > 18 || spec->hide_count >= SP_HIDES) return fail(why, size, "hide_texture: want one key in hex, at most 4 lines%s", "");
+      char *end = "";
+      unsigned long long key = left >= 1 ? strtoull(rest[0], &end, 16) : 0;
+      int nth = 0, bad = left < 1 || (left - 1) % 2 || *end || !key || strlen(rest[0]) > 18 || spec->hide_count >= SP_HIDES;
+      float near = 0;
+      for (int i = 1; !bad && i < left; i += 2) {
+        char *stop;
+        if (!strcmp(rest[i], "nth") && !nth) {
+          long n = strtol(rest[i + 1], &stop, 10);
+          bad = *stop || n < 1 || n > 8, nth = (int)n;
+        } else if (!strcmp(rest[i], "near") && !near) {
+          float d = strtof(rest[i + 1], &stop);
+          bad = *stop || !(d > 0) || !(d <= 100), near = d;
+        } else bad = 1;
+      }
+      if (bad) return fail(why, size, "hide_texture: want a key in hex, then nth 1..8 and/or near 0..100, at most 4 lines%s", "");
+      spec->hide_nth[spec->hide_count] = nth, spec->hide_near[spec->hide_count] = near;
       spec->hides[spec->hide_count++] = (uint64_t)key;
     } else if (!strcmp(what, "side")) {
       if (left != 7 || !take_expression(spec, rest[0], &spec->side_self) || !take_expression(spec, rest[1], &spec->side_a) ||

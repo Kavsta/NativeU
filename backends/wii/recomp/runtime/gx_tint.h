@@ -54,6 +54,13 @@ enum { GX_TINT_HIDES = 8, GX_TINT_HIDE_REGISTER = 0x7b };
 static inline uint32_t gx_tint_hide_mark_word(int number) { return (uint32_t)GX_TINT_HIDE_REGISTER << 24 | (uint32_t)(number & 0xff); }
 void gx_tint_hide_marked(uint32_t data);  // The commands side, for a hide window's mark: nothing kept changes.
 int gx_tint_hide(int number, uint64_t key);
+// Which of those draws: `nth` (1..) only that one of the texture's draws in each hide window (0: all); `near` only a
+// draw whose place (view space x of its first vertex) is within that of the centre of this frame's tinted draws (the
+// shadow's own body; 0: anywhere). Two players' crowns drawn together are told apart so.
+int gx_tint_hide_rule(int number, uint64_t key, int nth, float near);
+void gx_tint_note_body(float x, unsigned frame);  // The commands side: a tinted draw's place, this frame.
+int gx_tint_hides_near(void);                      // A hide in force needs places.
+int gx_tint_hidden_at(uint64_t key, float x, unsigned frame);
 int gx_tint_hides_any(void);           // Any hide for the tint or the hide window on now (the commands side: keys only then).
 int gx_tint_hiding(void);              // A hide window is open.
 int gx_tint_hidden(uint64_t key);      // The commands side: under the tint or window on now, whether this texture's draws are skipped.

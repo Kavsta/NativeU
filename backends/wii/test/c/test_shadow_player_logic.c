@@ -1257,6 +1257,41 @@ static void test_hide(void) {
   gx_tint_marked(0), gx_tint_hide_marked(gx_tint_hide_mark_word(0) & 0xffffff);
   CHECK(!gx_tint_hidden(k_crown));
 
+  // Two players' crowns drawn back to back in one window: `nth 2` leaves out only the second of each window, and
+  // counts afresh in the next window (the crown's shadow, the next frame).
+  static const uint8_t crown2[32] = {7, 7, 7};
+  uint64_t k_two = gx_tint_texture_key(image, crown2, sizeof crown2);
+  GxTint dim = {170, 280, 135, 0.55f, 1};
+  CHECK(gx_tint_define(1, &dim) && gx_tint_hide_rule(1, k_two, 2, 0));
+  CHECK(!gx_tint_hide_rule(1, k_two, -1, 0) && !gx_tint_hide_rule(1, k_two, 0, -1));
+  for (int frame = 0; frame < 3; frame++) {
+    gx_tint_hide_marked(gx_tint_hide_mark_word(1) & 0xffffff);
+    CHECK(!gx_tint_hidden_at(k_two, 0, frame));  // player 2's
+    CHECK(!gx_tint_hidden_at(k_body, 0, frame));
+    CHECK(gx_tint_hidden_at(k_two, 0, frame));   // the shadow's
+    CHECK(!gx_tint_hidden_at(k_two, 0, frame));  // a third: no
+    gx_tint_hide_marked(gx_tint_hide_mark_word(0) & 0xffffff);
+    CHECK(!gx_tint_hidden_at(k_two, 0, frame));  // outside the window: drawn
+  }
+  // `near`: only a crown over the shadow's own body this frame. Its body's draws (tinted) come first.
+  static const uint8_t crown3[32] = {8, 8, 8};
+  uint64_t k_near = gx_tint_texture_key(image, crown3, sizeof crown3);
+  CHECK(gx_tint_hide_rule(1, k_near, 0, 0.5f));
+  gx_tint_marked(1);
+  CHECK(gx_tint_hides_near());
+  gx_tint_note_body(3.0f, 10), gx_tint_note_body(3.4f, 10), gx_tint_note_body(3.2f, 10);  // centre 3.2
+  gx_tint_marked(0);
+  gx_tint_hide_marked(gx_tint_hide_mark_word(1) & 0xffffff);
+  CHECK(!gx_tint_hidden_at(k_near, 1.9f, 10));  // player 2's crown, 1.3 away
+  CHECK(gx_tint_hidden_at(k_near, 3.35f, 10));  // the shadow's
+  CHECK(gx_tint_hidden_at(k_near, 2.75f, 10));
+  CHECK(!gx_tint_hidden_at(k_near, 3.75f, 10));
+  CHECK(!gx_tint_hidden_at(k_near, 3.2f, 11));  // no body drawn yet in frame 11: not the shadow's
+  gx_tint_note_body(-5.0f, 11);                 // a new frame starts its own centre
+  CHECK(gx_tint_hidden_at(k_near, -5.2f, 11) && !gx_tint_hidden_at(k_near, 3.2f, 11));
+  gx_tint_hide_marked(gx_tint_hide_mark_word(0) & 0xffffff);
+  CHECK(!gx_tint_hidden_at(k_near, -5.0f, 11));  // window closed, no tint: drawn
+
   // At most GX_TINT_HIDES keys a tint.
   int added = 0;
   for (uint64_t k = 100; k < 100 + GX_TINT_HIDES + 3; k++) added += gx_tint_hide(3, k);
@@ -1267,6 +1302,15 @@ static void test_hide(void) {
   static SpSpec spec;
   char why[160];
   CHECK(sp_spec_parse(text, &spec, why, sizeof why) && spec.hide_count == 1 && spec.hides[0] == 0x0123456789abcdefull);
+  snprintf(text, sizeof text, "%ssp hide_texture 19dbf34c92e07fd5 nth 2 near 0.6\n", PROFILE);
+  CHECK(sp_spec_parse(text, &spec, why, sizeof why) && spec.hide_count == 1 && spec.hide_nth[0] == 2 && spec.hide_near[0] > 0.59f && spec.hide_near[0] < 0.61f);
+  snprintf(text, sizeof text, "%ssp hide_texture 19dbf34c92e07fd5 near 0.6\n", PROFILE);
+  CHECK(sp_spec_parse(text, &spec, why, sizeof why) && spec.hide_nth[0] == 0);
+  const char *bad[] = {"nth 0", "nth 9", "nth", "near 0", "near 101", "near x", "nth 2 nth 3", "far 2", "nth 2 near"};
+  for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
+    snprintf(text, sizeof text, "%ssp hide_texture 19dbf34c92e07fd5 %s\n", PROFILE, bad[i]);
+    CHECK(parses(text, "hide_texture") == 0);
+  }
   snprintf(text, sizeof text, "%ssp hide_texture xyz\n", PROFILE); CHECK(parses(text, "hide_texture") == 0);
   snprintf(text, sizeof text, "%ssp hide_texture 0\n", PROFILE); CHECK(parses(text, "hide_texture") == 0);
   snprintf(text, sizeof text, "%ssp hide_texture 1 2\n", PROFILE); CHECK(parses(text, "hide_texture") == 0);

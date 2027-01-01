@@ -390,7 +390,7 @@ int shadow_player_start(void) {
       fprintf(stderr, "shadow: refused: the tint is out of range\n");
       return 0;
     }
-    for (int i = 0; i < spec.hide_count; i++) gx_tint_hide(TINT_NUMBER, spec.hides[i]);
+    for (int i = 0; i < spec.hide_count; i++) gx_tint_hide_rule(TINT_NUMBER, spec.hides[i], spec.hide_nth[i], spec.hide_near[i]);
   }
   sp_state_init(&state);
   machine = (SpMachine){0, machine_reg, machine_read, machine_write, machine_call, machine_say, machine_span};

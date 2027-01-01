@@ -53,8 +53,11 @@
 //                               the game keeps on screen), so DX and DY are how far outside that box A may be
 //   sp draw_pass N...           the r4 values of a draw entry that draw (others pass untouched)
 //   sp tint hue LO HI TO VALUE SATURATION   hues LO..HI (degrees) become TO; value and saturation are multiplied
-//   sp hide_texture KEY        a part the shadow doesn't draw: its draws that sample the texture with this key
-//                               (gx_tint.h's gx_tint_texture_key, 16 hex digits; WII_RECOMP_TINT_DRAWS=1 lists them)
+//   sp hide_texture KEY [nth N] [near D]
+//                               a part the shadow doesn't draw: its draws that sample the texture with this key
+//                               (gx_tint.h's gx_tint_texture_key, 16 hex digits; WII_RECOMP_TINT_DRAWS=1 lists them),
+//                               in its draws and the hide window after them; nth: only the Nth such draw in a window
+//                               (1..8); near: only one within D (0 < D <= 100) across of the shadow's own draws' centre
 //   sp show EXPR                the word there, in the log's line (WII_RECOMP_SHADOW_PLAYER_LOG=1), as hex and as a float
 // EXPR = NUMBER | NAME | [EXPR] (the word there) | [EXPR]b | [EXPR]h | EXPR+EXPR | EXPR-EXPR, left to right.
 // OP = == != < > <= >= (unsigned). Names: `sda`, `arg` (r3 at the hook), the lets, the lists' results.
@@ -114,6 +117,8 @@ typedef struct {
   SpExpr side_self, side_a, side_b;
   float side_gap, side_most, side_rx, side_ry, side_tol, side_drop, apart_step;
   uint64_t hides[SP_HIDES];
+  int hide_nth[SP_HIDES];
+  float hide_near[SP_HIDES];
   int hide_count;
 } SpSpec;
 

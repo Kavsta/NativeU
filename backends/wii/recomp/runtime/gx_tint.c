@@ -26,11 +26,6 @@ int gx_tint_define(int number, const GxTint *tint) {
 
 static int hiding;  // The commands side: the tint whose hides the open hide window applies, or 0.
 
-void gx_tint_hide_marked(uint32_t data) {
-  int number = (int)(data & 0xff);
-  hiding = number > 0 && number < GX_TINTS ? number : 0;
-}
-
 int gx_tint_marked(uint32_t data) {
   int number = (int)(data & 0xff);
   if (number >= GX_TINTS || !defined[number]) number = 0;  // A mark for a tint nobody defined turns it off.
@@ -42,33 +37,70 @@ int gx_tint_marked(uint32_t data) {
 
 int gx_tint_on(void) { return now; }
 
-static uint64_t hides[GX_TINTS][GX_TINT_HIDES];
+typedef struct { uint64_t key; int nth; float near; int seen; } Hide;
+static Hide hides[GX_TINTS][GX_TINT_HIDES];
 static int hide_count[GX_TINTS];
+static float body_sum, body_count;  // The commands side: the tinted draws' places this frame (gx_tint_note_body).
+static unsigned body_frame;
 
-int gx_tint_hide(int number, uint64_t key) {
-  if (number < 1 || number >= GX_TINTS || !key || hide_count[number] >= GX_TINT_HIDES) return 0;
+int gx_tint_hide_rule(int number, uint64_t key, int nth, float near) {
+  if (number < 1 || number >= GX_TINTS || !key || nth < 0 || !(near >= 0) || hide_count[number] >= GX_TINT_HIDES) return 0;
   for (int i = 0; i < hide_count[number]; i++) {
-    if (hides[number][i] == key) return 1;
+    if (hides[number][i].key == key && hides[number][i].nth == nth && hides[number][i].near == near) return 1;
   }
-  hides[number][hide_count[number]++] = key;
+  hides[number][hide_count[number]++] = (Hide){key, nth, near, 0};
   return 1;
+}
+
+int gx_tint_hide(int number, uint64_t key) { return gx_tint_hide_rule(number, key, 0, 0); }
+
+void gx_tint_hide_marked(uint32_t data) {
+  int number = (int)(data & 0xff);
+  hiding = number > 0 && number < GX_TINTS ? number : 0;
+  for (int n = 1; n < GX_TINTS; n++)
+    for (int i = 0; i < hide_count[n]; i++) hides[n][i].seen = 0;  // each window counts afresh
+}
+
+void gx_tint_note_body(float x, unsigned frame) {
+  if (frame != body_frame) body_frame = frame, body_sum = 0, body_count = 0;
+  body_sum += x, body_count++;
+}
+
+int gx_tint_hides_near(void) {
+  for (int pass = 0; pass < 2; pass++) {
+    int number = pass ? hiding : now;
+    for (int i = 0; number && i < hide_count[number]; i++)
+      if (hides[number][i].near > 0) return 1;
+  }
+  return 0;
 }
 
 int gx_tint_hiding(void) { return hiding; }
 
 int gx_tint_hides_any(void) { return (now && hide_count[now] > 0) || (hiding && hide_count[hiding] > 0); }
 
-int gx_tint_hidden(uint64_t key) {
+int gx_tint_hidden_at(uint64_t key, float x, unsigned frame) {
   if (!key) return 0;
+  int hidden = 0;
   for (int pass = 0; pass < 2; pass++) {
     int number = pass ? hiding : now;
-    if (!number) continue;
+    if (!number || (pass && hiding == now)) continue;
     for (int i = 0; i < hide_count[number]; i++) {
-      if (hides[number][i] == key) return 1;
+      Hide *h = &hides[number][i];
+      if (h->key != key) continue;
+      if (h->near > 0) {  // only near the shadow's own body this frame (none drawn yet: not its part)
+        if (body_frame != frame || !body_count) continue;
+        float d = x - body_sum / body_count;
+        if (d < -h->near || d > h->near) continue;
+      }
+      if (h->nth && ++h->seen != h->nth) continue;
+      hidden = 1;
     }
   }
-  return 0;
+  return hidden;
 }
+
+int gx_tint_hidden(uint64_t key) { return gx_tint_hidden_at(key, 0, body_frame); }
 
 uint64_t gx_tint_texture_key(uint32_t image_register, const uint8_t *texels, uint32_t bytes) {
   // Width, height and format (the register's low 24 bits), then the bytes.

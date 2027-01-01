@@ -420,10 +420,17 @@ static void view_place(const Vertex *v, float out[2]) {
 static int tint_draw_hidden(unsigned maps, int primitive, int count) {
   uint64_t keys[MAX_TEXTURE_MAPS] = {0};
   int hidden = 0;
+  float place[2] = {0, 0};
+  if (count && gx_tint_hides_near()) {
+    view_place(&gx_reserved[0], place);
+    if (gx_tint_on()) gx_tint_note_body(place[0], frames);
+  }
   for (int map = 0; map < MAX_TEXTURE_MAPS; map++) {
     if (!(maps & (1u << map))) continue;
     keys[map] = gx_texture_key(map);
-    hidden |= gx_tint_hidden(keys[map]);
+    int seen = 0;  // a texture on two maps of one draw counts once
+    for (int before = 0; before < map; before++) seen |= keys[before] == keys[map];
+    if (!seen) hidden |= gx_tint_hidden_at(keys[map], place[0], frames);
   }
   static uint64_t watch[16];
   static int watching = -1;
