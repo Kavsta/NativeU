@@ -26,8 +26,8 @@ MUTANTS = [
     ("parse: join needs slot", "if (s.join != 0 && (s.slot_bytes == 0 || s.slot == 0))", "if (false)"),
     ("parse: slot words", "(s.slot_bytes % 4) != 0", "false"),
     ("scan: active flag", "!= 1) continue;", "== 7) continue;"),
-     "if ((connected >> spec_.channel) & 1u) return pref;"),
-     "if (((connected >> c) & 1u)) return c + 1;"),
+    ("pick: source's taken", "&& dev != source_device && dev != first_device;", "&& dev != first_device;"),
+    ("pick: player 1's taken", "&& dev != source_device && dev != first_device;", "&& dev != source_device;"),
     ("device not re-asserted", "if (f.device != 0 && set_body_device(memory, f.bodies.shadow, f.device)) ++device_fixes_;",
      "(void)device_fixes_;"),
     ("no partner each frame", "                set_partner(memory, f.bodies.shadow, f.bodies.first);\n", ""),
@@ -83,7 +83,7 @@ MUTANTS = [
     ("input: null object written", "if (in != 0 && memory.read8(in + spec_.input_dev, 0) != static_cast<uint8_t>(device)) {", "if (memory.read8(in + spec_.input_dev, 0) != static_cast<uint8_t>(device)) {"),
     ("input: null object read", "return in != 0 ? memory.read8(in + spec_.input_dev, 0) : 0;", "return memory.read8(in + spec_.input_dev, 0);"),
     ("input: word not written", "            memory.write32(body + spec_.device, device, 0);\n            changed = true;", "            changed = true;"),
-    ("input: adoption by the word", "if (last_shadow_device_ != 0 && body_device(memory, b.source) == last_shadow_device_ &&", "if (last_shadow_device_ != 0 && memory.read32(b.source + spec_.device, 0) == last_shadow_device_ &&"),
+    ("input: adoption by the word", "if (last_shadow_device_ != 0 && body_device(memory, b.source) == device_id(last_shadow_device_) &&", "if (last_shadow_device_ != 0 && memory.read32(b.source + spec_.device, 0) == device_id(last_shadow_device_) &&"),
     ("input: source device from the word", "if (b.source != 0) b.source_device = body_device(memory, b.source);", "if (b.source != 0) b.source_device = memory.read32(b.source + spec_.device, 0);"),
     ("join: no device", "            body = b.shadow;\n            set_body_device(memory, body, spawn_device_);", "            body = b.shadow;"),
     ("colour: without a shadow", "                if (colour_call(memory, f)) return f;\n                if (place_due_", "                if (place_due_"),
@@ -96,6 +96,15 @@ MUTANTS = [
     ("colour: not counted", "            ++colour_sets_;\n", ""),
     ("colour: reset drops the count", "        colour_sets_ = colours;\n", ""),
     ("join: finish twice", "        if (!saved_.armed) return 0;\n        saved_.armed = false;", "        saved_.armed = false;"),
+    # yoshi3p-panelfix: GamePad fallback (gamepad=1)
+    ("gamepad: word ignored", "if (spec_.gamepad != 0 && first_device", "if (first_device"),
+    ("gamepad: P1 on main pad too", "first_device >= 1 && first_device <= 4 && source_device", "first_device <= 4 && source_device"),
+    ("gamepad: P1 id 5 too", "first_device >= 1 && first_device <= 4 && source_device", "first_device >= 1 && source_device"),
+    ("gamepad: P2 anywhere", "source_device >= 1 && source_device <= 4)\n            return kGamePad;", "source_device >= 1)\n            return kGamePad;"),
+    ("gamepad: P1 pad unplugged ok", "            ((connected >> (first_device - 1)) & 1u) && ((connected >> (source_device - 1)) & 1u))", "            ((connected >> (source_device - 1)) & 1u))"),
+    ("gamepad: P2 pad unplugged ok", "            ((connected >> (first_device - 1)) & 1u) && ((connected >> (source_device - 1)) & 1u))", "            ((connected >> (first_device - 1)) & 1u))"),
+    ("gamepad: id = sentinel", "static uint32_t device_id(uint32_t device) { return device == kGamePad ? 0 : device; }", "static uint32_t device_id(uint32_t device) { return device; }"),
+    ("gamepad: write unconverted", "        const uint32_t device = device_id(picked);", "        const uint32_t device = picked;"),
 ]
 
 

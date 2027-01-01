@@ -323,7 +323,7 @@ NWIIU_VSYNC_GRACE_RECOVER_US = "1000"
 # game gives P1 id 1 green and P2 id 2 red; 3 = light blue, 4 = yellow). USER 12-31: P1 green and P2 red as in the
 # 2-player game (colour1 / colour2 not given = left to the game), P3 light blue (colour3=3). Later, a decorative Yoshi
 # per player: the ids are the game's design ids, so a per-player choice only has to end up in colour1..colour3.
-NWIIU_SHADOW_PLAYER_SPEC = "stage=102A7714,count=F4,objmgr=102B473C,list=90,number=56C,device=574,input=4E0,input_dev=394,spawn=02119998,expect=915E00F4,expect_at=80,source=1,channel=1,delay=30,partner=9A0,place=13C,vtable=8,pos=A0,activate=0280E398,area=D8,leash=24,start_delay=360,colour_fn=028F2DDC,colour_at=570,colour3=3"
+NWIIU_SHADOW_PLAYER_SPEC = "stage=102A7714,count=F4,objmgr=102B473C,list=90,number=56C,device=574,input=4E0,input_dev=394,spawn=02119998,expect=915E00F4,expect_at=80,source=1,channel=1,delay=30,partner=9A0,place=13C,vtable=8,pos=A0,activate=0280E398,area=D8,leash=24,start_delay=360,colour_fn=028F2DDC,colour_at=570,colour3=3,gamepad=1"
 # yoshi3p-ui 2026-12-31 (USER: "update the add player screen to support a third player by shrinking the other two and
 # make the panel green ... only shown when we have 3 controllers connected"): runtime/extra_panel.h. The co-op
 # Controller Settings screen (task EnvPlayStyle, two EnvPlayStyleInfo panels, all children of the EnvManager task at
@@ -336,7 +336,9 @@ NWIIU_SHADOW_PLAYER_SPEC = "stage=102A7714,count=F4,objmgr=102B473C,list=90,numb
 # A / B, throw style patient / hasty / tilt, OK) in the order of the panel's button list, so the cursor ring follows its
 # shrunk panel. Inert unless NWIIU_SHADOW_PLAYERS=1 and two KPAD
 # controllers are connected; NWIIU_EXTRA_PANEL=0 keeps the game's two-panel screen.
-NWIIU_EXTRA_PANEL_SPEC = "root=102A55B4,screen=EnvPlayStyle,panel=EnvPlayStyleInfo,ctor=02A22F34,expect=3884AA44,expect_at=3C,ctx_fn=02B379BC,ctx_obj=1029AA20,ctx_arg=7,prio=91,index=1,claim_fn=02A22EC4,press_fn=0209BE00,press_arg=1,press_mask=20,tint1=W_base_red+W_playerbase_01,sel1=01000203,tint2=W_base_blue+W_playerbase_02,sel2=02000003,title=T_player_02,items=N_concheck_00+N_concheck_01+N_concheck_03+N_concheck_04+N_concheck_05+N_button_ok,x2a=-296,x2b=296,x3a=-416,x3b=0,x3c=416,scale=70"
+# yoshi3p-panelfix 01-01: ctx_args = the panel also on the menu-opened screen (modes 0/1; the game's ctx arg 6 in mode 0);
+# shadow gamepad=1 = P3 on the GamePad when P1 and P2 both confirmed on KPAD controllers.
+NWIIU_EXTRA_PANEL_SPEC = "root=102A55B4,screen=EnvPlayStyle,panel=EnvPlayStyleInfo,ctor=02A22F34,expect=3884AA44,expect_at=3C,ctx_fn=02B379BC,ctx_obj=1029AA20,ctx_arg=7,prio=91,index=1,claim_fn=02A22EC4,press_fn=0209BE00,press_arg=1,press_mask=20,tint1=W_base_red+W_playerbase_01,sel1=01000203,tint2=W_base_blue+W_playerbase_02,sel2=02000003,title=T_player_02,items=N_concheck_00+N_concheck_01+N_concheck_03+N_concheck_04+N_concheck_05+N_button_ok,x2a=-296,x2b=296,x3a=-416,x3b=0,x3c=416,scale=70,ctx_args=6+7+7"
 # yoshi3p-p3label 2026-12-31 (USER: "there are 2 P2's when the second one should be P3"): runtime/player_label.h. The
 # "P1"/"P2" markers over the players and on the controller screen's cursor are one BFRES model (LIFE02MULTIPL, a shape
 # per number); there is no "P3" in the game. The runtime builds one from the game's own "2" shape in private guest

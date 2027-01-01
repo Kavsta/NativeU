@@ -254,6 +254,7 @@ struct ShadowRun {
     uint64_t frames = 0;
     uint64_t load_generation = 0;
     uint32_t body = 0;  // the shadow body of the last frame (0 = none)
+    uint64_t seen = ~0ull;  // the last "why no body" logged (panelfix: one line per change)
 };
 ShadowRun& shadow_run(const void* owner) {
     static ShadowRun run;
@@ -282,6 +283,8 @@ struct PanelRun {
     bool off = false;
     uint64_t frames = 0;
     uint64_t load_generation = 0;
+    uint64_t refused = 0;      // the last refusal logged (panelfix)
+    uint32_t last_screen = 0;  // the screen of the last frame (panelfix: found / gone lines)
 };
 PanelRun& panel_run(const void* owner) {
     static PanelRun run;
@@ -337,6 +340,23 @@ bool panel_frame(CPUContext& cpu, GuestMemory& memory, Machine& machine, CafePad
     }
     const xpanel::Decision before = panel.decision();
     const xpanel::Panel::Frame f = panel.on_frame(memory, connected);
+    {   // yoshi3p-panelfix: the screen is up and no third panel is on offer: why, once per change (no LOG needed)
+        const bool refused = *f.why != '\0';  // a guest fault is reported without a screen too
+        const uint64_t key = refused ? (uint64_t(reinterpret_cast<uintptr_t>(f.why)) ^ (uint64_t(f.mode) << 48) ^
+                                        (uint64_t(f.state) << 40) ^ (uint64_t(connected) << 36) ^ f.screen)
+                                     : 0;
+        if (key != run.refused) {
+            run.refused = key;
+            if (refused)
+                std::fprintf(stderr, "PANEL3 refused: %s (screen=%08X mode=%X state=%X panels=%08X,%08X third=%08X kpad=%X creates=%llu)\n",
+                             f.why, f.screen, f.mode, f.state, f.p0, f.p1, f.third, connected,
+                             static_cast<unsigned long long>(panel.creates()));
+        }
+        if (f.screen != run.last_screen) {
+            run.last_screen = f.screen;
+            std::fprintf(stderr, "PANEL3 screen %s: %08X kpad=%X\n", f.screen != 0 ? "found" : "gone", f.screen, connected);
+        }
+    }
     const bool log = NWII_CACHED_GETENV("NWIIU_EXTRA_PANEL_LOG") != nullptr;
     ++run.frames;
     if (panel.decision() != before)
@@ -345,8 +365,8 @@ bool panel_frame(CPUContext& cpu, GuestMemory& memory, Machine& machine, CafePad
                      : panel.decision() == xpanel::Decision::declined ? "declined"
                                                                       : "was not asked");
     if (log && f.screen != 0 && run.frames % 60 == 0)
-        std::fprintf(stderr, "PANEL3 frame=%llu screen=%08X third=%08X kpad=%X creates=%llu destroys=%llu claims=%llu tints=%llu fits=%llu\n",
-                     static_cast<unsigned long long>(run.frames), f.screen, f.third, connected,
+        std::fprintf(stderr, "PANEL3 frame=%llu screen=%08X mode=%X state=%X panels=%08X,%08X third=%08X kpad=%X creates=%llu destroys=%llu claims=%llu tints=%llu fits=%llu\n",
+                     static_cast<unsigned long long>(run.frames), f.screen, f.mode, f.state, f.p0, f.p1, f.third, connected,
                      static_cast<unsigned long long>(panel.creates()), static_cast<unsigned long long>(panel.destroys()),
                      static_cast<unsigned long long>(panel.claims()), static_cast<unsigned long long>(panel.tints()),
                      static_cast<unsigned long long>(panel.fits()));
@@ -412,6 +432,24 @@ bool shadow_frame(CPUContext& cpu, GuestMemory& memory, Machine& machine, CafePa
     sh.set_preferred(panel_joined_device(owner));  // the controller that confirmed the third panel
     const shadow::Shadow::Frame f = sh.on_frame(memory, connected);
     run.body = f.bodies.shadow;
+    {   // yoshi3p-panelfix: why there is no third body, once per change (the USER log has no SHADOW_PLAYER_LOG)
+        uint32_t p1dev = 0xFF, p2dev = f.bodies.source != 0 ? f.bodies.source_device & 0xFF : 0xFF;
+        try {
+            if (f.bodies.first != 0) p1dev = sh.body_device(memory, f.bodies.first) & 0xFF;
+        } catch (const GuestFault&) {
+        }
+        const uint64_t seen = (uint64_t(f.bodies.shadow != 0) << 40) | (uint64_t(f.device & 0x1FF) << 24) |
+                              (uint64_t(p1dev) << 16) | (uint64_t(p2dev) << 8) | (connected & 0xF) |
+                              (uint64_t(panel_declined(owner)) << 4);
+        if (seen != run.seen && (f.bodies.first != 0 || f.bodies.shadow != 0)) {
+            run.seen = seen;
+            std::fprintf(stderr, "SHADOW state: players=%u p1 id=%d p2 id=%d shadow=%s controller=%s kpad=%X%s\n",
+                         f.bodies.players, p1dev == 0xFF ? -1 : int(p1dev), p2dev == 0xFF ? -1 : int(p2dev),
+                         f.bodies.shadow != 0 ? "in play" : "none",
+                         f.device == 0 ? "none free" : f.device == shadow::Shadow::kGamePad ? "GamePad" : std::to_string(f.device).c_str(),
+                         connected, panel_declined(owner) ? " (declined on the controller screen)" : "");
+        }
+    }
     const bool log = NWII_CACHED_GETENV("NWIIU_SHADOW_PLAYER_LOG") != nullptr;
     const bool dump = NWII_CACHED_GETENV("NWIIU_SHADOW_PLAYER_DUMP") != nullptr;
     ++run.frames;
@@ -447,10 +485,10 @@ bool shadow_frame(CPUContext& cpu, GuestMemory& memory, Machine& machine, CafePa
             std::fprintf(stderr, "SHADOW join: guest state unreadable, no call\n");
             return false;
         }
-        std::fprintf(stderr, "SHADOW join: join(stage=%08X, controller id %u) next to %08X\n", stage, f.device,
+        std::fprintf(stderr, "SHADOW join: join(stage=%08X, controller id %u) next to %08X\n", stage, shadow::Shadow::device_id(f.device),
                      f.bodies.source);
         try {
-        machine.call_guest_function(cpu, sh.spec().join, stage, f.device,
+        machine.call_guest_function(cpu, sh.spec().join, stage, shadow::Shadow::device_id(f.device),
             [&memory, owner, dump, source = f.bodies.source](CPUContext&, uint32_t) {
                 ShadowRun& r = shadow_run(owner);
                 if (!r.shadow) return;
@@ -473,7 +511,7 @@ bool shadow_frame(CPUContext& cpu, GuestMemory& memory, Machine& machine, CafePa
         return true;
     }
     std::fprintf(stderr, "SHADOW spawn: SpawnPlayer(stage=%08X, %u) next to %08X, controller id %u\n", stage,
-                 sh.spec().source, f.bodies.source, f.device);
+                 sh.spec().source, f.bodies.source, shadow::Shadow::device_id(f.device));
     try {
     machine.call_guest_function(cpu, sh.spec().spawn, stage, sh.spec().source,
         [&memory, owner, stage, dump, source = f.bodies.source](CPUContext&, uint32_t player) {

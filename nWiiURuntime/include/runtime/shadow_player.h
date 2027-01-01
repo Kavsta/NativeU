@@ -81,6 +81,11 @@
 //                      1, 2 = the source player, 3 = the shadow; any may be
 //                      left out) gets one setColour call, at most every 30
 //                      frames per body.
+//     gamepad=1        optional (yoshi3p-panelfix): when players 1 and 2 are
+//                      both on KPAD controllers (player 1 confirmed on one)
+//                      and no other KPAD controller is free, the shadow takes
+//                      the GamePad (controller id 0, the host's main pad),
+//                      which then belongs to nobody else.
 //
 // Each frame (the title's GamePad read on its game thread) the runtime calls
 // Shadow::on_frame. It walks the player list; when the source player is in
@@ -114,6 +119,7 @@ struct Spec {
     uint32_t input = 0, input_dev = 0;
     uint32_t colour_fn = 0, colour_at = 0, colour1 = 0, colour2 = 0, colour3 = 0;
     uint32_t colour_mask = 0;  // bit i = colour(i + 1) was given
+    uint32_t gamepad = 0;      // 1 = the GamePad may be the shadow's controller
     bool has_expect = false;
     uint32_t expect = 0;
 };
@@ -159,7 +165,7 @@ inline Spec parse_spec(std::string_view text) {
             {"input", &Spec::input, 0, 16},   {"input_dev", &Spec::input_dev, 0, 16},
             {"colour_fn", &Spec::colour_fn, 0, 16}, {"colour_at", &Spec::colour_at, 0, 16},
             {"colour1", &Spec::colour1, 0, 16}, {"colour2", &Spec::colour2, 0, 16},
-            {"colour3", &Spec::colour3, 0, 16},
+            {"colour3", &Spec::colour3, 0, 16}, {"gamepad", &Spec::gamepad, 0, 16},
         };
         bool known = false;
         for (const Key& key : keys) {
@@ -252,8 +258,8 @@ public:
             // the later one does not (player 2 respawned after the shadow)
             if (b.shadow == 0 && second != 0) {
                 b.shadow = second;
-                if (last_shadow_device_ != 0 && body_device(memory, b.source) == last_shadow_device_ &&
-                    body_device(memory, second) != last_shadow_device_) {
+                if (last_shadow_device_ != 0 && body_device(memory, b.source) == device_id(last_shadow_device_) &&
+                    body_device(memory, second) != device_id(last_shadow_device_)) {
                     b.shadow = b.source;
                     b.source = second;
                 }
@@ -287,8 +293,17 @@ public:
         for (uint32_t dev = 1; dev <= 4; ++dev) {
             if (free(dev)) return dev;
         }
+        // both players on KPAD controllers: the GamePad is nobody's (spec gamepad=1)
+        // (their controllers still connected: a declined panel or unplugged pads give none)
+        if (spec_.gamepad != 0 && first_device >= 1 && first_device <= 4 && source_device >= 1 && source_device <= 4 &&
+            ((connected >> (first_device - 1)) & 1u) && ((connected >> (source_device - 1)) & 1u))
+            return kGamePad;
         return 0;
     }
+    // A picked device (pick_device, Frame::device) as the game's controller id.
+    static uint32_t device_id(uint32_t device) { return device == kGamePad ? 0 : device; }
+    // pick_device's GamePad (controller id 0; 0 itself means "none").
+    static constexpr uint32_t kGamePad = 0x100;
     // Controller id 1..4 the third player asked for; 0 = none. Kept across reset().
     void set_preferred(uint32_t device) { preferred_ = device; }
     uint32_t preferred() const { return preferred_; }
@@ -554,7 +569,8 @@ private:
     }
     // Gives the body its controller: the id word and, with spec.input, the
     // input object's byte. true = something was written.
-    bool set_body_device(GuestMemory& memory, uint32_t body, uint32_t device) {
+    bool set_body_device(GuestMemory& memory, uint32_t body, uint32_t picked) {
+        const uint32_t device = device_id(picked);
         bool changed = false;
         if (memory.read32(body + spec_.device, 0) != device) {
             memory.write32(body + spec_.device, device, 0);

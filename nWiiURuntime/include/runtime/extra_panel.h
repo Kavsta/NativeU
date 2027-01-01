@@ -24,6 +24,10 @@
 //                        belongs to that controller
 //     press_fn=0209BE00  guest press_fn(controller id, press_arg) & press_mask
 //                        != 0 = the confirm button went down on it
+//     ctx_args=6+7+7     optional: the screen modes a third panel is offered
+//                        in and the ctx_arg of each (entry m = mode m, the
+//                        same argument the game's own panels get in that
+//                        mode). Without it only mode_is, with ctx_arg.
 //     expect= expect_at= optional: the guest word at ctor + expect_at
 //     tint=A+B           optional: window panes of the third panel whose
 //                        textures get the component map `sel` (00020103 =
@@ -69,8 +73,10 @@
 //   title_bits=D0, title_dirty=20.
 //
 // Behaviour (one guest call per frame at most, from the title's pad read):
-//   - The third panel exists only while the screen is open in the co-op mode
-//     and two extra controllers are connected (player 1 uses the main pad).
+//   - The third panel exists only while the screen is open in an offered mode
+//     (mode_is, or any mode of ctx_args: the co-op start and the screen opened
+//     from a menu) and two extra controllers are connected (player 1 uses the
+//     main pad), however they came: plugged before the screen or while it is up.
 //     A controller unplugged: the panel goes and the two game panels return
 //     to their own places.
 //   - The game's rule stays: a confirm press claims the first free panel.
@@ -109,6 +115,7 @@ struct Spec {
     uint32_t p_group = 0x78, g_items = 0x5C, i_pos = 0x38, p_cursor = 0x7C, c_target = 0xF0, c_size = 0x104,
              c_size_to = 0x110;
     std::vector<std::string> items;
+    std::vector<uint32_t> ctx_args;  // [mode] = ctx arg; empty = mode_is + ctx_arg only
     uint32_t t_child = 0x20, t_next = 0x1C, t_owner = 0x24;
     uint32_t l_pos = 0x38, l_acc = 0x58, l_lyt = 4, l_group = 0x7C, l_root = 0xC;
     uint32_t n_kids = 0x14, n_tr = 0x1C, n_sc = 0x34, n_name = 0x80;
@@ -205,6 +212,19 @@ inline Spec parse_spec(std::string_view text) {
             (k == "screen" ? s.screen : k == "panel" ? s.panel : s.title) = std::string(v);
             known = true;
         }
+        if (k == "ctx_args") {
+            s.ctx_args.clear();
+            std::string_view rest = v;
+            while (!rest.empty()) {
+                const size_t plus = rest.find('+');
+                const long long n = number(k, rest.substr(0, plus), 16);
+                if (n < 0) throw std::runtime_error("panel spec: bad value for ctx_args");
+                s.ctx_args.push_back(static_cast<uint32_t>(n));
+                rest = plus == std::string_view::npos ? std::string_view{} : rest.substr(plus + 1);
+            }
+            if (s.ctx_args.empty() || s.ctx_args.size() > 8) throw std::runtime_error("panel spec: ctx_args needs 1..8 modes");
+            known = true;
+        }
         if (k == "tint" || k == "tint1" || k == "tint2" || k == "items") {
             std::vector<std::string>& list = k == "tint" ? s.tint : k == "tint1" ? s.tint1 : k == "tint2" ? s.tint2 : s.items;
             std::string_view rest = v;
@@ -253,6 +273,8 @@ public:
         uint32_t fn = 0, a0 = 0, a1 = 0, a2 = 0, a3 = 0;
         const char* what = "";
         uint32_t screen = 0, third = 0;  // what was found (logs)
+        uint32_t mode = 0, state = 0, p0 = 0, p1 = 0;  // the screen's words (logs)
+        const char* why = "";  // with a screen and no third panel on offer: the reason (logs)
     };
 
     // Once per game frame, before the game's own update. `connected`: bit c =
@@ -263,6 +285,10 @@ public:
         try {
             const uint32_t screen = find_screen(memory);
             f.screen = screen;
+            if (screen != screen_) {  // another screen object: nothing of the last one carries over
+                screen_ = screen;
+                if (screen != 0) tries_ = 0;
+            }
             if (screen == 0) {  // no screen: nothing of ours may stay
                 closing_ = false;
                 ctx_ = 0;
@@ -270,20 +296,32 @@ public:
                 tries_ = 0;
                 return drop(memory, f);
             }
-            if (memory.read32(screen + spec_.mode, 0) != spec_.mode_is) {
+            f.mode = memory.read32(screen + spec_.mode, 0);
+            f.state = memory.read32(screen + spec_.state, 0);
+            f.p0 = memory.read32(screen + spec_.panels, 0);
+            f.p1 = memory.read32(screen + spec_.panels + 4, 0);
+            uint32_t ctx_arg = 0;
+            if (!mode_offered(f.mode, &ctx_arg)) {
                 ctx_ = 0;
+                f.why = "mode not offered";
                 return drop(memory, f);
             }
+            if (ctx_ != 0 && ctx_mode_ != f.mode) ctx_ = 0;  // a context fetched for another mode is not used
             const uint32_t state = memory.read32(screen + spec_.state, 0);
             const uint32_t p0 = memory.read32(screen + spec_.panels, 0);
             const uint32_t p1 = memory.read32(screen + spec_.panels + 4, 0);
             if (p0 == 0 || p1 == 0) {
                 ctx_ = 0;
+                f.why = "the game's panels not built yet";
                 return drop(memory, f);
             }
             uint32_t third = find_third(memory, p0, p1);
             // another panel that this code did not make (a screen before this one still closing) is the game's
-            if (third != 0 && third != third_ && !fresh_) return f;
+            if (third != 0 && third != third_ && !fresh_) {
+                f.third = third;
+                f.why = "a panel this code did not make";
+                return f;
+            }
             fresh_ = false;
             third_ = third;
             f.third = third;
@@ -291,6 +329,7 @@ public:
             if (state != spec_.opening && state != spec_.active) {  // closing, done
                 ctx_ = 0;
                 claim_dev_ = 0;
+                f.why = "closing";
                 if (third == 0) {
                     if (!closing_) {  // the third panel was not on offer
                         decision_ = Decision::unknown;
@@ -303,6 +342,9 @@ public:
                     closing_ = true;
                     close_age_ = 0;
                     decision_ = memory.read32(third + spec_.p_claim, 0) == 2 ? Decision::joined : Decision::declined;
+                    // nobody could have claimed it (the game's panels hold every connected controller, e.g. player 1
+                    // confirmed on one): not a "no", the third player may still come on the GamePad (panelfix)
+                    if (decision_ == Decision::declined && !claimable(memory, p0, p1, connected)) decision_ = Decision::unknown;
                     joined_dev_ = decision_ == Decision::joined ? memory.read8(third + spec_.p_dev, 0) : 0;
                     set_phase(memory, third, spec_.p_close);
                 }
@@ -313,6 +355,7 @@ public:
             if (!three) {
                 ctx_ = 0;
                 claim_dev_ = 0;
+                f.why = "fewer than two extra controllers";
                 if (third != 0) return destroy(memory, f, third);  // its controller left
                 restore(memory, p0, spec_.x2a, spec_.tint1);
                 restore(memory, p1, spec_.x2b, spec_.tint2);
@@ -328,12 +371,16 @@ public:
                 if (ctx_ == 0) {
                     f.fn = spec_.ctx_fn;
                     f.a0 = memory.read32(spec_.ctx_obj, 0);
-                    f.a1 = spec_.ctx_arg;
+                    f.a1 = ctx_arg;
                     f.what = "ctx";
+                    ctx_mode_ = f.mode;
                     step_ = Step::ctx;
                     return f;
                 }
-                if (tries_ >= kMaxCreates) return f;  // the panels it made never showed up as tasks
+                if (tries_ >= kMaxCreates) {  // the panels it made never showed up as tasks
+                    f.why = "create cap";
+                    return f;
+                }
                 ++tries_;
                 f.fn = spec_.ctor;
                 f.a0 = 0;
@@ -390,7 +437,10 @@ public:
             }
         } catch (const GuestFault&) {
             step_ = Step::none;
-            return {};
+            Frame g;
+            g.screen = f.screen;
+            g.why = "guest memory unreadable";
+            return g;
         }
         return f;
     }
@@ -472,6 +522,24 @@ private:
         std::memcpy(&w, &v, sizeof w);
         return w;
     }
+    // A connected controller other than the ones holding the game's two panels exists.
+    bool claimable(const GuestMemory& memory, uint32_t p0, uint32_t p1, uint32_t connected) const {
+        const uint32_t d0 = memory.read8(p0 + spec_.p_dev, 0), d1 = memory.read8(p1 + spec_.p_dev, 0);
+        for (uint32_t dev = 1; dev <= 4; ++dev) {
+            if (((connected >> (dev - 1)) & 1u) && dev != d0 && dev != d1) return true;
+        }
+        return false;
+    }
+    // The screen mode offers a third panel; *ctx_arg = the context argument for it.
+    bool mode_offered(uint32_t mode, uint32_t* ctx_arg) const {
+        if (spec_.ctx_args.empty()) {
+            *ctx_arg = spec_.ctx_arg;
+            return mode == spec_.mode_is;
+        }
+        if (mode >= spec_.ctx_args.size()) return false;
+        *ctx_arg = spec_.ctx_args[mode];
+        return true;
+    }
     bool name_is(const GuestMemory& memory, uint32_t at, const std::string& name) const {
         for (size_t i = 0; i < name.size(); ++i) {
             if (memory.read8(at + static_cast<uint32_t>(i), 0) != static_cast<uint8_t>(name[i])) return false;
@@ -493,7 +561,32 @@ private:
         }
         return 0;
     }
-    uint32_t find_screen(const GuestMemory& memory) const { return find_task(memory, spec_.screen, 0, 0); }
+    // The screen: with several tasks of that name (one the game keeps from an earlier open, e.g. the screen of
+    // the boot with controllers already connected, panelfix) the first one that is open in an offered mode with
+    // both panels, else the one this code is working with (a third panel on it), else the first one.
+    uint32_t find_screen(const GuestMemory& memory) const {
+        const uint32_t root = memory.read32(spec_.root, 0);
+        if (root == 0) return 0;
+        const uint32_t record = memory.read32(root, 0);
+        if (record == 0) return 0;
+        uint32_t first = 0, mine = 0;
+        uint32_t child = memory.read32(record + spec_.t_child, 0);
+        for (int guard = 0; child != 0 && guard < kMaxTasks; ++guard) {
+            const uint32_t owner = memory.read32(child + spec_.t_owner, 0);
+            if (owner != 0 && name_is(memory, child, spec_.screen)) {
+                if (first == 0) first = owner;
+                uint32_t arg = 0;
+                const uint32_t state = memory.read32(owner + spec_.state, 0);
+                if (mode_offered(memory.read32(owner + spec_.mode, 0), &arg) &&
+                    (state == spec_.opening || state == spec_.active) && memory.read32(owner + spec_.panels, 0) != 0 &&
+                    memory.read32(owner + spec_.panels + 4, 0) != 0)
+                    return owner;
+                if (owner == screen_) mine = owner;
+            }
+            child = memory.read32(child + spec_.t_next, 0);
+        }
+        return mine != 0 ? mine : first;
+    }
     uint32_t find_third(const GuestMemory& memory, uint32_t p0, uint32_t p1) const {
         return find_task(memory, spec_.panel, p0, p1);
     }
@@ -765,7 +858,7 @@ private:
 
     Spec spec_;
     Step step_ = Step::none;
-    uint32_t third_ = 0, ctx_ = 0, dressed_ = 0;
+    uint32_t third_ = 0, ctx_ = 0, ctx_mode_ = 0, dressed_ = 0, screen_ = 0;
     uint32_t press_dev_ = 0, claim_dev_ = 0, turn_ = 0, tries_ = 0, joined_dev_ = 0;
     uint32_t tinted_[2] = {0, 0};  // the game's panels whose textures are tinted (tint1, tint2)
     bool fresh_ = true;  // new or just reset: a third panel found by the task walk is taken over
