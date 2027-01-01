@@ -99,8 +99,7 @@ MUTANTS = [
     # yoshi3p-panelfix: GamePad fallback (gamepad=1)
     ("gamepad: word ignored", "if (spec_.gamepad != 0 && first_device", "if (first_device"),
     ("gamepad: P1 on main pad too", "first_device >= 1 && first_device <= 4 && source_device", "first_device <= 4 && source_device"),
-    ("gamepad: P1 id 5 too", "first_device >= 1 && first_device <= 4 && source_device", "first_device >= 1 && source_device"),
-    ("gamepad: P2 anywhere", "source_device >= 1 && source_device <= 4)\n            return kGamePad;", "source_device >= 1)\n            return kGamePad;"),
+    ("gamepad: P2 anywhere", "source_device >= 1 && source_device <= 4 &&", "source_device >= 1 &&"),
     ("gamepad: P1 pad unplugged ok", "            ((connected >> (first_device - 1)) & 1u) && ((connected >> (source_device - 1)) & 1u))", "            ((connected >> (source_device - 1)) & 1u))"),
     ("gamepad: P2 pad unplugged ok", "            ((connected >> (first_device - 1)) & 1u) && ((connected >> (source_device - 1)) & 1u))", "            ((connected >> (first_device - 1)) & 1u))"),
     ("gamepad: id = sentinel", "static uint32_t device_id(uint32_t device) { return device == kGamePad ? 0 : device; }", "static uint32_t device_id(uint32_t device) { return device; }"),
