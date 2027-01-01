@@ -1,4 +1,5 @@
 #include "runtime/rdv_ring.h"
+#include "runtime/dcflush_hash.h"
 #include "runtime/nx_count.h"
 #include "runtime/mem_ungated.h"
 #include "runtime/gate_cost.h"
@@ -4579,6 +4580,16 @@ runtime.register_handler(
             memory.validate_range(cpu.gpr[3], cpu.gpr[4], cpu.pc,
                                   MemoryAccess::read);
             wgen::note_write(cpu.gpr[3], cpu.gpr[4], source);
+            // pmcs-mac-swhdcpu: NWIIU_DCFLUSH_HASH=<min bytes> (diagnostic, default off; runtime/dcflush_hash.h)
+            static const uint32_t hash_min = dcflush_hash::parse_min(std::getenv("NWIIU_DCFLUSH_HASH"));
+            if (hash_min != 0 && cpu.gpr[4] >= hash_min &&
+                (source == wgen::kSrcDcFlush || source == wgen::kSrcDcStore)) {
+                std::vector<uint8_t> bytes(cpu.gpr[4]);
+                memory.read_bytes(cpu.gpr[3], bytes, cpu.pc);
+                char line[192];
+                dcflush_hash::format(line, sizeof line, cpu.lr, cpu.gpr[3], cpu.gpr[4], bytes.data(), bytes.size());
+                std::fprintf(stderr, "%s\n", line);
+            }
             return HleAction::return_to_lr;
         };
     };
