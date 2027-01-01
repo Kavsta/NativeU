@@ -538,13 +538,14 @@ void print_line(bool force) {
     const Stats x = sum_stats();
     std::fprintf(stderr,
                  "SWHD-CPU slices=%llu wait=%llu quantum=%llu loop=%llu imports=%llu calls=%llu interp=%llu "
-                 "injected=%llu nested_max=%llu fibers=%llu freed=%llu workers=%d step_ms=%llu\n",
+                 "injected=%llu nested_max=%llu fibers=%llu freed=%llu workers=%d step_ms=%llu task_rows=%zu task_loop=%llu\n",
                  (unsigned long long)x.slices, (unsigned long long)x.yields_wait,
                  (unsigned long long)x.yields_quantum, (unsigned long long)x.yields_loop,
                  (unsigned long long)x.imports, (unsigned long long)x.calls, (unsigned long long)x.interp_steps,
                  (unsigned long long)x.injected, (unsigned long long)x.nested_max, (unsigned long long)x.fibers,
                  (unsigned long long)x.fibers_freed, g_slot_count.load(std::memory_order_relaxed),
-                 (unsigned long long)(x.step_ns / 1000000ull));
+                 (unsigned long long)(x.step_ns / 1000000ull), task_sites().size(),
+                 (unsigned long long)g_task_loop_runs.load(std::memory_order_relaxed));
     // Threads that live on the normal path (a loaded state's call-free loop never reaches a module entry): which
     // code. Racy reads of the event ring (diagnostics only).
     std::lock_guard<std::mutex> hold(g_fib_mutex);
