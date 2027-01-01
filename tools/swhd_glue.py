@@ -13,7 +13,8 @@ OUT_C gets, in place of the generator's weak imports.c:
   - one `void site_<ADDR>(Cpu* c)` per instruction-level site of funcs.h, calling nwii_swhd_site(c, <ADDR>) (the
     runtime honours an installed code patch there: runtime/swhd_cpu.h forced_cr).
 --sites lists, as "@ADDR" lines for recomp.py (RECOMP_EXTRA_HOOKS=<file>), every word of the config's
-NWIIU_CODE_PATCH_<NAME> rows that the tier can honour at a site (a bc on one CR bit -> b to the same target / nop).
+NWIIU_CODE_PATCH_<NAME> rows that the tier can honour at a site (a bc on one CR bit -> b to the same target / nop),
+and the block start of every TaskWait / TaskSignal row of [hle_hooks] (runtime/swhd_cpu.h register_task_site).
 Data imports (is_func 0) need no glue: the generated code loads them from guest memory, where NativeU's loader
 put them. The file holds addresses and names of the title's imports only (no code); it is generated next to the
 game code and, like it, stays local.
@@ -42,6 +43,7 @@ def parse_imports(table_text):
 
 
 SITE = re.compile(r"^void site_([0-9A-Fa-f]{8})\(Cpu\* c\);", re.M)
+TASK_ROW = re.compile(r'^\s*"([0-9A-Fa-f]{8})"\s*=\s*"(TaskWait|TaskSignal)\(', re.M)
 PATCH_ROW = re.compile(r'^\s*NWIIU_CODE_PATCH_([A-Za-z0-9_]+)\s*=\s*"([^"]*)"', re.M)
 
 
@@ -89,6 +91,8 @@ def config_sites(toml_text):
             else:
                 sys.stderr.write("swhd_glue: %s %08X not honourable under the tier (not a one-bit bc -> b / nop)\n"
                                  % (name, addr))
+    for m in TASK_ROW.finditer(toml_text):  # [hle_hooks] task rows: the runtime runs the row's trampoline there
+        out.append((int(m.group(1), 16), m.group(2).lower()))
     return sorted(set(out))
 
 
@@ -207,7 +211,7 @@ def main(argv):
     if len(argv) == 3 and argv[1] == "--sites":
         with open(argv[2]) as f:
             for addr, name in config_sites(f.read()):
-                print("@%08X  # %s (NativeU code patch, honoured by runtime/swhd_cpu.h nwii_swhd_site)" % (addr, name))
+                print("@%08X  # %s (NativeU site, honoured by runtime/swhd_cpu.h nwii_swhd_site)" % (addr, name))
         return 0
     if len(argv) != 3:
         raise SystemExit(__doc__.strip().splitlines()[2])

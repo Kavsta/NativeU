@@ -179,6 +179,7 @@ Machine::Machine(ExecutionImage& image, std::filesystem::path title_root,
         executor_.register_hle(row.trampoline, [this, row](CPUContext& cpu, GuestMemory&) {
             return row.signal ? coreinit_.task_signal(cpu, row) : coreinit_.task_wait_park(cpu, row);
         });
+        swhd::register_task_site(row.hook, row.trampoline);  // yoshi-bob: the same row at a SWHD module site
     }
 
     CPUContext main;
