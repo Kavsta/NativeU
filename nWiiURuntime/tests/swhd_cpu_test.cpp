@@ -736,6 +736,12 @@ void test_code_patch_sites() {
     test::require(!sw::forced_cr(0x1000, 0x41800020, 0x48000024), "another target refused");
     test::require(!sw::forced_cr(0x1000, 0x42000020, 0x48000020), "bdnz refused (CTR)");
     test::require(!sw::forced_cr(0x1000, 0x41000020, 0x48000020), "bdnzt refused (CTR and a CR bit)");
+    test::require(sw::plausible_return(0x02CB2B44u, 0) && sw::plausible_return(0xFFFE0010u, 0) &&
+                      sw::plausible_return(0xFFFF0FF8u, 0) && sw::plausible_return(0xC0000000u, 0xC0000000u),
+                  "plausible returns: code, stop pages, sentinel");
+    test::require(!sw::plausible_return(0x3F800000u, 0) && !sw::plausible_return(0x02000002u, 0) &&
+                      !sw::plausible_return(0xFFFD0000u, 0) && !sw::plausible_return(0, 0),
+                  "odd returns: a float, unaligned, beside the stop pages, zero");
     test::require(!sw::forced_cr(0x1000, 0x41880020, 0x48000020) && !sw::forced_cr(0x1000, 0x41930020, 0x48000020),
                   "cr2 / cr4 bits refused (nonvolatile)");
     test::require(sw::forced_cr(0x1000, 0x41940020, 0x48000020)->bit == 20, "cr5 bit accepted");
