@@ -86,12 +86,21 @@ static GxRectangle visible(const GxRectangle *from) {
   return (GxRectangle){left, top, right - left, bottom - top};
 }
 
-const char *hud_strength_name(float strength) {
-  return strength >= 2.0f / 3 ? "Strong" : strength >= 1.0f / 3 ? "Medium" : "Light";
+// The view's zone starts, or the default parts' for a view made without them (both 0).
+static int zone_of(const ThrowMeterView *view, float strength) {
+  float medium_from = view->medium_from, strong_from = view->strong_from;
+  if (!(medium_from > 0 && strong_from > medium_from)) throw_meter_zone_starts(0, view->curve, &medium_from, &strong_from);
+  return throw_meter_zone(strength, medium_from, strong_from);
 }
 
-static uint32_t strength_color(float strength) {
-  return strength >= 2.0f / 3 ? STRONG : strength >= 1.0f / 3 ? MEDIUM : LIGHT;
+const char *hud_strength_name(const ThrowMeterView *view, float strength) {
+  static const char *const names[] = {"Light", "Medium", "Strong"};
+  return names[zone_of(view, strength)];
+}
+
+static uint32_t strength_color(const ThrowMeterView *view, float strength) {
+  static const uint32_t colors[] = {LIGHT, MEDIUM, STRONG};
+  return colors[zone_of(view, strength)];
 }
 
 // Sizes in the game's pixels, for a picture `height` tall: the bar's unit and the text's.
@@ -117,7 +126,7 @@ int hud_meter_canvas(const ThrowMeterView *view, const GxRectangle *from, HudCan
   rectangle(canvas, bar_left, bar_top, bar_width + 2, bar_height + 2, EDGE);
   for (int row = 0; row < bar_height; row++) {
     float position = 1 - 2 * (row + 0.5f) / bar_height;  // 1 at the top, -1 at the bottom.
-    rectangle(canvas, bar_left + 1, bar_top + 1 + row, bar_width, 1, strength_color(throw_meter_strength(position, view->curve)));
+    rectangle(canvas, bar_left + 1, bar_top + 1 + row, bar_width, 1, strength_color(view, throw_meter_strength(position, view->curve)));
   }
   // The marker: -1 (where it starts) at the bottom, 1 at the top.
   float position = view->position < -1 ? -1 : view->position > 1 ? 1 : view->position;
@@ -128,8 +137,8 @@ int hud_meter_canvas(const ThrowMeterView *view, const GxRectangle *from, HudCan
   // The label: the strength the marker is on, which is the throw's once let go.
   int label_top = height - label_height, label_left = (width - label_width) / 2;
   rectangle(canvas, label_left, label_top, label_width, label_height, EDGE);
-  const char *name = hud_strength_name(view->strength);
-  text(canvas, (width - text_width(name, size)) / 2, label_top + size, name, size, strength_color(view->strength));
+  const char *name = hud_strength_name(view, view->strength);
+  text(canvas, (width - text_width(name, size)) / 2, label_top + size, name, size, strength_color(view, view->strength));
   return 1;
 }
 

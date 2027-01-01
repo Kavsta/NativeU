@@ -94,13 +94,13 @@ int main(void) {
   CHECK(!throw_meter_view().hint);
   throw_meter_offer("r", 1);
   ThrowMeter let_go = {.shown_for = 0.3f};  // A meter showing but not held doesn't count as used.
-  throw_meter_publish(1, &let_go, 1);
+  throw_meter_publish(1, &let_go, 0);
   CHECK(throw_meter_view().hint);
   ThrowMeter held = {.held = 1};
-  throw_meter_publish(1, &held, 1);
+  throw_meter_publish(1, &held, 0);
   CHECK(!throw_meter_view().hint);
   ThrowMeter cleared = {0};
-  throw_meter_publish(1, &cleared, 1);
+  throw_meter_publish(1, &cleared, 0);
   throw_meter_offer("r", 1);
   CHECK(!throw_meter_view().hint);
 
@@ -160,13 +160,51 @@ int main(void) {
   for (int y = bar_bottom + 4; y < canvas.y + canvas.height; y++)
     for (int x = canvas.x; x < canvas.x + canvas.width; x++) green_text += at(x, y) == LIGHT;
   CHECK(green_text > 20);
-  CHECK(!strcmp(hud_strength_name(0), "Light") && !strcmp(hud_strength_name(0.34f), "Medium") && !strcmp(hud_strength_name(0.67f), "Strong"));
-  CHECK(!strcmp(hud_strength_name(0.33f), "Light") && !strcmp(hud_strength_name(0.66f), "Medium"));
-  // The colors follow meter_curve, as the strengths do: a higher curve, more of the bar strong.
+  // The label's word follows the parts (meter_zones): by default light under 0.4333, strong from 0.8667.
+  CHECK(!strcmp(hud_strength_name(&middle, 0), "Light") && !strcmp(hud_strength_name(&middle, 0.44f), "Medium") &&
+        !strcmp(hud_strength_name(&middle, 0.87f), "Strong"));
+  CHECK(!strcmp(hud_strength_name(&middle, 0.43f), "Light") && !strcmp(hud_strength_name(&middle, 0.86f), "Medium"));
+  ThrowMeterView thirds = middle;
+  thirds.medium_from = 1.0f / 3, thirds.strong_from = 2.0f / 3;  // The old parts, given by the view.
+  CHECK(!strcmp(hud_strength_name(&thirds, 0.34f), "Medium") && !strcmp(hud_strength_name(&thirds, 0.67f), "Strong"));
+  // The parts are by place on the bar, so meter_curve changes the strengths, not where the colours are.
   ThrowMeterView wide = middle;
   wide.curve = 3;
   CHECK(hud_meter_canvas(&wide, &from, &canvas));
-  CHECK_EQ(at(bar_x - 1, bar_middle - quarter), STRONG);
+  CHECK_EQ(at(bar_x - 1, bar_middle - quarter), MEDIUM);
+  CHECK_EQ(at(bar_x + 1, bar_middle + 6), STRONG);
+  CHECK_EQ(at(bar_x - 1, bar_top + eighth), LIGHT);
+  // The parts' sizes: green and yellow each 30 % bigger than a third, red the rest, and the bar
+  // no taller than before (11/20 of the picture) whatever the parts.
+  {
+    const float zone_sets[][2] = {{METER_ZONE_LIGHT_DEFAULT, METER_ZONE_MEDIUM_DEFAULT}, {1.0f / 3, 1.0f / 3}, {0.2f, 0.3f}, {0.6f, 0.35f}};
+    for (size_t z = 0; z < sizeof zone_sets / sizeof *zone_sets; z++) {
+      MotionSettings m;
+      motion_defaults(&m);
+      m.meter_zones[0] = zone_sets[z][0], m.meter_zones[1] = zone_sets[z][1];
+      ThrowMeter held_meter = {.held = 1, .position = 0.5f, .strength = 0.5f};
+      throw_meter_publish(2, &held_meter, &m);
+      ThrowMeterView v = throw_meter_view();
+      CHECK(hud_meter_canvas(&v, &from, &canvas));
+      find_bar();
+      int rows = bar_bottom - bar_top + 1, counts[3] = {0};
+      CHECK_EQ(rows, from.height * 11 / 20);
+      for (int y = bar_top; y <= bar_bottom; y++) {
+        uint32_t c = at(bar_x - 1, y);
+        if (c == LIGHT) counts[0]++;
+        else if (c == MEDIUM) counts[1]++;
+        else if (c == STRONG) counts[2]++;
+        else if (c != WHITE && c != EDGE) CHECK(0);  // nothing else in the bar but the marker and its edge
+      }
+      int marker_rows = rows - counts[0] - counts[1] - counts[2];  // under the marker: not counted
+      float shares[3] = {zone_sets[z][0], zone_sets[z][1], 1 - zone_sets[z][0] - zone_sets[z][1]};
+      for (int i = 0; i < 3; i++) CHECK(fabsf(counts[i] - shares[i] * rows) <= 2 + marker_rows);
+      held_meter.held = 0, held_meter.shown_for = 0;
+      throw_meter_publish(2, &held_meter, &m);
+    }
+    // The default parts exactly: 0.4333 / 0.4333 / 0.1334, against a third each before.
+    CHECK(fabsf(METER_ZONE_LIGHT_DEFAULT - 1.3f / 3) < 1e-3f && fabsf(METER_ZONE_MEDIUM_DEFAULT - 1.3f / 3) < 1e-3f);
+  }
 
   // Laid out in the game's pixels, by the picture: a picture copied from further in keeps
   // the bar inside it, a smaller one gets a smaller bar, and one too small gets none.
@@ -232,7 +270,7 @@ int main(void) {
   backend.poke = poke;
   gx_backend = &backend;
   ThrowMeter showing = {.held = 1, .position = 0, .strength = 1};
-  throw_meter_publish(0, &showing, 1);
+  throw_meter_publish(0, &showing, 0);
   memset(painted, 0, sizeof painted);
   hud_draw(&from);
   CHECK_EQ(fill_calls, 1);
@@ -247,7 +285,7 @@ int main(void) {
   CHECK(!memcmp(painted, through_fills, sizeof painted));
   // Let go, it lingers; gone, nothing is drawn.
   ThrowMeter gone = {0};
-  throw_meter_publish(0, &gone, 1);
+  throw_meter_publish(0, &gone, 0);
   fill_calls = poke_calls = 0;
   backend.fill = fill;
   hud_draw(&from);

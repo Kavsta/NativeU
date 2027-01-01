@@ -124,12 +124,12 @@ METER = [
     ("last buttons not kept", "    m->last_wii = wii;\n    if (m->meter.held)", "    if (m->meter.held)"),
     ("hold not added", "if (m->meter.held) wii |= motion->throw_hold;", ";"),
     ("hold always added", "if (m->meter.held) wii |= motion->throw_hold;", "wii |= motion->throw_hold;"),
-    ("never published", "    throw_meter_publish(player, &m->meter, motion->meter_curve);\n  } else", "  } else"),
+    ("never published", "    throw_meter_publish(player, &m->meter, motion);\n  } else", "  } else"),
     ("classic keeps the bar", "    m->meter = (ThrowMeter){0};  // no meter", "    (void)0;  // no meter"),
     ("leave keeps holding", "static inline void nxmeter_leave(NxMeter *m, int player) {\n  m->meter = (ThrowMeter){0};",
      "static inline void nxmeter_leave(NxMeter *m, int player) {\n  (void)0;"),
-    ("leave keeps last buttons", "  m->last_wii = 0;\n  throw_meter_publish(player, &m->meter, 1);", "  throw_meter_publish(player, &m->meter, 1);"),
-    ("leave not published", "  throw_meter_publish(player, &m->meter, 1);\n}", "}"),
+    ("leave keeps last buttons", "  m->last_wii = 0;\n  throw_meter_publish(player, &m->meter, 0);", "  throw_meter_publish(player, &m->meter, 0);"),
+    ("leave not published", "  throw_meter_publish(player, &m->meter, 0);\n}", "}"),
 ]
 
 

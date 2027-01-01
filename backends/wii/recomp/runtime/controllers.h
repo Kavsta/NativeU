@@ -52,6 +52,9 @@ int controllers_mouse_player(void);
 int controllers_board(void);  // Whether the simulated board is there, in games made for one.
 // [motion]: swing_gain, peak_hold and the power meter (swing.h).
 const MotionSettings *controllers_motion(void);
+// The WII_RECOMP_METER_ZONES word (controllers_start passes getenv's) over [motion] meter_zones: 1 taken, 0 unset,
+// -1 not two valid shares (logged, the setting kept). For tests too.
+int controllers_zones_word(MotionSettings *motion, const char *word);
 // The controls a key works (GLFW key codes), into `controls`; returns how many.
 int controllers_controls_for(int key, KeyControl controls[], int most);
 const char *controllers_control_name(KeyControl control);

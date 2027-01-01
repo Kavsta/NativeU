@@ -182,7 +182,7 @@ static void pad_removed(SDL_JoystickID id) {
   // The player's remote lets go of everything, and leaves unless a keyboard or mouse keeps it.
   input_pad_buttons(player, 0);
   pad->meter = (ThrowMeter){0};
-  throw_meter_publish(player, &pad->meter, 1);
+  throw_meter_publish(player, &pad->meter, controllers_motion());
   if (!(controllers_player(player)->sources & (SOURCE_KEYBOARD | SOURCE_MOUSE))) input_connect(player, 0);
   fprintf(stderr, "controllers: player %d's %s disconnected\n", player + 1, pad->name);
 }
@@ -309,10 +309,10 @@ static void pass_to_player(Pad *pad, float seconds, uint64_t now_ms) {
     throw_meter_offer(motion->throw_button, (wii & ~pad->last_wii & motion->throw_hold) != 0);
     pad->last_wii = wii;
     if (pad->meter.held) wii |= motion->throw_hold;
-    throw_meter_publish(player, &pad->meter, motion->meter_curve);
+    throw_meter_publish(player, &pad->meter, motion);
   } else if (pad->meter.held || pad->meter.shown_for > 0) {
     pad->meter = (ThrowMeter){0};  // No meter any more, as with a Classic Controller plugged in: none shows.
-    throw_meter_publish(player, &pad->meter, motion->meter_curve);
+    throw_meter_publish(player, &pad->meter, motion);
   }
   input_pad_buttons(player, wii);
   if (layout == PAD_AS_CLASSIC) input_classic_sticks(player, state.left, state.right);

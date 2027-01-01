@@ -4,7 +4,8 @@
 // it, so it stays on top of the game's own cards and menus.
 //
 // The meter is a vertical bar at the picture's right-hand edge: light (green) at both ends,
-// medium (yellow) either side of the middle, strong (red) in the middle, a white marker where
+// medium (yellow) either side of the middle, strong (red) in the middle, each as long as
+// [motion] meter_zones says (the bar itself is the same size whatever the parts), a white marker where
 // the meter is, and under it the strength the marker is on (the throw's, once let go). It is
 // laid out in the game's pixels, so it grows with the window and the scale like the picture.
 #pragma once
@@ -27,8 +28,8 @@ typedef struct {
 int hud_meter_canvas(const ThrowMeterView *view, const GxRectangle *from, HudCanvas *canvas);
 int hud_hint_canvas(const ThrowMeterView *view, const GxRectangle *from, HudCanvas *canvas);
 
-// The meter's strength as a word: "Light", "Medium" or "Strong", by the bar's thirds.
-const char *hud_strength_name(float strength);
+// The meter's strength as a word: "Light", "Medium" or "Strong", by the view's parts (meter_zones).
+const char *hud_strength_name(const ThrowMeterView *view, float strength);
 
 // A canvas as rectangles of one color (GxFill), the transparent pixels left out, clipped
 // to `from` and the picture buffer: up to `most`. Returns how many.

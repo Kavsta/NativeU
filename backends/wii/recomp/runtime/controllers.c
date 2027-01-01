@@ -255,6 +255,13 @@ static int motion_key(MotionSettings *motion, const char *key, const char *value
   if (!strcmp(key, "light_g")) return number_in(value, 0, 6, &motion->light_g, key, why, why_bytes);
   if (!strcmp(key, "medium_g")) return number_in(value, 0, 6, &motion->medium_g, key, why, why_bytes);
   if (!strcmp(key, "strong_g")) return number_in(value, 0, 6, &motion->strong_g, key, why, why_bytes);
+  if (!strcmp(key, "strong_from_g")) return number_in(value, 0, 6, &motion->strong_from_g, key, why, why_bytes);
+  if (!strcmp(key, "meter_zones")) {
+    if (throw_meter_zones_parse(value, motion->meter_zones)) return 1;
+    snprintf(why, why_bytes, "meter_zones is two shares of the bar, light (green) then medium (yellow), each 0.05 to 0.9, "
+             "leaving at least 0.05 for strong (red): 0.4333 0.4333");
+    return 0;
+  }
   if (!strcmp(key, "swing_seconds")) return number_in(value, 0.05f, 0.6f, &motion->swing_seconds, key, why, why_bytes);
   if (!strcmp(key, "swing_direction") || !strcmp(key, "push_direction")) {
     float way[3];
@@ -267,7 +274,7 @@ static int motion_key(MotionSettings *motion, const char *key, const char *value
     memcpy(!strcmp(key, "swing_direction") ? motion->direction : motion->push, way, sizeof way);
     return 1;
   }
-  snprintf(why, why_bytes, "[motion] has swing_gain, push_direction, peak_hold, throw, throw_button, throw_hold, meter_seconds, meter_curve, light_g, medium_g, strong_g, swing_seconds and swing_direction");
+  snprintf(why, why_bytes, "[motion] has swing_gain, push_direction, peak_hold, throw, throw_button, throw_hold, meter_seconds, meter_curve, light_g, medium_g, strong_g, strong_from_g, meter_zones, swing_seconds and swing_direction");
   return 0;
 }
 
@@ -399,12 +406,19 @@ const char *controllers_default_text(void) {
       "# 1 - |position|^meter_curve (1 is even; higher keeps the middle strong for longer).\n"
       "# meter_seconds = 1.2\n"
       "# meter_curve = 1.0\n"
+      "# How much of the bar is light (green, the two ends together) and medium (yellow, both\n"
+      "# sides together); strong (red, the middle) is the rest. The word WII_RECOMP_METER_ZONES\n"
+      "# (the same two numbers) wins over this line.\n"
+      "# meter_zones = 0.4333 0.4333\n"
       "# The swing it makes: its peak in g (0 to 6) at the ends, where the medium part starts and in\n"
       "# the middle, its length in seconds, and its way in the remote's axes (x right, y towards the\n"
       "# screen, z out of its face).\n"
       "# light_g = 3.35\n"
       "# medium_g = 3.75\n"
       "# strong_g = 5.2\n"
+      "# Where the strong part starts, in g; light stops 0.15 g under medium_g and medium 0.15 g\n"
+      "# under this, so no throw falls between two of the game's strengths.\n"
+      "# strong_from_g = 4.55\n"
       "# swing_seconds = 0.32\n"
       "# swing_direction = 0 0 -1\n");
   PUT("\n[board]\n"
@@ -463,6 +477,18 @@ int controllers_controls_for(int key, KeyControl controls[], int most) {
   return count;
 }
 
+int controllers_zones_word(MotionSettings *motion, const char *word) {
+  if (!word || !*word) return 0;
+  if (throw_meter_zones_parse(word, motion->meter_zones)) {
+    fprintf(stderr, "controllers: the throw meter's parts from WII_RECOMP_METER_ZONES: light %.3f, medium %.3f, strong %.3f\n",
+            (double)motion->meter_zones[0], (double)motion->meter_zones[1], (double)(1 - motion->meter_zones[0] - motion->meter_zones[1]));
+    return 1;
+  }
+  fprintf(stderr, "controllers: WII_RECOMP_METER_ZONES is two shares of the bar (light medium, e.g. 0.4333 0.4333), not \"%s\": "
+          "kept light %.3f, medium %.3f\n", word, (double)motion->meter_zones[0], (double)motion->meter_zones[1]);
+  return -1;
+}
+
 static void stop(const char *path, int line, const char *why) {
   if (line > 0) fprintf(stderr, "stop: %s line %d: %s\n", path, line, why);
   else fprintf(stderr, "stop: %s: %s\n", path, why);
@@ -497,6 +523,7 @@ void controllers_start(void) {
   setenv("WII_RECOMP_REMOTES", settings.remote_mode, 0);  // For remote_link.c, unless it's set already.
   input_board_enable(settings.board);
   input_peak_hold(settings.motion.peak_hold);
+  controllers_zones_word(&settings.motion, getenv("WII_RECOMP_METER_ZONES"));
   // Players with a keyboard or mouse are there from the start; the others come with a controller.
   const char *chosen = getenv("WII_RECOMP_ATTACHMENT");
   for (int p = 0; p < PLAYERS; p++) {

@@ -16,6 +16,46 @@ enum { TICKS_PER_MS = 60750 };
 
 static int near(float got, float want, float within) { return fabsf(got - want) <= within; }
 
+// (boomblox-meterzones-0102) the drawn marker follows the wall clock, not the polls: a fake clock.
+static double fake_seconds;
+static double fake_clock(void) { return fake_seconds; }
+
+// One hold of the meter, polled every 4 ms except for stalls of `stall_ms` every 50 ms (the Switch's busy
+// cores), drawn at the times in `draws` (seconds from the press). Returns the largest gap between the drawn
+// marker and where the meter truly is at that time, and fills drawn[] with the drawn places.
+static float smooth_run(const double *draws, int draw_count, int stall_ms, float *drawn, int smooth) {
+  MotionSettings m;
+  motion_defaults(&m);
+  ThrowMeter meter = {0};
+  float peak, worst = 0;
+  double poll = 0, last_poll = 0;
+  int d = 0, first = 1;
+  while (d < draw_count) {
+    // Polls up to the next draw.
+    while (poll <= draws[d]) {
+      fake_seconds = poll;
+      throw_meter_step(&meter, &m, 1, first ? 0 : (float)(poll - last_poll), &peak);
+      throw_meter_publish(0, &meter, &m);
+      first = 0;
+      last_poll = poll;
+      int in_stall = stall_ms && ((int)(poll * 1000) % 50) >= 50 - 4;
+      poll += in_stall ? stall_ms / 1000.0 : 0.004;
+    }
+    fake_seconds = draws[d];
+    ThrowMeterView v = smooth ? throw_meter_view_at(draws[d]) : throw_meter_view_at(-1);  // -1: as drawn before (no moving on)
+    float truth = throw_meter_position((float)draws[d], m.meter_seconds);
+    drawn[d] = v.position;
+    if (fabsf(v.position - truth) > worst) worst = fabsf(v.position - truth);
+    d++;
+  }
+  meter.held = 0;
+  throw_meter_step(&meter, &m, 0, 0.004f, &peak);
+  throw_meter_publish(0, &meter, &m);
+  meter.shown_for = 0;
+  throw_meter_publish(0, &meter, &m);
+  return worst;
+}
+
 static float accel_now(int axis) {
   PlayerState state;
   input_report_snapshot(0, &state);
@@ -56,14 +96,66 @@ int main(void) {
   CHECK(near(throw_meter_strength(-1.5f, 1), 0, 0));
   CHECK(near(throw_meter_strength(0.5f, 2), 0.75f, 1e-6f));
   CHECK(near(throw_meter_strength(0.5f, 0), 0.5f, 1e-6f));  // A curve of 0 is taken as 1.
+  // The parts: by default green and yellow each 30 % bigger than a third, red the rest.
+  CHECK(near(motion.meter_zones[0], 0.4333f, 1e-6f) && near(motion.meter_zones[1], 0.4333f, 1e-6f));
+  CHECK(near(motion.strong_from_g, 4.55f, 1e-6f));
+  float medium_from, strong_from;
+  throw_meter_zone_starts(motion.meter_zones, 1, &medium_from, &strong_from);
+  CHECK(near(medium_from, 0.4333f, 1e-5f) && near(strong_from, 0.8666f, 1e-4f));
+  throw_meter_zone_starts(motion.meter_zones, 2, &medium_from, &strong_from);  // by place: the curve moves the strengths
+  CHECK(near(medium_from, 1 - 0.5667f * 0.5667f, 1e-4f) && near(strong_from, 1 - 0.1334f * 0.1334f, 1e-4f));
+  CHECK_EQ(throw_meter_zone(0.4f, 0.4333f, 0.8666f), METER_LIGHT);
+  CHECK_EQ(throw_meter_zone(0.4333f, 0.4333f, 0.8666f), METER_MEDIUM);
+  CHECK_EQ(throw_meter_zone(0.86f, 0.4333f, 0.8666f), METER_MEDIUM);
+  CHECK_EQ(throw_meter_zone(0.8666f, 0.4333f, 0.8666f), METER_STRONG);
+  // Zones words: two shares, each 0.05..0.9, red at least 0.05; anything else leaves them.
+  float zones[2] = {0.1f, 0.2f};
+  CHECK(throw_meter_zones_parse("0.4 0.35", zones) && near(zones[0], 0.4f, 1e-6f) && near(zones[1], 0.35f, 1e-6f));
+  CHECK(throw_meter_zones_parse(" 0.5\t0.45 ", zones) && near(zones[1], 0.45f, 1e-6f));
+  CHECK(!throw_meter_zones_parse("0.5 0.46", zones) && near(zones[0], 0.5f, 1e-6f));  // red 0.04
+  CHECK(!throw_meter_zones_parse("0.04 0.3", zones) && !throw_meter_zones_parse("0.3 0.91", zones));
+  CHECK(!throw_meter_zones_parse("0.3", zones) && !throw_meter_zones_parse("0.3 0.3 x", zones) && !throw_meter_zones_parse("", zones));
+  CHECK(!throw_meter_zones_parse("nan 0.3", zones) && !throw_meter_zones_parse(0, zones));
+  CHECK(throw_meter_zones_valid(0.05f, 0.9f) && !throw_meter_zones_valid(0.05f, 0.91f) && throw_meter_zones_valid(0.5f, 0.45f));
+  // Peaks by part, with round numbers and the old thirds: each part's peaks stay inside the part,
+  // a gap of METER_ZONE_GAP_G (0.15) under the next part's start.
+  motion.meter_zones[0] = motion.meter_zones[1] = 1.0f / 3;
+  motion.strong_from_g = 3.5f;
   CHECK(near(throw_peak_g(&motion, 0), 1.2f, 1e-6f));
+  CHECK(near(throw_peak_g(&motion, 1.0f / 6), 1.525f, 1e-4f));
+  CHECK(near(throw_peak_g(&motion, 0.3333f), 1.85f, 2e-3f));    // the light part's top: medium_g less the gap
+  CHECK(near(throw_peak_g(&motion, 1.0f / 3 + 1e-4f), 2, 2e-3f)); // the medium part starts at medium_g
+  CHECK(near(throw_peak_g(&motion, 0.5f), 2.675f, 1e-3f));
+  CHECK(near(throw_peak_g(&motion, 0.6666f), 3.35f, 2e-3f));    // the medium part's top: strong_from_g less the gap
+  CHECK(near(throw_peak_g(&motion, 2.0f / 3 + 1e-4f), 3.5f, 2e-3f));
   CHECK(near(throw_peak_g(&motion, 1), 4.5f, 1e-6f));
-  CHECK(near(throw_peak_g(&motion, 0.5f), 2.625f, 1e-5f));
-  CHECK(near(throw_peak_g(&motion, 1.0f / 6), 1.6f, 1e-5f));  // Light to medium over the outer thirds.
-  CHECK(near(throw_peak_g(&motion, 1.0f / 3), 2, 1e-5f));
-  CHECK(near(throw_peak_g(&motion, 2.0f / 3), 3.25f, 1e-5f));  // Half way from medium to strong.
   CHECK(near(throw_peak_g(&motion, 2), 4.5f, 1e-6f));
   CHECK(near(throw_peak_g(&motion, -1), 1.2f, 1e-6f));
+  // The defaults (Boom Blox's measured strengths: light 3.3-3.6, medium 3.75-4.45, strong 4.5+): every
+  // strength on the bar gets a peak inside the game's band for the part the bar shows, and never between.
+  {
+    MotionSettings d;
+    motion_defaults(&d);
+    float mf, sf;
+    throw_meter_zone_starts(d.meter_zones, d.meter_curve, &mf, &sf);
+    float last = 0;
+    for (int i = 0; i <= 1000; i++) {
+      float st = i / 1000.0f, g = throw_peak_g(&d, st);
+      int zone = throw_meter_zone(st, mf, sf);
+      if (zone == METER_LIGHT) CHECK(g >= 3.3f && g <= 3.6f + 1e-5f);
+      if (zone == METER_MEDIUM) CHECK(g >= 3.75f - 1e-5f && g <= 4.45f);
+      if (zone == METER_STRONG) CHECK(g >= 4.5f && g <= 5.2f + 1e-5f);
+      CHECK(g >= last - 1e-5f);  // never weaker for a stronger place
+      last = g;
+    }
+    // Hold times for the rig route (meter_seconds 1.2, from the bottom end): 0.53 s is in red, 0.50 s yellow, 0.2 s green.
+    CHECK_EQ(throw_meter_zone(throw_meter_strength(throw_meter_position(0.53f, 1.2f), 1), mf, sf), METER_STRONG);
+    CHECK_EQ(throw_meter_zone(throw_meter_strength(throw_meter_position(0.50f, 1.2f), 1), mf, sf), METER_MEDIUM);
+    CHECK_EQ(throw_meter_zone(throw_meter_strength(throw_meter_position(0.20f, 1.2f), 1), mf, sf), METER_LIGHT);
+    CHECK_EQ(throw_meter_zone(throw_meter_strength(throw_meter_position(0.30f, 1.2f), 1), mf, sf), METER_MEDIUM);
+  }
+  motion_defaults(&motion);
+  motion.light_g = 1.2f, motion.medium_g = 2, motion.strong_g = 4.5f;
 
   CHECK(near(motion.swing_seconds, 0.32f, 1e-6f));
   static float swing_default[SWING_SAMPLES_MOST][3];
@@ -123,12 +215,12 @@ int main(void) {
   CHECK(near(peak, 4.5f, 0.05f));
   CHECK(!meter.held && meter.shown_for > 0);
   ThrowMeterView view;
-  throw_meter_publish(0, &meter, 1);
+  throw_meter_publish(0, &meter, 0);
   view = throw_meter_view();
   CHECK(view.visible && !view.held && view.player == 0);
   // It stays a moment where it stopped, then goes.
   for (int i = 0; i < 100; i++) CHECK(!throw_meter_step(&meter, &motion, 0, 0.01f, &peak));
-  throw_meter_publish(0, &meter, 1);
+  throw_meter_publish(0, &meter, 0);
   CHECK(!throw_meter_view().visible);
   // Let go at a quarter: medium. At the end: light.
   for (int i = 0; i < 30; i++) throw_meter_step(&meter, &motion, 1, 0.01f, &peak);
@@ -139,22 +231,22 @@ int main(void) {
   CHECK(near(peak, 1.2f, 0.01f));
   // Another player's hidden meter leaves the one showing.
   for (int i = 0; i < 3; i++) throw_meter_step(&meter, &motion, 1, 0.01f, &peak);
-  throw_meter_publish(1, &meter, 1);
+  throw_meter_publish(1, &meter, 0);
   ThrowMeter idle = {0};
-  throw_meter_publish(2, &idle, 1);
+  throw_meter_publish(2, &idle, 0);
   CHECK(throw_meter_view().visible && throw_meter_view().player == 1 && throw_meter_view().held);
   // A lingering meter doesn't cover one that's held; a held one covers a lingering one.
   ThrowMeter lingering = {.shown_for = 0.3f, .position = 0.5f};
-  throw_meter_publish(3, &lingering, 1);
+  throw_meter_publish(3, &lingering, 0);
   CHECK(throw_meter_view().player == 1);
-  throw_meter_publish(1, &idle, 1);
+  throw_meter_publish(1, &idle, 0);
   CHECK(!throw_meter_view().visible);
-  throw_meter_publish(3, &lingering, 1);
+  throw_meter_publish(3, &lingering, 0);
   CHECK(throw_meter_view().player == 3 && !throw_meter_view().held);
-  throw_meter_publish(1, &meter, 1);
+  throw_meter_publish(1, &meter, 0);
   CHECK(throw_meter_view().player == 1);
-  throw_meter_publish(1, &idle, 1);
-  throw_meter_publish(3, &idle, 1);
+  throw_meter_publish(1, &idle, 0);
+  throw_meter_publish(3, &idle, 0);
   CHECK(!throw_meter_view().visible);
 
   motion.direction[1] = 1, motion.direction[2] = 0;
@@ -254,6 +346,53 @@ int main(void) {
   float fresh[3] = {0};
   pad_rest_update(fresh, &unknown, (float[3]){0, 2, 0}, 0.005f);
   CHECK(!unknown);
+
+  // (boomblox-meterzones-0102) The drawn marker glides: at ~34 fps with 40 ms spikes, or 60 fps, with the
+  // controllers' polls stalled 40 ms at a time, it is where the meter is at the moment of drawing (within
+  // float rounding), the same place for the same moment whatever the frame rate, and never goes back while the
+  // marker sweeps up. Before (the poll's place), it lagged up to a stall's worth (40 ms = 0.067 of the bar).
+  {
+    throw_meter_set_clock(fake_clock);
+    enum { DRAWS = 30 };
+    double slow[DRAWS], fast[DRAWS];
+    float drawn_slow[DRAWS], drawn_fast[DRAWS], before[DRAWS];
+    double t = 0.010;
+    for (int i = 0; i < DRAWS; i++) {
+      slow[i] = t;
+      t += (i % 7 == 3) ? 0.040 : 0.029;  // ~34 fps, a 40 ms spike every 7th picture
+    }
+    for (int i = 0; i < DRAWS; i++) fast[i] = slow[i];  // the same moments, drawn in a 60 fps run's schedule
+    float worst_slow = smooth_run(slow, DRAWS, 40, drawn_slow, 1);
+    float worst_fast = smooth_run(fast, DRAWS, 0, drawn_fast, 1);
+    float worst_before = smooth_run(slow, DRAWS, 40, before, 0);
+    CHECK(worst_slow < 1e-3f && worst_fast < 1e-3f);
+    CHECK(worst_before > 0.03f);  // the old drawing: up to a stall behind
+    for (int i = 0; i < DRAWS; i++) CHECK(near(drawn_slow[i], drawn_fast[i], 1e-3f));  // frame-rate free
+    for (int i = 1; i < DRAWS && slow[i] < 1.2; i++) CHECK(drawn_slow[i] > drawn_slow[i - 1]);  // monotonic up the bar
+    // A poll stalled longer than THROW_METER_AHEAD: the marker stops THROW_METER_AHEAD past the poll's place,
+    // so it never runs far from the throw the poll would make.
+    MotionSettings m;
+    motion_defaults(&m);
+    ThrowMeter held = {0};
+    float peak;
+    fake_seconds = 0;
+    throw_meter_step(&held, &m, 1, 0, &peak);
+    throw_meter_step(&held, &m, 1, 0.2f, &peak);
+    throw_meter_publish(0, &held, &m);
+    ThrowMeterView late = throw_meter_view_at(0.5);
+    CHECK(near(late.position, throw_meter_position(0.3f, 1.2f), 1e-4f));
+    CHECK(near(late.strength, throw_meter_strength(late.position, 1), 1e-6f));
+    // The throw itself is the poll's: letting go gives the poll's strength, and the view then stays put.
+    CHECK(throw_meter_step(&held, &m, 0, 0.004f, &peak));
+    CHECK(near(peak, throw_peak_g(&m, throw_meter_strength(throw_meter_position(0.2f, 1.2f), 1)), 1e-5f));
+    throw_meter_publish(0, &held, &m);
+    ThrowMeterView let_go = throw_meter_view_at(5);
+    CHECK(!let_go.held && near(let_go.position, held.position, 1e-6f));
+    held.shown_for = 0;
+    throw_meter_publish(0, &held, &m);
+    throw_meter_set_clock(0);
+    CHECK(throw_meter_clock() > 0);
+  }
 
   return finish();
 }
