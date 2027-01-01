@@ -222,12 +222,15 @@ def rewrite_loop_writebacks(text):
     Returns (text, number of back-edges rewritten)."""
     out, n, regs = [], 0, []
     for line in text.split("\n"):
-        if FUNC_HEAD.match(line):
+        if FUNC_HEAD.match(line) or line.startswith("}"):
             regs = []
         else:
             m = GPR_DECL.match(line)
             if m:
                 regs += [p.split(" = ")[0] for p in m.group(1).split(", ")]
+            elif line.startswith("    uint32_t r") and " = c->r[" in line:
+                # a declaration form this rewrite does not know: loud, not a silent return of the GC-root hole
+                raise SystemExit("swhd_glue: unknown register local declaration: %r" % line[:120])
         if regs and "PPC_LOOP();" in line:
             wb = "PPC_LOOP_WB(%s);" % " ".join("c->r[%s] = %s;" % (r[1:], r) for r in regs)
             n += line.count("PPC_LOOP();")

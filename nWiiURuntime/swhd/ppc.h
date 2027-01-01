@@ -287,6 +287,7 @@ void ppc_mod_run(Cpu* c);
     } while (0)
 #else
 #define PPC_LOOP() __asm__ __volatile__("" ::: "memory")
+#define PPC_LOOP_WB(wb) PPC_LOOP()
 #endif
 
 /* ---- memory ---- */

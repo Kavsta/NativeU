@@ -154,8 +154,17 @@ def main():
     check(n == 2 and out.count(wb) == 2, "loop write-backs: %d %r" % (n, out))
     check(out.split("void f_02000100")[1].count("PPC_LOOP();") == 1 and "r31" not in out.split("void f_02000100")[1],
           "no locals: PPC_LOOP() kept")
-    check(swhd_glue.rewrite_loop_writebacks("    uint32_t r3 = c->r[3];\n    PPC_LOOP();\n")[1] == 1,
-          "declaration before any header still counts")
+    check(swhd_glue.rewrite_loop_writebacks("void f_0(Cpu* __restrict c) {\n    uint32_t r3 = c->r[3];\n}\n"
+                                            "void f_1(Cpu* c) { PPC_LOOP(); }\n")[1] == 0,
+          "a function's locals end at its closing brace")
+    try:
+        swhd_glue.rewrite_loop_writebacks("    uint32_t r3 = c->r[3],\n        r4 = c->r[4];\n")
+        check(False, "unknown declaration form refused")
+    except SystemExit:
+        pass
+    # both glue features at once (hooks + sites)
+    both = swhd_glue.glue(rows, [0x02000010], [0x02B38D7C])
+    check("void hook_02000010(Cpu* c) { f_02000010_orig(c); }" in both and "site_02B38D7C" in both, "hooks + sites")
     check(swhd_glue.rewrite_loop_writebacks("        uint32_t r3 = c->r[3];\n    PPC_LOOP();\n")[1] == 0,
           "nested declarations (inlined leaves) are not the function's locals")
     # the CLI writes the file and leaves an identical one untouched
