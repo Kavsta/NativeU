@@ -506,7 +506,7 @@ void test_threads() {
 // A thread whose context is in code the module has no entry for (a loaded state stopped mid-function): the block
 // path runs it in steps of NWIIU_SWHD_STEP instructions (a run of blocks each), not one block per step.
 void test_block_runs() {
-    setenv("NWIIU_SWHD_STEP", "256", 1);  // a run of blocks per step (the default is one block)
+    unsetenv("NWIIU_SWHD_STEP");  // the default: one block after a module call, doubling while none is reached
     sw::test_reset();
     nwii_swhd_register(&kModule);
     sw::test_force_on(true);
@@ -526,8 +526,7 @@ void test_block_runs() {
     std::printf("swhd_cpu_test block runs: r8=%u steps=%llu\n", c.gpr[8], (unsigned long long)st.interp_steps);
     test::require(done && w.exits_atomic.load() == 1, "block runs: the thread returned into its exit");
     test::require(c.gpr[8] == kN, "block runs: every iteration ran (r8)");
-    test::require(st.interp_steps * 20 < kN, "block runs: steps are runs of blocks (NWIIU_SWHD_STEP)");
-    unsetenv("NWIIU_SWHD_STEP");
+    test::require(st.interp_steps * 20 < kN, "block runs: a call-free loop runs in growing steps (NWIIU_SWHD_STEP_MAX)");
     // A direct import into interpreter-only code returns exactly at its call site.
     CPUContext d;
     d.pc = kImpMain;
@@ -694,6 +693,7 @@ bool test_parallel() {
 // A TaskWait row under the tier: at the site the thread runs the row's trampoline, which parks (reschedule with
 // pc still on it) and, on the next turn, hands back to the hook; the generated code then goes on.
 void test_task_site() {
+    setenv("NWIIU_SWHD_STEP_MAX", "1", 1);  // the task loop below must step at its hook (no native hook there)
     sw::test_reset();
     nwii_swhd_register(&kModule);
     sw::test_force_on(true);
@@ -783,6 +783,7 @@ void test_task_site() {
     test::require(t2 == 10 && p2 == 5, "task loop: normal-path hook goes to the trampoline each round (park, hand back)");
     test::require(l.gpr[8] == 5 && l.gpr[9] == 5, "task loop: the hooked block ran once per round");
     sw::register_task_site(kTaskLoopHook, 0);
+    unsetenv("NWIIU_SWHD_STEP_MAX");
 }
 
 // Normal-path code (a loaded state's unfinished function) reaches a module epilogue helper by a plain b: the

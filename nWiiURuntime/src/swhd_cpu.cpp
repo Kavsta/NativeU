@@ -217,6 +217,7 @@ struct State {
     size_t stack_bytes{8u << 20};
     bool native_rows{};
     uint32_t step_budget{256};  // NWIIU_SWHD_STEP: instructions per normal-path step (it stops at a sentinel)
+    uint32_t step_max{256};     // NWIIU_SWHD_STEP_MAX: steps double up to this while no module entry is reached
     bool parallel{};            // NWIIU_SWHD_PARALLEL=1 with parallel host workers
     std::atomic<uint64_t> next_line_ns{};
 };
@@ -425,8 +426,13 @@ void run_until(ThreadFiber* tf, uint32_t sentinel) {
     // there is none (the fiber's top level). A real guest address (a direct import's caller) is noticed only
     // between steps, so those runs take one block per step: an import that returns, or a callback that ends in a
     // handler resuming the caller, must not run on into the caller's code.
-    const uint32_t budget =
-        sentinel == kNever || s.executor->swhd_is_stop(sentinel) ? s.step_budget : 1u;
+    const bool multi = sentinel == kNever || s.executor->swhd_is_stop(sentinel);
+    const uint32_t budget = multi ? s.step_budget : 1u;
+    // Adaptive: one block at a time after a module call (the next function entry runs translated), doubling up to
+    // NWIIU_SWHD_STEP_MAX while the normal path reaches none (a loaded state's call-free loop runs chained, as the
+    // block path runs it: w51's loaded decompressor took 86 M one-block steps, 570-600 ms frames).
+    const uint32_t cap = multi ? s.step_max : 1u;
+    uint32_t cur = budget;
     if (tf->depth > tf->st.nested_max.load(std::memory_order_relaxed))
         tf->st.nested_max.store(tf->depth, std::memory_order_relaxed);
     uint32_t steps = 0;
@@ -456,6 +462,7 @@ void run_until(ThreadFiber* tf, uint32_t sentinel) {
             ++tf->depth;
             fn(&tf->cpu);
             --tf->depth;
+            cur = budget;
             CPUContext& after = *tf->ctx;
             from_cpu(&tf->cpu, after);
             // Go on where the function's blr went: c->lr (desktop builds keep it exact, PPC_SET_LR). Not the LR
@@ -489,7 +496,7 @@ void run_until(ThreadFiber* tf, uint32_t sentinel) {
         bump(tf->st.interp_steps);
         sync_count(tf);
         const uint64_t s0 = now_ns();
-        const int r = s.executor->swhd_step(ctx, tf->stop, budget);
+        const int r = s.executor->swhd_step(ctx, tf->stop, cur);
         tf->recent[tf->recent_n++ % tf->recent.size()] = {3, pc, ctx.pc, ctx.gpr[1]};
         bump(tf->st.step_ns, now_ns() - s0);  // normal-path time (a loaded state's unfinished functions + their callees)
         if (r == 3) {
@@ -502,7 +509,8 @@ void run_until(ThreadFiber* tf, uint32_t sentinel) {
             continue;
         }
         // The time check every step once a step is a run of blocks (every 64 single-block steps).
-        if (budget > 16 || (++steps & 63u) == 0) {
+        if (cur < cap) cur = std::min(cap, cur * 2);
+        if (cur > 16 || (++steps & 63u) == 0) {
             const Cpu* c = &tf->cpu;
             if (c->preempt != 0 || now_ns() >= g_slots[tf->slot].deadline.load(std::memory_order_relaxed)) {
                 tf->cpu.preempt = 0;
@@ -667,6 +675,7 @@ void load_words() {
     // 1: the normal path (a loaded state's unfinished functions) hands back to the module at the next block
     // boundary, so the next function entry it reaches runs translated (e1-w56-C: step_ms 5457 -> 57 of ~29 s).
     s.step_budget = static_cast<uint32_t>(word_num("NWIIU_SWHD_STEP", 1));
+    s.step_max = std::max(s.step_budget, static_cast<uint32_t>(word_num("NWIIU_SWHD_STEP_MAX", 256)));
 }
 
 // The return sentinels the normal path can reach (a blr to a preempt / dynamic return point): there it stops and
