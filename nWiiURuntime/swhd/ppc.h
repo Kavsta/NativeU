@@ -232,6 +232,10 @@ void ppc_keep_failed(Cpu* c, int reg, uint32_t fn);
  * the recompiled code returns with C returns, so the value matters only to guest code that reads
  * its saved copy on the stack (stack walkers: the watchdog's traces, desktop save states). The
  * Switch build leaves it out: one store, and building the constant, less per call. */
+/* (asa, swhd-base asa-int) the same store, kept in the Switch form too: calls to a function with an indirect tail jump
+ * in titles with lr_indirect_tails (tools/recomp/fork_passes.py; Mono's AOT trampolines read LR to find the call they
+ * patch) */
+#define PPC_KEEP_LR(c, v) ((c)->lr = (v))
 #if defined(__SWITCH__) || defined(PPC_ELIDE_LR)  /* PPC_ELIDE_LR: a desktop test of the Switch's form */
 #define PPC_SET_LR(c, v) ((void)0)
 #else
