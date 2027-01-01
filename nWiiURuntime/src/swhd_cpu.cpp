@@ -9,7 +9,6 @@
 #include "runtime/ppc_semantics_inl.h"
 #include "runtime/savestate.h"
 #include "runtime/code_patch.h"
-#include "runtime/patch_bypass.h"
 #include "runtime/fault_table.h"
 
 #include <dlfcn.h>
@@ -184,7 +183,6 @@ struct ThreadFiber {
     // the dispatch loop's last events (kind, a, b, r1): 1 = module call (fn, lr), 2 = its return (pc, lr),
     // 3 = normal-path step (pc before, pc after). Printed when the interpreter stops the thread.
     std::array<std::array<uint32_t, 4>, 48> recent{};
-    uint32_t site_bypass{};  // a task row's hook the thread comes back to from its trampoline: run the block once
     unsigned recent_n{};
     Cpu cpu{};
     std::unique_ptr<Fiber> fiber;
@@ -394,13 +392,6 @@ std::vector<TaskSite>& task_sites() {
     return *v;
 }
 
-std::atomic<uint64_t> g_task_loop_runs{};  // task rows honoured on the normal path (tests)
-
-const TaskSite* task_site_at(uint32_t pc) {
-    for (const TaskSite& t : task_sites())
-        if (t.hook == pc && t.trampoline != 0) return &t;
-    return nullptr;
-}
 
 int hle_at(ThreadFiber* tf) {
     State& s = st();
@@ -429,7 +420,7 @@ void run_until(ThreadFiber* tf, uint32_t sentinel) {
     const bool multi = sentinel == kNever || s.executor->swhd_is_stop(sentinel);
     const uint32_t budget = multi ? s.step_budget : 1u;
     // Adaptive: one block at a time after a module call (the next function entry runs translated), doubling up to
-    // NWIIU_SWHD_STEP_MAX while the normal path reaches none (a loaded state's call-free loop runs chained, as the
+    // NWIIU_SWHD_STEP_MAX while the normal path loops (each step ends on a short back-edge) (a loaded state's call-free loop runs chained, as the
     // block path runs it: w51's loaded decompressor took 86 M one-block steps, 570-600 ms frames).
     const uint32_t cap = multi ? s.step_max : 1u;
     uint32_t cur = budget;
@@ -474,23 +465,6 @@ void run_until(ThreadFiber* tf, uint32_t sentinel) {
             tf->recent[tf->recent_n++ % tf->recent.size()] = {2, after.pc, tf->cpu.lr, after.gpr[1]};
             continue;
         }
-        // A task row's hook reached on the normal path (a loaded state's worker loop, e.g. the job poller at
-        // 02C30E94): the row as task_wait_hook does it on the block path, with this thread's context: the
-        // trampoline while the row says so (a wait row: idle), then the hooked block once (w51: the loaded job
-        // poller never parked and spun one host core; 570-600 ms guest frames).
-        if (const TaskSite* ts = task_site_at(pc)) {
-            if (tf->site_bypass == pc) {
-                tf->site_bypass = 0;
-                request_patch_bypass(ctx, pc);
-            } else if (!ts->enter || ts->enter(ctx)) {
-                tf->site_bypass = pc;
-                g_task_loop_runs.fetch_add(1, std::memory_order_relaxed);
-                ctx.pc = ts->trampoline;
-                continue;
-            } else {
-                request_patch_bypass(ctx, pc);  // work queued: the block runs (as the hook would let it)
-            }
-        }
         if (hle_at(tf) != 0) continue;
         // Not translated and not HLE: the interpreter, one instruction (counted; a slice end checks time).
         bump(tf->st.interp_steps);
@@ -509,7 +483,12 @@ void run_until(ThreadFiber* tf, uint32_t sentinel) {
             continue;
         }
         // The time check every step once a step is a run of blocks (every 64 single-block steps).
-        if (cur < cap) cur = std::min(cap, cur * 2);
+        // Grow only on a loop: the step ended on a short backward branch (a back-edge). Anything else (a call, a
+        // forward run) goes back to one block, so multi-block steps do not run past module entries.
+        if (ctx.pc <= pc && pc - ctx.pc < 0x1000u)
+            cur = std::min(cap, cur * 2);
+        else
+            cur = budget;
         if (cur > 16 || (++steps & 63u) == 0) {
             const Cpu* c = &tf->cpu;
             if (c->preempt != 0 || now_ns() >= g_slots[tf->slot].deadline.load(std::memory_order_relaxed)) {
@@ -546,20 +525,19 @@ void print_line(bool force) {
     const Stats x = sum_stats();
     std::fprintf(stderr,
                  "SWHD-CPU slices=%llu wait=%llu quantum=%llu loop=%llu imports=%llu calls=%llu interp=%llu "
-                 "injected=%llu nested_max=%llu fibers=%llu freed=%llu workers=%d step_ms=%llu task_rows=%zu task_loop=%llu\n",
+                 "injected=%llu nested_max=%llu fibers=%llu freed=%llu workers=%d step_ms=%llu task_rows=%zu\n",
                  (unsigned long long)x.slices, (unsigned long long)x.yields_wait,
                  (unsigned long long)x.yields_quantum, (unsigned long long)x.yields_loop,
                  (unsigned long long)x.imports, (unsigned long long)x.calls, (unsigned long long)x.interp_steps,
                  (unsigned long long)x.injected, (unsigned long long)x.nested_max, (unsigned long long)x.fibers,
                  (unsigned long long)x.fibers_freed, g_slot_count.load(std::memory_order_relaxed),
-                 (unsigned long long)(x.step_ns / 1000000ull), task_sites().size(),
-                 (unsigned long long)g_task_loop_runs.load(std::memory_order_relaxed));
+                 (unsigned long long)(x.step_ns / 1000000ull), task_sites().size());
     // Threads that live on the normal path (a loaded state's call-free loop never reaches a module entry): which
     // code. Racy reads of the event ring (diagnostics only).
     std::lock_guard<std::mutex> hold(g_fib_mutex);
     int told = 0;
     for (const auto& [id, tf] : s.fibers) {
-        if (!tf || told >= 3) continue;
+        if (!tf || told >= 3 || tf->running.load(std::memory_order_acquire)) continue;  // its ring is being written
         const uint64_t n = tf->st.interp_steps.load(std::memory_order_relaxed);
         if (n < 5000000) continue;
         ++told;
@@ -721,6 +699,8 @@ std::vector<std::string> unsited_rows(const NwiiSwhdModule* module) {
         }
     return out;
 }
+
+bool is_module_entry(uint32_t pc) { return lookup(pc) != nullptr; }
 
 void register_task_site(uint32_t hook, uint32_t trampoline, std::function<bool(const CPUContext&)> enter) {
     auto& v = task_sites();

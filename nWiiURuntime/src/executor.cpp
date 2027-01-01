@@ -113,6 +113,9 @@ namespace {
 // Trivially destructible on purpose: a thread_local with a destructor (or a
 // dynamic initialiser) is reached through a TLS wrapper with a guard test.
 thread_local ImportTls t_import_tls;
+// Set by swhd_step only (this host thread, this call): run_slice ends the slice when a block after the first starts
+// at a module function entry, so multi-block normal-path steps hand calls back to the SWHD module.
+thread_local bool (*t_swhd_entry_stop)(uint32_t) = nullptr;
 static_assert(std::is_trivially_destructible_v<ImportTls>);
 // A direct import's handler threw (cpu.import_pending 3); rare path only.
 thread_local std::exception_ptr t_direct_error;
@@ -1959,10 +1962,17 @@ int Executor::swhd_step(CPUContext& cpu, std::optional<ExecutionStop>& stop, uin
     // 86 M steps, 570-600 ms frames; its TaskWait hook never parked). A block admitted by the wider budget still
     // ends the slice right after it (run_slice: endpoint = count + that block).
     uint64_t step = budget == 0 ? 1 : budget;
-    if ((cpu.pc & 3) == 0)
+    // Not when a bypass is pending for this pc: run_slice then hands the block to the interpreter, which must not
+    // get the wider budget (a one-block run must not pass a real-address sentinel).
+    const PatchBypass& pending = t_import_tls.bypass;
+    if ((cpu.pc & 3) == 0 && !(pending.cpu == &cpu && pending.pc == cpu.pc))
         if (const auto* native = aligned_native(native_pages_, cpu.pc);
             native != nullptr && native->instruction_count > step)
             step = native->instruction_count;
+    struct EntryStop {
+        explicit EntryStop(bool on) { t_swhd_entry_stop = on ? &swhd::is_module_entry : nullptr; }
+        ~EntryStop() { t_swhd_entry_stop = nullptr; }
+    } entry_stop{step > 1};
     auto slice = run_slice(cpu, cpu.instruction_count + step, 0);
     if (slice.category == SliceCategory::terminal) {
         stop = std::move(slice.terminal);
@@ -2202,6 +2212,7 @@ ExecutionSlice Executor::run_slice(
     }();
     const bool chain_steps = chain_fallback && lean && !trace_enabled_ &&
                              lean_import_diag_clear() && !pclog::config().enabled();
+    const uint64_t swhd_first_count = cpu.instruction_count;
     while (true) {
         // Enablement is process-cached; avoid the helper call and argument
         // loads on every dispatched block when PC sampling is disabled.
@@ -2220,6 +2231,8 @@ ExecutionSlice Executor::run_slice(
             ++execcount::local().exits[execcount::kSliceEnd];
             return {SliceCategory::quantum, std::nullopt};
         }
+        if (t_swhd_entry_stop != nullptr && cpu.instruction_count != swhd_first_count && t_swhd_entry_stop(cpu.pc)) [[unlikely]]
+            return {SliceCategory::quantum, std::nullopt};  // a SWHD normal-path step reached a module entry
         // NWIIU_DISPATCH_RING=1 keeps the last 6000 dispatches
         // and prints them when a guest fault stops execution.
         {
