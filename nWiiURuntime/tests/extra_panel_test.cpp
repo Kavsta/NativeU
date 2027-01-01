@@ -1236,6 +1236,45 @@ void test_reclaim_taken_controller() {
     }
 }
 
+// yoshi3p-panelfix (USER 01-01, log claim=1/1/0 dev=1/2/0): the game's panels hold both KPAD controllers, the
+// third waits for the GamePad: its confirm edge claims the panel (id 0), the next one confirms it.
+void test_gamepad_claims_third() {
+    Rig r;
+    r.open_screen();
+    xp::Panel s(xp::parse_spec(kSpec));
+    const uint32_t third = create_third(r, s, 0b11);
+    r.claim(r.p0(), 1);
+    r.claim(r.p1(), 2);
+    r.claim(third, 0, 0);
+    s.gamepad_buttons(0, 0x8000);
+    test::require(s.on_frame(r.mem, 0b11).fn == 0, "no press: nothing (and no KPAD poll: both KPADs are taken)");
+    s.gamepad_buttons(0x8000, 0x8000);
+    auto f = s.on_frame(r.mem, 0b11);
+    test::require(f.fn == 0x02000300 && f.a0 == third && f.a1 == 0 && std::strcmp(f.what, "claim") == 0, "A edge: claimed for the GamePad");
+    s.after_call(r.mem, 1);
+    r.claim(third, 0, 1);
+    s.gamepad_buttons(0x8000, 0x8000);
+    test::require(s.on_frame(r.mem, 0b11).fn == 0 && r.mem.read32(third + 0x38, 0) == 1, "held A is no new edge");
+    s.gamepad_buttons(0, 0x8000);
+    s.on_frame(r.mem, 0b11);
+    s.gamepad_buttons(0x8000, 0x8000);
+    s.on_frame(r.mem, 0b11);
+    test::require(r.mem.read32(third + 0x38, 0) == 2, "the next edge confirms it");
+    // player 1 on the main pad: the GamePad is player 1's, never the third panel's
+    Rig q;
+    q.open_screen();
+    xp::Panel u(xp::parse_spec(kSpec));
+    const uint32_t t3 = create_third(q, u, 0b11);
+    q.claim(q.p0(), 5);
+    q.claim(q.p1(), 1);
+    q.claim(t3, 0, 0);
+    u.gamepad_buttons(0, 0x8000);
+    u.on_frame(q.mem, 0b11);
+    u.gamepad_buttons(0x8000, 0x8000);
+    const auto g = u.on_frame(q.mem, 0b11);
+    test::require(!(g.fn == 0x02000300 && g.a1 == 0), "main pad is player 1's");
+}
+
 int main() {
     test_parse();
     test_enabled();
@@ -1269,6 +1308,7 @@ int main() {
     test_refusal_reasons();
     test_unclaimable_not_declined();
     test_reclaim_taken_controller();
+    test_gamepad_claims_third();
     std::puts("extra_panel_test: ok");
     return 0;
 }
