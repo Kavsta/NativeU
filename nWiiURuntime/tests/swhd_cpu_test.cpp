@@ -73,8 +73,8 @@ constexpr uint32_t kImpCode = 0x02000900;
 constexpr uint32_t kTaskMain = 0x02000A00;  // 5 rounds: the task site at kTaskHook, then r9 += 1
 constexpr uint32_t kTaskHook = 0x02000A10;
 constexpr uint32_t kTaskTramp = 0xC0000080;
-constexpr uint32_t kLrFn = 0x02000B00;    // module function that leaves a stale c->lr (as lr elision does)
-constexpr uint32_t kLrCode = 0x02000C00;  // interpreter-only: bl kLrFn ; mflr r9 ; mtlr r10 ; blr  // an import slot whose target is interpreter-only code: addi ; blr
+constexpr uint32_t kLrFn = 0x02000B00;    // module epilogue helper: pops the caller's frame, LR from its save slot
+constexpr uint32_t kLrCode = 0x02000C00;  // interpreter-only: b kLrFn | +4: mflr r9 ; mtlr r10 ; blr  // an import slot whose target is interpreter-only code: addi ; blr
 
 // ---- guest functions in the generator's form ----
 void imp_leaf(Cpu* c) { nwii_swhd_import(c, kLeaf); }
@@ -209,7 +209,8 @@ void f_task_main(Cpu* c) {
 void f_lr_fn(Cpu* c) {
     PPC_ENTER(kLrFn);
     c->r[7] += 1;
-    c->lr = 0x3F800000u;  // stale (the generated code does not keep c->lr)
+    c->r[1] += 0x30;           // the caller's frame
+    c->lr = kLrCode + 4;       // mtlr r0 (the caller's saved LR), then blr
 }
 
 const NwiiSwhdEntry kFuncs[] = {
@@ -307,7 +308,7 @@ struct World {
         image.memory.write32(kLoop + 4, 0x39080001u, 0);
         image.memory.write32(kLoop + 8, 0x4200FFFCu, 0);
         image.memory.write32(kLoop + 12, 0x4E800020u, 0);
-        image.memory.write32(kLrCode, 0x4BFFFF01u, 0);      // bl kLrFn
+        image.memory.write32(kLrCode, 0x4BFFFF00u, 0);      // b kLrFn
         image.memory.write32(kLrCode + 4, 0x7D2802A6u, 0);  // mflr r9
         image.memory.write32(kLrCode + 8, 0x7D4803A6u, 0);  // mtlr r10
         image.memory.write32(kLrCode + 12, 0x4E800020u, 0); // blr
@@ -697,8 +698,8 @@ void test_task_site() {
     sw::register_task_site(kTaskHook, 0);  // later tests: no row (a zero trampoline is never a site)
 }
 
-// Normal-path code (a loaded state's unfinished function) calls a module function: after it returns, LR is the
-// return address, whatever the generated code left in c->lr.
+// Normal-path code (a loaded state's unfinished function) reaches a module epilogue helper by a plain b: the
+// dispatch loop goes on where the helper's blr went (c->lr), not at the LR the helper was entered with.
 void test_lr_after_module_call() {
     setenv("NWIIU_SWHD_STEP", "1", 1);  // one block per step: the step ends at the callee's entry
     sw::test_reset();
@@ -710,12 +711,14 @@ void test_lr_after_module_call() {
         c.pc = kLrCode;
         c.gpr[1] = 0x0200D000;
         c.gpr[10] = kExit;
+        c.lr = kLrCode + 0x40;  // LR at the b: stale (0 there: an illegal word, the thread would stop)
         bool done = false;
         for (int t = 0; t < 1000 && !done; ++t)
             done = w.executor->run_slice(c, c.instruction_count + 200000, 0x3200).category == SliceCategory::terminal;
         test::require(done && w.exits_atomic.load() == 1, "lr: the code returned into its exit");
         test::require(c.gpr[7] == 1, "lr: the module function ran (r7)");
-        test::require(c.gpr[9] == kLrCode + 4, "lr: mflr after the module call reads the return address");
+        test::require(c.gpr[9] == kLrCode + 4, "lr: went on at the helper's blr target (mflr reads it)");
+        test::require(c.gpr[1] == 0x0200D030, "lr: the helper popped the frame (r1)");
     }
     unsetenv("NWIIU_SWHD_STEP");
 }
