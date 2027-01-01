@@ -179,8 +179,9 @@ inline void bump(std::atomic<uint64_t>& a, uint64_t n = 1) {
 struct ThreadFiber {
     uint32_t thread{};
     CPUContext* ctx{};
-    // the last module calls from the dispatch loop (function, return address, r1): printed when the thread dies
-    std::array<std::array<uint32_t, 3>, 8> recent{};
+    // the dispatch loop's last events (kind, a, b, r1): 1 = module call (fn, lr), 2 = its return (pc, lr),
+    // 3 = normal-path step (pc before, pc after). Printed when the interpreter stops the thread.
+    std::array<std::array<uint32_t, 4>, 48> recent{};
     unsigned recent_n{};
     Cpu cpu{};
     std::unique_ptr<Fiber> fiber;
@@ -305,8 +306,9 @@ void print_recent(const ThreadFiber* tf) {
     const unsigned n = std::min<unsigned>(tf->recent_n, static_cast<unsigned>(tf->recent.size()));
     for (unsigned i = 0; i < n; ++i) {
         const auto& e = tf->recent[(tf->recent_n - n + i) % tf->recent.size()];
-        std::fprintf(stderr, "SWHD-CPU recent call %u/%u: thread %08X fn %08X lr %08X r1 %08X\n", i + 1, n, tf->thread,
-                     e[0], e[1], e[2]);
+        static const char* const kinds[] = {"?", "call fn/lr", "ret pc/c.lr", "step pc/after"};
+        std::fprintf(stderr, "SWHD-CPU recent %u/%u: thread %08X %s %08X %08X r1 %08X\n", i + 1, n, tf->thread,
+                     kinds[e[0] < 4 ? e[0] : 0], e[1], e[2], e[3]);
     }
 }
 
@@ -420,7 +422,7 @@ void run_until(ThreadFiber* tf, uint32_t sentinel) {
         }
         if (auto* fn = lookup(pc)) {
             const uint32_t ret = ctx.lr;
-            tf->recent[tf->recent_n++ % tf->recent.size()] = {pc, ret, ctx.gpr[1]};
+            tf->recent[tf->recent_n++ % tf->recent.size()] = {1, pc, ret, ctx.gpr[1]};
             if (!plausible_return(ret, sentinel)) {
                 static std::atomic<int> told{};
                 if (told.fetch_add(1, std::memory_order_relaxed) < 4)
@@ -440,6 +442,7 @@ void run_until(ThreadFiber* tf, uint32_t sentinel) {
             // is not kept), so without this the normal path that called it (a loaded state's unfinished function
             // on shards) goes on with a stale LR and a later blr / mflr uses it (c2-w56-C: blr to 3F800000).
             after.lr = ret;
+            tf->recent[tf->recent_n++ % tf->recent.size()] = {2, after.pc, tf->cpu.lr, after.gpr[1]};
             continue;
         }
         if (hle_at(tf) != 0) continue;
@@ -448,6 +451,7 @@ void run_until(ThreadFiber* tf, uint32_t sentinel) {
         sync_count(tf);
         const uint64_t s0 = now_ns();
         const int r = s.executor->swhd_step(ctx, tf->stop, budget);
+        tf->recent[tf->recent_n++ % tf->recent.size()] = {3, pc, ctx.pc, ctx.gpr[1]};
         bump(tf->st.step_ns, now_ns() - s0);  // normal-path time (a loaded state's unfinished functions + their callees)
         if (r == 3) {
             print_recent(tf);
