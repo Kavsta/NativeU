@@ -257,6 +257,25 @@ NWIIU_COMPILE_OVERLAY = "1"
 # map (interval 2) unchanged, pictures bit-identical. The Switch gets its card from env.txt, not from here.
 [env_profile.yoshi-mac-card]
 NWIIU_VS_SAMPLER = "1"   # 12-31 sponge fix (GX2SetVertexSampler), Mac only
+# best-0101: the words the installed play path (play_yoshi_1230.sh / play_yoshi_3p.sh, final0101 exe 33824ce3) set on
+# top of this profile, moved here so every launch path (nulauncher apps included) runs the final build's settings.
+# MAP60: the NWIIU_CODE_PATCH_MAP60 row above (60 fps map). HLE_LEAF: leaf hooks. SO_*: stream-out on the CPU
+# (batched, specialised, lazy SPIR-V). LOAD_BLOCK_ASYNC, SHADER_ASYNC_DEDUPE, SPECIAL_STATE / SPECIAL_WINDOW, STATE,
+# NX_THREAD_CPU, VSYNC_GRID=fixed as the play scripts have them. Each word's "0" in the caller's env still opts out.
+NWIIU_MAP60 = "1"
+NWIIU_HLE_LEAF = "1"
+NWIIU_LOAD_BLOCK_ASYNC = "1"
+NWIIU_SO_CPU = "1"
+NWIIU_SO_FAST = "1"
+NWIIU_SO_BATCH = "1"
+NWIIU_SO_SPEC = "1"
+NWIIU_SO_SPIRV_LAZY = "1"
+NWIIU_SHADER_ASYNC_DEDUPE = "1"
+NWIIU_SPECIAL_STATE = "1"
+NWIIU_SPECIAL_WINDOW = "1"
+NWIIU_STATE = "1"
+NWIIU_NX_THREAD_CPU = "1"
+NWIIU_VSYNC_GRID = "fixed"
 # macyoshi-gs2 12-31: Latte geometry shaders (W4-1 spool rail + yarn) via the compute pre-pass, own queue. Its pass-through
 # VS + PS come from the first-launch scan (gs_prep.h, NW4F GS groups) and its kernels from <list>.nwgs: all built behind the card.
 NWIIU_GS_EMU = "1"
