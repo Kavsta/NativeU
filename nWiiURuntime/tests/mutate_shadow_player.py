@@ -207,8 +207,8 @@ MUTANTS = [
     ("GamePad: held kept over frames", "            gamepad_held_ = 0;\n        }", "        }"),
     ("GamePad: missing body = on the GamePad", "        if (body == 0) return false;\n        try {\n            if (spec_.input", "        if (body == 0) { *dev = 0; return true; }\n        try {\n            if (spec_.input"),
     ("GamePad: no input object = on the GamePad", "if (spec_.input != 0 && memory.read32(body + spec_.input, 0) == 0) return false;", ""),
-    ("GamePad: fault = on the GamePad", "            *dev = body_device(memory, body);\n            return true;\n        } catch (const GuestFault&) {\n            return false;", "            *dev = body_device(memory, body);\n            return true;\n        } catch (const GuestFault&) {\n            *dev = 0;\n            return true;"),
-    ("GamePad: P2 unknown arms", "gamepad_held_ != 0 && k1 && k2 && kpad(d1)", "gamepad_held_ != 0 && k1 && kpad(d1)"),
+    # (no "fault = on the GamePad" mutant: scan() already leaves out a body whose controller id faults)
+    # (no "P2 unknown arms" mutant: an unknown device stays 0 and kpad(0) is false, so k1/k2 there are equivalent)
     ("reset forgets the GamePad press", "        gamepad_pressed_ = pad;\n", ""),
     ("follow: source egg ignored", "        if (source_in_egg_) {  // its respawn spot", "        if (false) {  // its respawn spot"),
     ("follow: egg keeps the track", "            track_body_ = 0;\n            return false;\n        }\n        const float x", "            return false;\n        }\n        const float x"),

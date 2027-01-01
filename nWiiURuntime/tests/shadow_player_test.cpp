@@ -1715,6 +1715,12 @@ void test_gamepad_fallback() {
             w.gamepad_joined();
             w.on_frame(q.mem, kBoth);  // +4E0 is 0 on both bodies
             test::require(w.gamepad_pressed(), "no input objects: the press is kept");
+            q.mem.write32(a + 0x4E0, 0x30000000, 0);  // P1's input object unreadable (a guest fault)
+            q.mem.write32(b + 0x4E0, 0x30000000, 0);
+            w.on_frame(q.mem, kBoth);
+            test::require(w.gamepad_pressed(), "unreadable controller ids: the press is kept");
+            q.mem.write32(a + 0x4E0, 0, 0);
+            q.mem.write32(b + 0x4E0, 0, 0);
         }
         q.mem.write32(a + 0x574, 0, 0);  // P1 back on the GamePad
         t.on_frame(q.mem, kBoth);
