@@ -690,7 +690,14 @@ void test_task_site() {
     const auto count = [](const std::vector<std::string>& v, const char* what) {
         return std::count_if(v.begin(), v.end(), [&](const std::string& x) { return x.find(what) != std::string::npos; });
     };
-    // (the code-patch test installed two words at 02100010 / 02100020)
+    // two installed code-patch words of its own (test_code_patch_sites forgets its patches)
+    GuestMemory pm(GmemMode::fast);
+    pm.map(0x02100000, 0x1000, {true, true, true});
+    pm.write32(0x02100010, 0x41800020u, 0);
+    pm.write32(0x02100020, 0x41820010u, 0);
+    test::require(nwii::runtime::code_patch::install(
+                      pm, nwii::runtime::code_patch::parse("unsited", "02100010:41800020>48000020;02100020:41820010>60000000")),
+                  "unsited: patch installed");
     const auto none = sw::unsited_rows(&kModule);
     test::require(count(none, "task row at 02000A10") == 1 && count(none, "code patch word at 02100010") == 1,
                   "unsited: task row and patch word without a module site are reported");
@@ -699,6 +706,7 @@ void test_task_site() {
     m2.sites = kSites;
     m2.site_count = 3;
     test::require(sw::unsited_rows(&m2).empty(), "unsited: listed sites are not reported");
+    nwii::runtime::code_patch::reset_for_tests();
     sw::register_task_site(kTaskHook, 0);  // later tests: no row (a zero trampoline is never a site)
 }
 
